@@ -47,6 +47,13 @@ pub struct RemoteEdit {
     pub modified: Option<SystemTime>,
 }
 
+pub(crate) struct RemoteDrive {
+    pub conn: Arc<Connection>,
+    pub number: usize,
+    pub dirs: [String; 2],
+    adhoc: bool,
+}
+
 pub struct PasswordState {
     pub req: ConnectRequest,
     pub text: String,
@@ -175,10 +182,14 @@ impl App {
                     }
                 }
                 let trust = Trust { store: self.trust_store(), accepted: req.accepted.clone() };
-                let conn = Connection::new(req.params.clone(), req.name.clone(), trust, session);
-                if req.adhoc {
-                    self.adhoc_conns.insert(conn.id);
-                }
+                let conn = Connection::new(req.params, req.name, trust, session);
+                let number = self.remote_drives.last().map_or(1, |drive| drive.number + 1);
+                self.remote_drives.push(RemoteDrive {
+                    conn: conn.clone(),
+                    number,
+                    dirs: [home.clone(), home.clone()],
+                    adhoc: req.adhoc,
+                });
                 self.active = req.side;
                 self.go_filtered(req.side, Location::Remote { conn, path: home }, None, req.filter);
             }
@@ -215,6 +226,24 @@ impl App {
         Ok(())
     }
 
+    pub(crate) fn goto_remote_drive(&mut self, side: Side, id: u64) {
+        let Some(drive) = self.remote_drives.iter().find(|drive| drive.conn.id == id) else { return };
+        let tab = self.tab(side);
+        let current = tab.loc.remote().is_some_and(|(conn, _)| conn.id == id);
+        let loading = tab.loading.as_ref().and_then(Location::remote).is_some_and(|(conn, _)| conn.id == id);
+        self.active = side;
+        self.focus = crate::app::MainFocus::Panel;
+        if loading {
+            return;
+        }
+        if current {
+            self.tab_mut(side).loading = None;
+        } else {
+            let loc = Location::Remote { conn: drive.conn.clone(), path: drive.dirs[side.index()].clone() };
+            self.go(side, loc, None);
+        }
+    }
+
     /// Ctrl+Shift+F: every tab showing this server returns to the local
     /// directory it came from; the connection is closed.
     pub fn disconnect(&mut self, side: Side) {
@@ -227,18 +256,24 @@ impl App {
         for s in [Side::Left, Side::Right] {
             let active = self.panels[s.index()].active;
             for i in 0..self.panels[s.index()].tabs.len() {
-                let tab = &self.panels[s.index()].tabs[i];
-                let on_server = tab.loc.remote().is_some_and(|(c, _)| c.id == conn.id) || tab.loading.as_ref().and_then(|l| l.remote()).is_some_and(|(c, _)| c.id == conn.id);
-                if !on_server {
+                let tab = &mut self.panels[s.index()].tabs[i];
+                if tab.loading.as_ref().and_then(Location::remote).is_some_and(|(c, _)| c.id == conn.id) {
+                    tab.loading = None;
+                }
+                if tab.loc.remote().is_none_or(|(c, _)| c.id != conn.id) {
                     continue;
                 }
                 let back = Panel::last_local(tab).unwrap_or_else(|| Location::fs(&home));
+                tab.locked_name = None;
                 if i == active {
-                    self.go(s, back, None);
+                    self.go(s, back.clone(), None);
                 } else {
-                    let tab = &mut self.panels[s.index()].tabs[i];
-                    tab.loading = None;
-                    let _ = tab.go(back, None, lo, &mut self.zips);
+                    let _ = tab.go(back.clone(), None, lo, &mut self.zips);
+                }
+                let tab = &mut self.panels[s.index()].tabs[i];
+                if tab.loc.remote().is_some_and(|(c, _)| c.id == conn.id) {
+                    // A slow or unavailable local folder must not leave the closed session visible.
+                    let _ = tab.finish_go(back, Ok((Vec::new(), None)), None, None);
                 }
             }
             // Drop the server from the histories so it isn't revisited.
@@ -255,7 +290,9 @@ impl App {
         conn.close();
         self.remote_edits.retain(|e| e.conn.id != conn.id);
         self.toast(format!("Disconnected from {}", conn.url_prefix()));
-        if self.adhoc_conns.remove(&conn.id) {
+        if let Some(index) = self.remote_drives.iter().position(|drive| drive.conn.id == conn.id)
+            && self.remote_drives.remove(index).adhoc
+        {
             let site = Site::new(&conn.name, conn.params.clone());
             self.dialog = Some(Dialog::Confirm {
                 title: "Disconnect".into(),

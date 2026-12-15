@@ -288,8 +288,8 @@ pub struct App {
     /// Id of the connection attempt in progress (results of others are dropped).
     pub connecting: Option<u64>,
     pub connect_attempt: u64,
-    /// Connections made with Ctrl+N (offered for saving on disconnect).
-    pub adhoc_conns: HashSet<u64>,
+    /// Connections stay available even when both panels show other locations.
+    pub(crate) remote_drives: Vec<crate::remote_ui::RemoteDrive>,
     /// Server files being edited locally (uploaded back when saved).
     pub remote_edits: Vec<crate::remote_ui::RemoteEdit>,
     pub edits_checked: Instant,
@@ -407,7 +407,7 @@ impl App {
             ppp: 1.0,
             connecting: None,
             connect_attempt: 0,
-            adhoc_conns: HashSet::new(),
+            remote_drives: Vec::new(),
             remote_edits: Vec::new(),
             edits_checked: Instant::now(),
             job_after: HashMap::new(),
@@ -439,7 +439,7 @@ impl App {
                     }
                 }
             }
-            app.panels[side.index()].remember_drive();
+            app.remember_drive(side);
         }
         app.update_watches();
         app.load_bars();
@@ -638,7 +638,6 @@ impl App {
                     }
                 }
             };
-            panel.remember_drive();
             if let Some(e) = failed && self.dialog.is_none() {
                 if panel.tab().id == tab_id {
                     self.listing_error(side, e, focus.as_deref(), target);
@@ -646,6 +645,7 @@ impl App {
                     self.error(e.message);
                 }
             }
+            self.remember_drive(side);
             break;
         }
         self.update_watches();
@@ -694,7 +694,7 @@ impl App {
             Ok(()) => {
                 let panel = &mut self.panels[side.index()];
                 panel.insert_tab_after(index, next, activate);
-                panel.remember_drive();
+                self.remember_drive(side);
                 self.update_watches();
             }
             Err(e) => self.listing_error(side, e, focus, ListingTarget::NewTab { activate, filter }),
@@ -742,7 +742,7 @@ impl App {
         if self.rename.as_ref().is_some_and(|r| r.side == side) {
             self.rename = None;
         }
-        self.panels[side.index()].remember_drive();
+        self.remember_drive(side);
         self.update_watches();
     }
 
@@ -810,6 +810,16 @@ impl App {
                 _ => None,
             };
             self.watcher.watch(side.index(), dir.as_deref());
+        }
+    }
+
+    fn remember_drive(&mut self, side: Side) {
+        let panel = &mut self.panels[side.index()];
+        panel.remember_drive();
+        if let Some((conn, path)) = panel.tab().loc.remote()
+            && let Some(drive) = self.remote_drives.iter_mut().find(|drive| drive.conn.id == conn.id)
+        {
+            path.clone_into(&mut drive.dirs[side.index()]);
         }
     }
 
@@ -2406,6 +2416,7 @@ impl App {
             }
             DriveMenu(s) => self.open_drive_menu(s),
             GotoDrive(s, letter) => self.goto_drive(s, letter),
+            GotoRemoteDrive(s, id) => self.goto_remote_drive(s, id),
             BrowseNetwork(s) => {
                 self.active = s;
                 self.focus = MainFocus::Panel;
@@ -2539,6 +2550,7 @@ impl App {
                 let p = &mut self.panels[side.index()];
                 let n = p.tabs.len();
                 p.active = if cmd == NextTab { (p.active + 1) % n } else { (p.active + n - 1) % n };
+                self.remember_drive(side);
                 self.update_watches();
             }
             Select => {
@@ -3432,7 +3444,7 @@ impl App {
         let panel = &mut self.panels[side.index()];
         if let Some(index) = panel.tabs.iter().position(|t| t.id == id) {
             panel.close_tab(index);
-            panel.remember_drive();
+            self.remember_drive(side);
             self.update_watches();
         }
     }
@@ -3461,7 +3473,7 @@ impl App {
                 let target = &mut self.panels[dest.index()];
                 target.insert_tab_after(after, copy, action == CopyToOther);
                 if action == CopyToOther {
-                    target.remember_drive();
+                    self.remember_drive(dest);
                     self.update_watches();
                 }
                 if loading {
@@ -3506,7 +3518,7 @@ impl App {
                 return;
             }
         }
-        panel.remember_drive();
+        self.remember_drive(side);
         self.update_watches();
     }
 
@@ -3634,15 +3646,28 @@ impl App {
 
     fn open_drive_menu(&mut self, side: Side) {
         self.focus = MainFocus::Panel;
-        let current = self.tab(side).loc.drive_letter();
-        let selected = self.drives.iter().position(|drive| Some(drive.letter) == current)
-            .unwrap_or(if self.tab(side).loc.is_windows_network() { self.drives.len() } else { 0 });
         let mut items: Vec<PopupItem> = self
             .drives
             .iter()
             .map(|d| PopupItem::drive(side, d.letter, self.drive_extra.get(&d.letter)))
             .collect();
         items.push(PopupItem::new("\\  Network Neighborhood", "", Cmd::BrowseNetwork(side)));
+        items.extend(self.remote_drives.iter().map(|drive| {
+            PopupItem::new(
+                format!("{}:  {}", drive.number, drive.conn.name),
+                drive.conn.params.protocol.short(),
+                Cmd::GotoRemoteDrive(side, drive.conn.id),
+            )
+        }));
+        let loc = &self.tab(side).loc;
+        let current = if let Some((conn, _)) = loc.remote() {
+            Some(Cmd::GotoRemoteDrive(side, conn.id))
+        } else if loc.is_windows_network() {
+            Some(Cmd::BrowseNetwork(side))
+        } else {
+            loc.drive_letter().map(|letter| Cmd::GotoDrive(side, letter))
+        };
+        let selected = items.iter().position(|item| item.cmd == current).unwrap_or(0);
         for d in self.drives.clone() {
             self.request_drive_info(d.letter);
         }

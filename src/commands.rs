@@ -48,6 +48,7 @@ pub enum Cmd {
     OpenPlace(Side, crate::win::places::Place),
     DriveMenu(Side),
     GotoDrive(Side, char),
+    GotoRemoteDrive(Side, u64),
     GotoPath(String),
     NetworkDrives,
     BrowseNetwork(Side),

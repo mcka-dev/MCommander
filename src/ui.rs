@@ -483,6 +483,32 @@ fn drive_bar(app: &mut App, ui: &mut Ui, rect: Rect, side: Side) {
     if resp.on_hover_text("Network Neighborhood").clicked() {
         app.pending.push(Cmd::BrowseNetwork(side));
     }
+    let remote_id = app.tab(side).loc.remote().map(|(conn, _)| conn.id);
+    let button_width = 40.0;
+    x = r.right() + 1.0;
+    for drive in &app.remote_drives {
+        if x + button_width > rect.right() {
+            break;
+        }
+        let r = Rect::from_min_size(pos2(x, rect.top() + 2.0), vec2(button_width, rect.height() - 4.0));
+        let resp = ui.interact(r, egui::Id::unique(("remote-drive", side.index(), drive.conn.id)), Sense::click());
+        let protocol = drive.conn.params.protocol.short();
+        resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, format!("{protocol} {}", drive.conn.name)));
+        if remote_id == Some(drive.conn.id) {
+            ui.painter().rect_filled(r, 2.0, pal.pressed);
+        } else if resp.hovered() {
+            ui.painter().rect_filled(r, 2.0, pal.hover);
+        }
+        let icon_r = Rect::from_min_size(pos2(r.left() + 3.0, r.center().y - 8.0), vec2(16.0, 16.0));
+        paint_icons::paint(ui.painter(), icon_r, Icon::Network, pal.text);
+        ui.painter().with_clip_rect(r).text(pos2(icon_r.right() + 4.0, r.center().y), Align2::LEFT_CENTER, drive.number, font(app), pal.text);
+        if resp.clicked() {
+            app.pending.push(Cmd::GotoRemoteDrive(side, drive.conn.id));
+        } else if resp.hovered() {
+            resp.on_hover_text(format!("{protocol} {}\n{}", drive.conn.name, drive.conn.url_prefix()));
+        }
+        x += button_width + 1.0;
+    }
 }
 
 fn info_line(app: &mut App, ui: &mut Ui, rect: Rect, side: Side) {
@@ -516,6 +542,11 @@ fn info_line(app: &mut App, ui: &mut Ui, rect: Rect, side: Side) {
         paint_icons::paint(ui.painter(), icon_r, Icon::Network, pal.text);
         if network {
             ui.painter().text(pos2(icon_r.right() + 4.0, combo.center().y), Align2::LEFT_CENTER, "\\", font(app), pal.text);
+        } else if let Some((conn, _)) = loc.remote()
+            && let Some(drive) = app.remote_drives.iter().find(|drive| drive.conn.id == conn.id)
+        {
+            let label_rect = Rect::from_min_max(pos2(icon_r.right() + 4.0, combo.top()), pos2(combo.right() - 15.0, combo.bottom()));
+            ui.painter().with_clip_rect(label_rect).text(label_rect.left_center(), Align2::LEFT_CENTER, drive.number, font(app), pal.text);
         }
     }
     let text = match (&loc, letter) {
@@ -2199,7 +2230,7 @@ pub fn draw_popup(app: &mut App, ctx: &egui::Context) {
                     let icon_r = Rect::from_min_size(pos2(left, r.center().y - DRIVE_ICON_SIZE * 0.5), vec2(DRIVE_ICON_SIZE, DRIVE_ICON_SIZE));
                     match item.cmd {
                         Some(Cmd::GotoDrive(_, letter)) => paint_drive_icon(&mut app.icons, ui.painter(), letter, icon_r, color),
-                        Some(Cmd::BrowseNetwork(_)) => paint_icons::paint(ui.painter(), icon_r, Icon::Network, color),
+                        Some(Cmd::BrowseNetwork(_) | Cmd::GotoRemoteDrive(_, _)) => paint_icons::paint(ui.painter(), icon_r, Icon::Network, color),
                         _ => {}
                     }
                 }
@@ -3267,6 +3298,97 @@ mod tests {
 
         draw_frame(&mut app, &ctx, press(Key::Escape, egui::Modifiers::NONE));
         assert!(app.popup.is_none());
+    }
+
+    #[test]
+    fn remote_drives_keep_connections_available_and_restore_each_panels_folder() {
+        use crate::remote::{ConnParams, Protocol, Secret, live_tests};
+        use crate::remote_ui::ConnectRequest;
+        use std::time::{Duration, Instant};
+
+        let state = tempfile::tempdir().unwrap();
+        let root = live_tests::fixture();
+        let (mut app, ctx) = test_app(state.path(), ViewMode::Brief);
+        app.cfg.show_drive_buttons = true;
+        app.drives = vec![crate::win::DriveInfo { letter: 'C', kind: crate::win::DriveKind::Fixed }];
+        let sftp = live_tests::servers::sftp(root.path(), "u", "p");
+        app.trust_store().save_host_key("127.0.0.1", sftp.port, &sftp.host_key.to_openssh().unwrap()).unwrap();
+
+        let start = |app: &mut App, protocol, port, name: &str| {
+            let mut params = ConnParams::new(protocol, "127.0.0.1");
+            params.port = port;
+            if protocol != Protocol::Ftp {
+                params.user = "u".into();
+                params.password = Some(Secret("p".into()));
+            }
+            if protocol == Protocol::Sftp {
+                params.key_file = Some(state.path().join("no-key"));
+            }
+            app.start_connect(ConnectRequest {
+                side: Side::Left, name: name.into(), params, site: None, store_password: false,
+                accepted: Vec::new(), adhoc: false, filter: None,
+            });
+        };
+        let wait_for = |app: &mut App, ready: &dyn Fn(&App) -> bool| {
+            let deadline = Instant::now() + Duration::from_secs(8);
+            while !ready(app) {
+                draw_frame(app, &ctx, vec![]);
+                assert!(Instant::now() < deadline, "Navigation did not finish: {:?}", app.atab().loc);
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        };
+        let showing = |app: &App, side, id, path: &str| {
+            app.tab(side).loc.remote().is_some_and(|(conn, dir)| conn.id == id && dir == path)
+                && app.tab(side).loading.is_none()
+        };
+
+        start(&mut app, Protocol::Sftp, sftp.port, "SSH test");
+        wait_for(&mut app, &|app| app.tab(Side::Left).loc.remote().is_some());
+        let conn = app.remote_drives[0].conn.clone();
+        let ssh_id = conn.id;
+        app.go(Side::Left, Location::Remote { conn, path: "/sub dir".into() }, None);
+        wait_for(&mut app, &|app| showing(app, Side::Left, ssh_id, "/sub dir"));
+
+        let ftp_port = live_tests::servers::ftp(root.path(), None);
+        start(&mut app, Protocol::Ftp, ftp_port, "FTP test");
+        wait_for(&mut app, &|app| app.remote_drives.len() == 2 && showing(app, Side::Left, app.remote_drives[1].conn.id, "/"));
+        let ftp_id = app.remote_drives[1].conn.id;
+
+        let tls = live_tests::servers::self_signed(state.path());
+        let ftps_port = live_tests::servers::ftp(root.path(), Some(&tls));
+        app.trust_store().save_cert("127.0.0.1", ftps_port, &crate::remote::trust::cert_fingerprint(&tls.der)).unwrap();
+        start(&mut app, Protocol::Ftps, ftps_port, "FTPS test");
+        wait_for(&mut app, &|app| app.remote_drives.len() == 3 && showing(app, Side::Left, app.remote_drives[2].conn.id, "/"));
+        let ftps_id = app.remote_drives[2].conn.id;
+        app.go(Side::Left, Location::fs(state.path()), None);
+        assert!(app.panels.iter().all(|panel| panel.tab().loc.remote().is_none()));
+
+        draw_frame(&mut app, &ctx, vec![]);
+        let ssh_button = egui::Id::unique(("remote-drive", Side::Left.index(), ssh_id));
+        let button = ctx.read_response(ssh_button).unwrap().rect.center();
+        draw_frame(&mut app, &ctx, pointer_button(button, true, egui::Modifiers::NONE));
+        draw_frame(&mut app, &ctx, pointer_button(button, false, egui::Modifiers::NONE));
+        wait_for(&mut app, &|app| showing(app, Side::Left, ssh_id, "/sub dir"));
+
+        draw_frame(&mut app, &ctx, modified_key(Key::F1, egui::Modifiers::ALT));
+        let popup = app.popup.as_ref().unwrap();
+        assert_eq!(popup.items[popup.sel].cmd, Some(Cmd::GotoRemoteDrive(Side::Left, ssh_id)));
+        draw_frame(&mut app, &ctx, modified_key(Key::F2, egui::Modifiers::ALT));
+        let popup = app.popup.as_mut().unwrap();
+        assert!(matches!(popup.placement, PopupPlacement::Drive(Side::Right)));
+        popup.sel = popup.items.iter().position(|item| item.cmd == Some(Cmd::GotoRemoteDrive(Side::Right, ftp_id))).unwrap();
+        draw_frame(&mut app, &ctx, dialog_key(Key::Enter));
+        wait_for(&mut app, &|app| showing(app, Side::Right, ftp_id, "/"));
+
+        app.exec(&ctx, Cmd::FtpDisconnect);
+        assert_eq!(app.remote_drives.len(), 2);
+        assert_eq!(app.remote_drives[0].conn.id, ssh_id);
+        assert_eq!(app.remote_drives[1].conn.id, ftps_id);
+        assert!(showing(&app, Side::Left, ssh_id, "/sub dir"));
+        assert!(app.tab(Side::Right).loc.remote().is_none());
+        app.exec(&ctx, Cmd::DriveMenu(Side::Right));
+        let popup = app.popup.as_ref().unwrap();
+        assert!(popup.items.iter().all(|item| item.cmd != Some(Cmd::GotoRemoteDrive(Side::Right, ftp_id))));
     }
 
     #[test]
