@@ -5,10 +5,11 @@ use std::os::windows::ffi::OsStringExt;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use windows::Win32::Foundation::HWND;
+use windows::Win32::Foundation::{ERROR_MORE_DATA, ERROR_SUCCESS, HWND};
 use windows::Win32::Security::Authentication::Identity::{GetUserNameExW, NameDisplay};
 use windows::Win32::Storage::EnhancedStorage::{PKEY_DateModified, PKEY_FileName, PKEY_Size};
 use windows::Win32::System::Com::{CoInitializeEx, CoTaskMemFree, CoUninitialize, COINIT_APARTMENTTHREADED};
+use windows::Win32::System::Registry::{HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_READ, RRF_RT_REG_SZ, RegEnumKeyExW, RegGetValueW, RegOpenKeyExW};
 use windows::Win32::System::SystemServices::{SFGAO_FOLDER, SFGAO_HIDDEN, SFGAO_STREAM};
 use windows::Win32::UI::Shell::Common::ITEMIDLIST;
 use windows::Win32::UI::Shell::{
@@ -18,7 +19,7 @@ use windows::Win32::UI::Shell::{
     SIGDN, SIGDN_DESKTOPABSOLUTEPARSING, SIGDN_FILESYSPATH, SIGDN_NORMALDISPLAY,
 };
 use windows::Win32::UI::WindowsAndMessaging::TPM_TOPALIGN;
-use windows::core::{GUID, Interface, PWSTR};
+use windows::core::{GUID, Interface, Owned, PCWSTR, PWSTR, w};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Place {
@@ -31,8 +32,9 @@ pub const PROFILE: Place = Place::Folder(FOLDERID_Profile);
 pub const DESKTOP: Place = Place::Folder(FOLDERID_Desktop);
 
 const GALLERY: &str = "::{E88865EA-0E1C-4E20-9AA6-EDCD0212C87C}";
+pub const LINUX: &str = "::{B2B4A4D1-2754-4140-A2EB-9A76D9D7CDC6}";
 pub const RECYCLE_BIN: &str = "::{645FF040-5081-101B-9F08-00AA002F954E}";
-const PLACES: [(&str, Place); 14] = [
+const PLACES: [(&str, Place); 15] = [
     // The Quick Access namespace also resolves to Home on Windows 11.
     ("Home", Place::Shell("shell:::{679F85CB-0220-4080-B29B-5540CC05AAB6}")),
     ("Gallery", Place::Shell(GALLERY)),
@@ -46,6 +48,7 @@ const PLACES: [(&str, Place); 14] = [
     ("This PC", Place::Shell("::{20D04FE0-3AEA-1069-A2D8-08002B30309D}")),
     ("Libraries", Place::Shell("::{031E4825-7B94-4DC3-B131-E946B44C8DD5}")),
     ("Network", Place::Network),
+    ("Linux", Place::Shell(LINUX)),
     ("Control Panel", Place::Shell("::{26EE0668-A00A-44D7-9371-BEB064C98683}")),
     ("Recycle Bin", Place::Shell(RECYCLE_BIN)),
 ];
@@ -53,14 +56,66 @@ const PLACES: [(&str, Place); 14] = [
 pub fn entries() -> impl Iterator<Item = (&'static str, Place)> {
     // Gallery is absent on Windows 10 and earlier Windows 11 builds.
     static HAS_GALLERY: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    PLACES.into_iter().filter(|&(_, place)| {
-        place != Place::Shell(GALLERY) || *HAS_GALLERY.get_or_init(|| unsafe {
+    PLACES.into_iter().filter(|&(_, place)| match place {
+        Place::Shell(LINUX) => !wsl_distributions().is_empty(),
+        Place::Shell(GALLERY) => *HAS_GALLERY.get_or_init(|| unsafe {
             let mut id = std::ptr::null_mut();
             let result = SHParseDisplayName(super::pcwstr(&super::wide(GALLERY)), None, &mut id, 0, None);
             CoTaskMemFree(Some(id.cast()));
             result.is_ok()
-        })
+        }),
+        _ => true,
     })
+}
+
+/// WSL registrations are per Windows user. No distribution is started to list them.
+pub fn wsl_distributions() -> Vec<String> {
+    let mut key = HKEY::default();
+    let path = w!("Software\\Microsoft\\Windows\\CurrentVersion\\Lxss");
+    if unsafe { RegOpenKeyExW(HKEY_CURRENT_USER, path, None, KEY_READ, &mut key) } != ERROR_SUCCESS {
+        return Vec::new();
+    }
+    let key = unsafe { Owned::new(key) };
+    let mut distributions = Vec::new();
+    let mut subkey = [0u16; 256];
+    for index in 0.. {
+        let mut len = subkey.len() as u32;
+        match unsafe { RegEnumKeyExW(*key, index, Some(PWSTR(subkey.as_mut_ptr())), &mut len, None, None, None, None) } {
+            ERROR_SUCCESS => {}
+            ERROR_MORE_DATA => continue,
+            _ => break,
+        }
+        let subkey = PCWSTR(subkey.as_ptr());
+        if let Some(name) = registry_text(*key, subkey, w!("DistributionName"))
+            && !matches!(name.as_str(), "" | "." | "..")
+            && !name.contains(['\\', '/', ':', '\0'])
+        {
+            distributions.push(name);
+        }
+    }
+    distributions
+}
+
+fn registry_text(key: HKEY, subkey: PCWSTR, value: PCWSTR) -> Option<String> {
+    let mut buffer = [0u16; 256];
+    let mut bytes = std::mem::size_of_val(&buffer) as u32;
+    let status = unsafe {
+        RegGetValueW(key, subkey, value, RRF_RT_REG_SZ, None, Some(buffer.as_mut_ptr().cast()), Some(&mut bytes))
+    };
+    if status != ERROR_SUCCESS {
+        return None;
+    }
+    let end = buffer.iter().position(|&char| char == 0)?;
+    String::from_utf16(&buffer[..end]).ok()
+}
+
+pub fn wsl_host() -> &'static str {
+    // Explorer advertises the modern alias on Windows that support it.
+    let key = w!("SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Explorer\\IdListAliasTranslations\\WSL");
+    match registry_text(HKEY_LOCAL_MACHINE, key, w!("Source")).as_deref() {
+        Some(source) if source.eq_ignore_ascii_case(r"\\wsl.localhost") => "wsl.localhost",
+        _ => "wsl$",
+    }
 }
 
 pub fn folder_path(id: &GUID) -> Result<PathBuf, String> {

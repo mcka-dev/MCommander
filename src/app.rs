@@ -2795,6 +2795,12 @@ impl App {
                     }
                 }
             }
+            OpenWsl => {
+                let dir = self.atab().loc.host_dir();
+                if let Err(error) = win::wsl::open(dir.as_deref()) {
+                    self.error(format!("Could not start Windows Subsystem for Linux: {error}"));
+                }
+            }
             OpenExplorer => {
                 if let Some(dir) = self.atab().loc.host_dir() {
                     let _ = win::spawn_detached("explorer.exe", &format!("\"{}\"", dir.display()), None);
@@ -3556,6 +3562,7 @@ impl App {
         let items = if index < menus.len() { menus.swap_remove(index).1 } else { crate::commands::help_menu() };
         let items: Vec<PopupItem> = items
             .into_iter()
+            .filter(|item| item.cmd != Some(Cmd::OpenWsl) || win::wsl::launcher().is_some())
             .map(|it| match it.cmd {
                 None => PopupItem::separator(),
                 Some(cmd) => PopupItem {

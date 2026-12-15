@@ -136,6 +136,10 @@ pub fn read_shell(loc: &Location, opts: ListOptions) -> Listing {
     use crate::format::ATTR_DIRECTORY;
     use std::os::windows::fs::MetadataExt;
     let Location::Shell { name, title, .. } = loc else { unreachable!() };
+    if name == crate::win::places::LINUX {
+        let host = crate::win::places::wsl_host();
+        return Ok((linux_entries(host, crate::win::places::wsl_distributions()), None));
+    }
     let parent = Arc::new(loc.clone());
     let mut entries = vec![FileEntry::parent_entry(None, ATTR_DIRECTORY)];
     crate::win::places::enumerate(name, opts.show_hidden, |item| {
@@ -164,6 +168,20 @@ pub fn read_shell(loc: &Location, opts: ListOptions) -> Listing {
         });
     }).map_err(|e| format!("{title}: {e}"))?;
     Ok((entries, None))
+}
+
+fn linux_entries(host: &str, names: Vec<String>) -> Vec<FileEntry> {
+    let mut entries = Vec::with_capacity(names.len() + 1);
+    entries.push(FileEntry::parent_entry(None, crate::format::ATTR_DIRECTORY));
+    entries.extend(names.into_iter().map(|name| {
+        let path = Location::fs(format!(r"\\{host}\{name}\"));
+        FileEntry {
+            name, is_dir: true, is_parent: false, attrs: crate::format::ATTR_DIRECTORY,
+            size: 0, modified: None, selected: false, dir_size: None, full_path: None, display: None, mode: None,
+            shell: Some(Arc::new(vfs::ShellTarget { navigation: Some(path), id: None, original_path: None })),
+        }
+    }));
+    entries
 }
 
 pub fn read_network(host: Option<&str>, mapped: &[String]) -> Listing {
@@ -867,6 +885,15 @@ impl Panel {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn linux_distributions_are_navigation_targets() {
+        let rows = linux_entries("wsl.localhost", vec!["Ubuntu-24.04".into(), "Debian Test".into()]);
+        let linux = Location::fs(r"C:\").network_target(r"\\wsl.localhost\").unwrap();
+        assert!(rows[0].is_parent);
+        assert_eq!(linux.entry_dir(&rows[2]), Some(Location::fs(r"\\wsl.localhost\Debian Test\")));
+        assert!(rows.iter().all(|row| linux.child_path(row).is_none()));
+    }
 
     #[test]
     fn shell_listing_preserves_real_targets_and_unicode_names() {

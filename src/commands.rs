@@ -153,6 +153,7 @@ pub enum Cmd {
     PointerContextMenu { at: egui::Pos2, background: bool, extended: bool },
     FolderContextMenu { side: Side, dir: std::path::PathBuf, at: egui::Pos2, extended: bool },
     OpenTerminal,
+    OpenWsl,
     OpenExplorer,
     OpenDesktop,
     // Command line
@@ -640,6 +641,7 @@ pub fn main_menu() -> Vec<(&'static str, Vec<MenuItem>)> {
             vec![
                 item("Command Prompt", "", Run("cmd.exe".into())),
                 item("PowerShell", "", Run("powershell.exe".into())),
+                item("Windows Subsystem for Linux", "", OpenWsl),
                 item("Visual Studio Code Here", "", Run("code .".into())),
                 item("Explorer Here", "", OpenExplorer),
                 item("Notepad", "", Run("notepad.exe".into())),

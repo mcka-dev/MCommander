@@ -5,6 +5,7 @@ pub mod admin_listing;
 pub mod file_operation;
 mod menu_site;
 pub mod places;
+pub mod wsl;
 
 use std::ffi::{OsString, c_void};
 use std::os::windows::ffi::{OsStrExt, OsStringExt};

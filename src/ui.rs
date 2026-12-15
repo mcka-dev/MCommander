@@ -3830,6 +3830,57 @@ mod tests {
     }
 
     #[test]
+    fn start_menu_offers_wsl_only_when_the_launcher_and_a_distribution_are_available() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut app, _) = test_app(dir.path(), ViewMode::Brief);
+        app.open_main_menu(6);
+        let items = &app.popup.as_ref().unwrap().items;
+        let wsl = items.iter().find(|item| item.cmd == Some(Cmd::OpenWsl));
+        assert_eq!(wsl.map(|item| item.label.as_str()), crate::win::wsl::launcher().map(|_| "Windows Subsystem for Linux"));
+    }
+
+    #[test]
+    #[ignore = "requires a Windows user with an accessible WSL distribution"]
+    fn live_linux_place_opens_wsl_and_returns_to_the_distro_list() {
+        use crate::win::places;
+        use std::time::{Duration, Instant};
+
+        let dir = tempfile::tempdir().unwrap();
+        let distro = places::wsl_distributions().into_iter().next().expect("a registered WSL distribution");
+        let (mut app, ctx) = test_app(dir.path(), ViewMode::Brief);
+        let side = Side::Left;
+        let wait = |app: &mut App| {
+            let deadline = Instant::now() + Duration::from_secs(30);
+            while app.tab(side).loading.is_some() {
+                draw_frame(app, &ctx, vec![]);
+                assert!(Instant::now() < deadline, "WSL listing timed out");
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            if let Some(crate::dialogs::Dialog::Message { text, .. }) = &app.dialog {
+                panic!("{text}");
+            }
+        };
+        let other = app.tab(side.other()).loc.clone();
+        app.exec(&ctx, Cmd::PlacesMenu(side));
+        let place = app.popup.take().unwrap().items.into_iter().find(|item| item.label == "Linux").unwrap().cmd.unwrap();
+        app.exec(&ctx, place);
+        wait(&mut app);
+        let linux = app.tab(side).loc.clone();
+        assert!(matches!(&linux, Location::Shell { name, .. } if name == places::LINUX));
+        let index = app.tab(side).index_of(&distro).unwrap();
+        app.open_entry(side, index, false);
+        wait(&mut app);
+        let tab = app.tab(side);
+        assert_eq!(tab.loc, Location::fs(format!(r"\\{}\{distro}\", places::wsl_host())));
+        assert!(tab.entries.iter().any(|entry| entry.is_dir && !entry.is_parent));
+        app.exec(&ctx, Cmd::Parent);
+        wait(&mut app);
+        assert_eq!(app.tab(side).loc, linux);
+        assert_eq!(app.tab(side).cursor_entry().unwrap().name, distro);
+        assert_eq!(app.tab(side.other()).loc, other);
+    }
+
+    #[test]
     #[ignore = "requires an interactive Windows profile with available personal folders and network discovery"]
     fn live_panel_places_open_in_the_selected_tab() {
         use crate::win::places::{self, Place};

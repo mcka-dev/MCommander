@@ -29,6 +29,10 @@ impl Location {
         Location::Fs(normalize_dir(&p.into()))
     }
 
+    fn linux() -> Location {
+        Location::Shell { title: "Linux".into(), name: crate::win::places::LINUX.into(), parent: None }
+    }
+
     /// Path shown in the panel header and command-line prompt, e.g. `d:\Work\`.
     pub fn display(&self) -> String {
         match self {
@@ -128,7 +132,8 @@ impl Location {
                 if let Some((host, share)) = unc_parts(&p.to_string_lossy())
                     && !share.is_empty() && !share.contains('\\')
                 {
-                    return Some((Location::Network(Some(host.to_owned())), share.to_owned()));
+                    let parent = if is_wsl_host(host) { Self::linux() } else { Location::Network(Some(host.to_owned())) };
+                    return Some((parent, share.to_owned()));
                 }
                 let parent = p.parent()?;
                 let name = p.file_name()?.to_string_lossy().into_owned();
@@ -198,15 +203,16 @@ impl Location {
     /// Resolves UNC computer names and paths typed from the Windows Network view.
     pub fn network_target(&self, input: &str) -> Option<Location> {
         let path = expand_env(input.trim_matches('"')).replace('/', "\\");
+        let linux = matches!(self, Location::Shell { name, .. } if name == crate::win::places::LINUX);
         if let Some((host, child)) = unc_parts(&path) {
             if child.is_empty() {
-                return Some(Location::Network(Some(host.to_owned())));
+                return Some(if is_wsl_host(host) { Self::linux() } else { Location::Network(Some(host.to_owned())) });
             }
             if matches!(self, Location::Network(_)) {
                 return Some(Location::fs(clean_path(Path::new(&path))));
             }
         }
-        if !matches!(self, Location::Network(Some(_))) || path.starts_with(r"\\") {
+        if (!linux && !matches!(self, Location::Network(Some(_)))) || path.starts_with(r"\\") {
             return None;
         }
         let relative = Path::new(path.trim_start_matches('\\'));
@@ -220,6 +226,10 @@ impl Location {
         let relative = clean_path(relative);
         if relative.as_os_str().is_empty() {
             return Some(self.clone());
+        }
+        if linux {
+            let host = crate::win::places::wsl_host();
+            return Some(Location::fs(format!(r"\\{host}\{}", relative.to_string_lossy())));
         }
         Some(self.child_dir(&relative.to_string_lossy()))
     }
@@ -243,6 +253,10 @@ impl Location {
             _ => None,
         }
     }
+}
+
+pub(crate) fn is_wsl_host(host: &str) -> bool {
+    host.eq_ignore_ascii_case("wsl.localhost") || host.eq_ignore_ascii_case("wsl$")
 }
 
 /// Splits a UNC path into a computer name and the part below that computer.
@@ -701,6 +715,19 @@ pub fn expand_env(s: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn both_wsl_aliases_use_the_linux_location_as_the_distro_parent() {
+        let local = Location::fs(r"C:\");
+        let linux = Location::linux();
+        for host in ["wsl.localhost", "WSL$"] {
+            assert_eq!(local.network_target(&format!(r"\\{host}\")), Some(linux.clone()));
+            let root = Location::fs(format!(r"\\{host}\Ubuntu-24.04\"));
+            let home = Location::fs(format!(r"\\{host}\Ubuntu-24.04\home"));
+            assert_eq!(home.parent(), Some((root.clone(), "home".into())));
+            assert_eq!(root.parent(), Some((linux.clone(), "Ubuntu-24.04".into())));
+        }
+    }
 
     #[test]
     fn network_navigation_connects_computers_and_unc_share_roots() {
