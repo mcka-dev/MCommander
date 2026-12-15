@@ -2,15 +2,15 @@
 //! runtime; every call here blocks the calling worker thread.
 
 use super::trust::{HostKeyCheck, ssh_fingerprint};
-use super::{ConnParams, ConnectError, HostKeyInfo, Progress, RemoteEntry, RemoteFs, TIMEOUT, Trust};
-use russh::client;
+use super::{ConnParams, ConnectError, HostKeyInfo, Progress, RemoteEntry, RemoteFs, RemoteKind, RemoteProperties, TIMEOUT, Trust};
+use russh::{ChannelMsg, client};
 use russh::keys::{PrivateKeyWithHashAlg, PublicKey, PublicKeyOrCertificate};
 use russh_sftp::client::SftpSession;
 use russh_sftp::client::error::Error as SftpError;
 use russh_sftp::protocol::{FileAttributes, StatusCode};
 use std::io::{self, Read, Write};
 use std::sync::{Arc, Mutex};
-use std::time::SystemTime;
+use std::time::{Duration, SystemTime};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 /// Checks the server's host key against the trust store.
@@ -170,6 +170,68 @@ fn entry(name: String, attrs: &FileAttributes) -> RemoteEntry {
     }
 }
 
+// GNU stat provides details absent from the SFTP v3 attribute packet. Keep the
+// first five lines machine-readable and the rest suitable for display.
+fn stat_command(path: &str) -> String {
+    let path = path.replace('\'', "'\\''");
+    let layout = concat!(
+        r"%u\n%U\n%g\n%G\n%W\n",
+        r"  File: %N\n  Size: %s    Blocks: %b    I/O Block: %o\n",
+        r"Device: %D    Inode: %i    Links: %h\n",
+        r"Access: (%a/%A)    Uid: (%u/%U)    Gid: (%g/%G)\n",
+        r"Access: %x\nModify: %y\nChange: %z\n Birth: %w\n",
+    );
+    format!("LC_ALL=C stat --printf='{layout}' -- '{path}'")
+}
+
+impl SftpFs {
+    async fn ssh_stat(&self, path: &str) -> Option<String> {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        let mut channel = tokio::time::timeout_at(deadline, self.handle.channel_open_session()).await.ok()?.ok()?;
+        let result = tokio::time::timeout_at(deadline, async {
+            channel.exec(true, stat_command(path)).await.ok()?;
+            let mut output = Vec::new();
+            let mut success = false;
+            while let Some(message) = channel.wait().await {
+                match message {
+                    ChannelMsg::Data { data } if output.len() + data.len() <= 32 * 1024 => {
+                        output.extend_from_slice(&data);
+                    }
+                    ChannelMsg::ExitStatus { exit_status: 0 } => success = true,
+                    ChannelMsg::Close => break,
+                    ChannelMsg::Data { .. } | ChannelMsg::Failure | ChannelMsg::ExitStatus { .. } | ChannelMsg::ExitSignal { .. } => return None,
+                    _ => {}
+                }
+            }
+            success.then(|| String::from_utf8_lossy(&output).into_owned())
+        }).await.ok().flatten();
+        let _ = tokio::time::timeout(Duration::from_millis(100), channel.close()).await;
+        result
+    }
+}
+
+fn add_stat_details(props: &mut RemoteProperties, attrs: &FileAttributes, reply: &str) -> Option<()> {
+    let mut fields = reply.splitn(6, '\n');
+    let uid = fields.next()?;
+    let user = fields.next()?;
+    let gid = fields.next()?;
+    let group = fields.next()?;
+    let created = fields.next()?.parse::<u64>().ok().filter(|&t| t > 0);
+    let details = fields.next()?.trim_end();
+    let matches_id = |id: &str, from_sftp: Option<u32>| {
+        id.parse::<u32>().is_ok_and(|id| from_sftp.is_none_or(|expected| id == expected))
+    };
+    if details.is_empty() || !matches_id(uid, attrs.uid) || !matches_id(gid, attrs.gid) {
+        return None;
+    }
+    let name = |name: &str| !name.is_empty() && name != "UNKNOWN";
+    props.owner = super::identity(Some(uid), name(user).then_some(user));
+    props.group = super::identity(Some(gid), name(group).then_some(group));
+    props.created = created.and_then(|t| SystemTime::UNIX_EPOCH.checked_add(Duration::from_secs(t)));
+    props.details = Some(("SSH stat output", details.to_owned()));
+    Some(())
+}
+
 impl RemoteFs for SftpFs {
     fn home(&mut self) -> io::Result<String> {
         Ok(self.home.clone())
@@ -195,6 +257,57 @@ impl RemoteFs for SftpFs {
             }
             Ok(out)
         })
+    }
+
+    fn properties(&mut self, path: &str) -> io::Result<RemoteProperties> {
+        // LSTAT describes the selected link itself, even when its target is missing.
+        let attrs = super::runtime().block_on(self.sftp.symlink_metadata(path)).map_err(io_err)?;
+        let kind = match attrs.permissions.unwrap_or_default() & 0o170000 {
+            0o100000 => Some(RemoteKind::File),
+            0o040000 => Some(RemoteKind::Directory),
+            0o120000 => Some(RemoteKind::Symlink),
+            0o020000 => Some(RemoteKind::CharacterDevice),
+            0o060000 => Some(RemoteKind::BlockDevice),
+            0o010000 => Some(RemoteKind::Pipe),
+            0o140000 => Some(RemoteKind::Socket),
+            _ => None,
+        };
+        let uid = attrs.uid.map(|id| id.to_string());
+        let gid = attrs.gid.map(|id| id.to_string());
+        let mut reply = Vec::new();
+        if let Some(size) = attrs.size {
+            reply.push(format!("size={size}"));
+        }
+        if let Some(uid) = &uid {
+            reply.push(format!("uid={uid}"));
+        }
+        if let Some(gid) = &gid {
+            reply.push(format!("gid={gid}"));
+        }
+        if let Some(mode) = attrs.permissions {
+            reply.push(format!("mode=0{mode:o}"));
+        }
+        if let Some(atime) = attrs.atime {
+            reply.push(format!("atime={atime}"));
+        }
+        if let Some(mtime) = attrs.mtime {
+            reply.push(format!("mtime={mtime}"));
+        }
+        let mut props = RemoteProperties {
+            kind,
+            owner: super::identity(uid.as_deref(), attrs.user.as_deref()),
+            group: super::identity(gid.as_deref(), attrs.group.as_deref()),
+            mode: attrs.permissions.map(|mode| mode & 0o7777),
+            size: attrs.size,
+            modified: attrs.modified().ok(),
+            accessed: attrs.accessed().ok(),
+            created: None,
+            details: (!reply.is_empty()).then(|| ("SFTP LSTAT attributes", reply.join("\n"))),
+        };
+        if let Some(reply) = super::runtime().block_on(self.ssh_stat(path)) {
+            add_stat_details(&mut props, &attrs, &reply);
+        }
+        Ok(props)
     }
 
     fn download(&mut self, path: &str, out: &mut dyn Write, progress: Progress) -> io::Result<()> {
@@ -286,5 +399,16 @@ impl Drop for SftpFs {
             };
             let _ = tokio::time::timeout(std::time::Duration::from_secs(2), bye).await;
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ssh_stat_quotes_the_entire_remote_path() {
+        let command = stat_command("/Файлы/a'b $HOME; &.txt");
+        assert!(command.ends_with(r" -- '/Файлы/a'\''b $HOME; &.txt'"));
     }
 }

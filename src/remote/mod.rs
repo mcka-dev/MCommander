@@ -236,6 +236,37 @@ pub struct RemoteEntry {
     pub mode: Option<u32>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RemoteKind {
+    File,
+    Directory,
+    Symlink,
+    CharacterDevice,
+    BlockDevice,
+    Pipe,
+    Socket,
+}
+
+#[derive(Debug, Default)]
+pub struct RemoteProperties {
+    pub kind: Option<RemoteKind>,
+    pub owner: Option<String>,
+    pub group: Option<String>,
+    pub mode: Option<u32>,
+    pub size: Option<u64>,
+    pub modified: Option<SystemTime>,
+    pub accessed: Option<SystemTime>,
+    pub created: Option<SystemTime>,
+    pub details: Option<(&'static str, String)>,
+}
+
+fn identity(id: Option<&str>, name: Option<&str>) -> Option<String> {
+    match (id, name) {
+        (Some(id), Some(name)) => Some(format!("{id} / {name}")),
+        (id, name) => id.or(name).map(str::to_owned),
+    }
+}
+
 /// Called with the bytes transferred so far; returning false cancels.
 pub type Progress<'a> = &'a mut dyn FnMut(u64) -> bool;
 
@@ -264,6 +295,7 @@ pub trait RemoteFs: Send {
     /// The directory the server put us in after login.
     fn home(&mut self) -> io::Result<String>;
     fn list(&mut self, dir: &str) -> io::Result<Vec<RemoteEntry>>;
+    fn properties(&mut self, path: &str) -> io::Result<RemoteProperties>;
     fn permission_entries(&mut self, dir: &str) -> io::Result<Vec<RemoteEntry>> {
         self.list(dir)
     }

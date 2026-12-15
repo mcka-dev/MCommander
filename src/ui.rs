@@ -2308,7 +2308,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn change_attributes_applies_remote_octal_mode_and_refreshes_sftp_listing() {
+    fn sftp_attributes_refresh_the_listing_and_alt_enter_shows_properties() {
         use crate::remote::{self, ConnParams, Connection, Protocol, Secret, live_tests};
         use std::time::{Duration, Instant};
 
@@ -2342,15 +2342,32 @@ mod tests {
         draw_frame(&mut app, &ctx, dialog_key(Key::Enter));
 
         let until = Instant::now() + Duration::from_secs(8);
-        while Instant::now() < until {
+        loop {
             draw_frame(&mut app, &ctx, vec![]);
             let tab = app.atab();
             if app.dialog.is_none() && tab.cursor_entry().is_some_and(|entry| entry.mode == Some(0o4750)) {
-                return;
+                break;
             }
+            assert!(Instant::now() < until, "Remote mode was not applied and refreshed");
             std::thread::sleep(Duration::from_millis(10));
         }
-        panic!("Remote mode was not applied and refreshed");
+
+        draw_frame(&mut app, &ctx, modified_key(Key::Enter, egui::Modifiers::ALT));
+        assert!(matches!(app.dialog, Some(crate::dialogs::Dialog::RemoteProperties(_))));
+        let until = Instant::now() + Duration::from_secs(8);
+        loop {
+            let frame = draw_frame(&mut app, &ctx, vec![]);
+            if painted_text(&frame, Rect::EVERYTHING).any(|(text, _)| text.galley.text() == "SSH stat output") {
+                for label in ["/hello.txt", "1000 / anna", "1001 / staff", "4750 / -rwsr-x---", "11 bytes"] {
+                    dialog_label(&frame, label);
+                }
+                break;
+            }
+            assert!(Instant::now() < until, "Remote properties were not shown");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        draw_frame(&mut app, &ctx, dialog_key(Key::Escape));
+        assert!(app.dialog.is_none());
     }
 
     fn test_app(dir: &std::path::Path, left_view: ViewMode) -> (App, egui::Context) {

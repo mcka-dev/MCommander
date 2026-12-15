@@ -2662,6 +2662,15 @@ impl App {
             TestArchive => self.test_archives(),
             Properties => {
                 let tab = self.atab();
+                if let Some((conn, dir)) = tab.loc.remote() {
+                    let path = match tab.cursor_entry() {
+                        Some(entry) if !entry.is_parent => crate::remote::join(dir, &entry.name),
+                        _ => dir.to_owned(),
+                    };
+                    let state = crate::remote_properties::RemotePropertiesDialog::open(ctx, conn.clone(), path);
+                    self.dialog = Some(Dialog::RemoteProperties(Box::new(state)));
+                    return;
+                }
                 let path = match tab.cursor_entry() {
                     Some(e) if !e.is_parent => tab.loc.child_path(e),
                     _ => tab.loc.fs_path().map(Path::to_path_buf),

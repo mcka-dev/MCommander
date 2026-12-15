@@ -28,6 +28,13 @@ fn exercise(fs: &mut dyn RemoteFs, root: &std::path::Path) {
     assert_eq!((hello.size, hello.is_dir), (11, false));
     assert!(hello.modified.is_some());
     assert!(list.iter().find(|e| e.name == "sub dir").unwrap().is_dir);
+    let properties = fs.properties("/hello.txt").unwrap();
+    assert_eq!((properties.kind, properties.size), (Some(RemoteKind::File), Some(11)));
+    assert_eq!(properties.modified, hello.modified);
+    assert!(properties.details.is_some());
+    assert_eq!(fs.properties("/sub dir").unwrap().kind, Some(RemoteKind::Directory));
+    assert_eq!(fs.properties("/").unwrap().kind, Some(RemoteKind::Directory));
+    assert_eq!(fs.properties("/missing.txt").unwrap_err().kind(), io::ErrorKind::NotFound);
     assert_eq!(download(fs, "/hello.txt"), b"hello world");
     assert_eq!(fs.list("/sub dir").unwrap().len(), 1);
 
@@ -40,6 +47,7 @@ fn exercise(fs: &mut dyn RemoteFs, root: &std::path::Path) {
     })
     .unwrap();
     assert_eq!(seen, data.len() as u64);
+    assert_eq!(fs.properties("/sub dir/rä ksmörgås.bin").unwrap().size, Some(seen));
     assert_eq!(std::fs::read(root.join("sub dir").join("rä ksmörgås.bin")).unwrap(), data);
     assert_eq!(download(fs, "/sub dir/rä ksmörgås.bin"), data);
 
@@ -159,6 +167,16 @@ fn sftp_end_to_end() {
     let directory = entries.iter().find(|entry| entry.name == "sub dir").unwrap();
     assert_eq!((file.mode, file.modified, file.size), (Some(0o4640), before.modified, before.size));
     assert_eq!(directory.mode, Some(0o1750));
+    let props = fs.properties("/hello.txt").unwrap();
+    assert_eq!(props.mode, Some(0o4640));
+    assert_eq!(props.owner.as_deref(), Some("1000 / anna"));
+    assert_eq!(props.group.as_deref(), Some("1001 / staff"));
+    assert!(props.accessed.is_some());
+    assert_eq!(props.created, Some(SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000)));
+    assert!(matches!(props.details, Some(("SSH stat output", reply)) if reply.contains("Inode: 42")));
+    let restricted = fs.properties("/sub dir").unwrap();
+    assert_eq!(restricted.owner.as_deref(), Some("1000"));
+    assert!(matches!(restricted.details, Some(("SFTP LSTAT attributes", _))));
     exercise(fs.as_mut(), root.path());
 
     // A different key for the same host is reported as changed.

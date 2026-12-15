@@ -145,6 +145,20 @@ impl russh::server::Handler for SshSession {
         Ok(())
     }
 
+    async fn exec_request(&mut self, channel: ChannelId, command: &[u8], session: &mut Session) -> Result<(), Self::Error> {
+        self.channels.remove(&channel);
+        if command.starts_with(b"LC_ALL=C stat --printf=") && command.ends_with(b" -- '/hello.txt'") {
+            session.channel_success(channel)?;
+            session.data(channel, &b"1000\nanna\n1001\nstaff\n1700000000\nFile: /hello.txt\nInode: 42\n"[..])?;
+            session.exit_status_request(channel, 0)?;
+            session.eof(channel)?;
+            session.close(channel)?;
+        } else {
+            session.channel_failure(channel)?;
+        }
+        Ok(())
+    }
+
     async fn subsystem_request(&mut self, channel_id: ChannelId, name: &str, session: &mut Session) -> Result<(), Self::Error> {
         match self.channels.remove(&channel_id) {
             Some(channel) if name == "sftp" => {
@@ -213,6 +227,8 @@ impl SftpDir {
 
     fn attrs(&self, path: &std::path::Path, meta: &std::fs::Metadata) -> FileAttributes {
         let mut attrs = FileAttributes::from(meta);
+        attrs.uid = Some(1000);
+        attrs.gid = Some(1001);
         if let Some(mode) = self.modes.lock().unwrap().get(path) {
             attrs.permissions = attrs.permissions.map(|value| (value & !0o7777) | mode);
         }

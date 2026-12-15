@@ -2,7 +2,7 @@
 //! against the Windows root store; a certificate the user accepted before is
 //! pinned by its SHA-256 fingerprint.
 
-use super::{CertInfo, ConnParams, ConnectError, Progress, Protocol, RemoteEntry, RemoteFs, TIMEOUT, Trust};
+use super::{CertInfo, ConnParams, ConnectError, Progress, Protocol, RemoteEntry, RemoteFs, RemoteKind, RemoteProperties, TIMEOUT, Trust};
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
 use rustls::{DigitallySignedStruct, SignatureScheme};
@@ -156,8 +156,34 @@ impl RemoteFs for FtpFs {
         self.list_lines(dir)
     }
 
+    fn properties(&mut self, path: &str) -> io::Result<RemoteProperties> {
+        self.check()?;
+        validate_control_path(path)?;
+        let native = self.native(path);
+        match self.ftp.mlst(Some(&native)) {
+            Ok(line) => {
+                if let Some(properties) = parse_mlst_properties(&line) {
+                    return Ok(properties);
+                }
+            }
+            Err(FtpError::UnexpectedResponse(r)) if matches!(r.status.code(), 500..=504 | 550) => {}
+            Err(FtpError::BadResponse) => {}
+            Err(error) => return Err(io_err(error)),
+        }
+
+        // LIST without arguments also works on servers that split paths at spaces.
+        let drive_root = self.dos && native.ends_with(":\\");
+        let Some((dir, name)) = super::split(path).filter(|_| !drive_root) else {
+            self.ftp.cwd(&native).map_err(io_err)?;
+            return Ok(RemoteProperties { kind: Some(RemoteKind::Directory), ..Default::default() });
+        };
+        self.ftp.cwd(&self.native(&dir)).map_err(io_err)?;
+        self.ftp.list(None).map_err(io_err)?.into_iter().find_map(|line| list_properties(&line, &name))
+            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "The server did not report this item"))
+    }
+
     fn permission_entries(&mut self, dir: &str) -> io::Result<Vec<RemoteEntry>> {
-        validate_permissions_path(dir)?;
+        validate_control_path(dir)?;
         let mut entries = self.list_lines(dir)?;
         // UNIX.mode is optional. LIST can report Unix permissions when MLSD does not.
         if self.mlsd && entries.iter().any(|entry| entry.mode.is_none())
@@ -286,11 +312,7 @@ fn io_err(e: FtpError) -> io::Error {
 
 /// Parses one MLSD line (RFC 3659): `type=file;size=12;modify=20240102030405; name`.
 pub fn parse_mlsx(line: &str) -> Option<RemoteEntry> {
-    let line = line.trim_end_matches(['\r', '\n']);
-    let (facts, name) = match line.find("; ") {
-        Some(i) => (&line[..i], &line[i + 2..]),
-        None => ("", line.strip_prefix(' ')?),
-    };
+    let (facts, name) = mlsx_parts(line)?;
     let mut e = RemoteEntry { name: name.to_string(), is_dir: false, is_link: false, size: 0, modified: None, mode: None };
     for fact in facts.split(';') {
         let Some((k, v)) = fact.split_once('=') else { continue };
@@ -311,11 +333,53 @@ pub fn parse_mlsx(line: &str) -> Option<RemoteEntry> {
             }
             "size" | "sizd" => e.size = v.parse().unwrap_or(0),
             "modify" => e.modified = parse_mdtm(v),
-            "unix.mode" => e.mode = u32::from_str_radix(v, 8).ok().map(|mode| mode & 0o7777),
+            "unix.mode" => e.mode = parse_mlsx_mode(v),
             _ => {}
         }
     }
     (!e.name.is_empty() && e.name != "." && e.name != "..").then_some(e)
+}
+
+fn mlsx_parts(line: &str) -> Option<(&str, &str)> {
+    let line = line.trim_end_matches(['\r', '\n']);
+    line.split_once("; ").or_else(|| line.strip_prefix(' ').map(|name| ("", name)))
+}
+
+fn parse_mlsx_mode(value: &str) -> Option<u32> {
+    u32::from_str_radix(value, 8).ok().map(|mode| mode & 0o7777)
+}
+
+fn parse_mlst_properties(line: &str) -> Option<RemoteProperties> {
+    let (facts, _) = mlsx_parts(line)?;
+    if facts.is_empty() {
+        return None;
+    }
+    let mut props = RemoteProperties::default();
+    let (mut owner, mut owner_name, mut group, mut group_name) = (None, None, None, None);
+    for (key, value) in facts.split(';').filter_map(|fact| fact.split_once('=')).filter(|(_, value)| !value.is_empty()) {
+        match key.to_ascii_lowercase().as_str() {
+            "type" => props.kind = match value.to_ascii_lowercase().as_str() {
+                "file" => Some(RemoteKind::File),
+                "dir" | "cdir" | "pdir" => Some(RemoteKind::Directory),
+                "link" | "os.unix=symlink" => Some(RemoteKind::Symlink),
+                kind if kind.starts_with("os.unix=slink") => Some(RemoteKind::Symlink),
+                _ => None,
+            },
+            "size" | "sizd" => props.size = value.parse().ok(),
+            "modify" => props.modified = parse_mdtm(value),
+            "create" => props.created = parse_mdtm(value),
+            "unix.mode" => props.mode = parse_mlsx_mode(value),
+            "unix.owner" | "unix.uid" => owner = Some(value),
+            "unix.ownername" | "unix.user" => owner_name = Some(value),
+            "unix.group" | "unix.gid" => group = Some(value),
+            "unix.groupname" => group_name = Some(value),
+            _ => {}
+        }
+    }
+    props.owner = super::identity(owner, owner_name);
+    props.group = super::identity(group, group_name);
+    props.details = Some(("FTP MLST facts", line.to_owned()));
+    Some(props)
 }
 
 /// `YYYYMMDDHHMMSS[.sss]` in UTC.
@@ -327,18 +391,11 @@ fn parse_mdtm(v: &str) -> Option<SystemTime> {
 
 /// Parses a LIST line in Unix (`ls -l`) or DOS/IIS format.
 pub fn parse_list_line(line: &str) -> Option<RemoteEntry> {
-    use suppaftp::list::ListParser;
     let line = line.trim_end_matches(['\r', '\n']);
     if line.is_empty() || line.starts_with("total ") {
         return None;
     }
-    let f = ListParser::parse_posix(line).or_else(|_| ListParser::parse_dos(line)).ok()?;
-    let mode = line
-        .as_bytes()
-        .first()
-        .filter(|c| matches!(c, b'-' | b'd' | b'l'))
-        .and_then(|_| line.get(1..10))
-        .and_then(unix_mode);
+    let (f, mode) = parse_listing(line)?;
     let e = RemoteEntry {
         name: f.name().to_string(),
         is_dir: f.is_directory() || f.is_symlink(),
@@ -348,6 +405,40 @@ pub fn parse_list_line(line: &str) -> Option<RemoteEntry> {
         mode,
     };
     (e.name != "." && e.name != "..").then_some(e)
+}
+
+fn parse_listing(line: &str) -> Option<(suppaftp::list::File, Option<u32>)> {
+    use suppaftp::list::ListParser;
+    if let Ok(file) = ListParser::parse_posix(line) {
+        return Some((file, line.get(1..10).and_then(unix_mode)));
+    }
+    ListParser::parse_dos(line).ok().map(|file| (file, None))
+}
+
+fn list_properties(line: &str, name: &str) -> Option<RemoteProperties> {
+    let line = line.trim_end_matches(['\r', '\n']);
+    let (file, mode) = parse_listing(line)?;
+    if file.name() != name {
+        return None;
+    }
+    let kind = if file.is_symlink() {
+        RemoteKind::Symlink
+    } else if file.is_directory() {
+        RemoteKind::Directory
+    } else {
+        RemoteKind::File
+    };
+    let mut owner_group = line.split_ascii_whitespace().skip(2);
+    Some(RemoteProperties {
+        kind: Some(kind),
+        owner: mode.and_then(|_| owner_group.next()).map(str::to_owned),
+        group: mode.and_then(|_| owner_group.next()).map(str::to_owned),
+        mode,
+        size: (mode.is_some() || !file.is_directory()).then_some(file.size() as u64),
+        modified: Some(file.modified()),
+        details: Some(("FTP LIST entry", line.to_owned())),
+        ..Default::default()
+    })
 }
 
 fn unix_mode(perms: &str) -> Option<u32> {
@@ -368,16 +459,16 @@ fn unix_mode(perms: &str) -> Option<u32> {
     Some(mode)
 }
 
-fn validate_permissions_path(path: &str) -> io::Result<()> {
+fn validate_control_path(path: &str) -> io::Result<()> {
     if path.contains(['\r', '\n', '\0']) {
-        Err(io::Error::new(io::ErrorKind::InvalidInput, "Invalid path for an FTP permissions command"))
+        Err(io::Error::new(io::ErrorKind::InvalidInput, "Invalid path for an FTP command"))
     } else {
         Ok(())
     }
 }
 
 fn chmod_command(path: &str, mode: u32) -> io::Result<String> {
-    validate_permissions_path(path)?;
+    validate_control_path(path)?;
     Ok(format!("SITE CHMOD {:03o} {path}", mode & 0o7777))
 }
 
@@ -468,6 +559,32 @@ fn cert_reason(e: &rustls::Error) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mlst_properties_distinguish_ftp_operations_from_posix_permissions() {
+        let line = "Type=file;Perm=adfrw;Size=0;Modify=20240102030405; /Файл с пробелами";
+        let props = parse_mlst_properties(line).unwrap();
+        assert_eq!((props.kind, props.size, props.mode), (Some(RemoteKind::File), Some(0), None));
+        assert_eq!(props.details, Some(("FTP MLST facts", line.into())));
+
+        let props = parse_mlst_properties("type=cdir;UNIX.mode=040750;UNIX.owner=1000;UNIX.ownername=anna;UNIX.group=1001; /").unwrap();
+        assert_eq!((props.kind, props.size, props.mode), (Some(RemoteKind::Directory), None, Some(0o750)));
+        assert_eq!(props.owner.as_deref(), Some("1000 / anna"));
+        assert_eq!(props.group.as_deref(), Some("1001"));
+    }
+
+    #[test]
+    fn list_properties_preserve_unix_owner_names_and_missing_dos_directory_size() {
+        let line = "-rwsr-x--- 1 anna staff 123 Nov 5 2024 Файл с пробелами";
+        let props = list_properties(line, "Файл с пробелами").unwrap();
+        assert_eq!((props.kind, props.size, props.mode), (Some(RemoteKind::File), Some(123), Some(0o4750)));
+        assert_eq!(props.owner.as_deref(), Some("anna"));
+        assert_eq!(props.group.as_deref(), Some("staff"));
+        assert!(list_properties(line, "файл с пробелами").is_none());
+
+        let props = list_properties("10-19-20  03:19PM       <DIR>          sub dir", "sub dir").unwrap();
+        assert_eq!((props.kind, props.size, props.owner), (Some(RemoteKind::Directory), None, None));
+    }
 
     #[test]
     fn ftp_permissions_preserve_special_bits_and_validate_command_paths() {
