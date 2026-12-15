@@ -151,6 +151,14 @@ fn sftp_end_to_end() {
     assert!(matches!(connect(&bad, &trust), Err(ConnectError::Auth(_))));
 
     let mut fs = connect(&p, &trust).unwrap();
+    let before = fs.list("/").unwrap().into_iter().find(|entry| entry.name == "hello.txt").unwrap();
+    fs.set_permissions("/hello.txt", 0o4640).unwrap();
+    fs.set_permissions("/sub dir", 0o1750).unwrap();
+    let entries = fs.permission_entries("/").unwrap();
+    let file = entries.iter().find(|entry| entry.name == "hello.txt").unwrap();
+    let directory = entries.iter().find(|entry| entry.name == "sub dir").unwrap();
+    assert_eq!((file.mode, file.modified, file.size), (Some(0o4640), before.modified, before.size));
+    assert_eq!(directory.mode, Some(0o1750));
     exercise(fs.as_mut(), root.path());
 
     // A different key for the same host is reported as changed.

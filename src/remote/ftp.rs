@@ -156,6 +156,37 @@ impl RemoteFs for FtpFs {
         self.list_lines(dir)
     }
 
+    fn permission_entries(&mut self, dir: &str) -> io::Result<Vec<RemoteEntry>> {
+        validate_permissions_path(dir)?;
+        let mut entries = self.list_lines(dir)?;
+        // UNIX.mode is optional. LIST can report Unix permissions when MLSD does not.
+        if self.mlsd && entries.iter().any(|entry| entry.mode.is_none())
+            && let Ok(lines) = self.ftp.list(None)
+        {
+            let detailed: std::collections::HashMap<_, _> = lines.iter().filter_map(|line| parse_list_line(line))
+                .map(|entry| (entry.name, (entry.mode, entry.is_link))).collect();
+            for entry in &mut entries {
+                if let Some(&(mode, is_link)) = detailed.get(&entry.name) {
+                    entry.mode = entry.mode.or(mode);
+                    entry.is_link |= is_link;
+                }
+            }
+        }
+        Ok(entries)
+    }
+
+    fn set_permissions(&mut self, path: &str, mode: u32) -> io::Result<()> {
+        self.check()?;
+        let command = chmod_command(&self.native(path), mode)?;
+        match self.ftp.custom_command(command, &[Status::CommandOk, Status::RequestedFileActionOk]) {
+            Ok(_) => Ok(()),
+            Err(FtpError::UnexpectedResponse(r)) if matches!(r.status.code(), 500 | 502 | 504) => {
+                Err(io::Error::new(io::ErrorKind::Unsupported, format!("Server does not support SITE CHMOD. {}", reply_text(&r))))
+            }
+            Err(e) => Err(io_err(e)),
+        }
+    }
+
     fn download(&mut self, path: &str, out: &mut dyn Write, progress: Progress) -> io::Result<()> {
         self.check()?;
         let mut stream = self.ftp.retr_as_stream(self.native(path)).map_err(io_err)?;
@@ -280,7 +311,7 @@ pub fn parse_mlsx(line: &str) -> Option<RemoteEntry> {
             }
             "size" | "sizd" => e.size = v.parse().unwrap_or(0),
             "modify" => e.modified = parse_mdtm(v),
-            "unix.mode" => e.mode = u32::from_str_radix(v.trim_start_matches('0'), 8).ok().or(Some(0)),
+            "unix.mode" => e.mode = u32::from_str_radix(v, 8).ok().map(|mode| mode & 0o7777),
             _ => {}
         }
     }
@@ -306,7 +337,8 @@ pub fn parse_list_line(line: &str) -> Option<RemoteEntry> {
         .as_bytes()
         .first()
         .filter(|c| matches!(c, b'-' | b'd' | b'l'))
-        .map(|_| unix_mode(&line[1..10.min(line.len())]));
+        .and_then(|_| line.get(1..10))
+        .and_then(unix_mode);
     let e = RemoteEntry {
         name: f.name().to_string(),
         is_dir: f.is_directory() || f.is_symlink(),
@@ -318,8 +350,35 @@ pub fn parse_list_line(line: &str) -> Option<RemoteEntry> {
     (e.name != "." && e.name != "..").then_some(e)
 }
 
-fn unix_mode(perms: &str) -> u32 {
-    perms.chars().take(9).enumerate().fold(0, |m, (i, c)| if c == '-' || c == 'S' || c == 'T' { m } else { m | 1 << (8 - i) })
+fn unix_mode(perms: &str) -> Option<u32> {
+    let mut mode = 0;
+    for (i, byte) in perms.bytes().enumerate() {
+        match (i, byte) {
+            (_, b'-') => {}
+            (0 | 3 | 6, b'r') | (1 | 4 | 7, b'w') | (2 | 5 | 8, b'x') => mode |= 1 << (8 - i),
+            (2 | 5, b's' | b'S') | (8, b't' | b'T') => {
+                mode |= 0o4000 >> (i / 3);
+                if byte.is_ascii_lowercase() {
+                    mode |= 1 << (8 - i);
+                }
+            }
+            _ => return None,
+        }
+    }
+    Some(mode)
+}
+
+fn validate_permissions_path(path: &str) -> io::Result<()> {
+    if path.contains(['\r', '\n', '\0']) {
+        Err(io::Error::new(io::ErrorKind::InvalidInput, "Invalid path for an FTP permissions command"))
+    } else {
+        Ok(())
+    }
+}
+
+fn chmod_command(path: &str, mode: u32) -> io::Result<String> {
+    validate_permissions_path(path)?;
+    Ok(format!("SITE CHMOD {:03o} {path}", mode & 0o7777))
 }
 
 // ---- TLS ----------------------------------------------------------------------------
@@ -409,6 +468,17 @@ fn cert_reason(e: &rustls::Error) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ftp_permissions_preserve_special_bits_and_validate_command_paths() {
+        assert_eq!(parse_mlsx("type=dir;unix.mode=01750; exchange").unwrap().mode, Some(0o1750));
+        assert_eq!(parse_mlsx("type=file;unix.mode=invalid; file").unwrap().mode, None);
+        assert_eq!(parse_list_line("-rwsr-Sr-t 1 root root 12 Nov 12 2025 file").unwrap().mode, Some(0o7745));
+        assert_eq!(super::super::mode_string(0o7745), "rwsr-Sr-t");
+        assert_eq!(chmod_command("/dir/Ящик Обмена", 0o1750).unwrap(), "SITE CHMOD 1750 /dir/Ящик Обмена");
+        assert_eq!(chmod_command("/file", 0o644).unwrap(), "SITE CHMOD 644 /file");
+        assert_eq!(chmod_command("/name\r\nNOOP", 0o644).unwrap_err().kind(), io::ErrorKind::InvalidInput);
+    }
 
     #[test]
     fn parses_mlsd_lines() {

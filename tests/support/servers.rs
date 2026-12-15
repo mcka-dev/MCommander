@@ -11,7 +11,7 @@ use russh_sftp::protocol::{Attrs, Data, File, FileAttributes, Handle, Name, Open
 use std::collections::HashMap;
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 fn runtime() -> &'static tokio::runtime::Runtime {
@@ -94,7 +94,10 @@ pub fn sftp_on(root: &Path, user: &str, password: &str, port: u16) -> SftpServer
     let listener = std::net::TcpListener::bind(("127.0.0.1", port)).unwrap();
     let port = listener.local_addr().unwrap().port();
     listener.set_nonblocking(true).unwrap();
-    let mut server = SshServer { root: root.to_path_buf(), user: user.into(), password: password.into() };
+    let mut server = SshServer {
+        root: root.to_path_buf(), user: user.into(), password: password.into(),
+        modes: Arc::new(Mutex::new(HashMap::new())),
+    };
     runtime().spawn(async move {
         let listener = tokio::net::TcpListener::from_std(listener).unwrap();
         let _ = server.run_on_socket(config, &listener).await;
@@ -108,6 +111,7 @@ struct SshServer {
     root: PathBuf,
     user: String,
     password: String,
+    modes: Arc<Mutex<HashMap<PathBuf, u32>>>,
 }
 
 impl russh::server::Server for SshServer {
@@ -145,7 +149,9 @@ impl russh::server::Handler for SshSession {
         match self.channels.remove(&channel_id) {
             Some(channel) if name == "sftp" => {
                 session.channel_success(channel_id)?;
-                russh_sftp::server::run(channel.into_stream(), SftpDir { root: self.server.root.clone(), handles: HashMap::new(), next: 1 }).await;
+                russh_sftp::server::run(channel.into_stream(), SftpDir {
+                    root: self.server.root.clone(), handles: HashMap::new(), modes: self.server.modes.clone(), next: 1,
+                }).await;
             }
             _ => session.channel_failure(channel_id)?,
         }
@@ -162,6 +168,7 @@ enum Open {
 struct SftpDir {
     root: PathBuf,
     handles: HashMap<String, Open>,
+    modes: Arc<Mutex<HashMap<PathBuf, u32>>>,
     next: u64,
 }
 
@@ -203,6 +210,14 @@ impl SftpDir {
         self.handles.insert(h.clone(), open);
         h
     }
+
+    fn attrs(&self, path: &std::path::Path, meta: &std::fs::Metadata) -> FileAttributes {
+        let mut attrs = FileAttributes::from(meta);
+        if let Some(mode) = self.modes.lock().unwrap().get(path) {
+            attrs.permissions = attrs.permissions.map(|value| (value & !0o7777) | mode);
+        }
+        attrs
+    }
 }
 
 impl russh_sftp::server::Handler for SftpDir {
@@ -224,7 +239,7 @@ impl russh_sftp::server::Handler for SftpDir {
         let mut files = Vec::new();
         for e in std::fs::read_dir(self.real(&path)).map_err(code)?.flatten() {
             let Ok(meta) = e.metadata() else { continue };
-            files.push(File::new(e.file_name().to_string_lossy().into_owned(), FileAttributes::from(&meta)));
+            files.push(File::new(e.file_name().to_string_lossy().into_owned(), self.attrs(&e.path(), &meta)));
         }
         Ok(Handle { id, handle: self.add(Open::Dir(Some(files))) })
     }
@@ -275,8 +290,9 @@ impl russh_sftp::server::Handler for SftpDir {
     }
 
     async fn stat(&mut self, id: u32, path: String) -> Result<Attrs, Self::Error> {
-        let meta = std::fs::metadata(self.real(&path)).map_err(code)?;
-        Ok(Attrs { id, attrs: FileAttributes::from(&meta) })
+        let path = self.real(&path);
+        let meta = std::fs::metadata(&path).map_err(code)?;
+        Ok(Attrs { id, attrs: self.attrs(&path, &meta) })
     }
 
     async fn lstat(&mut self, id: u32, path: String) -> Result<Attrs, Self::Error> {
@@ -289,6 +305,11 @@ impl russh_sftp::server::Handler for SftpDir {
     }
 
     async fn setstat(&mut self, id: u32, path: String, attrs: FileAttributes) -> Result<Status, Self::Error> {
+        if let Some(mode) = attrs.permissions {
+            let path = self.real(&path);
+            std::fs::metadata(&path).map_err(code)?;
+            self.modes.lock().unwrap().insert(path, mode & 0o7777);
+        }
         if let Some(m) = attrs.mtime {
             let f = std::fs::OpenOptions::new().write(true).open(self.real(&path)).map_err(code)?;
             f.set_modified(std::time::UNIX_EPOCH + Duration::from_secs(m as u64)).map_err(code)?;

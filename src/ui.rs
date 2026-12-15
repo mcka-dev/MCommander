@@ -2307,6 +2307,52 @@ pub fn wheel_lines(ui: &Ui, row_h: f32, page: usize) -> isize {
 mod tests {
     use super::*;
 
+    #[test]
+    fn change_attributes_applies_remote_octal_mode_and_refreshes_sftp_listing() {
+        use crate::remote::{self, ConnParams, Connection, Protocol, Secret, live_tests};
+        use std::time::{Duration, Instant};
+
+        let root = live_tests::fixture();
+        let server = live_tests::servers::sftp(root.path(), "u", "p");
+        let state = tempfile::tempdir().unwrap();
+        let trust = live_tests::trust_in(state.path());
+        trust.store.save_host_key("127.0.0.1", server.port, &server.host_key.to_openssh().unwrap()).unwrap();
+        let mut params = ConnParams::new(Protocol::Sftp, "127.0.0.1");
+        params.port = server.port;
+        params.user = "u".into();
+        params.password = Some(Secret("p".into()));
+        params.key_file = Some(state.path().join("no-key"));
+        let session = remote::connect(&params, &trust).unwrap();
+        let conn = Connection::new(params, "SFTP test".into(), trust, session);
+        conn.with(|fs| fs.set_permissions("/hello.txt", 0o644)).unwrap();
+
+        let (mut app, ctx) = test_app(state.path(), ViewMode::Brief);
+        let entries = conn.with(|fs| fs.list("/")).unwrap();
+        let tab = app.atab_mut();
+        tab.loc = Location::Remote { conn: conn.clone(), path: "/".into() };
+        tab.entries = remote::to_file_entries(entries, true);
+        tab.cursor = tab.index_of("hello.txt").unwrap();
+        app.exec(&ctx, Cmd::Attributes);
+        draw_frame(&mut app, &ctx, vec![]);
+        let frame = draw_frame(&mut app, &ctx, vec![]);
+        for label in ["Owner", "Group", "Others", "644"] {
+            dialog_label(&frame, label);
+        }
+        draw_frame(&mut app, &ctx, vec![egui::Event::Text("4750".into())]);
+        draw_frame(&mut app, &ctx, dialog_key(Key::Enter));
+
+        let until = Instant::now() + Duration::from_secs(8);
+        while Instant::now() < until {
+            draw_frame(&mut app, &ctx, vec![]);
+            let tab = app.atab();
+            if app.dialog.is_none() && tab.cursor_entry().is_some_and(|entry| entry.mode == Some(0o4750)) {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        panic!("Remote mode was not applied and refreshed");
+    }
+
     fn test_app(dir: &std::path::Path, left_view: ViewMode) -> (App, egui::Context) {
         let dir_name = dir.to_string_lossy().into_owned();
         let mut cfg = crate::config::Config {

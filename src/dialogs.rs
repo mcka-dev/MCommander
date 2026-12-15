@@ -90,6 +90,7 @@ pub enum Dialog {
     Pack { label: String, sources: Vec<Source>, target: String, src_dir: PathBuf, move_files: bool, init: bool },
     Unpack { archives: Vec<PathBuf>, target: String, separate: bool, init: bool },
     Attributes(AttrState),
+    RemotePermissions(Box<crate::remote_permissions::RemotePermissions>),
     Occupied { what: String, result: Option<(u64, u64, u64)> },
     Hotlist { entries: Vec<HotlistEntry>, sel: usize, reveal: bool },
     Options { config: Box<Config>, font_error: Option<String> },
@@ -666,6 +667,7 @@ pub fn draw(app: &mut App, ctx: &Context) {
                 _ => true,
             }
         }
+        Dialog::RemotePermissions(state) => state.draw(app, ctx, &pal),
         Dialog::Attributes(st) => {
             let (r, esc) = modal(ctx, "dlg-attr", "Change attributes", &pal, 400.0, |ui| {
                 ui.label(format!("{} item(s)", st.paths.len()));

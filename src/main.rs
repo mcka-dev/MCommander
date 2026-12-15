@@ -20,6 +20,7 @@ mod paint_icons;
 mod panel;
 mod params;
 mod remote;
+mod remote_permissions;
 mod remote_ui;
 mod rename;
 mod search;

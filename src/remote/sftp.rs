@@ -166,7 +166,7 @@ fn entry(name: String, attrs: &FileAttributes) -> RemoteEntry {
         is_link: attrs.is_symlink(),
         size: attrs.size.unwrap_or(0),
         modified: attrs.modified().ok(),
-        mode: attrs.permissions.map(|m| m & 0o777),
+        mode: attrs.permissions.map(|m| m & 0o7777),
     }
 }
 
@@ -244,6 +244,17 @@ impl RemoteFs for SftpFs {
 
     fn mkdir(&mut self, path: &str) -> io::Result<()> {
         super::runtime().block_on(self.sftp.create_dir(path)).map_err(io_err)
+    }
+
+    fn set_permissions(&mut self, path: &str, mode: u32) -> io::Result<()> {
+        super::runtime().block_on(async {
+            let current = self.sftp.symlink_metadata(path).await.map_err(io_err)?;
+            if current.is_symlink() {
+                return Err(io::Error::new(io::ErrorKind::Unsupported, "Cannot change permissions on a symbolic link"));
+            }
+            let attrs = FileAttributes { permissions: Some(mode & 0o7777), ..FileAttributes::empty() };
+            self.sftp.set_metadata(path, attrs).await.map_err(io_err)
+        })
     }
 
     fn remove_file(&mut self, path: &str) -> io::Result<()> {

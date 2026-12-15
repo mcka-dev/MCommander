@@ -264,6 +264,10 @@ pub trait RemoteFs: Send {
     /// The directory the server put us in after login.
     fn home(&mut self) -> io::Result<String>;
     fn list(&mut self, dir: &str) -> io::Result<Vec<RemoteEntry>>;
+    fn permission_entries(&mut self, dir: &str) -> io::Result<Vec<RemoteEntry>> {
+        self.list(dir)
+    }
+    fn set_permissions(&mut self, path: &str, mode: u32) -> io::Result<()>;
     fn download(&mut self, path: &str, out: &mut dyn Write, progress: Progress) -> io::Result<()>;
     fn upload(&mut self, path: &str, input: &mut dyn Read, progress: Progress) -> io::Result<()>;
     fn mkdir(&mut self, path: &str) -> io::Result<()>;
@@ -532,11 +536,16 @@ pub fn normalize(path: &str, base: &str) -> String {
 /// `rwxr-xr-x` for Unix permission bits.
 pub fn mode_string(mode: u32) -> String {
     let mut s = String::with_capacity(9);
-    for shift in [6, 3, 0] {
+    for (shift, special, lower, upper) in [(6, 0o4000, 's', 'S'), (3, 0o2000, 's', 'S'), (0, 0o1000, 't', 'T')] {
         let bits = (mode >> shift) & 7;
         s.push(if bits & 4 != 0 { 'r' } else { '-' });
         s.push(if bits & 2 != 0 { 'w' } else { '-' });
-        s.push(if bits & 1 != 0 { 'x' } else { '-' });
+        s.push(match (bits & 1 != 0, mode & special != 0) {
+            (true, true) => lower,
+            (false, true) => upper,
+            (true, false) => 'x',
+            (false, false) => '-',
+        });
     }
     s
 }

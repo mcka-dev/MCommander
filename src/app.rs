@@ -2671,6 +2671,12 @@ impl App {
                 }
             }
             Attributes => {
+                if self.tab(side).loc.remote().is_some() {
+                    if let Some(state) = crate::remote_permissions::RemotePermissions::from_panel(self, side) {
+                        self.dialog = Some(Dialog::RemotePermissions(Box::new(state)));
+                    }
+                    return;
+                }
                 let paths: Vec<PathBuf> = self.sources(side).into_iter().filter_map(|s| if let Source::Fs(p) = s { Some(p) } else { None }).collect();
                 if !paths.is_empty() {
                     self.dialog = Some(Dialog::attributes(paths));
