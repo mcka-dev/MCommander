@@ -684,6 +684,15 @@ mod tests {
         Completion,
     }
 
+    fn assert_peer_closed(stream: &mut impl std::io::Read) {
+        // Windows can reset a connection closed before the client reads the pending reply.
+        match stream.read(&mut [0]) {
+            Ok(0) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::ConnectionReset => {}
+            result => panic!("Expected the client to close the FTP socket, got {result:?}"),
+        }
+    }
+
     fn stalled_ftp(stall: FtpStall) -> (u16, std::sync::mpsc::Receiver<()>, std::thread::JoinHandle<()>) {
         use std::io::{BufRead, BufReader};
         use std::net::TcpListener;
@@ -737,9 +746,9 @@ mod tests {
                                 ready.send(()).unwrap();
                                 // Keep the data socket open even if the client closes control first.
                                 data.set_read_timeout(Some(Duration::from_secs(8))).unwrap();
-                                assert_eq!(std::io::Read::read(&mut data, &mut [0]).unwrap(), 0);
+                                assert_peer_closed(&mut data);
                             }
-                            assert_eq!(reader.read_line(&mut String::new()).unwrap(), 0);
+                            assert_peer_closed(&mut reader);
                             return;
                         }
                         verb => panic!("unexpected FTP command: {verb}"),
@@ -748,7 +757,7 @@ mod tests {
                 }
             }
             ready.send(()).unwrap();
-            assert_eq!(reader.read_line(&mut String::new()).unwrap(), 0);
+            assert_peer_closed(&mut reader);
         });
         (port, reached, server)
     }

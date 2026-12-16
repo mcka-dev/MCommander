@@ -334,10 +334,11 @@ fn button_state(app: &App, b: &BarButton) -> (bool, bool) {
     match b.action() {
         Action::Internal(steps) => match steps.as_slice() {
             [Step::Cmd(c)] => {
-                let on = crate::ui::checked(app, c) == Some(true) || (*c == Cmd::FtpConnect && app.atab().loc.remote().is_some());
+                let on = crate::ui::checked(app, c) == Some(true);
                 let enabled = match c {
                     Cmd::HistoryBack => app.atab().can_go_back(),
                     Cmd::HistoryForward => app.atab().can_go_forward(),
+                    Cmd::FtpDisconnect => app.atab().loc.remote().is_some(),
                     _ => true,
                 };
                 (on, enabled)
@@ -371,23 +372,10 @@ fn bar_button(app: &mut App, ui: &mut Ui, rect: Rect, kind: BarKind, index: usiz
         let c = rect.right_bottom() + vec2(-5.0, -5.0);
         painter.add(egui::Shape::convex_polygon(vec![c + vec2(-3.0, -2.0), c + vec2(3.0, -2.0), c + vec2(0.0, 1.5)], pal.text, Stroke::NONE));
     }
-    let resp = resp.on_hover_ui(|ui| {
-        let tip = b.tooltip();
-        let connected = app.atab().loc.remote().is_some();
-        let tip = if connected && matches!(b.action(), Action::Internal(ref s) if s.as_slice() == [Step::Cmd(Cmd::FtpConnect)]) {
-            crate::buttonbar::describe(&Cmd::FtpDisconnect)
-        } else {
-            tip
-        };
-        ui.label(tip);
-    });
+    let resp = resp.on_hover_text(b.tooltip());
     if resp.clicked() && enabled {
         app.bar_anchor = Some(rect.left_bottom());
-        if on && matches!(b.action(), Action::Internal(ref s) if s.as_slice() == [Step::Cmd(Cmd::FtpConnect)]) {
-            app.pending.push(Cmd::FtpDisconnect);
-        } else {
-            app.pending.push(Cmd::RunButton { button: Box::new(b), dropped: Vec::new() });
-        }
+        app.pending.push(Cmd::RunButton { button: Box::new(b), dropped: Vec::new() });
     }
     if resp.secondary_clicked() {
         let at = resp.interact_pointer_pos().unwrap_or(rect.left_bottom());

@@ -7,7 +7,7 @@ use crate::format;
 use crate::paint_icons::{self, Icon};
 use crate::panel::{FileFilter, Side};
 use crate::vfs::{FileEntry, Location, SortColumn, normalize_dir};
-use egui::{Align2, Color32, CursorIcon, FontId, Key, Pos2, Rect, Sense, Stroke, StrokeKind, Ui, pos2, vec2};
+use egui::{Align2, Color32, CursorIcon, FontId, Key, Pos2, Rect, RichText, Sense, Stroke, StrokeKind, Ui, pos2, vec2};
 
 const DRIVEBAR_H: f32 = 25.0;
 const INFO_H: f32 = 23.0;
@@ -65,6 +65,25 @@ pub fn draw(app: &mut App, ui: &mut Ui) {
         egui::Panel::top("toolbar")
             .frame(egui::Frame::new().fill(pal.bar).inner_margin(egui::Margin::symmetric(4, 3)))
             .show(ui, |ui| crate::bar_ui::draw_main(app, ui));
+    }
+    if let Some((conn, _)) = app.atab().loc.remote() {
+        let endpoint = conn.url_prefix();
+        egui::Panel::top("remote-connection")
+            .frame(egui::Frame::new().fill(pal.face).inner_margin(egui::Margin::symmetric(8, 4)))
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    let fnt = font(app);
+                    let button = egui::Button::new(RichText::new("Disconnect").font(fnt.clone()))
+                        .min_size(vec2(96.0, 24.0));
+                    if ui.add_enabled(app.main_input_available(), button)
+                        .on_hover_text("Disconnect from server (Ctrl+Shift+F)").clicked()
+                    {
+                        app.pending.push(Cmd::FtpDisconnect);
+                    }
+                    ui.add_space(4.0);
+                    ui.add(egui::Label::new(RichText::new(endpoint).font(fnt)).truncate());
+                });
+            });
     }
     if app.cfg.show_fkeys {
         egui::Panel::bottom("fkeys")
@@ -3329,11 +3348,14 @@ mod tests {
                 accepted: Vec::new(), adhoc: false, filter: None,
             });
         };
-        let wait_for = |app: &mut App, ready: &dyn Fn(&App) -> bool| {
+        let wait_for = |app: &mut App, action, ready: &dyn Fn(&App) -> bool| {
             let deadline = Instant::now() + Duration::from_secs(8);
             while !ready(app) {
                 draw_frame(app, &ctx, vec![]);
-                assert!(Instant::now() < deadline, "Navigation did not finish: {:?}", app.atab().loc);
+                if let Some(crate::dialogs::Dialog::Message { text, .. }) = &app.dialog {
+                    panic!("{action}: {text}");
+                }
+                assert!(Instant::now() < deadline, "{action} did not finish: {:?}", app.atab().loc);
                 std::thread::sleep(Duration::from_millis(5));
             }
         };
@@ -3343,32 +3365,35 @@ mod tests {
         };
 
         start(&mut app, Protocol::Sftp, sftp.port, "SSH test");
-        wait_for(&mut app, &|app| app.tab(Side::Left).loc.remote().is_some());
+        wait_for(&mut app, "Connect to SFTP", &|app| app.tab(Side::Left).loc.remote().is_some());
         let conn = app.remote_drives[0].conn.clone();
         let ssh_id = conn.id;
         app.go(Side::Left, Location::Remote { conn, path: "/sub dir".into() }, None);
-        wait_for(&mut app, &|app| showing(app, Side::Left, ssh_id, "/sub dir"));
+        wait_for(&mut app, "Open SFTP subfolder", &|app| showing(app, Side::Left, ssh_id, "/sub dir"));
 
         let ftp_port = live_tests::servers::ftp(root.path(), None);
         start(&mut app, Protocol::Ftp, ftp_port, "FTP test");
-        wait_for(&mut app, &|app| app.remote_drives.len() == 2 && showing(app, Side::Left, app.remote_drives[1].conn.id, "/"));
+        wait_for(&mut app, "Connect to FTP", &|app| app.remote_drives.len() == 2 && showing(app, Side::Left, app.remote_drives[1].conn.id, "/"));
         let ftp_id = app.remote_drives[1].conn.id;
 
         let tls = live_tests::servers::self_signed(state.path());
         let ftps_port = live_tests::servers::ftp(root.path(), Some(&tls));
         app.trust_store().save_cert("127.0.0.1", ftps_port, &crate::remote::trust::cert_fingerprint(&tls.der)).unwrap();
         start(&mut app, Protocol::Ftps, ftps_port, "FTPS test");
-        wait_for(&mut app, &|app| app.remote_drives.len() == 3 && showing(app, Side::Left, app.remote_drives[2].conn.id, "/"));
+        wait_for(&mut app, "Connect to FTPS", &|app| app.remote_drives.len() == 3 && showing(app, Side::Left, app.remote_drives[2].conn.id, "/"));
         let ftps_id = app.remote_drives[2].conn.id;
         app.go(Side::Left, Location::fs(state.path()), None);
         assert!(app.panels.iter().all(|panel| panel.tab().loc.remote().is_none()));
 
+        let frame = draw_frame(&mut app, &ctx, vec![]);
+        assert!(!painted_text(&frame, Rect::EVERYTHING).any(|(text, _)| text.galley.text() == "Disconnect"));
+        // Let egui update pointer hit testing after the connection row changed the layout.
         draw_frame(&mut app, &ctx, vec![]);
         let ssh_button = egui::Id::unique(("remote-drive", Side::Left.index(), ssh_id));
         let button = ctx.read_response(ssh_button).unwrap().rect.center();
         draw_frame(&mut app, &ctx, pointer_button(button, true, egui::Modifiers::NONE));
         draw_frame(&mut app, &ctx, pointer_button(button, false, egui::Modifiers::NONE));
-        wait_for(&mut app, &|app| showing(app, Side::Left, ssh_id, "/sub dir"));
+        wait_for(&mut app, "Return to SFTP", &|app| showing(app, Side::Left, ssh_id, "/sub dir"));
 
         draw_frame(&mut app, &ctx, modified_key(Key::F1, egui::Modifiers::ALT));
         let popup = app.popup.as_ref().unwrap();
@@ -3378,14 +3403,37 @@ mod tests {
         assert!(matches!(popup.placement, PopupPlacement::Drive(Side::Right)));
         popup.sel = popup.items.iter().position(|item| item.cmd == Some(Cmd::GotoRemoteDrive(Side::Right, ftp_id))).unwrap();
         draw_frame(&mut app, &ctx, dialog_key(Key::Enter));
-        wait_for(&mut app, &|app| showing(app, Side::Right, ftp_id, "/"));
+        wait_for(&mut app, "Open FTP in the right panel", &|app| showing(app, Side::Right, ftp_id, "/"));
 
-        app.exec(&ctx, Cmd::FtpDisconnect);
+        app.cfg.show_toolbar = true;
+        draw_frame(&mut app, &ctx, vec![]);
+        let toolbar = crate::buttonbar::BarKind::Main;
+        let connect_index = app.bars[toolbar.index()].buttons.iter().position(|b| b.cmd == "cm_FtpConnect").unwrap();
+        let connect_at = app.bar_hits.iter().find(|(kind, index, _)| *kind == toolbar && *index == connect_index).unwrap().2.center();
+        for pressed in [true, false] {
+            draw_frame(&mut app, &ctx, pointer_button(connect_at, pressed, egui::Modifiers::NONE));
+        }
+        assert!(matches!(app.dialog, Some(crate::dialogs::Dialog::Sites { .. })));
+        assert_eq!(app.remote_drives.len(), 3);
+        assert!(showing(&app, Side::Right, ftp_id, "/"));
+        draw_frame(&mut app, &ctx, vec![]);
+        draw_frame(&mut app, &ctx, dialog_key(Key::Escape));
+        assert!(app.dialog.is_none());
+
+        let frame = draw_frame(&mut app, &ctx, vec![]);
+        let disconnect_at = dialog_label(&frame, "Disconnect");
+        let endpoint = app.remote_drives[1].conn.url_prefix();
+        dialog_label(&frame, &endpoint);
+        for pressed in [true, false] {
+            draw_frame(&mut app, &ctx, pointer_button(disconnect_at, pressed, egui::Modifiers::NONE));
+        }
         assert_eq!(app.remote_drives.len(), 2);
         assert_eq!(app.remote_drives[0].conn.id, ssh_id);
         assert_eq!(app.remote_drives[1].conn.id, ftps_id);
         assert!(showing(&app, Side::Left, ssh_id, "/sub dir"));
         assert!(app.tab(Side::Right).loc.remote().is_none());
+        let frame = draw_frame(&mut app, &ctx, vec![]);
+        assert!(!painted_text(&frame, Rect::EVERYTHING).any(|(text, _)| text.galley.text() == "Disconnect"));
         app.exec(&ctx, Cmd::DriveMenu(Side::Right));
         let popup = app.popup.as_ref().unwrap();
         assert!(popup.items.iter().all(|item| item.cmd != Some(Cmd::GotoRemoteDrive(Side::Right, ftp_id))));

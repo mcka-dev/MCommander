@@ -110,6 +110,8 @@ Typing goes to the command line at the bottom (`cd`, `md`, `rd` and drive change
 
 Use <kbd>Shift</kbd>+<kbd>Right</kbd> to focus the command line in any file view. <kbd>Up</kbd> or <kbd>Down</kbd> returns to the file list and preserves the draft.
 
+When the active panel shows a server, **Disconnect** appears below the main toolbar and closes that connection. The toolbar's **Connect to FTP/SFTP server** button still opens the connection list so you can connect to another server.
+
 Click the **left arrow** in a panel header to browse Explorer locations in that panel. Your name opens your Windows profile. Home, Gallery (where available), This PC, Libraries, Network, Control Panel and Recycle Bin all use the panel's own file list and history. Use **Alt+Left** to return. The **right arrow** (**Alt+Down**) shows the current tab's directory history. Double-click the empty space after the path and file mask, click the star, or press **Ctrl+D** to open the directory hotlist. Choose **Configure...** to edit the selected entry's title or folder path, add entries, or change their order.
 
 Right-click a row (hold the right button in right-button selection mode) or press **Menu** or **Shift+F10** for its Windows context menu. A click on a marked row targets the whole selection. When Windows has no common menu, MCommander offers actions that work for the whole selection. **Enter** or double-click opens folders in the panel and launches individual Control Panel applets such as **Region** in their own system dialogs.
