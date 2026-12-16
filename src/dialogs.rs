@@ -813,7 +813,7 @@ pub fn draw(app: &mut App, ctx: &Context) {
             }
         }
         Dialog::Tree(tree) => {
-            let (r, esc) = modal(ctx, "dlg-tree", "Change directory (tree)", &pal, 460.0, |ui| tree.ui(ui, &pal));
+            let (r, esc) = modal(ctx, "dlg-tree", "Change directory (tree)", &pal, 460.0, |ui| tree.ui(ui, &pal, &mut app.icons));
             match r {
                 crate::tree::TreeResult::Go(p) => {
                     let side = app.active;

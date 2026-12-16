@@ -35,7 +35,7 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 use windows::Win32::UI::Shell::{
     DROPFILES, DefSubclassProc, DragQueryFileW, HDROP, SEE_MASK_FLAG_NO_UI, SEE_MASK_NOASYNC, SEE_MASK_NOCLOSEPROCESS,
     SHDefExtractIconW, SHELLEXECUTEINFOW, SHFILEINFOW, SHGFI_ICON, SHGFI_LARGEICON, SHGFI_SMALLICON, SHGFI_TYPENAME, SHGFI_USEFILEATTRIBUTES,
-    SHGetFileInfoW, SHOP_FILEPATH, SHObjectProperties, SetWindowSubclass, ShellExecuteExW, ShellExecuteW,
+    SHGetFileInfoW, SHGFI_FLAGS, SHOP_FILEPATH, SHObjectProperties, SetWindowSubclass, ShellExecuteExW, ShellExecuteW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     DestroyIcon, FAPPCOMMAND_MASK, GetIconInfo, HICON, ICONINFO, SW_SHOWNORMAL, TPM_BOTTOMALIGN, TPM_TOPALIGN, TRACK_POPUP_MENU_FLAGS,
@@ -257,23 +257,23 @@ pub struct IconImage {
     pub rgba: Vec<u8>,
 }
 
-/// Small shell icon for a path. With `generic` the file is not touched and
-/// only its name/attributes decide the icon (fast, works for any extension).
-pub fn file_icon(path: &str, is_dir: bool, generic: bool) -> Option<IconImage> {
-    shell_icon(path, is_dir, generic, false)
-}
-
-/// Like [`file_icon`], optionally the large (32 px) icon.
-pub fn shell_icon(path: &str, is_dir: bool, generic: bool, large: bool) -> Option<IconImage> {
-    let w = wide(path);
-    let mut info = SHFILEINFOW::default();
+/// Shell icon for a path. With `generic`, the file is not touched and only
+/// its name and attributes determine the icon.
+pub fn shell_icon(path: &Path, is_dir: bool, generic: bool, large: bool) -> Option<IconImage> {
+    let w = wide_path(path);
     let mut flags = SHGFI_ICON | if large { SHGFI_LARGEICON } else { SHGFI_SMALLICON };
     if generic {
         flags |= SHGFI_USEFILEATTRIBUTES;
     }
     let attrs: FILE_FLAGS_AND_ATTRIBUTES = if is_dir { FILE_ATTRIBUTE_DIRECTORY } else { FILE_ATTRIBUTE_NORMAL };
+    unsafe { icon_from_shell_info(pcwstr(&w), attrs, flags) }
+}
+
+/// The caller supplies a valid wide path or absolute PIDL as selected by `flags`.
+unsafe fn icon_from_shell_info(item: PCWSTR, attrs: FILE_FLAGS_AND_ATTRIBUTES, flags: SHGFI_FLAGS) -> Option<IconImage> {
+    let mut info = SHFILEINFOW::default();
     let ok = unsafe {
-        SHGetFileInfoW(pcwstr(&w), attrs, Some(&mut info), std::mem::size_of::<SHFILEINFOW>() as u32, flags)
+        SHGetFileInfoW(item, attrs, Some(&mut info), std::mem::size_of::<SHFILEINFOW>() as u32, flags)
     };
     if ok == 0 || info.hIcon.is_invalid() {
         return None;
@@ -299,7 +299,8 @@ pub fn extract_icon(path: &str, index: i32, size: u32) -> Option<IconImage> {
         }
         return img;
     }
-    shell_icon(path, Path::new(path).is_dir(), false, true)
+    let path = Path::new(path);
+    shell_icon(path, path.is_dir(), false, true)
 }
 
 /// Number of icons in an exe, dll or ico file.

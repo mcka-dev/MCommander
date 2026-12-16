@@ -2,66 +2,77 @@
 //! can be slow for executables and network paths) and uploaded as textures.
 
 use crate::vfs::FileEntry;
+use crate::win::{IconImage, places::ShellId};
 use egui::{ColorImage, TextureHandle, TextureOptions};
 use std::collections::{HashMap, HashSet};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, Sender, channel};
 
 /// Extensions whose icon is embedded in the file itself.
 const PER_FILE: [&str; 9] = ["exe", "ico", "lnk", "url", "cur", "ani", "scr", "msc", "appref-ms"];
 
-struct Request {
-    key: String,
-    path: String,
-    is_dir: bool,
-    generic: bool,
-    /// An icon resource (index, pixel size) instead of the small shell icon.
-    resource: Option<(i32, u32)>,
+#[derive(Clone, PartialEq, Eq, Hash)]
+enum IconSource {
+    File { path: PathBuf, is_dir: bool, generic: bool, large: bool },
+    Resource { path: String, index: i32, size: u32 },
+    Shell { id: ShellId, large: bool },
+    Shield,
+}
+
+impl IconSource {
+    fn load(&self) -> Option<IconImage> {
+        match self {
+            Self::File { path, is_dir, generic, large } => crate::win::shell_icon(path, *is_dir, *generic, *large),
+            Self::Resource { path, index, size } => crate::win::extract_icon(path, *index, *size),
+            Self::Shell { id, large } => id.icon(*large),
+            Self::Shield => crate::win::shield_icon(),
+        }
+    }
+
+    fn upload(&self, image: IconImage, ctx: &egui::Context) -> TextureHandle {
+        let label = match self {
+            Self::File { path, .. } => path.to_string_lossy(),
+            Self::Resource { path, .. } => path.as_str().into(),
+            Self::Shell { .. } => "Shell item icon".into(),
+            Self::Shield => "Windows shield".into(),
+        };
+        let image = ColorImage::from_rgba_unmultiplied([image.width, image.height], &image.rgba);
+        ctx.load_texture(label, image, TextureOptions::LINEAR)
+    }
 }
 
 pub struct IconCache {
-    textures: HashMap<String, Option<TextureHandle>>,
-    pending: HashSet<String>,
-    tx: Sender<Request>,
-    rx: Receiver<(String, Option<crate::win::IconImage>)>,
+    textures: HashMap<IconSource, Option<TextureHandle>>,
+    pending: HashSet<IconSource>,
+    tx: Sender<IconSource>,
+    rx: Receiver<(IconSource, Option<IconImage>)>,
 }
 
 impl IconCache {
     pub fn shield(&mut self, ctx: &egui::Context) -> Option<egui::TextureId> {
-        const KEY: &str = "stock:shield";
-        if !self.textures.contains_key(KEY) {
-            let texture = crate::win::shield_icon().map(|icon| {
-                let image = ColorImage::from_rgba_unmultiplied([icon.width, icon.height], &icon.rgba);
-                ctx.load_texture(KEY, image, TextureOptions::LINEAR)
-            });
-            self.textures.insert(KEY.into(), texture);
-        }
-        self.textures.get(KEY)?.as_ref().map(TextureHandle::id)
+        let source = IconSource::Shield;
+        self.textures.entry(source.clone()).or_insert_with(|| source.load().map(|image| source.upload(image, ctx)))
+            .as_ref().map(TextureHandle::id)
     }
 
     pub fn new(ctx: egui::Context) -> IconCache {
-        let (tx, req_rx) = channel::<Request>();
+        let (tx, req_rx) = channel::<IconSource>();
         let (res_tx, rx) = channel();
         std::thread::Builder::new()
             .name("icon-loader".into())
             .spawn(move || {
                 // Shell icon extraction requires COM on this thread.
-                unsafe {
-                    let _ = windows::Win32::System::Com::CoInitializeEx(
-                        None,
-                        windows::Win32::System::Com::COINIT_APARTMENTTHREADED,
-                    );
-                }
-                while let Ok(r) = req_rx.recv() {
-                    let img = match r.resource {
-                        Some((_, size)) if r.generic => crate::win::shell_icon(&r.path, false, true, size > 16),
-                        Some((index, size)) => crate::win::extract_icon(&r.path, index, size),
-                        None => crate::win::file_icon(&r.path, r.is_dir, r.generic),
-                    };
-                    if res_tx.send((r.key, img)).is_err() {
+                use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoUninitialize};
+                let initialized = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED).is_ok() };
+                while let Ok(source) = req_rx.recv() {
+                    let img = source.load();
+                    if res_tx.send((source, img)).is_err() {
                         break;
                     }
                     ctx.request_repaint();
+                }
+                if initialized {
+                    unsafe { CoUninitialize() };
                 }
             })
             .expect("spawn icon thread");
@@ -70,26 +81,19 @@ impl IconCache {
 
     /// Uploads finished icons; call once per frame.
     pub fn poll(&mut self, ctx: &egui::Context) {
-        while let Ok((key, img)) = self.rx.try_recv() {
-            self.pending.remove(&key);
-            let tex = img.map(|i| {
-                let image = ColorImage::from_rgba_unmultiplied([i.width, i.height], &i.rgba);
-                ctx.load_texture(format!("icon:{key}"), image, TextureOptions::LINEAR)
-            });
-            self.textures.insert(key, tex);
+        while let Ok((source, img)) = self.rx.try_recv() {
+            self.pending.remove(&source);
+            let tex = img.map(|image| source.upload(image, ctx));
+            self.textures.insert(source, tex);
         }
     }
 
-    fn request(&mut self, key: String, path: String, is_dir: bool, generic: bool) -> Option<egui::TextureId> {
-        self.send(Request { key, path, is_dir, generic, resource: None })
-    }
-
-    fn send(&mut self, r: Request) -> Option<egui::TextureId> {
-        if let Some(t) = self.textures.get(&r.key) {
+    fn request(&mut self, source: IconSource) -> Option<egui::TextureId> {
+        if let Some(t) = self.textures.get(&source) {
             return t.as_ref().map(|t| t.id());
         }
-        if self.pending.insert(r.key.clone()) {
-            let _ = self.tx.send(r);
+        if self.pending.insert(source.clone()) {
+            let _ = self.tx.send(source);
         }
         None
     }
@@ -97,38 +101,87 @@ impl IconCache {
     /// Icon number `index` of an exe, dll or ico file at `size` pixels (the
     /// shell icon for other files); for button bars.
     pub fn for_resource(&mut self, path: &Path, index: i32, size: u32) -> Option<egui::TextureId> {
-        let p = path.to_string_lossy().into_owned();
-        self.send(Request { key: format!("res:{p}|{index}|{size}"), path: p, is_dir: false, generic: false, resource: Some((index, size)) })
+        self.request(IconSource::Resource { path: path.to_string_lossy().into_owned(), index, size })
     }
 
     /// The shell icon of a file type (`ext` with or without a dot).
     pub fn for_file_type(&mut self, ext: &str, size: u32) -> Option<egui::TextureId> {
         let ext = ext.trim_start_matches('.').to_ascii_lowercase();
-        self.send(Request { key: format!("type:{ext}|{size}"), path: format!("x.{ext}"), is_dir: false, generic: true, resource: Some((0, size)) })
+        self.type_icon(&ext, size > 16)
+    }
+
+    fn type_icon(&mut self, ext: &str, large: bool) -> Option<egui::TextureId> {
+        self.request(IconSource::File { path: format!("x.{ext}").into(), is_dir: false, generic: true, large })
     }
 
     /// Icon for a file list entry; `None` while loading or when unavailable.
-    pub fn for_entry(&mut self, entry: &FileEntry, full: Option<&Path>) -> Option<egui::TextureId> {
+    pub fn for_entry(&mut self, entry: &FileEntry, full: Option<PathBuf>) -> Option<egui::TextureId> {
+        if let Some(id) = entry.shell_id()
+            && let Some(icon) = self.request(IconSource::Shell { id: id.clone(), large: entry.is_dir })
+        {
+            return Some(icon);
+        }
         if entry.is_dir {
-            // Folder icons are the same for every plain folder.
-            return self.request("<dir>".into(), "folder".into(), true, true);
+            return self.for_folder(full);
         }
         let ext = entry.ext().to_ascii_lowercase();
-        if let Some(full) = full.filter(|_| PER_FILE.contains(&ext.as_str())) {
-            let p = full.to_string_lossy().into_owned();
-            let generic_id = self.request(format!(".{ext}"), format!("x.{ext}"), false, true);
-            return self.request(format!("file:{p}"), p, false, false).or(generic_id);
+        if let Some(path) = full.filter(|_| PER_FILE.contains(&ext.as_str()))
+            && let Some(icon) = self.request(IconSource::File { path, is_dir: false, generic: false, large: false })
+        {
+            return Some(icon);
         }
-        self.request(format!(".{ext}"), format!("x.{ext}"), false, true)
+        self.type_icon(&ext, false)
     }
 
-    /// The plain folder icon (folder trees).
-    pub fn for_folder(&mut self) -> Option<egui::TextureId> {
-        self.request("<dir>".into(), "folder".into(), true, true)
+    /// The folder's Windows icon, with the plain folder icon as a fallback.
+    pub fn for_folder(&mut self, path: Option<PathBuf>) -> Option<egui::TextureId> {
+        // Some Windows folders (e.g. Contacts) have custom artwork only at larger sizes.
+        if let Some(path) = path
+            && let Some(icon) = self.request(IconSource::File { path, is_dir: true, generic: false, large: true })
+        {
+            return Some(icon);
+        }
+        self.request(IconSource::File { path: "folder".into(), is_dir: true, generic: true, large: true })
     }
 
     pub fn for_drive(&mut self, letter: char) -> Option<egui::TextureId> {
-        let root = format!("{letter}:\\");
-        self.request(format!("drive:{letter}"), root, true, false)
+        self.request(IconSource::File { path: format!("{letter}:\\").into(), is_dir: true, generic: false, large: false })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::vfs::{ListOptions, Location, list_fs};
+    use std::{fs, time::Duration};
+    use windows::Win32::Storage::FileSystem::{FILE_ATTRIBUTE_HIDDEN, FILE_ATTRIBUTE_READONLY, FILE_ATTRIBUTE_SYSTEM, SetFileAttributesW};
+    use windows::core::PCWSTR;
+
+    #[test]
+    fn file_list_loads_custom_folder_icon() {
+        let temp = tempfile::tempdir().unwrap();
+        let folder = temp.path().join("Папка с иконкой");
+        fs::create_dir(&folder).unwrap();
+        let icon = folder.join("folder.ico");
+        fs::write(&icon, include_bytes!("../res/mcommander.ico")).unwrap();
+        let ini = folder.join("desktop.ini");
+        let content: Vec<_> = format!("\u{feff}[.ShellClassInfo]\r\nIconResource={},0\r\n", icon.display())
+            .encode_utf16().flat_map(u16::to_le_bytes).collect();
+        fs::write(&ini, content).unwrap();
+        for (path, attrs) in [(&folder, FILE_ATTRIBUTE_READONLY), (&ini, FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_SYSTEM)] {
+            let path = crate::win::wide_path(path);
+            unsafe { SetFileAttributesW(PCWSTR(path.as_ptr()), attrs).unwrap() };
+        }
+
+        let options = ListOptions { show_system: true, ..Default::default() };
+        let entries = list_fs(temp.path(), options).unwrap();
+        let entry = entries.iter().find(|e| !e.is_parent).unwrap();
+        let mut cache = IconCache::new(egui::Context::default());
+        cache.for_entry(entry, Location::fs(temp.path()).child_path(entry));
+
+        let (source, custom_icon) = cache.rx.recv_timeout(Duration::from_secs(10)).unwrap();
+        assert!(matches!(source, IconSource::File { path, is_dir: true, generic: false, large: true } if path == folder));
+        let (_, plain_icon) = cache.rx.recv_timeout(Duration::from_secs(10)).unwrap();
+        assert!(custom_icon.unwrap().rgba != plain_icon.unwrap().rgba, "custom and plain folder icons match");
     }
 }

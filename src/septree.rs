@@ -675,7 +675,6 @@ pub fn draw(app: &mut App, ui: &mut Ui, rect: Rect, t: usize, side: Side) {
     let cursor = tree.cursor.clone();
     let current = tree.current.clone();
     let mut content_w: f32 = 0.0;
-    let mut icons = Vec::new();
     for (k, row) in visible.iter().enumerate() {
         let y = list_rect.top() + k as f32 * rh;
         if y > list_rect.bottom() {
@@ -693,7 +692,7 @@ pub fn draw(app: &mut App, ui: &mut Ui, rect: Rect, t: usize, side: Side) {
             chevron(&painter, pos2(x + 6.0, r.center().y), tree.is_expanded(&row.path), pal.text_dim);
         }
         let icon = Rect::from_min_size(pos2(x + 14.0, r.center().y - 8.0), vec2(16.0, 16.0));
-        icons.push((icon, row.drive, row.hidden));
+        draw_icon(&mut app.icons, &painter, icon, row, pal.text);
         let label = if row.depth > 0 && brackets { format!("[{}]", row.label) } else { row.label.clone() };
         let is_current = current.as_ref().is_some_and(|c| *c == row.path);
         let color = if is_current { pal.marked } else if row.hidden { pal.text_dim } else { pal.text };
@@ -705,9 +704,6 @@ pub fn draw(app: &mut App, ui: &mut Ui, rect: Rect, t: usize, side: Side) {
     tree.content_w = content_w;
     let quick = tree.quick.clone();
     let (vpos, hpos) = (tree.top, tree.hscroll);
-    for (r, drive, hidden) in icons {
-        draw_icon(app, &painter, r, drive, hidden);
-    }
 
     // Scroll bars.
     if vbar {
@@ -760,17 +756,17 @@ fn chevron(painter: &egui::Painter, c: Pos2, open: bool, color: Color32) {
     painter.add(egui::Shape::line(pts, Stroke::new(1.3, color)));
 }
 
-fn draw_icon(app: &mut App, painter: &egui::Painter, r: Rect, drive: Option<char>, hidden: bool) {
-    let tex = match drive {
-        Some(letter) => app.icons.for_drive(letter),
-        None => app.icons.for_folder(),
+fn draw_icon(icons: &mut crate::icons::IconCache, painter: &egui::Painter, r: Rect, row: &Row, color: Color32) {
+    let tex = match row.drive {
+        Some(letter) => icons.for_drive(letter),
+        None => icons.for_folder(Some(row.path.clone())),
     };
     match tex {
         Some(tex) => {
-            let tint = if hidden { Color32::from_white_alpha(140) } else { Color32::WHITE };
+            let tint = if row.hidden { Color32::from_white_alpha(140) } else { Color32::WHITE };
             painter.image(tex, r, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), tint);
         }
-        None => paint_icons::paint(painter, r, Icon::Folder, app.pal.text),
+        None => paint_icons::paint(painter, r, Icon::Folder, color),
     }
 }
 

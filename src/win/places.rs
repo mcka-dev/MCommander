@@ -171,6 +171,15 @@ impl ShellId {
         self.0.as_ptr().cast()
     }
 
+    /// Reads the item's own icon on the COM-initialized icon loader.
+    pub(crate) fn icon(&self, large: bool) -> Option<super::IconImage> {
+        use windows::Win32::UI::Shell::{SHGFI_ICON, SHGFI_LARGEICON, SHGFI_PIDL, SHGFI_SMALLICON};
+        let size = if large { SHGFI_LARGEICON } else { SHGFI_SMALLICON };
+        unsafe {
+            super::icon_from_shell_info(PCWSTR(self.as_ptr().cast()), Default::default(), SHGFI_ICON | SHGFI_PIDL | size)
+        }
+    }
+
     // A child PIDL is only meaningful relative to its own parent folder.
     fn parent_bytes(&self) -> &[u8] {
         let child_size = unsafe { ILGetSize(Some(ILFindLastID(self.as_ptr()))) } as usize;
@@ -282,6 +291,24 @@ mod tests {
     use windows::Win32::UI::Shell::GCS_VERBW;
     use windows::Win32::UI::WindowsAndMessaging::{CreatePopupMenu, GetMenuItemCount, GetMenuItemID};
     use windows::core::{Owned, PSTR};
+
+    #[test]
+    fn shell_locations_supply_distinct_native_icons() {
+        unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok().unwrap() };
+        let icon = |name| {
+            let item = shell_folder(name).ok()?;
+            ShellId::from_item(&item).ok()?.icon(true)
+        };
+        let computer = icon("::{20D04FE0-3AEA-1069-A2D8-08002B30309D}");
+        let recycle_bin = icon(RECYCLE_BIN);
+        unsafe { CoUninitialize() };
+
+        let computer = computer.expect("This PC icon");
+        let recycle_bin = recycle_bin.expect("Recycle Bin icon");
+        assert!(computer.rgba.as_chunks::<4>().0.iter().any(|pixel| pixel[3] != 0));
+        assert!(recycle_bin.rgba.as_chunks::<4>().0.iter().any(|pixel| pixel[3] != 0));
+        assert_ne!(computer.rgba, recycle_bin.rgba);
+    }
 
     fn menu_commands(ids: &[&ShellId], restore_test_items: bool) -> Vec<String> {
         use windows::Win32::UI::Shell::CMINVOKECOMMANDINFO;

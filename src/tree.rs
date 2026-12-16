@@ -1,5 +1,7 @@
 //! Directory tree dialog (Alt+F10): pick a folder of the current drive.
 
+use crate::icons::IconCache;
+use crate::paint_icons::{self, Icon};
 use crate::theme::Palette;
 use crate::vfs::ListOptions;
 use egui::{Key, Sense, Ui, pos2, vec2};
@@ -94,7 +96,7 @@ impl TreeDialog {
         out
     }
 
-    pub fn ui(&mut self, ui: &mut Ui, pal: &Palette) -> TreeResult {
+    pub fn ui(&mut self, ui: &mut Ui, pal: &Palette, icons: &mut IconCache) -> TreeResult {
         let rows = self.rows();
         let sel = rows.iter().position(|(p, _)| *p == self.selected).unwrap_or(0);
         let mut result = TreeResult::Open;
@@ -152,7 +154,14 @@ impl TreeDialog {
                         ui.painter().text(tri.center(), egui::Align2::CENTER_CENTER, if open { "\u{25BE}" } else { "\u{25B8}" }, egui::FontId::proportional(12.0), pal.text_dim);
                     }
                     let icon = egui::Rect::from_min_size(pos2(x + 15.0, r.center().y - 7.0), vec2(14.0, 14.0));
-                    crate::paint_icons::paint(ui.painter(), icon, crate::paint_icons::Icon::Folder, pal.text);
+                    if ui.is_rect_visible(icon) {
+                        if let Some(texture) = icons.for_folder(Some(p.clone())) {
+                            let uv = egui::Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0));
+                            ui.painter().image(texture, icon, uv, egui::Color32::WHITE);
+                        } else {
+                            paint_icons::paint(ui.painter(), icon, Icon::Folder, pal.text);
+                        }
+                    }
                     let name = if p.parent().is_none() {
                         p.to_string_lossy().into_owned()
                     } else {

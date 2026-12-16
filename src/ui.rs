@@ -1074,7 +1074,7 @@ fn draw_icon(app: &mut App, ui: &Ui, r: Rect, e: &FileEntry, full: Option<std::p
         paint_drive_icon(&mut app.icons, ui.painter(), letter, r, app.pal.text);
         return;
     }
-    match app.icons.for_entry(e, full.as_deref()) {
+    match app.icons.for_entry(e, full) {
         Some(tex) => {
             let tint = if e.is_hidden() { Color32::from_white_alpha(140) } else { Color32::WHITE };
             ui.painter().image(tex, r, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), tint);
@@ -1707,7 +1707,7 @@ fn draw_thumb_cell(app: &mut App, ui: &Ui, painter: &egui::Painter, r: Rect, e: 
         None => {
             // Still loading (or no preview): the small icon, centred.
             let icon = Rect::from_center_size(image_box.center(), vec2(32.0, 32.0));
-            draw_icon(app, ui, icon, e, full.clone(), matches!(loc, Location::Network(None)));
+            draw_icon(app, ui, icon, e, full, matches!(loc, Location::Network(None)));
         }
     }
     if renaming {
