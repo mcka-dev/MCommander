@@ -116,7 +116,7 @@ pub struct Progress {
 
 struct Shared {
     progress: Mutex<Progress>,
-    cancel: AtomicBool,
+    cancel: Arc<crate::remote::Cancellation>,
     decision: Mutex<Option<Decision>>,
     cv: Condvar,
     last_repaint: AtomicU64,
@@ -160,7 +160,7 @@ impl Job {
                 started: Instant::now(),
                 done_sources: Vec::new(),
             }),
-            cancel: AtomicBool::new(false),
+            cancel: Arc::default(),
             decision: Mutex::new(None),
             cv: Condvar::new(),
             last_repaint: AtomicU64::new(0),
@@ -194,8 +194,12 @@ impl Job {
     }
 
     pub fn cancel(&self) {
-        self.shared.cancel.store(true, Ordering::Relaxed);
+        self.shared.cancel.cancel();
         self.decide(Decision::Cancel);
+    }
+
+    pub fn is_cancelling(&self) -> bool {
+        self.shared.cancel.is_cancelled()
     }
 }
 
@@ -234,7 +238,7 @@ const CANCELLED: &str = "\u{0}cancelled";
 
 impl Worker {
     fn cancelled(&self) -> bool {
-        self.sh.cancel.load(Ordering::Relaxed)
+        self.sh.cancel.is_cancelled()
     }
 
     fn update(&self, f: impl FnOnce(&mut Progress)) {
@@ -249,7 +253,9 @@ impl Worker {
     }
 
     fn error(&self, msg: String) {
-        self.update(|p| p.errors.push(msg));
+        if !self.cancelled() {
+            self.update(|p| p.errors.push(msg));
+        }
     }
 
     fn run(mut self, req: OpRequest) {
@@ -588,7 +594,7 @@ impl Worker {
         });
         // A read-only target would make CopyFileEx fail with access denied.
         clear_readonly(target);
-        let result = copy_file_with_progress(src, target, &self.sh.cancel, |done| {
+        let result = copy_file_with_progress(src, target, self.sh.cancel.flag(), |done| {
             self.update(|p| {
                 p.cur_done = done;
                 p.bytes_done = base + done;
@@ -788,7 +794,7 @@ impl Worker {
                 }
                 Ok(true)
             },
-            &shared.cancel,
+            shared.cancel.flag(),
         );
         if cancelled || self.cancelled() {
             return Err(CANCELLED.into());
@@ -915,7 +921,7 @@ impl Worker {
             }
             Err(e) => return Err(error(e)),
         };
-        archive::write_pack(out, path, add, &mut self.archive_progress(), &self.sh.cancel).map_err(error)?;
+        archive::write_pack(out, path, add, &mut self.archive_progress(), self.sh.cancel.flag()).map_err(error)?;
         if self.cancelled() {
             return Err(CANCELLED.into());
         }
@@ -981,7 +987,7 @@ impl Worker {
         Self::require_writable(archive_path)?;
         self.update(|p| p.current = archive_path.to_string_lossy().into_owned());
         let keep = |name: &str| !removed.iter().any(|r| name == r || name.starts_with(&format!("{r}/")));
-        archive::rebuild(archive_path, &keep, &[], &mut |_, _| true, &self.sh.cancel)
+        archive::rebuild(archive_path, &keep, &[], &mut |_, _| true, self.sh.cancel.flag())
             .map_err(|e| format!("{}: {e}", archive_path.display()))
     }
 

@@ -1371,6 +1371,16 @@ fn draw_job(app: &mut App, ctx: &Context) {
     let Some(idx) = app.jobs.iter().position(|j| !j.background) else { return };
     let pal = app.pal.clone();
     let p = app.jobs[idx].progress();
+    if app.jobs[idx].is_cancelling() {
+        modal(ctx, "dlg-progress", &p.title, &pal, 520.0, |ui| {
+            ui.horizontal(|ui| {
+                ui.spinner();
+                ui.label("Cancelling...");
+            });
+        });
+        ctx.request_repaint_after(std::time::Duration::from_millis(100));
+        return;
+    }
     if let Some(request) = &p.admin_request {
         let shield = app.icons.shield(ctx);
         let choice = admin_prompt(ctx, &pal, request, shield);
@@ -1462,7 +1472,10 @@ fn draw_job(app: &mut App, ctx: &Context) {
     });
     match (r, esc) {
         (Some(0), _) => app.jobs[idx].background = true,
-        (Some(1), _) | (_, true) => app.jobs[idx].cancel(),
+        (Some(1), _) | (_, true) => {
+            app.jobs[idx].cancel();
+            ctx.request_repaint();
+        }
         _ => {}
     }
     ctx.request_repaint_after(std::time::Duration::from_millis(100));

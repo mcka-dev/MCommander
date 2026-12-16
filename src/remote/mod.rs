@@ -4,6 +4,7 @@
 //! operations open their own extra sessions so browsing stays responsive
 //! while a transfer runs. All calls block, so they run on worker threads.
 
+mod cancellation;
 pub mod ftp;
 #[cfg(test)]
 pub mod live_tests;
@@ -17,6 +18,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
 
+pub(crate) use cancellation::Cancellation;
 pub use trust::TrustStore;
 
 /// How long to wait for a server before giving up (connect, replies, data).
@@ -270,28 +272,12 @@ fn identity(id: Option<&str>, name: Option<&str>) -> Option<String> {
 /// Called with the bytes transferred so far; returning false cancels.
 pub type Progress<'a> = &'a mut dyn FnMut(u64) -> bool;
 
-/// Copies `from` to `to`, reporting progress; a `false` from `progress`
-/// stops with [`io::ErrorKind::Interrupted`].
-pub fn copy_with_progress(from: &mut dyn Read, to: &mut dyn Write, progress: Progress) -> io::Result<()> {
-    let mut buf = vec![0u8; 256 * 1024];
-    let mut done = 0u64;
-    loop {
-        let n = match from.read(&mut buf) {
-            Ok(0) => return Ok(()),
-            Ok(n) => n,
-            Err(e) if e.kind() == io::ErrorKind::Interrupted && !e.to_string().contains("cancel") => continue,
-            Err(e) => return Err(e),
-        };
-        to.write_all(&buf[..n])?;
-        done += n as u64;
-        if !progress(done) {
-            return Err(io::Error::new(io::ErrorKind::Interrupted, "cancelled"));
-        }
-    }
-}
-
 /// A logged-in session. Paths are absolute and use `/`.
 pub trait RemoteFs: Send {
+    fn set_download_cancellation(&mut self, _cancel: Option<Arc<Cancellation>>) -> io::Result<()> {
+        Ok(())
+    }
+
     /// The directory the server put us in after login.
     fn home(&mut self) -> io::Result<String>;
     fn list(&mut self, dir: &str) -> io::Result<Vec<RemoteEntry>>;
@@ -382,8 +368,12 @@ impl Trust {
 
 /// Opens and logs in a new session.
 pub fn connect(params: &ConnParams, trust: &Trust) -> Result<Box<dyn RemoteFs>, ConnectError> {
+    connect_for_download(params, trust, None)
+}
+
+fn connect_for_download(params: &ConnParams, trust: &Trust, cancel: Option<Arc<Cancellation>>) -> Result<Box<dyn RemoteFs>, ConnectError> {
     if params.protocol.is_ftp() {
-        Ok(Box::new(ftp::FtpFs::connect(params, trust)?))
+        Ok(Box::new(ftp::FtpFs::connect(params, trust, cancel)?))
     } else {
         Ok(Box::new(sftp::SftpFs::connect(params, trust)?))
     }
@@ -462,16 +452,29 @@ impl Connection {
     /// A session for a file operation: a new connection so the panels stay
     /// usable, or the shared one when the server allows only one login.
     pub fn borrow_session(&self) -> io::Result<Box<dyn RemoteFs>> {
-        match connect(&self.params, &self.trust()) {
+        self.borrow_download_session(None)
+    }
+
+    fn borrow_download_session(&self, cancel: Option<Arc<Cancellation>>) -> io::Result<Box<dyn RemoteFs>> {
+        let result = connect_for_download(&self.params, &self.trust(), cancel.clone());
+        if let Some(cancel) = &cancel {
+            cancel.check()?;
+        }
+        match result {
             Ok(s) => Ok(s),
-            Err(e) => self.session.lock().unwrap_or_else(|e| e.into_inner()).take().ok_or_else(|| io::Error::from(e)),
+            Err(e) => {
+                let mut guard = self.session.lock().unwrap_or_else(|e| e.into_inner());
+                let session = guard.as_mut().ok_or_else(|| io::Error::from(e))?;
+                session.set_download_cancellation(cancel)?;
+                Ok(guard.take().unwrap())
+            }
         }
     }
 
     /// Returns a borrowed session; it becomes the shared one if that is gone.
-    pub fn give_back(&self, session: Box<dyn RemoteFs>) {
+    pub fn give_back(&self, mut session: Box<dyn RemoteFs>) {
         let mut guard = self.session.lock().unwrap_or_else(|e| e.into_inner());
-        if guard.is_none() {
+        if guard.is_none() && session.set_download_cancellation(None).is_ok() {
             *guard = Some(session);
         }
     }
@@ -488,23 +491,45 @@ impl Connection {
 pub struct JobSession {
     conn: Arc<Connection>,
     fs: Option<Box<dyn RemoteFs>>,
+    cancel: Option<Arc<Cancellation>>,
 }
 
 impl JobSession {
     pub fn open(conn: &Arc<Connection>) -> io::Result<JobSession> {
-        Ok(JobSession { conn: conn.clone(), fs: Some(conn.borrow_session()?) })
+        Ok(JobSession { conn: conn.clone(), fs: Some(conn.borrow_session()?), cancel: None })
+    }
+
+    pub(crate) fn open_download(conn: &Arc<Connection>, cancel: Arc<Cancellation>) -> io::Result<JobSession> {
+        cancel.check()?;
+        let fs = conn.borrow_download_session(Some(cancel.clone()))?;
+        Ok(JobSession { conn: conn.clone(), fs: Some(fs), cancel: Some(cancel) })
+    }
+
+    fn check_cancel(&self) -> io::Result<()> {
+        self.cancel.as_ref().map_or(Ok(()), |cancel| cancel.check())
+    }
+
+    fn reconnect(&self) -> io::Result<Box<dyn RemoteFs>> {
+        self.check_cancel()?;
+        let result = connect_for_download(&self.conn.params, &self.conn.trust(), self.cancel.clone());
+        self.check_cancel()?;
+        result.map_err(io::Error::from)
     }
 
     pub fn call<T>(&mut self, mut f: impl FnMut(&mut dyn RemoteFs) -> io::Result<T>) -> io::Result<T> {
+        self.check_cancel()?;
         if self.fs.is_none() {
-            self.fs = Some(connect(&self.conn.params, &self.conn.trust())?);
+            self.fs = Some(self.reconnect()?);
         }
-        match f(self.fs.as_mut().unwrap().as_mut()) {
+        let result = f(self.fs.as_mut().unwrap().as_mut());
+        self.check_cancel()?;
+        match result {
             Err(e) if is_disconnect(&e) => {
                 self.fs = None;
-                let mut fresh = connect(&self.conn.params, &self.conn.trust())?;
+                let mut fresh = self.reconnect()?;
                 let r = f(fresh.as_mut());
                 self.fs = Some(fresh);
+                self.check_cancel()?;
                 r
             }
             r => r,
@@ -514,7 +539,9 @@ impl JobSession {
 
 impl Drop for JobSession {
     fn drop(&mut self) {
-        if let Some(fs) = self.fs.take() {
+        if let Some(fs) = self.fs.take()
+            && self.check_cancel().is_ok()
+        {
             self.conn.give_back(fs);
         }
     }
@@ -617,13 +644,13 @@ pub fn to_file_entries(list: Vec<RemoteEntry>, show_hidden: bool) -> Vec<crate::
         .collect()
 }
 
-/// Shared multi-threaded runtime for the async SSH library.
+/// Shared multi-threaded runtime for FTP and SSH.
 pub(crate) fn runtime() -> &'static tokio::runtime::Runtime {
     static RT: std::sync::OnceLock<tokio::runtime::Runtime> = std::sync::OnceLock::new();
     RT.get_or_init(|| {
         tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
-            .thread_name("mc-ssh")
+            .thread_name("mc-network")
             .enable_all()
             .build()
             .expect("tokio runtime")

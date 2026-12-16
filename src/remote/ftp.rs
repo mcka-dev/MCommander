@@ -2,93 +2,113 @@
 //! against the Windows root store; a certificate the user accepted before is
 //! pinned by its SHA-256 fingerprint.
 
-use super::{CertInfo, ConnParams, ConnectError, Progress, Protocol, RemoteEntry, RemoteFs, RemoteKind, RemoteProperties, TIMEOUT, Trust};
+use super::{Cancellation, CertInfo, ConnParams, ConnectError, Progress, Protocol, RemoteEntry, RemoteFs, RemoteKind, RemoteProperties, TIMEOUT, Trust};
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
 use rustls::{DigitallySignedStruct, SignatureScheme};
 use std::io::{self, Read, Write};
-use std::net::TcpStream;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::SystemTime;
+use suppaftp::tokio::{AsyncRustlsConnector, AsyncRustlsFtpStream};
 use suppaftp::types::FileType;
-use suppaftp::{FtpError, Mode, RustlsConnector, RustlsFtpStream, Status};
+use suppaftp::{FtpError, Mode, Status};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+type FtpResult<T> = Result<T, FtpError>;
 
 pub struct FtpFs {
-    ftp: RustlsFtpStream,
+    ftp: Option<AsyncRustlsFtpStream>,
     mlsd: bool,
     mfmt: bool,
     home: String,
     dos: bool,
-    /// Set after a cancelled transfer: servers answer ABOR inconsistently
-    /// (426 and/or 226, before or after closing the data connection), so
-    /// the control connection can't be trusted to be in sync any more.
-    broken: bool,
+    cancel: Option<Arc<Cancellation>>,
+}
+
+/// Bounds each wait independently so a large transfer can continue while data is flowing.
+async fn ftp_wait<T>(operation: impl Future<Output = FtpResult<T>>) -> FtpResult<T> {
+    tokio::time::timeout(TIMEOUT, operation).await
+        .map_err(|error| FtpError::ConnectionError(error.into()))?
+}
+
+async fn cancellable<T>(cancel: Option<&Cancellation>, operation: impl Future<Output = FtpResult<T>>) -> FtpResult<T> {
+    if let Some(cancel) = cancel {
+        tokio::select! {
+            biased;
+            _ = cancel.wait() => Err(FtpError::ConnectionError(super::cancellation::interrupted())),
+            result = operation => result,
+        }
+    } else {
+        operation.await
+    }
 }
 
 impl FtpFs {
-    pub fn connect(p: &ConnParams, trust: &Trust) -> Result<FtpFs, ConnectError> {
-        let addr = super::resolve(&p.host, p.port)?;
+    pub fn connect(p: &ConnParams, trust: &Trust, cancel: Option<Arc<Cancellation>>) -> Result<FtpFs, ConnectError> {
         let seen = Arc::new(Mutex::new(None));
         let fail = |e: FtpError| match seen.lock().unwrap().take() {
             Some(cert) => ConnectError::Certificate(cert),
             None => ConnectError::Other(format!("{}:{}: {}", p.host, p.port, describe(&e))),
         };
-        let mut ftp = if p.protocol == Protocol::FtpsImplicit {
-            RustlsFtpStream::connect_secure_implicit(addr, connector(p, trust, &seen), &p.host).map_err(fail)?
-        } else {
-            RustlsFtpStream::connect_timeout(addr, TIMEOUT).map_err(fail)?
+        let login = async {
+            let addrs: Vec<_> = ftp_wait(async {
+                tokio::net::lookup_host((p.host.as_str(), p.port)).await.map_err(FtpError::ConnectionError)
+            }).await?.collect();
+            let addr = addrs.iter().find(|addr| addr.is_ipv4()).or(addrs.first()).copied()
+                .ok_or_else(|| FtpError::ConnectionError(io::Error::other("No address found")))?;
+            let mut ftp = if p.protocol == Protocol::FtpsImplicit {
+                ftp_wait(AsyncRustlsFtpStream::connect_secure_implicit(addr, connector(p, trust, &seen), &p.host)).await?
+            } else {
+                ftp_wait(AsyncRustlsFtpStream::connect(addr)).await?
+            };
+            if p.protocol == Protocol::Ftps {
+                ftp = ftp_wait(ftp.into_secure(connector(p, trust, &seen), &p.host)).await?;
+            }
+            if p.protocol == Protocol::FtpsImplicit {
+                // Some implicit FTPS servers enable data protection automatically.
+                ftp_wait(ftp.custom_command("PBSZ 0", &[Status::CommandOk])).await
+                    .map(|_| ()).or_else(ignore_unsupported)?;
+                ftp_wait(ftp.custom_command("PROT P", &[Status::CommandOk])).await
+                    .map(|_| ()).or_else(ignore_unsupported)?;
+            }
+            if p.passive {
+                // Connect to the control peer even when PASV advertises a private address.
+                ftp.set_mode(if addr.is_ipv6() { Mode::ExtendedPassive } else { Mode::Passive });
+                ftp.set_passive_nat_workaround(true);
+            } else {
+                ftp = ftp.active_mode(TIMEOUT);
+            }
+            let login = ftp_wait(ftp.login(p.login_user(), p.login_password())).await;
+            Ok((ftp, login))
         };
-        {
-            let sock = ftp.get_ref();
-            let _ = sock.set_read_timeout(Some(TIMEOUT));
-            let _ = sock.set_write_timeout(Some(TIMEOUT));
-        }
-        if p.protocol == Protocol::Ftps {
-            ftp = ftp.into_secure(connector(p, trust, &seen), &p.host).map_err(fail)?;
-        }
-        if p.protocol == Protocol::FtpsImplicit {
-            // Most implicit-TLS servers also expect encrypted data connections.
-            let _ = ftp.custom_command("PBSZ 0", &[Status::CommandOk]);
-            let _ = ftp.custom_command("PROT P", &[Status::CommandOk]);
-        }
-        // Data connections get the same timeouts as the control connection.
-        ftp = ftp.passive_stream_builder(|addr| {
-            let s = TcpStream::connect_timeout(&addr, TIMEOUT).map_err(FtpError::ConnectionError)?;
-            let _ = s.set_read_timeout(Some(TIMEOUT));
-            let _ = s.set_write_timeout(Some(TIMEOUT));
-            Ok(s)
-        });
-        if p.passive {
-            // Servers behind NAT often announce their private address in PASV
-            // replies; connect to the address we already talk to instead.
-            ftp.set_mode(if addr.is_ipv6() { Mode::ExtendedPassive } else { Mode::Passive });
-            ftp.set_passive_nat_workaround(true);
-        } else {
-            ftp = ftp.active_mode(TIMEOUT);
-        }
-        match ftp.login(p.login_user(), p.login_password()) {
+        let (mut ftp, login) = super::runtime().block_on(cancellable(cancel.as_deref(), login)).map_err(fail)?;
+        match login {
             Ok(()) => {}
             Err(FtpError::UnexpectedResponse(r)) => return Err(ConnectError::Auth(reply_text(&r))),
             Err(e) => return Err(fail(e)),
         }
-        ftp.transfer_type(FileType::Binary).map_err(fail)?;
-        let feat = ftp.feat().unwrap_or_default();
-        let has = |k: &str| feat.keys().any(|f| f.eq_ignore_ascii_case(k));
-        if has("UTF8") {
-            let _ = ftp.opts("UTF8", Some("ON"));
-        }
-        let home = ftp.pwd().unwrap_or_else(|_| "/".into());
-        // DOS-style servers (embedded devices, for one) answer PWD with `SD0:\`.
-        let dos = home.contains(':') || home.contains('\\');
-        let home = if dos { from_dos(&home) } else { home };
-        let mut fs = FtpFs { mlsd: has("MLSD") || has("MLST"), mfmt: has("MFMT"), home: super::normalize(&home, "/"), dos, ftp, broken: false };
-        if !p.remote_dir.is_empty() {
-            let remote_dir = if dos { from_dos(&p.remote_dir) } else { p.remote_dir.clone() };
-            let dir = super::normalize(&remote_dir, &fs.home);
-            fs.ftp.cwd(&fs.native(&dir)).map_err(|e| ConnectError::Other(format!("{dir}: {}", describe(&e))))?;
-            fs.home = dir;
-        }
-        Ok(fs)
+        let init = async {
+            ftp_wait(ftp.transfer_type(FileType::Binary)).await?;
+            let feat = ftp_wait(ftp.feat()).await.or_else(ignore_unsupported)?;
+            let has = |k: &str| feat.keys().any(|f| f.eq_ignore_ascii_case(k));
+            if has("UTF8") {
+                ftp_wait(ftp.opts("UTF8", Some("ON"))).await.or_else(ignore_unsupported)?;
+            }
+            let home = ftp_wait(ftp.pwd()).await.or_else(ignore_unsupported)?;
+            let dos = home.contains(':') || home.contains('\\');
+            let home = if dos { from_dos(&home) } else { home };
+            let mut home = super::normalize(&home, "/");
+            if !p.remote_dir.is_empty() {
+                let remote_dir = if dos { from_dos(&p.remote_dir) } else { p.remote_dir.clone() };
+                let dir = super::normalize(&remote_dir, &home);
+                let native = if dos { to_dos(&dir) } else { dir.clone() };
+                ftp_wait(ftp.cwd(&native)).await?;
+                home = dir;
+            }
+            Ok((home, dos, has("MLSD") || has("MLST"), has("MFMT")))
+        };
+        let (home, dos, mlsd, mfmt) = super::runtime().block_on(cancellable(cancel.as_deref(), init)).map_err(fail)?;
+        Ok(FtpFs { ftp: Some(ftp), mlsd, mfmt, home, dos, cancel })
     }
 
     /// Server path for an internal `/a/b` path.
@@ -96,35 +116,50 @@ impl FtpFs {
         if self.dos { to_dos(path) } else { path.to_string() }
     }
 
-    fn check(&self) -> io::Result<()> {
-        if self.broken {
-            return Err(io::Error::new(io::ErrorKind::ConnectionAborted, "connection reset after a cancelled transfer"));
+    fn run<T>(&mut self, operation: impl AsyncFnOnce(&mut AsyncRustlsFtpStream) -> FtpResult<T>) -> FtpResult<T> {
+        let ftp = self.ftp.as_mut().ok_or_else(|| FtpError::ConnectionError(io::Error::new(
+            io::ErrorKind::ConnectionAborted, "FTP session closed",
+        )))?;
+        let result = super::runtime().block_on(cancellable(self.cancel.as_deref(), operation(ftp)));
+        // A cancelled or timed-out command can leave a partial reply on the control connection.
+        if matches!(&result, Err(FtpError::ConnectionError(_))) {
+            self.ftp = None;
         }
-        Ok(())
+        result
+    }
+
+    fn command<T>(&mut self, operation: impl AsyncFnOnce(&mut AsyncRustlsFtpStream) -> FtpResult<T>) -> FtpResult<T> {
+        self.run(async |ftp| ftp_wait(operation(ftp)).await)
     }
 
     fn list_lines(&mut self, dir: &str) -> io::Result<Vec<RemoteEntry>> {
-        self.check()?;
         // Changing into the directory first copes with servers that
         // misinterpret paths containing spaces in LIST arguments.
         let dir = self.native(dir);
-        self.ftp.cwd(&dir).map_err(io_err)?;
-        // Some servers (DOS-style ones among them) refuse MLSD with 550, which
-        // otherwise means the folder can't be read; LIST tells the two apart.
+        self.command(async |ftp| ftp.cwd(&dir).await).map_err(io_err)?;
+        // Some servers refuse MLSD with 550, which could also mean the folder is unreadable.
         let mut refused = false;
         if self.mlsd {
-            match self.ftp.mlsd(None) {
+            match self.command(async |ftp| ftp.mlsd(None).await) {
                 Ok(lines) => return Ok(lines.iter().filter_map(|l| parse_mlsx(l)).collect()),
                 Err(FtpError::UnexpectedResponse(r)) if (500..=504).contains(&r.status.code()) => self.mlsd = false,
                 Err(FtpError::UnexpectedResponse(r)) if r.status.code() == 550 => refused = true,
                 Err(e) => return Err(io_err(e)),
             }
         }
-        let lines = self.ftp.list(None).map_err(io_err)?;
+        let lines = self.command(async |ftp| ftp.list(None).await).map_err(io_err)?;
         if refused {
             self.mlsd = false;
         }
         Ok(lines.iter().filter_map(|l| parse_list_line(l)).collect())
+    }
+}
+
+/// A rejected optional command leaves the control channel ready for another command.
+fn ignore_unsupported<T: Default>(error: FtpError) -> FtpResult<T> {
+    match error {
+        FtpError::UnexpectedResponse(_) | FtpError::BadResponse => Ok(T::default()),
+        error => Err(error),
     }
 }
 
@@ -148,6 +183,17 @@ fn to_dos(path: &str) -> String {
 }
 
 impl RemoteFs for FtpFs {
+    fn set_download_cancellation(&mut self, cancel: Option<Arc<Cancellation>>) -> io::Result<()> {
+        if let Some(old) = &self.cancel {
+            old.check()?;
+        }
+        if let Some(new) = &cancel {
+            new.check()?;
+        }
+        self.cancel = cancel;
+        Ok(())
+    }
+
     fn home(&mut self) -> io::Result<String> {
         Ok(self.home.clone())
     }
@@ -157,10 +203,9 @@ impl RemoteFs for FtpFs {
     }
 
     fn properties(&mut self, path: &str) -> io::Result<RemoteProperties> {
-        self.check()?;
         validate_control_path(path)?;
         let native = self.native(path);
-        match self.ftp.mlst(Some(&native)) {
+        match self.command(async |ftp| ftp.mlst(Some(&native)).await) {
             Ok(line) => {
                 if let Some(properties) = parse_mlst_properties(&line) {
                     return Ok(properties);
@@ -174,11 +219,12 @@ impl RemoteFs for FtpFs {
         // LIST without arguments also works on servers that split paths at spaces.
         let drive_root = self.dos && native.ends_with(":\\");
         let Some((dir, name)) = super::split(path).filter(|_| !drive_root) else {
-            self.ftp.cwd(&native).map_err(io_err)?;
+            self.command(async |ftp| ftp.cwd(&native).await).map_err(io_err)?;
             return Ok(RemoteProperties { kind: Some(RemoteKind::Directory), ..Default::default() });
         };
-        self.ftp.cwd(&self.native(&dir)).map_err(io_err)?;
-        self.ftp.list(None).map_err(io_err)?.into_iter().find_map(|line| list_properties(&line, &name))
+        let dir = self.native(&dir);
+        self.command(async |ftp| ftp.cwd(&dir).await).map_err(io_err)?;
+        self.command(async |ftp| ftp.list(None).await).map_err(io_err)?.into_iter().find_map(|line| list_properties(&line, &name))
             .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "The server did not report this item"))
     }
 
@@ -187,7 +233,7 @@ impl RemoteFs for FtpFs {
         let mut entries = self.list_lines(dir)?;
         // UNIX.mode is optional. LIST can report Unix permissions when MLSD does not.
         if self.mlsd && entries.iter().any(|entry| entry.mode.is_none())
-            && let Ok(lines) = self.ftp.list(None)
+            && let Ok(lines) = self.command(async |ftp| ftp.list(None).await)
         {
             let detailed: std::collections::HashMap<_, _> = lines.iter().filter_map(|line| parse_list_line(line))
                 .map(|entry| (entry.name, (entry.mode, entry.is_link))).collect();
@@ -202,9 +248,8 @@ impl RemoteFs for FtpFs {
     }
 
     fn set_permissions(&mut self, path: &str, mode: u32) -> io::Result<()> {
-        self.check()?;
         let command = chmod_command(&self.native(path), mode)?;
-        match self.ftp.custom_command(command, &[Status::CommandOk, Status::RequestedFileActionOk]) {
+        match self.command(async |ftp| ftp.custom_command(command, &[Status::CommandOk, Status::RequestedFileActionOk]).await) {
             Ok(_) => Ok(()),
             Err(FtpError::UnexpectedResponse(r)) if matches!(r.status.code(), 500 | 502 | 504) => {
                 Err(io::Error::new(io::ErrorKind::Unsupported, format!("Server does not support SITE CHMOD. {}", reply_text(&r))))
@@ -214,64 +259,84 @@ impl RemoteFs for FtpFs {
     }
 
     fn download(&mut self, path: &str, out: &mut dyn Write, progress: Progress) -> io::Result<()> {
-        self.check()?;
-        let mut stream = self.ftp.retr_as_stream(self.native(path)).map_err(io_err)?;
-        match super::copy_with_progress(&mut stream, out, progress) {
-            Ok(()) => stream.finish().map_err(io_err),
-            Err(e) => {
-                let _ = self.ftp.abort(stream);
-                self.broken = true;
-                Err(e)
+        let path = self.native(path);
+        self.run(async |ftp| {
+            let mut stream = ftp_wait(ftp.retr_as_stream(path)).await?;
+            let mut buf = vec![0; 256 * 1024];
+            let mut done = 0;
+            loop {
+                let n = ftp_wait(async { stream.read(&mut buf).await.map_err(FtpError::ConnectionError) }).await?;
+                if n == 0 {
+                    break;
+                }
+                out.write_all(&buf[..n]).map_err(FtpError::ConnectionError)?;
+                done += n as u64;
+                if !progress(done) {
+                    return Err(FtpError::ConnectionError(super::cancellation::interrupted()));
+                }
             }
-        }
+            ftp_wait(stream.finish()).await
+        }).map_err(io_err)
     }
 
     fn upload(&mut self, path: &str, input: &mut dyn Read, progress: Progress) -> io::Result<()> {
-        self.check()?;
-        let mut stream = self.ftp.put_with_stream(self.native(path)).map_err(io_err)?;
-        match super::copy_with_progress(input, &mut stream, progress).and_then(|_| stream.flush()) {
-            Ok(()) => stream.finish().map_err(io_err),
-            Err(e) => {
-                let _ = self.ftp.abort(stream);
-                self.broken = true;
-                Err(e)
+        let path = self.native(path);
+        self.run(async |ftp| {
+            let mut stream = ftp_wait(ftp.put_with_stream(path)).await?;
+            let mut buf = vec![0; 256 * 1024];
+            let mut done = 0;
+            loop {
+                let n = match input.read(&mut buf) {
+                    Ok(0) => break,
+                    Ok(n) => n,
+                    Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                    Err(error) => return Err(FtpError::ConnectionError(error)),
+                };
+                ftp_wait(async { stream.write_all(&buf[..n]).await.map_err(FtpError::ConnectionError) }).await?;
+                done += n as u64;
+                if !progress(done) {
+                    return Err(FtpError::ConnectionError(super::cancellation::interrupted()));
+                }
             }
-        }
+            ftp_wait(stream.finish()).await
+        }).map_err(io_err)
     }
 
     fn mkdir(&mut self, path: &str) -> io::Result<()> {
-        self.check()?;
-        self.ftp.mkdir(self.native(path)).map_err(io_err)
+        let path = self.native(path);
+        self.command(async |ftp| ftp.mkdir(path).await).map_err(io_err)
     }
 
     fn remove_file(&mut self, path: &str) -> io::Result<()> {
-        self.check()?;
-        self.ftp.rm(self.native(path)).map_err(io_err)
+        let path = self.native(path);
+        self.command(async |ftp| ftp.rm(path).await).map_err(io_err)
     }
 
     fn remove_dir(&mut self, path: &str) -> io::Result<()> {
-        self.check()?;
-        self.ftp.rmdir(self.native(path)).map_err(io_err)
+        let path = self.native(path);
+        self.command(async |ftp| ftp.rmdir(path).await).map_err(io_err)
     }
 
     fn rename(&mut self, from: &str, to: &str) -> io::Result<()> {
-        self.check()?;
-        self.ftp.rename(self.native(from), self.native(to)).map_err(io_err)
+        let (from, to) = (self.native(from), self.native(to));
+        self.command(async |ftp| ftp.rename(from, to).await).map_err(io_err)
     }
 
     fn set_modified(&mut self, path: &str, time: SystemTime) -> io::Result<()> {
-        self.check()?;
         if !self.mfmt {
             return Err(io::Error::new(io::ErrorKind::Unsupported, "server cannot set file times"));
         }
         let t: chrono::DateTime<chrono::Utc> = time.into();
-        self.ftp.custom_command(format!("MFMT {} {}", t.format("%Y%m%d%H%M%S"), self.native(path)), &[Status::File]).map(|_| ()).map_err(io_err)
+        let command = format!("MFMT {} {}", t.format("%Y%m%d%H%M%S"), self.native(path));
+        self.command(async |ftp| ftp.custom_command(command, &[Status::File]).await).map(|_| ()).map_err(io_err)
     }
 }
 
 impl Drop for FtpFs {
     fn drop(&mut self) {
-        let _ = self.ftp.quit();
+        if self.ftp.is_some() {
+            let _ = self.command(async |ftp| ftp.quit().await);
+        }
     }
 }
 
@@ -474,7 +539,7 @@ fn chmod_command(path: &str, mode: u32) -> io::Result<String> {
 
 // ---- TLS ----------------------------------------------------------------------------
 
-fn connector(p: &ConnParams, trust: &Trust, seen: &Arc<Mutex<Option<CertInfo>>>) -> RustlsConnector {
+fn connector(p: &ConnParams, trust: &Trust, seen: &Arc<Mutex<Option<CertInfo>>>) -> AsyncRustlsConnector {
     let provider = Arc::new(rustls::crypto::ring::default_provider());
     let verifier = PinningVerifier { host: p.host.clone(), port: p.port, trust: trust.clone(), seen: seen.clone(), provider: provider.clone() };
     let config = rustls::ClientConfig::builder_with_provider(provider)
@@ -483,7 +548,7 @@ fn connector(p: &ConnParams, trust: &Trust, seen: &Arc<Mutex<Option<CertInfo>>>)
         .dangerous()
         .with_custom_certificate_verifier(Arc::new(verifier))
         .with_no_client_auth();
-    RustlsConnector::from(Arc::new(config))
+    AsyncRustlsConnector::from(suppaftp::tokio_rustls::TlsConnector::from(Arc::new(config)))
 }
 
 fn root_store() -> Arc<rustls::RootCertStore> {

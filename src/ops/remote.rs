@@ -64,6 +64,11 @@ impl Worker {
         JobSession::open(conn).map_err(|e| format!("{}: {e}", conn.url_prefix()))
     }
 
+    fn open_download_session(&self, conn: &Arc<Connection>) -> R<JobSession> {
+        self.update(|p| p.current = format!("Connecting to {} ...", conn.url_prefix()));
+        JobSession::open_download(conn, self.sh.cancel.clone()).map_err(|e| format!("{}: {e}", conn.url_prefix()))
+    }
+
     fn add_totals(&self, plan: &[Item]) {
         let files = plan.iter().filter(|i| !i.is_dir).count() as u64;
         let bytes = plan.iter().filter(|i| !i.is_dir).map(|i| i.size).sum::<u64>();
@@ -226,7 +231,7 @@ impl Worker {
     fn download(&mut self, sources: &[Source], dir: &Path, mask: &str, is_move: bool) -> R<()> {
         let Some((conn, ..)) = remote_sources(sources).first().copied() else { return Ok(()) };
         let conn = conn.clone();
-        let mut sess = self.open_session(&conn)?;
+        let mut sess = self.open_download_session(&conn)?;
         let plan = self.plan_remote(&mut sess, sources, mask, true)?;
         self.add_totals(&plan);
         std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
@@ -260,7 +265,7 @@ impl Worker {
     fn download_file(&mut self, sess: &mut JobSession, conn: &Connection, item: &Item, target: PathBuf) -> R<bool> {
         let mut target = target;
         match self.resolve(&target, item.size, item.modified) {
-            Resolution::Write => clear_readonly(&target),
+            Resolution::Write => {}
             Resolution::Skip => {
                 self.skip_file(item.size);
                 return Ok(false);
@@ -268,31 +273,35 @@ impl Worker {
             Resolution::RenameTo(p) => target = p,
             Resolution::Cancel => return Err(CANCELLED.into()),
         }
-        if let Some(parent) = target.parent() {
-            let _ = std::fs::create_dir_all(parent);
-        }
+        let parent = target.parent().unwrap_or_else(|| Path::new("."));
         let base = self.start_file(&format!("{}{}", conn.url_prefix(), item.src), &target.to_string_lossy(), item.size);
         let mut progress = self.file_progress(base);
+        // Publish only a complete download so cancellation preserves an existing target.
         let result = sess.call(|fs| {
-            let mut file = std::fs::File::create(&target)?;
-            fs.download(&item.src, &mut file, &mut progress)?;
+            std::fs::create_dir_all(parent)?;
+            let mut file = tempfile::NamedTempFile::new_in(parent)?;
+            fs.download(&item.src, file.as_file_mut(), &mut progress)?;
             if let Some(t) = item.modified {
-                let _ = file.set_modified(t);
+                let _ = file.as_file().set_modified(t);
             }
-            Ok(())
+            Ok(file)
         });
         drop(progress);
+        let result = result.and_then(|file| {
+            self.sh.cancel.check()?;
+            clear_readonly(&target);
+            file.persist(&target).map_err(|e| e.error)?;
+            Ok(())
+        });
         match result {
             Ok(()) => {
                 self.finish_file(base, item.size);
                 Ok(true)
             }
             Err(_) if self.cancelled() => {
-                let _ = std::fs::remove_file(&target);
                 Err(CANCELLED.into())
             }
             Err(e) => {
-                let _ = std::fs::remove_file(&target);
                 self.error(format!("{}: {e}", item.src));
                 self.skip_file(0);
                 Ok(false)
@@ -533,7 +542,7 @@ impl Worker {
     fn server_to_server(&mut self, sources: &[Source], dest: &Arc<Connection>, dir: &str, mask: &str, is_move: bool) -> R<()> {
         let Some((src_conn, ..)) = remote_sources(sources).first().copied() else { return Ok(()) };
         let src_conn = src_conn.clone();
-        let mut src = self.open_session(&src_conn)?;
+        let mut src = self.open_download_session(&src_conn)?;
         let plan = self.plan_remote(&mut src, sources, mask, true)?;
         self.add_totals(&plan);
         let mut dst = self.open_session(dest)?;
@@ -662,6 +671,155 @@ mod tests {
     use super::*;
     use crate::remote::live_tests::{fixture, servers, trust_in};
     use crate::remote::{ConnParams, Protocol, Secret};
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum FtpStall {
+        Greeting,
+        PassiveReply,
+        TransferReply,
+        ActiveDataConnect,
+        DirectoryData,
+        Data,
+        PartialData,
+        Completion,
+    }
+
+    fn stalled_ftp(stall: FtpStall) -> (u16, std::sync::mpsc::Receiver<()>, std::thread::JoinHandle<()>) {
+        use std::io::{BufRead, BufReader};
+        use std::net::TcpListener;
+        use std::time::Duration;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (ready, reached) = std::sync::mpsc::channel();
+        let server = std::thread::spawn(move || {
+            let (mut control, _) = listener.accept().unwrap();
+            control.set_read_timeout(Some(Duration::from_secs(8))).unwrap();
+            let mut reader = BufReader::new(control.try_clone().unwrap());
+            if stall != FtpStall::Greeting {
+                control.write_all(b"220 Ready\r\n").unwrap();
+                let mut passive = None;
+                loop {
+                    let mut line = String::new();
+                    assert_ne!(reader.read_line(&mut line).unwrap(), 0);
+                    let reply: &[u8] = match line.split_whitespace().next().unwrap() {
+                        "USER" => b"230 Logged in\r\n",
+                        "TYPE" => b"200 Binary\r\n",
+                        "FEAT" => b"500 Command not supported\r\n",
+                        "PWD" => b"257 \"/\"\r\n",
+                        "CWD" => b"250 Directory changed\r\n",
+                        "PORT" | "EPRT" => b"200 Active mode\r\n",
+                        "PASV" if stall == FtpStall::PassiveReply => break,
+                        "PASV" => {
+                            let data = TcpListener::bind("127.0.0.1:0").unwrap();
+                            let port = data.local_addr().unwrap().port();
+                            write!(control, "227 Entering Passive Mode (127,0,0,1,{},{})\r\n", port / 256, port % 256).unwrap();
+                            passive = Some(data);
+                            continue;
+                        }
+                        "RETR" if stall == FtpStall::ActiveDataConnect => {
+                            control.write_all(b"150 Opening data connection\r\n").unwrap();
+                            break;
+                        }
+                        "RETR" | "LIST" => {
+                            let (mut data, _) = passive.take().unwrap().accept().unwrap();
+                            if stall != FtpStall::TransferReply {
+                                control.write_all(b"150 Opening data connection\r\n").unwrap();
+                            }
+                            if stall == FtpStall::Completion {
+                                data.write_all(b"hello world").unwrap();
+                                drop(data);
+                                ready.send(()).unwrap();
+                            } else {
+                                if stall == FtpStall::PartialData {
+                                    data.write_all(b"hello").unwrap();
+                                }
+                                ready.send(()).unwrap();
+                                // Keep the data socket open even if the client closes control first.
+                                data.set_read_timeout(Some(Duration::from_secs(8))).unwrap();
+                                assert_eq!(std::io::Read::read(&mut data, &mut [0]).unwrap(), 0);
+                            }
+                            assert_eq!(reader.read_line(&mut String::new()).unwrap(), 0);
+                            return;
+                        }
+                        verb => panic!("unexpected FTP command: {verb}"),
+                    };
+                    control.write_all(reply).unwrap();
+                }
+            }
+            ready.send(()).unwrap();
+            assert_eq!(reader.read_line(&mut String::new()).unwrap(), 0);
+        });
+        (port, reached, server)
+    }
+
+    #[test]
+    fn cancelling_ftp_download_interrupts_stalled_sockets_and_preserves_existing_file() {
+        use std::time::Duration;
+
+        let root = fixture();
+        let state = tempfile::tempdir().unwrap();
+        let mut params = ConnParams::new(Protocol::Ftp, "127.0.0.1");
+        params.port = servers::ftp(root.path(), None);
+        let trust = trust_in(state.path());
+        for stall in [
+            FtpStall::Greeting, FtpStall::PassiveReply, FtpStall::TransferReply,
+            FtpStall::ActiveDataConnect, FtpStall::DirectoryData, FtpStall::Data,
+            FtpStall::PartialData, FtpStall::Completion,
+        ] {
+            let panel = remote::connect(&params, &trust).unwrap();
+            let (port, reached, server) = stalled_ftp(stall);
+            let mut transfer_params = params.clone();
+            transfer_params.port = port;
+            transfer_params.passive = stall != FtpStall::ActiveDataConnect;
+            let conn = Connection::new(transfer_params, "test".into(), trust.clone(), panel);
+            let dest = tempfile::tempdir().unwrap();
+            let target = dest.path().join("hello.txt");
+            let request = OpRequest {
+                kind: OpKind::CopyReplace,
+                sources: vec![Source::Remote {
+                    conn: conn.clone(), path: "/hello.txt".into(), is_dir: stall == FtpStall::DirectoryData, is_link: false,
+                    size: 11, modified: None,
+                }],
+                dest: Some(Dest::Dir(dest.path().into())),
+                mask: "*.*".into(),
+            };
+            if stall != FtpStall::Data {
+                std::fs::write(&target, b"existing").unwrap();
+            }
+            let job = Job::start(1, request, egui::Context::default(), None);
+            reached.recv_timeout(Duration::from_secs(5)).unwrap_or_else(|e| {
+                let progress = job.progress();
+                panic!("{stall:?} was not reached: {e}; {}; {:?}", progress.current, progress.errors);
+            });
+            if stall == FtpStall::PartialData {
+                let deadline = Instant::now() + Duration::from_secs(2);
+                while job.progress().cur_done < 5 {
+                    assert!(Instant::now() < deadline, "FTP client did not receive the initial bytes");
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+            }
+            let deadline = Instant::now() + Duration::from_secs(2);
+            job.cancel();
+            let result = loop {
+                let progress = job.progress();
+                if progress.finished {
+                    break progress;
+                }
+                assert!(Instant::now() < deadline, "FTP download stayed open after Cancel at {stall:?}");
+                std::thread::sleep(Duration::from_millis(5));
+            };
+            assert!(result.cancelled && result.errors.is_empty(), "{stall:?}: {:?}", result.errors);
+            server.join().unwrap();
+            if stall == FtpStall::Data {
+                assert_eq!(std::fs::read_dir(dest.path()).unwrap().count(), 0);
+            } else {
+                assert_eq!(std::fs::read(&target).unwrap(), b"existing", "{stall:?}");
+                assert_eq!(std::fs::read_dir(dest.path()).unwrap().count(), 1);
+            }
+            assert!(conn.with(|fs| fs.list("/")).unwrap().iter().any(|entry| entry.name == "hello.txt"));
+        }
+    }
 
     #[test]
     fn server_names_cannot_escape_the_target() {

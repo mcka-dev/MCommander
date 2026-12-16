@@ -33,7 +33,7 @@ lzma-rust2 = "0.23"
 bzip2 = "0.6"
 ruzstd = "0.9"
 unrar = "0.5"
-suppaftp = { version = "12.2", default-features = false, features = ["rustls-ring", "deprecated"] }
+suppaftp = { version = "12.2", default-features = false, features = ["tokio-rustls-ring", "deprecated"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
 rustls-native-certs = "0.8"
 russh = { version = "0.65", default-features = false, features = ["ring", "rsa", "flate2"] }

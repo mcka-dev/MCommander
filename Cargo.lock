@@ -4640,11 +4640,15 @@ version = "12.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "2b58fcf921745cca6f0127c9f822069947da8c6dbeff52e9004750bcc448171f"
 dependencies = [
+ "async-trait",
  "chrono",
  "lazy-regex",
  "log",
- "rustls",
+ "pin-project",
+ "rustls-pki-types",
  "thiserror 2.0.21",
+ "tokio",
+ "tokio-rustls",
 ]
 
 [[package]]
