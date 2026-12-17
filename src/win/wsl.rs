@@ -17,6 +17,11 @@ pub enum WslLink {
     Unavailable,
 }
 
+pub enum LinkTransfer {
+    Done,
+    DestinationExists,
+}
+
 // UNC enumeration exposes reparse points, but the WSL share does not serve
 // their targets to Win32. Resolve the links in one process inside the distro.
 const RESOLVE_LINKS: &str = r#"
@@ -35,6 +40,95 @@ for path in ./* ./.[!.]* ./..?*; do
     readlink -fn -- "$path" 2>/dev/null
     printf '\000'
 done
+"#;
+
+// Operate on the directory entries. The sentinel preserves trailing newlines
+// in the raw link value while passing it between the Linux utilities.
+const TRANSFER_LINK: &str = r#"
+PATH=/usr/bin:/bin
+[ -L "$1" ] || exit 42
+if [ -z "$2" ]; then
+    printf '%s\n' 'Both paths must be in the same WSL distribution to transfer a symbolic link.' >&2
+    exit 1
+fi
+if [ "${1##*/}" = "${2##*/}" ] && [ "${1%/*}/" -ef "${2%/*}/" ]; then
+    [ "$3" = move ] && exit 0
+    printf '%s\n' 'Cannot copy a symbolic link onto itself.' >&2
+    exit 1
+fi
+entry_exists() {
+    [ -e "$1" ] || [ -L "$1" ]
+}
+entry_id() {
+    stat -c '%d:%i' -- "$1" 2>/dev/null
+}
+if [ "$4" = keep ] && entry_exists "$2"; then
+    exit 43
+fi
+if [ "$3" = copy ]; then
+    value=$(readlink -n -- "$1" && printf .) || exit 1
+    if [ "$4" = replace ]; then
+        exec ln -sfT -- "${value%.}" "$2"
+    fi
+    exec ln -sT -- "${value%.}" "$2"
+fi
+
+# Preserve a native rename when available. Any copy fallback belongs to us.
+if [ "$4" = replace ]; then
+    mv --no-copy -fT -- "$1" "$2" 2>/dev/null && exit 0
+elif mv --no-copy -nT -- "$1" "$2" 2>/dev/null; then
+    [ ! -L "$1" ] && exit 0
+    exit 43
+fi
+
+source_id=$(entry_id "$1") || exit 1
+value=$(readlink -n -- "$1" && printf .) || exit 1
+stage=$(mktemp -d -- "${2%/*}/.mcommander-link.XXXXXXXXXX") || exit 1
+staged="$stage/link"
+previous="$stage/previous"
+trap '
+    rm -f -- "$staged"
+    if entry_exists "$previous"; then
+        printf "Previous destination entry was preserved at %s.\n" "$previous" >&2
+    else
+        rmdir -- "$stage"
+    fi
+' EXIT
+ln -sT -- "${value%.}" "$staged" || exit 1
+installed_id=$(entry_id "$staged") || exit 1
+if [ "$4" = replace ] && entry_exists "$2"; then
+    if [ -d "$2" ] && [ ! -L "$2" ]; then
+        printf '%s: a directory with this name exists.\n' "$2" >&2
+        exit 1
+    fi
+    mv -T -- "$2" "$previous" || exit 1
+fi
+# These renames stay on the destination filesystem. Older mv versions can
+# return success on a no-clobber skip, so check that the staged link moved.
+if ! mv -nT -- "$staged" "$2" || entry_exists "$staged"; then
+    if entry_exists "$previous"; then
+        mv -nT -- "$previous" "$2"
+    elif entry_exists "$2"; then
+        exit 43
+    fi
+    exit 1
+fi
+
+if [ "$(entry_id "$1")" != "$source_id" ]; then
+    printf '%s: source changed during the move.\n' "$1" >&2
+elif unlink -- "$1"; then
+    rm -f -- "$previous"
+    exit 0
+fi
+# Roll back only our own link. Another process may have replaced this path.
+if [ "$(entry_id "$2")" != "$installed_id" ]; then
+    printf '%s: destination changed during rollback.\n' "$2" >&2
+elif entry_exists "$previous"; then
+    mv -fT -- "$previous" "$2"
+else
+    unlink -- "$2"
+fi
+exit 1
 "#;
 
 pub fn launcher() -> Option<PathBuf> {
@@ -73,6 +167,96 @@ pub fn resolve_links(dir: &Path) -> HashMap<String, WslLink> {
     parse_links(&root, &output.stdout)
 }
 
+/// Unlinks a WSL symbolic link when Windows cannot address the reparse point.
+/// Other reparse point types continue through the Windows deletion path.
+pub fn unlink_symlink(path: &Path) -> Option<io::Result<()>> {
+    let parent = path.parent()?;
+    unc_location(parent.to_str()?)?;
+    let executable = launcher()?;
+    let mut name = OsString::from("./");
+    name.push(path.file_name()?);
+    let output = command(&executable, Some(parent))
+        .args(["--exec", "/bin/sh", "-c", r#"
+PATH=/usr/bin:/bin
+[ -L "$1" ] || exit 42
+exec unlink -- "$1"
+"#, "mcommander"])
+        .arg(name)
+        .creation_flags(CREATE_NO_WINDOW.0)
+        .output();
+    let output = match output {
+        Ok(output) => output,
+        Err(error) => return Some(Err(error)),
+    };
+    match output.status.code() {
+        Some(0) => Some(Ok(())),
+        Some(42) => None,
+        _ => {
+            let detail = String::from_utf8_lossy(&output.stderr);
+            let message = if detail.trim().is_empty() { format!("WSL unlink failed ({})", output.status) } else { detail.trim().to_owned() };
+            Some(Err(io::Error::other(message)))
+        }
+    }
+}
+
+/// Transfers the raw directory entry, including dangling links. A recognized
+/// WSL link must never fall back to Windows' regular-file copy path.
+pub fn transfer_symlink(source: &Path, target: &Path, moving: bool, replace: bool) -> Option<io::Result<LinkTransfer>> {
+    let (_, distro, source_path) = unc_location(source.to_str()?)?;
+    let executable = match launcher() {
+        Some(executable) => executable,
+        None => return Some(Err(io::Error::other("WSL is unavailable"))),
+    };
+    let source = linux_path(source_path);
+    let target = target.to_str().and_then(unc_location)
+        .filter(|(_, other, _)| distro.eq_ignore_ascii_case(other))
+        .map_or_else(String::new, |(_, _, path)| linux_path(path));
+    let result = Command::new(executable)
+        .args(["--distribution", distro, "--cd", "/", "--exec", "/bin/sh", "-c", TRANSFER_LINK, "mcommander"])
+        .args([&source, &target])
+        .arg(if moving { "move" } else { "copy" })
+        .arg(if replace { "replace" } else { "keep" })
+        .creation_flags(CREATE_NO_WINDOW.0)
+        .output();
+    let output = match result {
+        Ok(output) => output,
+        Err(error) => return Some(Err(error)),
+    };
+    match output.status.code() {
+        Some(0) => Some(Ok(LinkTransfer::Done)),
+        Some(42) => None,
+        Some(43) => Some(Ok(LinkTransfer::DestinationExists)),
+        _ => {
+            let detail = String::from_utf8_lossy(&output.stderr);
+            let message = if detail.trim().is_empty() { format!("WSL link transfer failed ({})", output.status) } else { detail.trim().to_owned() };
+            Some(Err(io::Error::other(message)))
+        }
+    }
+}
+
+/// Confirms a cross-device rename by comparing the Linux parent directories
+/// inside one distro. The Windows UNC share covers multiple Linux mounts.
+pub fn different_devices(source: &Path, target: &Path) -> bool {
+    let Some((_, distro, source_parent)) = source.parent().and_then(Path::to_str).and_then(unc_location) else { return false };
+    let Some((_, other, target_parent)) = target.parent().and_then(Path::to_str).and_then(unc_location) else { return false };
+    if !distro.eq_ignore_ascii_case(other) {
+        return false;
+    }
+    let Some(executable) = launcher() else { return false };
+    let Ok(output) = Command::new(executable)
+        .args(["--distribution", distro, "--cd", "/", "--exec", "/usr/bin/stat", "-Lc", "%d", "--"])
+        .args([linux_path(source_parent), linux_path(target_parent)])
+        .creation_flags(CREATE_NO_WINDOW.0)
+        .output()
+    else { return false };
+    if !output.status.success() {
+        return false;
+    }
+    let Ok(output) = std::str::from_utf8(&output.stdout) else { return false };
+    let mut devices = output.split_ascii_whitespace().map(str::parse::<u64>);
+    matches!((devices.next(), devices.next(), devices.next()), (Some(Ok(a)), Some(Ok(b)), None) if a != b)
+}
+
 fn parse_links(root: &str, output: &[u8]) -> HashMap<String, WslLink> {
     let Some(output) = output.strip_suffix(b"\0") else { return HashMap::new() };
     let mut fields = output.split(|b| *b == 0);
@@ -103,12 +287,16 @@ fn unc_location(path: &str) -> Option<(&str, &str, &str)> {
     Some((host, distro, path))
 }
 
+fn linux_path(path: &str) -> String {
+    format!("/{}", path.replace('\\', "/"))
+}
+
 fn command(executable: &Path, dir: Option<&Path>) -> Command {
     let mut command = Command::new(executable);
     if let Some(dir) = dir {
         let text = dir.to_string_lossy();
         if let Some((_, distro, path)) = unc_location(&text) {
-            command.args(["--distribution", distro, "--cd"]).arg(format!("/{}", path.replace('\\', "/")));
+            command.args(["--distribution", distro, "--cd"]).arg(linux_path(path));
         } else {
             // WSL translates Windows paths using the distribution's mount configuration.
             command.arg("--cd").arg(dir);

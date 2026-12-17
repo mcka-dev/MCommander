@@ -542,6 +542,9 @@ impl Worker {
     /// Copies a file or directory tree. Returns false if anything was skipped.
     fn copy_item(&mut self, src: &Path, target: &Path) -> R<bool> {
         let meta = std::fs::symlink_metadata(src).map_err(|e| format!("{}: {e}", src.display()))?;
+        if let Some(result) = self.transfer_wsl_symlink(src, target, &meta, false) {
+            return result;
+        }
         if same_path(src, target) {
             return Err(format!("Cannot copy {} onto itself", src.display()));
         }
@@ -562,6 +565,62 @@ impl Worker {
             Resolution::Cancel => return Err(CANCELLED.into()),
         }
         self.copy_file(src, &target, meta.len(), false)
+    }
+
+    fn transfer_wsl_symlink(&mut self, src: &Path, target: &Path, meta: &std::fs::Metadata, moving: bool) -> Option<R<bool>> {
+        use crate::win::wsl::{LinkTransfer, transfer_symlink};
+        use std::os::windows::fs::MetadataExt;
+
+        if meta.file_attributes() & crate::format::ATTR_REPARSE == 0 {
+            return None;
+        }
+        let mut target = target.to_owned();
+        let mut replace = false;
+        let mut recognized = false;
+        let size = meta.len();
+        loop {
+            if self.cancelled() {
+                return Some(Err(CANCELLED.into()));
+            }
+            self.update(|p| {
+                p.current = src.to_string_lossy().into_owned();
+                p.target = target.to_string_lossy().into_owned();
+                p.cur_done = 0;
+                p.cur_total = size;
+            });
+            let result = match transfer_symlink(src, &target, moving, replace) {
+                Some(result) => result,
+                None if recognized => Err(std::io::Error::other("The source is no longer a WSL symbolic link")),
+                None => return None,
+            };
+            match result {
+                Ok(LinkTransfer::Done) => {
+                    self.update(|p| {
+                        p.files_done += 1;
+                        p.bytes_done += size;
+                        p.cur_done = size;
+                    });
+                    return Some(Ok(true));
+                }
+                Ok(LinkTransfer::DestinationExists) => {
+                    recognized = true;
+                    let dst = match std::fs::symlink_metadata(&target) {
+                        Ok(dst) => dst,
+                        Err(error) => return Some(self.item_done(Err(format!("{}: {error}", target.display())))),
+                    };
+                    match self.ask(&target.to_string_lossy(), size, meta.modified().ok(), dst.len(), dst.modified().ok()) {
+                        Choice::Write => replace = true,
+                        Choice::Rename => target = unique_name(&target),
+                        Choice::Skip => {
+                            self.skip_file(size);
+                            return Some(Ok(false));
+                        }
+                        Choice::Cancel => return Some(Err(CANCELLED.into())),
+                    }
+                }
+                Err(error) => return Some(self.item_done(Err(format!("{} -> {}: {error}", src.display(), target.display())))),
+            }
+        }
     }
 
     fn skip_file(&self, size: u64) {
@@ -623,7 +682,12 @@ impl Worker {
     }
 
     fn move_item(&mut self, src: &Path, target: &Path) -> R<bool> {
+        use windows::Win32::Foundation::{ERROR_GEN_FAILURE, ERROR_NOT_SAME_DEVICE};
+
         let meta = std::fs::symlink_metadata(src).map_err(|e| format!("{}: {e}", src.display()))?;
+        if let Some(result) = self.transfer_wsl_symlink(src, target, &meta, true) {
+            return result;
+        }
         if same_path(src, target) {
             return Ok(true);
         }
@@ -657,8 +721,12 @@ impl Worker {
             p.target = target.to_string_lossy().into_owned();
         });
         let result = std::fs::rename(src, &target);
-        // ERROR_NOT_SAME_DEVICE: copy, then delete the source.
-        if matches!(&result, Err(e) if e.raw_os_error() == Some(17)) {
+        // WSL UNC can report ERROR_GEN_FAILURE for a cross-device rename.
+        // Confirm the Linux mounts before falling back to copy-and-delete.
+        let error = result.as_ref().err().and_then(std::io::Error::raw_os_error);
+        if error == Some(ERROR_NOT_SAME_DEVICE.0 as i32)
+            || (error == Some(ERROR_GEN_FAILURE.0 as i32) && crate::win::wsl::different_devices(src, &target))
+        {
             if meta.is_dir() {
                 return self.transfer_dir(src, &target, true, meta.modified().ok());
             }
@@ -1128,6 +1196,8 @@ impl Worker {
     }
 
     fn remove_tree(&self, path: &Path) -> std::io::Result<()> {
+        use std::os::windows::fs::MetadataExt;
+
         if self.cancelled() {
             return Err(std::io::ErrorKind::Interrupted.into());
         }
@@ -1136,6 +1206,14 @@ impl Worker {
             result => result?,
         };
         self.update(|p| p.current = path.to_string_lossy().into_owned());
+        let attrs = meta.file_attributes();
+        if attrs & crate::format::ATTR_REPARSE != 0
+            && let Some(result) = crate::win::wsl::unlink_symlink(path)
+        {
+            result?;
+            self.update(|p| p.files_done += 1);
+            return Ok(());
+        }
         if meta.is_dir() && !meta.file_type().is_symlink() {
             for c in std::fs::read_dir(path)? {
                 self.remove_tree(&c?.path())?;
@@ -1146,8 +1224,7 @@ impl Worker {
         clear_readonly(path);
         // Directory symlinks and junctions report is_dir() == false but must be
         // removed with RemoveDirectory; this deletes the link, never its target.
-        use std::os::windows::fs::MetadataExt;
-        let dir_like = meta.file_attributes() & crate::format::ATTR_DIRECTORY != 0;
+        let dir_like = attrs & crate::format::ATTR_DIRECTORY != 0;
         if dir_like { std::fs::remove_dir(path)? } else { std::fs::remove_file(path)? }
         self.update(|p| p.files_done += 1);
         Ok(())
@@ -1232,7 +1309,7 @@ pub fn unique_name(target: &Path) -> PathBuf {
     };
     (1..)
         .map(|i| parent.join(format!("{stem}({i}){ext}")))
-        .find(|p| !p.exists())
+        .find(|p| p.symlink_metadata().is_err())
         .unwrap()
 }
 
