@@ -83,7 +83,7 @@ impl App {
             let tab = self.tab(side);
             let results = matches!(tab.loc, Location::Results { .. });
             let dir = match &tab.loc {
-                Location::Fs(p) => {
+                Location::Fs(p) | Location::WslAlias { target: p, .. } => {
                     let s = p.to_string_lossy().into_owned();
                     if s.ends_with('\\') { s } else { format!("{s}\\") }
                 }

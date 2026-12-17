@@ -121,6 +121,20 @@ pub fn read_fs(path: &std::path::Path, branch: bool, opts: ListOptions) -> Listi
     }
 }
 
+/// A saved WSL path can contain links that the Windows file API cannot follow.
+pub fn read_fs_resolving_alias(path: &std::path::Path, branch: bool, opts: ListOptions) -> (Listing, Option<Location>) {
+    let listing = read_fs(path, branch, opts);
+    if listing.as_ref().is_err_and(|error| error.denied.is_none())
+        && let Some(alias) = Location::resolve_wsl_alias(path)
+        && let Some(target) = alias.fs_path()
+    {
+        let listing = read_fs(target, branch, opts);
+        let resolved = listing.is_ok().then_some(alias);
+        return (listing, resolved);
+    }
+    (listing, None)
+}
+
 /// Reads a directory on a server; runs on a worker thread.
 pub fn read_remote(conn: &crate::remote::Connection, path: &str, opts: ListOptions) -> Listing {
     let list = conn.with(|fs| fs.list(path)).map_err(|e| format!("{}{path}\n\n{e}", conn.url_prefix()))?;
@@ -164,7 +178,7 @@ pub fn read_shell(loc: &Location, opts: ListOptions) -> Listing {
             name, is_dir, is_parent: false, attrs,
             size: if is_dir { 0 } else { meta.as_ref().map_or(item.size, |m| m.file_size()) },
             modified: meta.and_then(|m| m.modified().ok()).or(item.modified),
-            selected: false, dir_size: None, full_path: path, shell, display: None, mode: None,
+            selected: false, dir_size: None, full_path: path, shell, wsl_link: None, display: None, mode: None,
         });
     }).map_err(|e| format!("{title}: {e}"))?;
     Ok((entries, None))
@@ -179,6 +193,7 @@ fn linux_entries(host: &str, names: Vec<String>) -> Vec<FileEntry> {
             name, is_dir: true, is_parent: false, attrs: crate::format::ATTR_DIRECTORY,
             size: 0, modified: None, selected: false, dir_size: None, full_path: None, display: None, mode: None,
             shell: Some(Arc::new(vfs::ShellTarget { navigation: Some(path), id: None, original_path: None })),
+            wsl_link: None,
         }
     }));
     entries
@@ -230,6 +245,7 @@ fn network_rows<'a>(host: Option<&str>, paths: impl IntoIterator<Item = (&'a str
             full_path: None,
             display: None,
             mode: None,
+            wsl_link: None,
         });
     }
     entries
@@ -326,7 +342,7 @@ impl Tab {
 
     fn read(&self, loc: &Location, branch: bool, opts: ListOptions, zips: &mut ArchiveCache) -> Listing {
         match loc {
-            Location::Fs(p) => read_fs(p, branch, opts),
+            Location::Fs(p) | Location::WslAlias { target: p, .. } => read_fs(p, branch, opts),
             Location::Archive { archive, inner } => {
                 let idx = zips.get(archive)?;
                 Ok((vfs::list_archive(&idx, inner), Some(idx)))
@@ -871,7 +887,7 @@ impl Panel {
     /// The last local directory this tab showed (to return to after a
     /// server is disconnected).
     pub fn last_local(tab: &Tab) -> Option<Location> {
-        tab.history.iter().rev().find(|l| matches!(l, Location::Fs(_))).cloned()
+        tab.history.iter().rev().find(|l| l.fs_path().is_some()).cloned()
     }
 
     pub fn remember_drive(&mut self) {

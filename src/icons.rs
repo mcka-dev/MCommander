@@ -2,6 +2,7 @@
 //! can be slow for executables and network paths) and uploaded as textures.
 
 use crate::vfs::FileEntry;
+use crate::win::wsl::WslLink;
 use crate::win::{IconImage, places::ShellId};
 use egui::{ColorImage, TextureHandle, TextureOptions};
 use std::collections::{HashMap, HashSet};
@@ -122,7 +123,11 @@ impl IconCache {
             return Some(icon);
         }
         if entry.is_dir {
-            return self.for_folder(full);
+            let path = match entry.wsl_link.as_deref() {
+                Some(WslLink::Directory(target)) => Some(target.clone()),
+                _ => full,
+            };
+            return self.for_folder(path);
         }
         let ext = entry.ext().to_ascii_lowercase();
         if let Some(path) = full.filter(|_| PER_FILE.contains(&ext.as_str()))

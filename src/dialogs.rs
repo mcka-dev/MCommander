@@ -934,7 +934,7 @@ fn finish_input(app: &mut App, kind: InputKind, value: String) {
                 return;
             }
             match app.atab().loc.clone() {
-                crate::vfs::Location::Fs(dir) => {
+                crate::vfs::Location::Fs(dir) | crate::vfs::Location::WslAlias { target: dir, .. } => {
                     let target = crate::vfs::resolve_input_path(&dir, &name);
                     app.create_folder(side, target, None);
                 }

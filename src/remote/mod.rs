@@ -636,6 +636,7 @@ pub fn to_file_entries(list: Vec<RemoteEntry>, show_hidden: bool) -> Vec<crate::
                 selected: false,
                 dir_size: None,
                 shell: None,
+                wsl_link: None,
                 full_path: None,
                 display: None,
                 mode: e.mode,

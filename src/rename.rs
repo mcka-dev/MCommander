@@ -458,6 +458,7 @@ mod tests {
             selected: false,
             dir_size: None,
             shell: None,
+            wsl_link: None,
             full_path: None,
             display: None,
             mode: None,

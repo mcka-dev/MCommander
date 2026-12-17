@@ -253,7 +253,7 @@ fn decode(mut input: impl Read, opts: ListOptions) -> io::Result<Vec<FileEntry>>
         let modified = (ticks != u64::MAX).then(|| super::time_from_ticks(ticks)).flatten();
         entries.push(FileEntry {
             name, attrs, size, modified, is_parent, is_dir: attrs & ATTR_DIRECTORY != 0,
-            selected: false, dir_size: None, shell: None, full_path: None, display: None, mode: None,
+            selected: false, dir_size: None, shell: None, wsl_link: None, full_path: None, display: None, mode: None,
         });
     }
 }

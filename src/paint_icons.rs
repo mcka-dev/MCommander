@@ -35,6 +35,7 @@ pub enum Icon {
     SortArrow { descending: bool },
     Folder,
     File,
+    LinkBadge,
     Tree,
     Gear,
     ChevronDown,
@@ -316,6 +317,14 @@ pub fn paint(pt: &Painter, rect: Rect, icon: Icon, fg: Color32) {
         Icon::SortArrow { descending } => vertical_arrow(pt, &g, descending, fg),
         Icon::Folder => folder(pt, &g, 0.5, 1.5, 15.0, 13.0),
         Icon::File => page(pt, &g, 2.5, 0.5, 11.0, 15.0, paper, GREY),
+        Icon::LinkBadge => {
+            let badge = g.rect(0.0, 9.0, 7.0, 16.0);
+            pt.rect_filled(badge, 1.0, Color32::WHITE);
+            pt.rect_stroke(badge, 1.0, g.s(0.55, LIGHT_BLUE), StrokeKind::Inside);
+            let stroke = g.s(1.05, BLUE);
+            pt.line_segment([g.p(1.75, 14.25), g.p(5.25, 10.75)], stroke);
+            pt.add(Shape::line(vec![g.p(2.65, 10.75), g.p(5.25, 10.75), g.p(5.25, 13.35)], stroke));
+        }
         Icon::Tree => {
             folder(pt, &g, 0.5, 0.5, 6.5, 5.0);
             folder(pt, &g, 6.0, 5.5, 6.0, 4.5);

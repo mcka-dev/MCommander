@@ -1,4 +1,5 @@
 use crate::vfs::{is_wsl_host, unc_parts};
+use std::collections::HashMap;
 use std::ffi::OsString;
 use std::io;
 use std::os::windows::ffi::OsStringExt;
@@ -7,7 +8,34 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use windows::Win32::Foundation::MAX_PATH;
 use windows::Win32::System::SystemInformation::GetSystemDirectoryW;
-use windows::Win32::System::Threading::CREATE_NEW_CONSOLE;
+use windows::Win32::System::Threading::{CREATE_NEW_CONSOLE, CREATE_NO_WINDOW};
+
+#[derive(Clone, Debug)]
+pub enum WslLink {
+    Directory(PathBuf),
+    File(PathBuf),
+    Unavailable,
+}
+
+// UNC enumeration exposes reparse points, but the WSL share does not serve
+// their targets to Win32. Resolve the links in one process inside the distro.
+const RESOLVE_LINKS: &str = r#"
+PATH=/usr/bin:/bin
+for path in ./* ./.[!.]* ./..?*; do
+    [ -L "$path" ] || continue
+    printf '%s\000' "${path#./}"
+    if [ -d "$path" ]; then
+        printf 'd'
+    elif [ -f "$path" ]; then
+        printf 'f'
+    else
+        printf '?\000'
+        continue
+    fi
+    readlink -fn -- "$path" 2>/dev/null
+    printf '\000'
+done
+"#;
 
 pub fn launcher() -> Option<PathBuf> {
     if super::places::wsl_distributions().is_empty() {
@@ -29,14 +57,57 @@ pub fn open(dir: Option<&Path>) -> io::Result<()> {
     command(&executable, dir).creation_flags(CREATE_NEW_CONSOLE.0).spawn().map(|_| ())
 }
 
+pub fn resolve_links(dir: &Path) -> HashMap<String, WslLink> {
+    let text = dir.to_string_lossy();
+    let Some((host, distro, _)) = unc_location(&text) else { return HashMap::new() };
+    let Some(executable) = launcher() else { return HashMap::new() };
+    let Ok(output) = command(&executable, Some(dir))
+        .args(["--exec", "/bin/sh", "-c", RESOLVE_LINKS])
+        .creation_flags(CREATE_NO_WINDOW.0)
+        .output()
+    else { return HashMap::new() };
+    if !output.status.success() {
+        return HashMap::new();
+    }
+    let root = format!(r"\\{host}\{distro}");
+    parse_links(&root, &output.stdout)
+}
+
+fn parse_links(root: &str, output: &[u8]) -> HashMap<String, WslLink> {
+    let Some(output) = output.strip_suffix(b"\0") else { return HashMap::new() };
+    let mut fields = output.split(|b| *b == 0);
+    let mut links = HashMap::new();
+    while let (Some(name), Some(record)) = (fields.next(), fields.next()) {
+        let Ok(name) = std::str::from_utf8(name) else { continue };
+        let Some((&kind, path)) = record.split_first() else { continue };
+        let path = std::str::from_utf8(path).ok()
+            .and_then(|path| path.strip_prefix('/'))
+            .filter(|path| !path.contains(['\\', ':']) && !path.split('/').any(|p| matches!(p, "." | "..")))
+            .map(|path| PathBuf::from(format!("{root}\\{}", path.replace('/', "\\"))));
+        let link = match (kind, path) {
+            (b'd', Some(path)) => WslLink::Directory(path),
+            (b'f', Some(path)) => WslLink::File(path),
+            _ => WslLink::Unavailable,
+        };
+        links.insert(name.to_owned(), link);
+    }
+    links
+}
+
+fn unc_location(path: &str) -> Option<(&str, &str, &str)> {
+    let (host, share) = unc_parts(path)?;
+    if !is_wsl_host(host) || share.is_empty() {
+        return None;
+    }
+    let (distro, path) = share.split_once('\\').unwrap_or((share, ""));
+    Some((host, distro, path))
+}
+
 fn command(executable: &Path, dir: Option<&Path>) -> Command {
     let mut command = Command::new(executable);
     if let Some(dir) = dir {
         let text = dir.to_string_lossy();
-        if let Some((host, share)) = unc_parts(&text)
-            && is_wsl_host(host) && !share.is_empty()
-        {
-            let (distro, path) = share.split_once('\\').unwrap_or((share, ""));
+        if let Some((_, distro, path)) = unc_location(&text) {
             command.args(["--distribution", distro, "--cd"]).arg(format!("/{}", path.replace('\\', "/")));
         } else {
             // WSL translates Windows paths using the distribution's mount configuration.
@@ -51,6 +122,21 @@ fn command(executable: &Path, dir: Option<&Path>) -> Command {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn link_records_keep_type_and_unicode_target_inside_the_distro() {
+        let links = parse_links(r"\\wsl.localhost\Ubuntu Test", concat!(
+            "bin\0d/usr/bin\0",
+            "ссылка\0f/home/test/Имя с пробелами.txt\0",
+            "broken\0?\0",
+            "unsafe\0f/../other-distro/file\0",
+        ).as_bytes());
+
+        assert!(matches!(&links["bin"], WslLink::Directory(path) if path == Path::new(r"\\wsl.localhost\Ubuntu Test\usr\bin")));
+        assert!(matches!(&links["ссылка"], WslLink::File(path) if path == Path::new(r"\\wsl.localhost\Ubuntu Test\home\test\Имя с пробелами.txt")));
+        assert!(matches!(&links["broken"], WslLink::Unavailable));
+        assert!(matches!(&links["unsafe"], WslLink::Unavailable));
+    }
 
     #[test]
     fn wsl_keeps_windows_paths_as_single_arguments_and_uses_home_for_virtual_locations() {

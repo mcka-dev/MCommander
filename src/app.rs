@@ -172,7 +172,7 @@ pub enum BgMsg {
     Message { title: String, text: String, error: bool },
     Refresh,
     /// A background directory listing finished (slow drives, servers).
-    Listed { tab_id: u64, generation: u64, loc: Location, listing: crate::panel::Listing, focus: Option<String>, target: ListingTarget, opts: ListOptions },
+    Listed { tab_id: u64, generation: u64, loc: Location, resolved: Option<Location>, listing: crate::panel::Listing, focus: Option<String>, target: ListingTarget, opts: ListOptions },
     /// Mapped resources found while Windows is still discovering the network.
     NetworkSeed { tab_id: u64, generation: u64, entries: Vec<vfs::FileEntry> },
     /// A connection attempt finished (session and login directory).
@@ -539,7 +539,9 @@ impl App {
         if matches!(loc, Location::Remote { .. } | Location::Shell { .. }) || loc.is_windows_network() {
             return true;
         }
-        let Location::Fs(_) = loc else { return false };
+        if loc.fs_path().is_none() {
+            return false;
+        }
         loc.drive_letter().is_some_and(|l| {
             self.drives.iter().any(|d| {
                 d.letter == l && matches!(d.kind, win::DriveKind::Network | win::DriveKind::Removable | win::DriveKind::Cdrom | win::DriveKind::Unknown)
@@ -549,7 +551,7 @@ impl App {
 
     /// Reads `loc` for tab `index` of `side` in the background.
     fn spawn_listing(&mut self, side: Side, index: usize, loc: Location, focus: Option<String>, target: ListingTarget) {
-        if !matches!(loc, Location::Fs(_) | Location::Remote { .. } | Location::Network(_) | Location::Shell { .. }) {
+        if loc.fs_path().is_none() && !matches!(loc, Location::Remote { .. } | Location::Network(_) | Location::Shell { .. }) {
             return;
         }
         let mapped: Vec<char> = if matches!(loc, Location::Network(_)) {
@@ -568,9 +570,15 @@ impl App {
         let tx = self.bg_tx.clone();
         let ctx = self.ctx_clone();
         std::thread::spawn(move || {
+            let mut resolved = None;
             let listing = match &loc {
                 Location::Remote { conn, path } => crate::panel::read_remote(conn, path, opts),
-                Location::Fs(path) => crate::panel::read_fs(path, branch, opts),
+                Location::Fs(path) => {
+                    let (listing, alias) = crate::panel::read_fs_resolving_alias(path, branch, opts);
+                    resolved = alias;
+                    listing
+                }
+                Location::WslAlias { target: path, .. } => crate::panel::read_fs(path, branch, opts),
                 Location::Shell { .. } => crate::panel::read_shell(&loc, opts),
                 Location::Network(host) => {
                     let mapped: Vec<String> = mapped.into_iter().filter_map(win::mapped_drive_path).collect();
@@ -583,13 +591,14 @@ impl App {
                 }
                 _ => return,
             };
-            let _ = tx.send(BgMsg::Listed { tab_id, generation, loc, listing, focus, target, opts });
+            let _ = tx.send(BgMsg::Listed { tab_id, generation, loc, resolved, listing, focus, target, opts });
             ctx.request_repaint();
         });
     }
 
-    fn finish_listing(&mut self, request: (u64, u64), loc: Location, listing: crate::panel::Listing, focus: Option<String>, target: ListingTarget, opts: ListOptions) {
+    fn finish_listing(&mut self, request: (u64, u64), loc: Location, result: (crate::panel::Listing, Option<Location>), focus: Option<String>, target: ListingTarget, opts: ListOptions) {
         let (tab_id, generation) = request;
+        let (listing, resolved) = result;
         let lo = self.list_opts();
         for side in [Side::Left, Side::Right] {
             let panel = &mut self.panels[side.index()];
@@ -598,11 +607,23 @@ impl App {
             if tab.listing_generation != generation || tab.loading.as_ref() != Some(&loc) {
                 return; // Cancelled or superseded by another navigation.
             }
-            if opts != lo && matches!(loc, Location::Fs(_) | Location::Remote { .. } | Location::Shell { .. }) {
+            if opts != lo && (loc.fs_path().is_some() || matches!(loc, Location::Remote { .. } | Location::Shell { .. })) {
                 self.spawn_listing(side, index, loc, focus, target);
                 return;
             }
             tab.loading = None;
+            let loc = if let Some(alias) = resolved {
+                // Replace a saved path in place so Back cannot land on a second copy.
+                if let ListingTarget::History(pos) = target {
+                    tab.history[pos] = alias.clone();
+                } else if !matches!(target, ListingTarget::NewTab { .. }) && tab.loc == loc {
+                    tab.loc = alias.clone();
+                    tab.history[tab.hist_pos] = alias.clone();
+                }
+                alias
+            } else {
+                loc
+            };
             let failed = if matches!(target, ListingTarget::Refresh | ListingTarget::Reread) {
                 let error = tab.finish_refresh(listing, lo, &mut self.zips);
                 if matches!(tab.loc, Location::Network(_)) && tab.cursor == 0
@@ -679,7 +700,7 @@ impl App {
         };
         let loc = Location::Fs(retry.path.clone());
         tab.loading = Some(loc.clone());
-        self.finish_listing((retry.tab_id, retry.generation), loc, Ok((entries, None)), retry.focus.clone(), retry.target.clone(), self.list_opts());
+        self.finish_listing((retry.tab_id, retry.generation), loc, (Ok((entries, None)), None), retry.focus.clone(), retry.target.clone(), self.list_opts());
     }
 
     fn open_new_tab(&mut self, side: Side, loc: Location, focus: Option<&str>, activate: bool, filter: Option<FileFilter>) {
@@ -753,7 +774,7 @@ impl App {
     fn refresh_panel(&mut self, side: Side, target: ListingTarget) {
         let lo = self.list_opts();
         let loc = self.tab(side).loc.clone();
-        if let Location::Fs(dir) = &loc {
+        if let Some(dir) = loc.fs_path() {
             // Its subfolders may have changed too.
             for t in &mut self.trees {
                 t.invalidate(dir);
@@ -784,7 +805,7 @@ impl App {
         for side in [Side::Left, Side::Right] {
             for index in 0..self.panels[side.index()].tabs.len() {
                 let loc = self.panels[side.index()].tabs[index].loc.clone();
-                if !matches!(loc, Location::Fs(_) | Location::Remote { .. }) {
+                if loc.fs_path().is_none() && !matches!(loc, Location::Remote { .. }) {
                     continue;
                 }
                 let slow = self.is_slow(&loc);
@@ -805,10 +826,8 @@ impl App {
 
     fn update_watches(&mut self) {
         for side in [Side::Left, Side::Right] {
-            let dir = match &self.tab(side).loc {
-                Location::Fs(p) if !self.tab(side).branch => Some(p.clone()),
-                _ => None,
-            };
+            let tab = self.tab(side);
+            let dir = tab.loc.fs_path().filter(|_| !tab.branch).map(Path::to_path_buf);
             self.watcher.watch(side.index(), dir.as_deref());
         }
     }
@@ -848,6 +867,10 @@ impl App {
             self.go(side, next, None);
             return;
         }
+        if matches!(entry.wsl_link.as_deref(), Some(win::wsl::WslLink::Unavailable)) {
+            self.wsl_link_unavailable(&entry.name);
+            return;
+        }
         if let Some(full) = &entry.full_path {
             if force_archive || crate::archive::is_archive_name(&entry.name) {
                 self.go(side, Location::Archive { archive: full.clone(), inner: String::new() }, None);
@@ -857,7 +880,7 @@ impl App {
             return;
         }
         match &loc {
-            Location::Fs(dir) => {
+            Location::Fs(dir) | Location::WslAlias { target: dir, .. } => {
                 let path = dir.join(&entry.name);
                 if force_archive || crate::archive::is_archive_name(&entry.name) {
                     self.go(side, Location::Archive { archive: path, inner: String::new() }, None);
@@ -929,7 +952,8 @@ impl App {
         let tab = self.tab(side);
         let previous = tab.hist_pos.checked_sub(1).and_then(|pos| tab.history.get(pos));
         if let Some(up @ Location::Shell { .. }) = previous
-            && (tab.loc.parent().is_some_and(|(p, _)| p == *up) || tab.loc.fs_path().is_some_and(|p| p.parent().is_none()))
+            && (tab.loc.parent().is_some_and(|(p, _)| p == *up)
+                || matches!(&tab.loc, Location::Fs(p) if p.parent().is_none()))
         {
             self.history_step(side, -1);
         } else if let Some((up, name)) = self.tab(side).loc.parent() {
@@ -1004,7 +1028,7 @@ impl App {
                 let e = &tab.entries[i];
                 match &tab.loc {
                     _ if e.full_path.is_some() => Some(Source::Fs(e.full_path.clone().unwrap())),
-                    Location::Fs(d) => Some(Source::Fs(d.join(&e.name))),
+                    Location::Fs(d) | Location::WslAlias { target: d, .. } => Some(Source::Fs(d.join(&e.name))),
                     Location::Archive { archive, .. } => Some(Source::Archive {
                         archive: archive.clone(),
                         inner: tab.loc.inner_path(&e.name)?,
@@ -1048,9 +1072,9 @@ impl App {
             // A panel showing a folder that goes away moves to its parent
             // first (it would hold the folder open, too).
             for side in [Side::Left, Side::Right] {
-                let Location::Fs(dir) = self.tab(side).loc.clone() else { continue };
+                let Some(dir) = self.tab(side).loc.fs_path() else { continue };
                 let parent = req.sources.iter().find_map(|s| match s {
-                    Source::Fs(p) if septree::within(&dir, p) => p.parent().map(Path::to_path_buf),
+                    Source::Fs(p) if septree::within(dir, p) => p.parent().map(Path::to_path_buf),
                     _ => None,
                 });
                 if let Some(parent) = parent {
@@ -1110,7 +1134,7 @@ impl App {
                     JobAfter::TreeRenamed(from, to) => self.tree_renamed(&from, &to),
                     JobAfter::Focus(side, path) => {
                         self.refresh_all();
-                        if let Location::Fs(dir) = &self.tab(side).loc
+                        if let Some(dir) = self.tab(side).loc.fs_path()
                             && let Ok(relative) = path.strip_prefix(dir)
                             && let Some(name) = relative.iter().next()
                         {
@@ -1144,7 +1168,7 @@ impl App {
     // ---- background helpers ------------------------------------------------------
 
     pub fn calc_dir_sizes(&mut self, side: Side, names: Vec<String>) {
-        let Location::Fs(dir) = self.tab(side).loc.clone() else { return };
+        let Some(dir) = self.tab(side).loc.fs_path().map(Path::to_path_buf) else { return };
         let tx = self.bg_tx.clone();
         let loc = self.tab(side).loc.clone();
         let cancel = self.size_cancel.clone();
@@ -1218,7 +1242,7 @@ impl App {
                     self.dialog = Some(Dialog::Message { title, text, error });
                 }
                 BgMsg::Refresh => self.refresh_all(),
-                BgMsg::Listed { tab_id, generation, loc, listing, focus, target, opts } => self.finish_listing((tab_id, generation), loc, listing, focus, target, opts),
+                BgMsg::Listed { tab_id, generation, loc, resolved, listing, focus, target, opts } => self.finish_listing((tab_id, generation), loc, (listing, resolved), focus, target, opts),
                 BgMsg::NetworkSeed { tab_id, generation, entries } => {
                     let opts = self.list_opts();
                     if let Some(tab) = self.panels.iter_mut().flat_map(|panel| &mut panel.tabs).find(|tab| tab.id == tab_id)
@@ -2153,6 +2177,10 @@ impl App {
     }
 
     fn open_typed_path(&mut self, side: Side, target: PathBuf, filter: Option<FileFilter>) -> bool {
+        if let Some(alias) = self.tab(side).loc.wsl_alias_at(&target).cloned() {
+            self.go_filtered(side, alias, None, filter);
+            return self.dialog.is_none();
+        }
         // A mask already identifies a directory. Avoid probing slow folders on the UI thread.
         let defer = filter.is_some() && self.is_slow(&Location::Fs(target.clone()))
             && !target.iter().any(|name| crate::archive::is_archive_name(&name.to_string_lossy()));
@@ -2249,17 +2277,17 @@ impl App {
                 .tabs
                 .iter()
                 .map(|t| match &t.loc {
-                    Location::Fs(p) => p.to_string_lossy().into_owned(),
+                    Location::Fs(p) | Location::WslAlias { path: p, .. } => p.to_string_lossy().into_owned(),
                     // Server connections aren't restored; keep the last local folder.
                     Location::Remote { .. } | Location::Network(_) | Location::Shell { .. } => Panel::last_local(t)
-                        .and_then(|l| l.fs_path().map(|p| p.to_string_lossy().into_owned()))
+                        .and_then(|l| l.logical_fs_path().map(|p| p.to_string_lossy().into_owned()))
                         .unwrap_or_else(|| "C:\\".into()),
                     other => other.host_dir().map(|p| p.to_string_lossy().into_owned()).unwrap_or_else(|| "C:\\".into()),
                 })
                 .collect();
             // Only filesystem tabs are restored at their original location.
             pc.locked_tabs = panel.tabs.iter().enumerate()
-                .filter(|(_, t)| matches!(t.loc, Location::Fs(_)))
+                .filter(|(_, t)| t.loc.fs_path().is_some())
                 .filter_map(|(i, t)| t.locked_name.clone().map(|name| (i, name)))
                 .collect();
             pc.active_tab = panel.active;
@@ -2511,7 +2539,7 @@ impl App {
             QuickFilterToggle => self.quick_edit(QuickEdit::ToggleFilter),
             BranchView => {
                 let tab = self.atab_mut();
-                if matches!(tab.loc, Location::Fs(_)) {
+                if tab.loc.fs_path().is_some() {
                     tab.branch = !tab.branch;
                     self.refresh(side);
                     self.atab_mut().set_cursor(0);
@@ -2710,7 +2738,7 @@ impl App {
             }
             MultiRename => {
                 let tab = self.atab();
-                if let Location::Fs(dir) = &tab.loc {
+                if let Some(dir) = tab.loc.fs_path() {
                     let mut items: Vec<(PathBuf, FileEntry)> = Vec::new();
                     for i in tab.targets() {
                         let e = tab.entries[i].clone();
@@ -2725,7 +2753,7 @@ impl App {
             Search => {
                 let tab = self.atab();
                 let start = tab.loc.host_dir().unwrap_or_else(|| PathBuf::from("C:\\"));
-                let selected = if matches!(tab.loc, Location::Fs(_) | Location::Results { .. }) {
+                let selected = if tab.loc.fs_path().is_some() || matches!(tab.loc, Location::Results { .. }) {
                     tab.entries.iter().filter(|e| e.selected && !e.is_parent)
                         .map(|e| e.full_path.clone().unwrap_or_else(|| start.join(&e.name))).collect()
                 } else {
@@ -2767,7 +2795,7 @@ impl App {
             }
             ClipPaste => {
                 let dest = match &self.atab().loc {
-                    Location::Fs(d) => Dest::Dir(d.clone()),
+                    Location::Fs(d) | Location::WslAlias { target: d, .. } => Dest::Dir(d.clone()),
                     Location::Archive { archive, inner } => Dest::Archive { archive: archive.clone(), inner: inner.clone() },
                     Location::Remote { conn, path } => Dest::Remote { conn: conn.clone(), dir: path.clone() },
                     _ => return,
@@ -2963,12 +2991,12 @@ impl App {
         let single = (sources.len() == 1).then(|| sources[0].name());
         let src_dir = self.atab().loc.host_dir();
         let target_base = if same_dir {
-            self.atab().loc.display()
+            self.atab().loc.transfer_path()
         } else {
             match &self.tab(side.other()).loc {
-                Location::Results { .. } | Location::Network(_) => self.atab().loc.display(),
+                Location::Results { .. } | Location::Network(_) => self.atab().loc.transfer_path(),
                 Location::Shell { .. } => return,
-                other => other.display(),
+                other => other.transfer_path(),
             }
         };
         let is_dir_single = sources.len() == 1
@@ -3048,7 +3076,9 @@ impl App {
 
     fn rename_current(&mut self, allow_dialog: bool) {
         let tab = self.atab();
-        if !matches!(tab.loc, Location::Fs(_) | Location::Remote { .. }) || tab.entries.iter().filter(|e| e.selected).nth(1).is_some() {
+        if (tab.loc.fs_path().is_none() && !matches!(tab.loc, Location::Remote { .. }))
+            || tab.entries.iter().filter(|e| e.selected).nth(1).is_some()
+        {
             if allow_dialog {
                 self.transfer_dialog(true, true);
             }
@@ -3083,7 +3113,7 @@ impl App {
             self.remote_op(r.side, Some(new), move |fs| fs.rename(&from, &to));
             return;
         }
-        let Location::Fs(dir) = self.tab(r.side).loc.clone() else { return };
+        let Some(dir) = self.tab(r.side).loc.fs_path() else { return };
         let from = dir.join(&r.original);
         let to = dir.join(r.text.trim());
         if to.exists() && !r.original.eq_ignore_ascii_case(r.text.trim()) {
@@ -3392,6 +3422,15 @@ impl App {
         let side = self.active;
         let c = self.atab().cursor;
         let Some(entry) = self.atab().entries.get(c).cloned() else { return };
+        if let Some(link) = entry.wsl_link.as_deref() {
+            use win::wsl::WslLink;
+            match link {
+                WslLink::File(path) => self.open_viewer(path.clone()),
+                WslLink::Unavailable => self.wsl_link_unavailable(&entry.name),
+                WslLink::Directory(_) => {}
+            }
+            return;
+        }
         if entry.is_dir {
             if !entry.is_parent {
                 self.calc_dir_sizes(side, vec![entry.name.clone()]);
@@ -3405,6 +3444,10 @@ impl App {
         if let Some(p) = self.materialize(side, c) {
             self.open_viewer(p);
         }
+    }
+
+    fn wsl_link_unavailable(&mut self, name: &str) {
+        self.error(format!("The WSL link \"{name}\" does not point to an accessible file or folder."));
     }
 
     // ---- popup menus -------------------------------------------------------------------
@@ -3764,11 +3807,7 @@ impl App {
 
     /// Shows a folder picked in a separate tree in the panel it belongs to.
     pub fn tree_open(&mut self, side: Side, dir: &Path) {
-        let shown = match &self.tab(side).loc {
-            Location::Fs(p) => Some(p.clone()),
-            _ => None,
-        };
-        if shown.is_some_and(|s| septree::same(&s, dir)) {
+        if self.tab(side).loc.fs_path().is_some_and(|shown| septree::same(shown, dir)) {
             return;
         }
         self.go(side, Location::fs(dir), None);
@@ -4001,8 +4040,8 @@ impl App {
     pub fn tree_renamed(&mut self, from: &Path, to: &Path) {
         let depth = from.components().count();
         for side in [Side::Left, Side::Right] {
-            let Location::Fs(dir) = self.tab(side).loc.clone() else { continue };
-            if septree::within(&dir, from) {
+            let Some(dir) = self.tab(side).loc.fs_path() else { continue };
+            if septree::within(dir, from) {
                 let mut moved = to.to_path_buf();
                 moved.extend(dir.components().skip(depth));
                 self.go(side, Location::fs(moved), None);
@@ -4116,7 +4155,7 @@ impl App {
             self.open_popup_at(items, point);
             return;
         }
-        if let (Some(hwnd), true) = (self.hwnd, matches!(tab.loc, Location::Fs(_) | Location::Results { .. })) {
+        if let (Some(hwnd), true) = (self.hwnd, tab.loc.fs_path().is_some() || matches!(tab.loc, Location::Results { .. })) {
             let targets = tab.context_targets(at.is_some(), background);
             let paths: Vec<_> = targets.iter().filter_map(|&i| tab.loc.child_path(&tab.entries[i])).collect();
             if paths.len() != targets.len() || paths.windows(2).any(|p| p[0].parent() != p[1].parent()) {
@@ -4139,7 +4178,7 @@ impl App {
                 Ok(win::MenuOutcome::Rename) => {
                     if let [index] = targets.as_slice() {
                         self.atab_mut().set_cursor(*index);
-                        if matches!(self.atab().loc, Location::Fs(_)) {
+                        if self.atab().loc.fs_path().is_some() {
                             self.rename_cursor_entry();
                         } else {
                             self.start_rename();
@@ -4153,7 +4192,7 @@ impl App {
             return;
         }
         let on_file = tab.cursor_entry().is_some_and(|e| !e.is_parent);
-        let fs = matches!(tab.loc, Location::Fs(_));
+        let fs = tab.loc.fs_path().is_some();
         let mut items = Vec::new();
         let mut add = |label: &str, detail: &str, cmd: Cmd| items.push(PopupItem::new(label, detail, cmd));
         if on_file {

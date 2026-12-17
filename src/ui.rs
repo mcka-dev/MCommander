@@ -299,9 +299,10 @@ fn set_field_selection(ctx: &egui::Context, id: egui::Id, text: &str, select_all
 }
 
 fn command_line(app: &mut App, ui: &mut Ui) {
-    let prompt = match app.atab().loc.host_dir() {
-        Some(_) if !matches!(app.atab().loc, Location::Fs(_)) => format!("{}>", app.atab().loc.host_dir().unwrap().display()),
-        _ => format!("{}>", app.atab().loc.display().trim_end_matches('\\')),
+    let loc = &app.atab().loc;
+    let prompt = match loc.host_dir() {
+        Some(dir) if loc.fs_path().is_none() => format!("{}>", dir.display()),
+        _ => format!("{}>", loc.display().trim_end_matches('\\')),
     };
     let prompt = if prompt.len() == 3 && prompt.ends_with(":>") { prompt.replace(":>", ":\\>") } else { prompt };
     let total = ui.available_width();
@@ -717,7 +718,7 @@ fn path_text(app: &mut App, ui: &mut Ui, rect: Rect, text_rect: Rect, side: Side
     let fnt = font(app);
     let resp = ui.interact(text_rect, egui::Id::unique(("hdrpath", side.index())), Sense::click());
     let disp = app.tab(side).loc.display();
-    let mut parts = path_parts(&disp, matches!(app.tab(side).loc, Location::Fs(_)));
+    let mut parts = path_parts(&disp, app.tab(side).loc.fs_path().is_some());
     parts.push((suffix, None));
     let width = |s: &str| ui.painter().layout_no_wrap(s.to_string(), fnt.clone(), pal.header_text).size().x;
     elide_path_parts(&mut parts, text_rect.width(), width);
@@ -746,7 +747,10 @@ fn path_text(app: &mut App, ui: &mut Ui, rect: Rect, text_rect: Rect, side: Side
     if let Some(at) = secondary_pos
         && let Some(current_dir) = app.tab(side).loc.fs_path()
     {
-        let dir = target.as_deref().map_or_else(|| current_dir.to_path_buf(), |path| normalize_dir(std::path::Path::new(path)));
+        let dir = target.as_deref().map_or_else(|| current_dir.to_path_buf(), |path| {
+            let path = normalize_dir(std::path::Path::new(path));
+            app.tab(side).loc.wsl_alias_at(&path).and_then(Location::fs_path).map_or(path, std::path::Path::to_path_buf)
+        });
         app.active = side;
         app.quick = None;
         app.pending.push(Cmd::FolderContextMenu { side, dir, at, extended: secondary_shift(ui, false) });
@@ -1080,6 +1084,9 @@ fn draw_icon(app: &mut App, ui: &Ui, r: Rect, e: &FileEntry, full: Option<std::p
             ui.painter().image(tex, r, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), tint);
         }
         None => paint_icons::paint(ui.painter(), r, if e.is_dir { Icon::Folder } else { Icon::File }, app.pal.text),
+    }
+    if e.wsl_link.is_some() {
+        paint_icons::paint(ui.painter(), r, Icon::LinkBadge, app.pal.text);
     }
 }
 
@@ -1703,6 +1710,11 @@ fn draw_thumb_cell(app: &mut App, ui: &Ui, painter: &egui::Painter, r: Rect, e: 
             let scale = (image_box.width() / size.x).min(image_box.height() / size.y).min(1.0);
             let dst = Rect::from_center_size(image_box.center(), size * scale);
             painter.image(tex, dst, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
+            if e.wsl_link.is_some() {
+                let side = dst.width().min(dst.height()).min(32.0);
+                let icon = Rect::from_min_size(dst.left_bottom() - vec2(0.0, side), vec2(side, side));
+                paint_icons::paint(painter, icon, Icon::LinkBadge, pal.text);
+            }
         }
         None => {
             // Still loading (or no preview): the small icon, centred.
@@ -2087,7 +2099,7 @@ fn draw_drag_overlay(app: &mut App, ui: &mut Ui) {
     let sources = app.drag_sources(&drag);
     app.active = drag.side;
     let target = match &dest_loc {
-        Location::Fs(_) | Location::Archive { .. } | Location::Remote { .. } => format!("{}*.*", dest_loc.display()),
+        Location::Fs(_) | Location::WslAlias { .. } | Location::Archive { .. } | Location::Remote { .. } => format!("{}*.*", dest_loc.transfer_path()),
         _ => return,
     };
     let src_dir = app.tab(drag.side).loc.host_dir();
@@ -2120,7 +2132,7 @@ fn handle_external_drop(app: &mut App, ui: &mut Ui) {
         .and_then(|p| [Side::Left, Side::Right].into_iter().find(|s| app.panel_rects[s.index()].contains(p)))
         .unwrap_or(app.active);
     let loc = app.tab(side).loc.clone();
-    if !matches!(loc, Location::Fs(_) | Location::Archive { .. } | Location::Remote { .. }) {
+    if loc.fs_path().is_none() && !matches!(loc, Location::Archive { .. } | Location::Remote { .. }) {
         return;
     }
     let src_dir = dropped[0].parent().map(|p| p.to_path_buf());
@@ -2128,7 +2140,7 @@ fn handle_external_drop(app: &mut App, ui: &mut Ui) {
         mv: false,
         label: format!("Copy {} dropped item(s) to:", dropped.len()),
         sources: dropped.into_iter().map(crate::ops::Source::Fs).collect(),
-        target: format!("{}*.*", loc.display()),
+        target: format!("{}*.*", loc.transfer_path()),
         src_dir,
         init: true,
     });
@@ -3459,7 +3471,7 @@ mod tests {
             let tab = app.atab_mut();
             tab.loading = Some(loc.clone());
             let msg = BgMsg::Listed {
-                tab_id: tab.id, generation: tab.listing_generation, loc,
+                tab_id: tab.id, generation: tab.listing_generation, loc, resolved: None,
                 listing: Err(ListingError::filesystem(path, io::Error::from_raw_os_error(code))),
                 focus: Some("файл.txt".into()), target, opts,
             };
@@ -3527,7 +3539,7 @@ mod tests {
         app.atab_mut().set_cursor(office);
 
         let entries = crate::panel::network_entries(None, [r"\\Backup", r"\\Office\Data"]);
-        app.bg_tx.send(BgMsg::Listed { tab_id, generation: 2, loc, listing: Ok((entries, None)), focus: None, target: crate::app::ListingTarget::Refresh, opts: app.list_opts() }).unwrap();
+        app.bg_tx.send(BgMsg::Listed { tab_id, generation: 2, loc, resolved: None, listing: Ok((entries, None)), focus: None, target: crate::app::ListingTarget::Refresh, opts: app.list_opts() }).unwrap();
         draw_frame(&mut app, &ctx, vec![]);
         assert!(app.atab().loading.is_none());
         assert_eq!(app.atab().cursor_entry().unwrap().name, "Office");
@@ -4840,7 +4852,7 @@ mod tests {
             }
             let active_id = app.atab().id;
             app.bg_tx.send(BgMsg::Listed {
-                tab_id, generation, loc: loc.clone(), listing: Ok((Vec::new(), None)),
+                tab_id, generation, loc: loc.clone(), resolved: None, listing: Ok((Vec::new(), None)),
                 focus: None, target: ListingTarget::NewTab { activate: false, filter: None }, opts: app.list_opts(),
             }).unwrap();
             draw_frame(&mut app, &ctx, vec![]);
@@ -5592,6 +5604,36 @@ mod tests {
         app.exec(&ctx, Cmd::PrevTab);
         app.exec(&ctx, Cmd::CurrentTab(TabAction::ToggleLock));
         assert_eq!(app.atab().caption(), app.atab().loc.caption());
+    }
+
+    #[test]
+    fn restored_wsl_tab_keeps_its_saved_path_and_one_history_entry() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut app, ctx) = test_app(dir.path(), ViewMode::Full);
+        let saved = r"\\wsl.localhost\Ubuntu\bin";
+        let requested = Location::fs(saved);
+        let alias = Location::WslAlias {
+            path: saved.into(), target: r"\\wsl.localhost\Ubuntu\usr\bin".into(),
+            parent: std::sync::Arc::new(Location::fs(r"\\wsl.localhost\Ubuntu\")),
+        };
+        let opts = app.list_opts();
+        let tab = app.atab_mut();
+        *tab = crate::panel::Tab::new(requested.clone(), tab.sort, tab.view);
+        tab.loading = Some(requested.clone());
+        let tab_id = tab.id;
+        app.bg_tx.send(crate::app::BgMsg::Listed {
+            tab_id, generation: 0, loc: requested, resolved: Some(alias.clone()),
+            listing: Ok((vec![FileEntry::parent_entry(None, crate::format::ATTR_DIRECTORY)], None)),
+            focus: None, target: crate::app::ListingTarget::Navigate(None), opts,
+        }).unwrap();
+
+        draw_frame(&mut app, &ctx, vec![]);
+        assert_eq!(app.atab().loc, alias);
+        assert_eq!(app.atab().history, vec![alias]);
+        assert!(app.atab().loading.is_none());
+        app.save_config();
+        let cfg = crate::config::Config::load(dir.path().join("mcommander.ini"));
+        assert_eq!(cfg.right.tabs, vec![saved]);
     }
 
     #[test]
