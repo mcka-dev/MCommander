@@ -533,6 +533,7 @@ pub fn main_menu() -> Vec<(&'static str, Vec<MenuItem>)> {
                 item("Compare By Content...", "", CompareContent),
                 item("Properties...", "Alt+Enter", Properties),
                 item("Calculate Occupied Space...", "Ctrl+L", OccupiedSpace),
+                item("Calculate Folder Sizes", "Alt+Shift+Enter", AllDirSizes),
                 item("Multi-Rename Tool...", "Ctrl+M", MultiRename),
                 SEP,
                 item("Create Checksum File(s)...", "", Checksum),

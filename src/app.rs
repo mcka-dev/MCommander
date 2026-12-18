@@ -164,9 +164,16 @@ pub struct FolderRetry {
     pub path: PathBuf,
 }
 
+pub struct DirSizeScan {
+    tab_id: u64,
+    loaded_at: Instant,
+    cancel: Arc<crate::remote::Cancellation>,
+}
+
 pub enum BgMsg {
     ProfileName(String),
-    DirSize { side: Side, loc: Location, name: String, size: u64 },
+    DirSize { scan: Arc<DirSizeScan>, index: usize, name: String, size: Option<u64> },
+    DirSizesDone { scan: Arc<DirSizeScan>, error: Option<String> },
     DriveInfo { letter: char, label: Option<String>, space: Option<(u64, u64)> },
     Occupied { bytes: u64, files: u64, dirs: u64 },
     Message { title: String, text: String, error: bool },
@@ -275,6 +282,7 @@ pub struct App {
     pub steps: VecDeque<Step>,
     step_at: Instant,
     pub size_cancel: Arc<AtomicBool>,
+    dir_size_scans: Vec<Arc<DirSizeScan>>,
     pub window_rect: Option<egui::Rect>,
     pub maximized: bool,
     pub frame_no: u64,
@@ -398,6 +406,7 @@ impl App {
             steps: opts.steps,
             step_at: Instant::now() + Duration::from_millis(400),
             size_cancel: Arc::new(AtomicBool::new(false)),
+            dir_size_scans: Vec::new(),
             window_rect: None,
             maximized: cfg.maximized,
             frame_no: 0,
@@ -1167,23 +1176,82 @@ impl App {
 
     // ---- background helpers ------------------------------------------------------
 
-    pub fn calc_dir_sizes(&mut self, side: Side, names: Vec<String>) {
-        let Some(dir) = self.tab(side).loc.fs_path().map(Path::to_path_buf) else { return };
+    fn calc_dir_sizes(&mut self, side: Side, indices: Vec<usize>) {
+        let tab = self.tab(side);
+        let loc = tab.loc.clone();
+        if loc.fs_path().is_none() && loc.remote().is_none() && !matches!(loc, Location::Network(Some(_))) {
+            return;
+        }
+        let targets: Vec<_> = indices.into_iter().filter_map(|index| {
+            let entry = tab.entries.get(index)?;
+            (entry.is_dir && !entry.is_parent && !entry.is_link()
+                && !matches!(entry.name.as_str(), "" | "." | "..")
+                && !entry.name.contains(['/', '\r', '\n', '\0'])).then(|| (index, entry.name.clone()))
+        }).collect();
+        if targets.is_empty() {
+            return;
+        }
+        let scan = Arc::new(DirSizeScan { tab_id: tab.id, loaded_at: tab.loaded_at, cancel: Arc::default() });
+        self.dir_size_scans.push(scan.clone());
         let tx = self.bg_tx.clone();
-        let loc = self.tab(side).loc.clone();
-        let cancel = self.size_cancel.clone();
-        cancel.store(false, Ordering::Relaxed);
         let ctx = self.ctx_clone();
         std::thread::spawn(move || {
-            for name in names {
-                if cancel.load(Ordering::Relaxed) {
-                    break;
+            let result = (|| -> std::io::Result<Option<String>> {
+                let mut session = loc.remote()
+                    .map(|(conn, _)| crate::remote::JobSession::open_cancellable(conn, scan.cancel.clone()))
+                    .transpose()?;
+                let mut error = None;
+                for (index, name) in targets {
+                    scan.cancel.check()?;
+                    let target = loc.child_dir(&name);
+                    let size = if let (Some((_, path)), Some(session)) = (target.remote(), &mut session) {
+                        crate::remote::directory_bytes(session, path)
+                    } else {
+                        vfs::directory_bytes(target.fs_path().expect("a filesystem directory"), scan.cancel.flag())
+                    };
+                    scan.cancel.check()?;
+                    let size = match size {
+                        Ok(bytes) => Some(bytes),
+                        Err(cause) => {
+                            error.get_or_insert_with(|| format!("{name}: {cause}"));
+                            None
+                        }
+                    };
+                    if tx.send(BgMsg::DirSize { scan: scan.clone(), index, name, size }).is_err() {
+                        break;
+                    }
+                    ctx.request_repaint();
                 }
-                let (bytes, _, _) = vfs::dir_size(&dir.join(&name), &cancel);
-                let _ = tx.send(BgMsg::DirSize { side, loc: loc.clone(), name, size: bytes });
-                ctx.request_repaint();
-            }
+                Ok(error)
+            })();
+            let error = result.unwrap_or_else(|error| Some(error.to_string()));
+            let _ = tx.send(BgMsg::DirSizesDone { scan, error });
+            ctx.request_repaint();
         });
+    }
+
+    fn cancel_dir_sizes(&mut self, tab_id: u64) -> bool {
+        let mut cancelled = false;
+        self.dir_size_scans.retain(|scan| {
+            if scan.tab_id != tab_id {
+                return true;
+            }
+            scan.cancel.cancel();
+            cancelled = true;
+            false
+        });
+        if cancelled {
+            self.resort_after_dir_sizes(tab_id);
+        }
+        cancelled
+    }
+
+    fn resort_after_dir_sizes(&mut self, tab_id: u64) {
+        if let Some(tab) = self.panels.iter_mut().flat_map(|panel| &mut panel.tabs).find(|tab| tab.id == tab_id)
+            && tab.sort.column == vfs::SortColumn::Size
+        {
+            tab.resort();
+        }
     }
 
     pub fn request_drive_info(&mut self, letter: char) {
@@ -1204,6 +1272,14 @@ impl App {
     }
 
     fn poll_background(&mut self, ctx: &egui::Context) {
+        self.dir_size_scans.retain(|scan| {
+            let valid = self.panels.iter().flat_map(|panel| &panel.tabs)
+                .any(|tab| tab.id == scan.tab_id && tab.loaded_at == scan.loaded_at);
+            if !valid {
+                scan.cancel.cancel();
+            }
+            valid
+        });
         while let Ok(msg) = self.bg_rx.try_recv() {
             match msg {
                 BgMsg::ProfileName(name) => {
@@ -1215,12 +1291,24 @@ impl App {
                     }
                     self.profile_name = Some(name);
                 }
-                BgMsg::DirSize { side, loc, name, size } => {
-                    let tab = self.tab_mut(side);
-                    if tab.loc == loc
-                        && let Some(e) = tab.entry_named_mut(&name)
+                BgMsg::DirSize { scan, index, name, size } => {
+                    if !scan.cancel.is_cancelled()
+                        && let Some(tab) = self.panels.iter_mut().flat_map(|panel| &mut panel.tabs)
+                            .find(|tab| tab.id == scan.tab_id && tab.loaded_at == scan.loaded_at)
                     {
-                        e.dir_size = Some(size);
+                        tab.set_directory_size(index, &name, size);
+                    }
+                }
+                BgMsg::DirSizesDone { scan, error } => {
+                    self.dir_size_scans.retain(|running| !Arc::ptr_eq(running, &scan));
+                    if !scan.cancel.is_cancelled()
+                        && self.panels.iter().flat_map(|panel| &panel.tabs)
+                            .any(|tab| tab.id == scan.tab_id && tab.loaded_at == scan.loaded_at)
+                    {
+                        self.resort_after_dir_sizes(scan.tab_id);
+                        if let Some(error) = error && self.atab().id == scan.tab_id {
+                            self.toast(format!("Could not calculate some folder sizes: {error}"));
+                        }
                     }
                 }
                 BgMsg::DriveInfo { letter, label, space } => {
@@ -1766,6 +1854,8 @@ impl App {
                 self.atab_mut().loading = None;
             } else if self.quick.is_some() {
                 self.close_quick();
+            } else if self.cancel_dir_sizes(self.atab().id) {
+                self.toast("Folder size calculation cancelled");
             } else if !self.atab().search_text.is_empty() {
                 self.clear_search_filter(self.active);
             } else if self.cfg.show_cmdline && !self.cmdline.is_empty() {
@@ -2591,9 +2681,9 @@ impl App {
                 let tab = self.atab_mut();
                 let c = tab.cursor;
                 tab.toggle(c);
-                let calc = tab.entries.get(c).filter(|e| e.is_dir && !e.is_parent && e.selected && e.dir_size.is_none()).map(|e| e.name.clone());
-                if let (true, Some(name)) = (self.cfg.space_calculates_dirs, calc) {
-                    self.calc_dir_sizes(side, vec![name]);
+                let calc = tab.entries.get(c).is_some_and(|e| e.is_dir && !e.is_parent && e.selected && e.dir_size.is_none());
+                if self.cfg.space_calculates_dirs && calc {
+                    self.calc_dir_sizes(side, vec![c]);
                 }
             }
             SelectGroup | UnselectGroup => {
@@ -2733,8 +2823,10 @@ impl App {
             }
             OccupiedSpace => self.occupied_space(),
             AllDirSizes => {
-                let names: Vec<String> = self.atab().entries.iter().filter(|e| e.is_dir && !e.is_parent).map(|e| e.name.clone()).collect();
-                self.calc_dir_sizes(side, names);
+                self.cancel_dir_sizes(self.atab().id);
+                let indices = self.atab().entries.iter().enumerate()
+                    .filter_map(|(index, entry)| (entry.is_dir && !entry.is_parent).then_some(index)).collect();
+                self.calc_dir_sizes(side, indices);
             }
             MultiRename => {
                 let tab = self.atab();
@@ -3433,7 +3525,7 @@ impl App {
         }
         if entry.is_dir {
             if !entry.is_parent {
-                self.calc_dir_sizes(side, vec![entry.name.clone()]);
+                self.calc_dir_sizes(side, vec![c]);
             }
             return;
         }
@@ -4317,6 +4409,9 @@ impl eframe::App for App {
         }
         if ctx.input(|i| i.viewport().close_requested()) {
             self.size_cancel.store(true, Ordering::Relaxed);
+            for scan in &self.dir_size_scans {
+                scan.cancel.cancel();
+            }
             self.save_config();
         }
     }
@@ -4520,6 +4615,31 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn escape_cancels_the_active_folder_scan_and_ignores_late_results() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join("folder")).unwrap();
+        let mut cfg = Config { file: dir.path().join("mcommander.ini"), ..Default::default() };
+        cfg.left.tabs = vec![dir.path().to_string_lossy().into_owned()];
+        cfg.right.tabs = cfg.left.tabs.clone();
+        let opts = Options { config: cfg.file.clone(), left: None, right: None, steps: Default::default() };
+        let ctx = egui::Context::default();
+        let mut app = App::new(&eframe::CreationContext::_new_kittest(ctx.clone()), cfg, opts);
+        let tab = app.atab();
+        let index = tab.index_of("folder").unwrap();
+        let scan = Arc::new(DirSizeScan { tab_id: tab.id, loaded_at: tab.loaded_at, cancel: Arc::default() });
+        app.dir_size_scans.push(scan.clone());
+        let events = vec![Event::Key {
+            key: Key::Escape, physical_key: Some(Key::Escape), pressed: true, repeat: false, modifiers: Modifiers::NONE,
+        }];
+        ctx.run_ui(egui::RawInput { events, ..Default::default() }, |_| app.handle_input(&ctx, &[])).textures_delta.clear();
+        assert!(scan.cancel.is_cancelled() && app.dir_size_scans.is_empty());
+
+        app.bg_tx.send(BgMsg::DirSize { scan, index, name: "folder".into(), size: Some(12) }).unwrap();
+        app.poll_background(&ctx);
+        assert_eq!(app.atab().entries[index].dir_size, None);
     }
 
     #[test]

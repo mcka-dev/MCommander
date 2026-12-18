@@ -499,7 +499,7 @@ impl JobSession {
         Ok(JobSession { conn: conn.clone(), fs: Some(conn.borrow_session()?), cancel: None })
     }
 
-    pub(crate) fn open_download(conn: &Arc<Connection>, cancel: Arc<Cancellation>) -> io::Result<JobSession> {
+    pub(crate) fn open_cancellable(conn: &Arc<Connection>, cancel: Arc<Cancellation>) -> io::Result<JobSession> {
         cancel.check()?;
         let fs = conn.borrow_download_session(Some(cancel.clone()))?;
         Ok(JobSession { conn: conn.clone(), fs: Some(fs), cancel: Some(cancel) })
@@ -545,6 +545,32 @@ impl Drop for JobSession {
             self.conn.give_back(fs);
         }
     }
+}
+
+pub(crate) fn directory_bytes(session: &mut JobSession, root: &str) -> io::Result<u64> {
+    let mut total = 0u64;
+    let mut stack = vec![(root.to_owned(), 0)];
+    while let Some((path, depth)) = stack.pop() {
+        if depth >= 256 {
+            return Err(io::Error::other(format!("{path}: Directory nesting limit reached")));
+        }
+        let entries = session.call(|fs| fs.list(&path)).map_err(|error| {
+            io::Error::new(error.kind(), format!("{path}: {error}"))
+        })?;
+        for entry in entries {
+            if entry.is_link || matches!(entry.name.as_str(), "" | "." | "..")
+                || entry.name.contains(['/', '\r', '\n', '\0'])
+            {
+                continue;
+            }
+            if entry.is_dir {
+                stack.push((join(&path, &entry.name), depth + 1));
+            } else {
+                total = total.saturating_add(entry.size);
+            }
+        }
+    }
+    Ok(total)
 }
 
 /// Errors that mean the session is gone (worth one reconnect).

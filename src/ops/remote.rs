@@ -66,7 +66,7 @@ impl Worker {
 
     fn open_download_session(&self, conn: &Arc<Connection>) -> R<JobSession> {
         self.update(|p| p.current = format!("Connecting to {} ...", conn.url_prefix()));
-        JobSession::open_download(conn, self.sh.cancel.clone()).map_err(|e| format!("{}: {e}", conn.url_prefix()))
+        JobSession::open_cancellable(conn, self.sh.cancel.clone()).map_err(|e| format!("{}: {e}", conn.url_prefix()))
     }
 
     fn add_totals(&self, plan: &[Item]) {

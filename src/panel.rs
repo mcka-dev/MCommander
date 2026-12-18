@@ -404,11 +404,14 @@ impl Tab {
         out
     }
 
-    /// The entry called `name`, also when a live search hides it.
-    pub fn entry_named_mut(&mut self, name: &str) -> Option<&mut FileEntry> {
-        match self.index_of(name) {
-            Some(i) => self.entries.get_mut(i),
-            None => self.search_hidden.iter_mut().map(|(_, e)| e).find(|e| e.name.eq_ignore_ascii_case(name)),
+    pub fn set_directory_size(&mut self, index: usize, name: &str, size: Option<u64>) {
+        let matches = |entry: &FileEntry| entry.is_dir && !entry.is_parent && entry.name == name;
+        if self.entries.get(index).is_some_and(matches) {
+            self.entries[index].dir_size = size;
+        } else if let Some(entry) = self.entries.iter_mut().chain(self.search_hidden.iter_mut().map(|(_, entry)| entry))
+            .find(|entry| matches(entry))
+        {
+            entry.dir_size = size;
         }
     }
 
@@ -1040,6 +1043,7 @@ mod tests {
         let names: Vec<_> = tab.entries.iter().map(|e| e.name.as_str()).collect();
         assert_eq!(names, ["..", "zdir"]);
         assert_eq!(tab.cursor_entry().unwrap().name, "zdir");
+        let dir_index = tab.index_of("zdir").unwrap();
         assert!(tab.has_match("a", m, true));
         assert!(!tab.has_match("a", m, false));
         tab.set_search_text("zz".into(), m);
@@ -1049,7 +1053,7 @@ mod tests {
         assert_eq!(tab.entries.len(), 3);
         let all: Vec<_> = tab.full_listing().into_iter().map(|e| e.name).collect();
         assert_eq!(all, ["..", "zdir", "a.rs", "b.txt", "c.TXT", "d.md"]);
-        tab.entry_named_mut("zdir").unwrap().dir_size = Some(7);
+        tab.set_directory_size(dir_index, "zdir", Some(7));
         tab.set_cursor(2);
         tab.set_search_text(String::new(), m);
         assert_eq!(tab.entries.len(), 6);
@@ -1087,8 +1091,10 @@ mod tests {
     #[test]
     fn clearing_quick_filter_respects_cached_visibility_changes() {
         let (_d, mut tab, _) = tab_with_files();
-        tab.entry_named_mut("a.rs").unwrap().attrs |= crate::format::ATTR_SYSTEM;
-        tab.entry_named_mut("b.txt").unwrap().attrs |= crate::format::ATTR_HIDDEN;
+        let system = tab.index_of("a.rs").unwrap();
+        let hidden = tab.index_of("b.txt").unwrap();
+        tab.entries[system].attrs |= crate::format::ATTR_SYSTEM;
+        tab.entries[hidden].attrs |= crate::format::ATTR_HIDDEN;
         tab.set_cursor(tab.index_of("c.TXT").unwrap());
         tab.set_search_text("*txt".into(), QuickMatch::default());
         tab.hide_excluded(ListOptions::default());

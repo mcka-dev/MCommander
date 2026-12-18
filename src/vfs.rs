@@ -668,29 +668,50 @@ pub fn list_branch(dir: &Path, opts: ListOptions, limit: usize) -> Vec<FileEntry
 
 /// Total size and counts of a directory tree; stops early when `cancel` is set.
 pub fn dir_size(dir: &Path, cancel: &std::sync::atomic::AtomicBool) -> (u64, u64, u64) {
+    scan_dir_size(dir, cancel, false).unwrap_or_default()
+}
+
+pub fn directory_bytes(dir: &Path, cancel: &std::sync::atomic::AtomicBool) -> std::io::Result<u64> {
+    scan_dir_size(dir, cancel, true).map(|(bytes, _, _)| bytes)
+}
+
+fn scan_dir_size(dir: &Path, cancel: &std::sync::atomic::AtomicBool, strict: bool) -> std::io::Result<(u64, u64, u64)> {
     use std::os::windows::fs::MetadataExt;
+    use std::sync::atomic::Ordering;
+
+    fn read<T>(result: std::io::Result<T>, strict: bool) -> std::io::Result<Option<T>> {
+        match result {
+            Err(_) if !strict => Ok(None),
+            result => result.map(Some),
+        }
+    }
+
     let (mut bytes, mut files, mut dirs) = (0u64, 0u64, 0u64);
     let mut stack = vec![dir.to_path_buf()];
     while let Some(d) = stack.pop() {
-        if cancel.load(std::sync::atomic::Ordering::Relaxed) {
+        if cancel.load(Ordering::Relaxed) {
             break;
         }
-        let Ok(rd) = std::fs::read_dir(&d) else { continue };
-        for e in rd.flatten() {
-            let Ok(m) = e.metadata() else { continue };
+        let Some(rd) = read(std::fs::read_dir(&d), strict)? else { continue };
+        for item in rd {
+            if cancel.load(Ordering::Relaxed) {
+                return Ok((bytes, files, dirs));
+            }
+            let Some(e) = read(item, strict)? else { continue };
+            let Some(m) = read(e.metadata(), strict)? else { continue };
             let attrs = m.file_attributes();
             if attrs & ATTR_DIRECTORY != 0 {
                 dirs += 1;
                 if attrs & ATTR_REPARSE == 0 {
                     stack.push(e.path());
                 }
-            } else {
+            } else if !strict || !m.file_type().is_symlink() {
                 files += 1;
-                bytes += m.file_size();
+                bytes = bytes.saturating_add(m.file_size());
             }
         }
     }
-    (bytes, files, dirs)
+    Ok((bytes, files, dirs))
 }
 
 /// Resolves user input (`..`, `\`, `d:`, relative names, env vars) against a base directory.

@@ -2370,6 +2370,81 @@ mod tests {
     use super::*;
 
     #[test]
+    fn alt_shift_enter_counts_local_and_remote_folders_in_the_active_panel() {
+        use crate::remote::{self, ConnParams, Connection, Protocol, Secret, live_tests};
+        use std::time::{Duration, Instant};
+
+        let root = live_tests::fixture();
+        std::fs::create_dir(root.path().join("empty")).unwrap();
+        let nested = root.path().join("sub dir").join("deep");
+        std::fs::create_dir(&nested).unwrap();
+        std::fs::write(nested.join("nested.txt"), b"content").unwrap();
+
+        let (mut app, ctx) = test_app(root.path(), ViewMode::Full);
+        app.active = Side::Left;
+        let check_sizes = |app: &mut App| {
+            let tab = app.atab_mut();
+            tab.sort.column = SortColumn::Size;
+            tab.sort.reverse = false;
+            tab.set_cursor(tab.index_of("empty").unwrap());
+            draw_frame(app, &ctx, modified_key(Key::Enter, egui::Modifiers::ALT | egui::Modifiers::SHIFT));
+            let deadline = Instant::now() + Duration::from_secs(40);
+            loop {
+                draw_frame(app, &ctx, vec![]);
+                if let Some(toast) = app.toast.as_ref().filter(|toast| toast.text.starts_with("Could not calculate some folder sizes")) {
+                    panic!("{}", toast.text);
+                }
+                let tab = app.atab();
+                if tab.entries[tab.index_of("sub dir").unwrap()].dir_size == Some(12)
+                    && tab.entries[tab.index_of("empty").unwrap()].dir_size == Some(0)
+                    && tab.index_of("sub dir").unwrap() < tab.index_of("empty").unwrap()
+                {
+                    assert_eq!(tab.cursor_entry().unwrap().name, "empty");
+                    assert!(tab.entries.iter().filter(|entry| entry.is_parent || !entry.is_dir).all(|entry| entry.dir_size.is_none()));
+                    return;
+                }
+                assert!(Instant::now() < deadline, "Folder sizes or ordering are incorrect in {:?}: {:?}. Status: {:?}", tab.loc,
+                    tab.entries.iter().map(|entry| (&entry.name, entry.dir_size)).collect::<Vec<_>>(),
+                    app.toast.as_ref().map(|toast| &toast.text));
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        };
+        check_sizes(&mut app);
+        assert!(app.tab(Side::Right).entries.iter().all(|entry| entry.dir_size.is_none()));
+
+        let state = tempfile::tempdir().unwrap();
+        let trust = live_tests::trust_in(state.path());
+        let tls = live_tests::servers::self_signed(state.path());
+        let sftp = live_tests::servers::sftp(root.path(), "u", "p");
+        let ftp_port = live_tests::servers::ftp(root.path(), None);
+        let ftps_port = live_tests::servers::ftp(root.path(), Some(&tls));
+        trust.store.save_host_key("127.0.0.1", sftp.port, &sftp.host_key.to_openssh().unwrap()).unwrap();
+        trust.store.save_cert("127.0.0.1", ftps_port, &remote::trust::cert_fingerprint(&tls.der)).unwrap();
+        for (protocol, port) in [(Protocol::Ftp, ftp_port), (Protocol::Ftps, ftps_port), (Protocol::Sftp, sftp.port)] {
+            let mut params = ConnParams::new(protocol, "127.0.0.1");
+            params.port = port;
+            if protocol != Protocol::Ftp {
+                params.user = "u".into();
+                params.password = Some(Secret("p".into()));
+            }
+            if protocol == Protocol::Sftp {
+                params.key_file = Some(state.path().join("no-key"));
+            }
+            let session = remote::connect(&params, &trust).unwrap();
+            let conn = Connection::new(params, protocol.short().into(), trust.clone(), session);
+            let remote = Location::Remote { conn, path: "/".into() };
+            app.go(Side::Left, remote.clone(), None);
+            let deadline = Instant::now() + Duration::from_secs(40);
+            while app.atab().loc != remote {
+                draw_frame(&mut app, &ctx, vec![]);
+                assert!(Instant::now() < deadline, "Could not open {remote:?}");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            check_sizes(&mut app);
+        }
+    }
+
+    #[test]
     fn sftp_attributes_refresh_the_listing_and_alt_enter_shows_properties() {
         use crate::remote::{self, ConnParams, Connection, Protocol, Secret, live_tests};
         use std::time::{Duration, Instant};
