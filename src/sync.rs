@@ -169,6 +169,25 @@ impl SyncTool {
         }
     }
 
+    fn visible_rows(&self) -> Vec<usize> {
+        (0..self.items.len()).filter(|&i| self.visible(&self.items[i])).collect()
+    }
+
+    fn transfers<'a>(&'a self, rows: &'a [usize]) -> impl Iterator<Item = (&'a str, Action)> {
+        rows.iter().filter_map(|&i| {
+            let item = &self.items[i];
+            (item.action != Action::None).then_some((item.rel.as_str(), item.action))
+        })
+    }
+
+    fn pairs(&self, rows: &[usize]) -> Vec<(PathBuf, PathBuf)> {
+        let (left, right) = (Path::new(self.left.trim()), Path::new(self.right.trim()));
+        self.transfers(rows).map(|(rel, action)| {
+            let (from, to) = if action == Action::ToRight { (left, right) } else { (right, left) };
+            (from.join(rel), to.join(rel))
+        }).collect()
+    }
+
     pub fn ui(&mut self, ui: &mut Ui, pal: &Palette) -> SyncResult {
         if let Some(rx) = &self.running {
             if let Ok(items) = rx.try_recv() {
@@ -187,21 +206,28 @@ impl SyncTool {
                 self.running = None;
             }
         }
+        let mut changed = false;
         egui::Grid::new("sync-grid").num_columns(2).spacing([10.0, 6.0]).show(ui, |ui| {
             ui.label("Left:");
-            ui.add(crate::text_edit::field(&mut self.left, f32::INFINITY));
+            changed |= ui.add(crate::text_edit::field(&mut self.left, f32::INFINITY)).changed();
             ui.end_row();
             ui.label("Right:");
-            ui.add(crate::text_edit::field(&mut self.right, f32::INFINITY));
+            changed |= ui.add(crate::text_edit::field(&mut self.right, f32::INFINITY)).changed();
             ui.end_row();
             ui.label("Files:");
             ui.horizontal(|ui| {
-                ui.add(crate::text_edit::field(&mut self.mask, 160.0));
-                ui.checkbox(&mut self.subdirs, "Subdirectories");
-                ui.checkbox(&mut self.ignore_date, "Ignore date (size only)");
+                changed |= ui.add(crate::text_edit::field(&mut self.mask, 160.0)).changed();
+                changed |= ui.checkbox(&mut self.subdirs, "Subdirectories").changed();
+                changed |= ui.checkbox(&mut self.ignore_date, "Ignore date (size only)").changed();
             });
             ui.end_row();
         });
+        if changed {
+            // Drop the receiver too: a late comparison belongs to the old paths.
+            self.running = None;
+            self.items.clear();
+            self.status = "Press Compare to start.".into();
+        }
         ui.horizontal(|ui| {
             let busy = self.running.is_some();
             let compare = crate::dialogs::action_button(ui, "Compare", 96.0, !busy);
@@ -224,7 +250,7 @@ impl SyncTool {
             Some((s, t)) => format!("{}  {}", crate::format::thousands(*s), t.map(crate::format::datetime).unwrap_or_default()),
             None => String::new(),
         };
-        let rows: Vec<usize> = (0..self.items.len()).filter(|&i| self.visible(&self.items[i])).collect();
+        let rows = self.visible_rows();
         egui::Frame::new().fill(pal.list_bg).stroke(egui::Stroke::new(1.0, pal.border)).inner_margin(4.0).show(ui, |ui| {
             let row_h = 19.0;
             let height = crate::dialogs::list_height(ui, 320.0, 44.0);
@@ -276,8 +302,10 @@ impl SyncTool {
                 }
             }));
         });
-        let to_right = self.items.iter().filter(|i| i.action == Action::ToRight).count();
-        let to_left = self.items.iter().filter(|i| i.action == Action::ToLeft).count();
+        let (mut to_right, mut to_left) = (0usize, 0usize);
+        for (_, action) in self.transfers(&rows) {
+            if action == Action::ToRight { to_right += 1 } else { to_left += 1 }
+        }
         let mut result = SyncResult::Open;
         ui.add_space(8.0);
         ui.horizontal(|ui| {
@@ -288,16 +316,7 @@ impl SyncTool {
                 }
                 let go = ui.add_enabled(to_left + to_right > 0 && self.running.is_none(), egui::Button::new("Synchronize").min_size(egui::vec2(110.0, 24.0)));
                 if go.clicked() {
-                    let (l, r) = (PathBuf::from(self.left.trim()), PathBuf::from(self.right.trim()));
-                    let pairs = self
-                        .items
-                        .iter()
-                        .filter_map(|it| match it.action {
-                            Action::ToRight => Some((l.join(&it.rel), r.join(&it.rel))),
-                            Action::ToLeft => Some((r.join(&it.rel), l.join(&it.rel))),
-                            Action::None => None,
-                        })
-                        .collect();
+                    let pairs = self.pairs(&rows);
                     result = SyncResult::Start(pairs);
                 }
             });
@@ -324,6 +343,29 @@ mod tests {
         std::fs::write(p, data).unwrap();
         let t = SystemTime::now() - Duration::from_secs(age_secs);
         std::fs::OpenOptions::new().write(true).open(p).unwrap().set_modified(t).unwrap();
+    }
+
+    #[test]
+    fn synchronize_only_visible_rows_in_both_directions() {
+        let d = tempfile::tempdir().unwrap();
+        let (l, r) = (d.path().join("l"), d.path().join("r"));
+        touch(&l.join("new"), b"new", 10);
+        touch(&r.join("only"), b"right", 10);
+        touch(&l.join("changed"), b"new", 10);
+        touch(&r.join("changed"), b"old", 2000);
+        let mut tool = SyncTool::new(&l, &r);
+        tool.items = compare(&l, &r, true, &MaskSet::parse("*.*"), false);
+        tool.show = [false, false, true, false];
+        let pairs = tool.pairs(&tool.visible_rows());
+        assert_eq!(pairs, [(l.join("new"), r.join("new"))]);
+        for (src, dst) in pairs {
+            std::fs::copy(src, dst).unwrap();
+        }
+        assert_eq!(std::fs::read(r.join("changed")).unwrap(), b"old");
+        tool.show = [false, false, false, true];
+        assert_eq!(tool.pairs(&tool.visible_rows()), [(r.join("only"), l.join("only"))]);
+        tool.show = [false; 4];
+        assert!(tool.pairs(&tool.visible_rows()).is_empty());
     }
 
     #[test]

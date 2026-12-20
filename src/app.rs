@@ -175,7 +175,7 @@ pub enum BgMsg {
     DirSize { scan: Arc<DirSizeScan>, index: usize, name: String, size: Option<u64> },
     DirSizesDone { scan: Arc<DirSizeScan>, error: Option<String> },
     DriveInfo { letter: char, label: Option<String>, space: Option<(u64, u64)> },
-    Occupied { bytes: u64, files: u64, dirs: u64 },
+    Occupied { cancel: Arc<AtomicBool>, space: vfs::OccupiedSpace },
     Message { title: String, text: String, error: bool },
     Refresh,
     /// A background directory listing finished (slow drives, servers).
@@ -1321,9 +1321,11 @@ impl App {
                     }
                     self.drive_extra.insert(letter, extra);
                 }
-                BgMsg::Occupied { bytes, files, dirs } => {
-                    if let Some(Dialog::Occupied { result, .. }) = &mut self.dialog {
-                        *result = Some((bytes, files, dirs));
+                BgMsg::Occupied { cancel, space } => {
+                    if Arc::ptr_eq(&cancel, &self.size_cancel)
+                        && let Some(Dialog::Occupied { result, .. }) = &mut self.dialog
+                    {
+                        *result = Some(space);
                     }
                 }
                 BgMsg::Message { title, text, error } => {
@@ -2844,13 +2846,17 @@ impl App {
             }
             Search => {
                 let tab = self.atab();
-                let start = tab.loc.host_dir().unwrap_or_else(|| PathBuf::from("C:\\"));
-                let selected = if tab.loc.fs_path().is_some() || matches!(tab.loc, Location::Results { .. }) {
-                    tab.entries.iter().filter(|e| e.selected && !e.is_parent)
-                        .map(|e| e.full_path.clone().unwrap_or_else(|| start.join(&e.name))).collect()
-                } else {
-                    Vec::new()
-                };
+                if matches!(tab.loc, Location::Network(_) | Location::Shell { .. }) {
+                    self.error("Open a folder before starting a search.");
+                    return;
+                }
+                let start = tab.loc.clone();
+                let selected = tab.entries.iter().filter(|e| e.selected && !e.is_parent).map(|e| {
+                    e.full_path.clone().unwrap_or_else(|| match start.fs_path() {
+                        Some(dir) => dir.join(&e.name),
+                        None => PathBuf::from(&e.name),
+                    })
+                }).collect();
                 if let Some(s) = &self.search {
                     s.reveal(ctx, start, selected);
                 } else {
@@ -3362,37 +3368,28 @@ impl App {
 
     fn occupied_space(&mut self) {
         let side = self.active;
-        let tab = self.atab();
-        let mut paths: Vec<PathBuf> = self.sources(side).into_iter().filter_map(|s| if let Source::Fs(p) = s { Some(p) } else { None }).collect();
-        if !tab.has_selection() {
-            if let Some(d) = tab.loc.fs_path() {
-                paths = vec![d.to_path_buf()];
-            }
-        }
+        // sources() already prefers the selection and excludes the parent row.
+        let paths: Vec<_> = self.sources(side).into_iter().filter_map(|s| match s {
+            Source::Fs(path) => Some(path),
+            _ => None,
+        }).collect();
         if paths.is_empty() {
             return;
         }
+        let target = self.tab(side.other()).loc.fs_path().map(Path::to_owned);
         let what = if paths.len() == 1 { paths[0].display().to_string() } else { format!("{} selected items", paths.len()) };
         self.dialog = Some(Dialog::Occupied { what, result: None });
         let tx = self.bg_tx.clone();
         let ctx = self.ctx_clone();
+        self.size_cancel.store(true, Ordering::Relaxed);
+        self.size_cancel = Arc::default();
         let cancel = self.size_cancel.clone();
-        cancel.store(false, Ordering::Relaxed);
         std::thread::spawn(move || {
-            let (mut b, mut f, mut d) = (0, 0, 0);
-            for p in paths {
-                if p.is_dir() {
-                    let (bb, ff, dd) = vfs::dir_size(&p, &cancel);
-                    b += bb;
-                    f += ff;
-                    d += dd + 1;
-                } else if let Ok(m) = std::fs::metadata(&p) {
-                    b += m.len();
-                    f += 1;
-                }
+            let space = vfs::occupied_space(&paths, target.as_deref(), &cancel);
+            if !cancel.load(Ordering::Relaxed) {
+                let _ = tx.send(BgMsg::Occupied { cancel, space });
+                ctx.request_repaint();
             }
-            let _ = tx.send(BgMsg::Occupied { bytes: b, files: f, dirs: d });
-            ctx.request_repaint();
         });
     }
 
@@ -4354,11 +4351,8 @@ impl eframe::App for App {
                         self.cfg.search_presets = presets;
                         self.save_config();
                     }
-                    A::GoTo(p) => {
-                        if let (Some(dir), Some(name)) = (p.parent(), p.file_name()) {
-                            let name = name.to_string_lossy().into_owned();
-                            self.go(self.active, Location::fs(dir), Some(&name));
-                        }
+                    A::GoTo(dir, name) => {
+                        self.go(self.active, dir, Some(&name));
                         ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
                     }
                     A::Feed(items) => {
@@ -4615,6 +4609,36 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn occupied_space_uses_cursor_or_marks_but_never_parent() {
+        let dir = tempfile::tempdir().unwrap();
+        let folder = dir.path().join("folder");
+        let file = dir.path().join("file");
+        std::fs::create_dir(&folder).unwrap();
+        std::fs::write(&file, b"A").unwrap();
+        std::fs::write(folder.join("large"), [0; 8192]).unwrap();
+        let mut cfg = Config { file: dir.path().join("mcommander.ini"), ..Default::default() };
+        cfg.left.tabs = vec![dir.path().to_string_lossy().into_owned()];
+        cfg.right.tabs = cfg.left.tabs.clone();
+        let opts = Options { config: cfg.file.clone(), left: None, right: None, steps: Default::default() };
+        let mut app = App::new(&eframe::CreationContext::_new_kittest(egui::Context::default()), cfg, opts);
+        app.atab_mut().cursor = app.atab().index_of("file").unwrap();
+        app.occupied_space();
+        assert!(matches!(app.dialog.take(), Some(Dialog::Occupied { what, .. }) if Path::new(&what) == file));
+        let i = app.atab().index_of("folder").unwrap();
+        app.atab_mut().entries[i].selected = true;
+        app.occupied_space();
+        assert!(matches!(app.dialog.take(), Some(Dialog::Occupied { what, .. }) if Path::new(&what) == folder));
+        app.atab_mut().entries[i].selected = false;
+        app.atab_mut().cursor = 0;
+        assert!(app.atab().entries[0].is_parent);
+        app.occupied_space();
+        assert!(app.dialog.is_none());
+        let totals = vfs::occupied_space(&[folder, file], Some(dir.path()), &AtomicBool::new(false));
+        assert_eq!((totals.bytes, totals.files, totals.dirs), (8193, 2, 1));
+        assert!(!totals.incomplete);
     }
 
     #[test]

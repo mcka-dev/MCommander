@@ -666,16 +666,79 @@ pub fn list_branch(dir: &Path, opts: ListOptions, limit: usize) -> Vec<FileEntry
     out
 }
 
+#[derive(Default, Debug)]
+pub struct OccupiedSpace {
+    pub bytes: u64,
+    pub files: u64,
+    pub dirs: u64,
+    pub source: Option<u64>,
+    pub target: Option<u64>,
+    pub incomplete: bool,
+}
+
+impl OccupiedSpace {
+    fn add_allocation(&mut self, size: u64, source: Option<u64>, target: Option<u64>) {
+        let add = |total: Option<u64>, cluster: Option<u64>| {
+            let unit = cluster?;
+            total?.checked_add(size.div_ceil(unit).checked_mul(unit)?)
+        };
+        self.source = add(self.source, source);
+        self.target = add(self.target, target);
+    }
+}
+
+pub fn occupied_space(paths: &[PathBuf], target: Option<&Path>, cancel: &std::sync::atomic::AtomicBool) -> OccupiedSpace {
+    let target_unit = target.and_then(crate::win::cluster_size);
+    let mut total = OccupiedSpace { source: Some(0), target: target_unit.map(|_| 0), ..Default::default() };
+    let mut previous = None;
+    let mut unit = None;
+    for path in paths {
+        if cancel.load(std::sync::atomic::Ordering::Relaxed) {
+            break;
+        }
+        let Ok(meta) = path.metadata() else {
+            total.incomplete = true;
+            continue;
+        };
+        let dir = if meta.is_dir() { path.as_path() } else { path.parent().unwrap_or(path) };
+        if previous != Some(dir) {
+            unit = crate::win::cluster_size(dir);
+            previous = Some(dir);
+        }
+        if meta.is_dir() {
+            total.dirs += 1;
+            let before = (total.source, total.target);
+            match scan_dir_size(path, cancel, true, |size| total.add_allocation(size, unit, target_unit)) {
+                Ok((bytes, files, dirs)) => {
+                    total.bytes = total.bytes.saturating_add(bytes);
+                    total.files += files;
+                    total.dirs += dirs;
+                }
+                Err(_) => {
+                    // The logical totals also exclude this incomplete subtree.
+                    (total.source, total.target) = before;
+                    total.incomplete = true;
+                }
+            }
+        } else {
+            total.bytes = total.bytes.saturating_add(meta.len());
+            total.files += 1;
+            total.add_allocation(meta.len(), unit, target_unit);
+        }
+    }
+    total
+}
+
 /// Total size and counts of a directory tree; stops early when `cancel` is set.
 pub fn dir_size(dir: &Path, cancel: &std::sync::atomic::AtomicBool) -> (u64, u64, u64) {
-    scan_dir_size(dir, cancel, false).unwrap_or_default()
+    scan_dir_size(dir, cancel, false, |_| {}).unwrap_or_default()
 }
 
 pub fn directory_bytes(dir: &Path, cancel: &std::sync::atomic::AtomicBool) -> std::io::Result<u64> {
-    scan_dir_size(dir, cancel, true).map(|(bytes, _, _)| bytes)
+    scan_dir_size(dir, cancel, true, |_| {}).map(|(bytes, _, _)| bytes)
 }
 
-fn scan_dir_size(dir: &Path, cancel: &std::sync::atomic::AtomicBool, strict: bool) -> std::io::Result<(u64, u64, u64)> {
+fn scan_dir_size(dir: &Path, cancel: &std::sync::atomic::AtomicBool, strict: bool, mut on_file: impl FnMut(u64)) -> std::io::Result<(u64, u64, u64)> {
     use std::os::windows::fs::MetadataExt;
     use std::sync::atomic::Ordering;
 
@@ -708,6 +771,7 @@ fn scan_dir_size(dir: &Path, cancel: &std::sync::atomic::AtomicBool, strict: boo
             } else if !strict || !m.file_type().is_symlink() {
                 files += 1;
                 bytes = bytes.saturating_add(m.file_size());
+                on_file(m.file_size());
             }
         }
     }
@@ -993,6 +1057,19 @@ mod tests {
         assert_eq!(server.network_target("."), Some(server.clone()));
         assert_eq!(server.network_target(r"C:\Users"), None);
         assert_eq!(Location::fs(r"C:\").network_target("Ящик Обмена"), None);
+    }
+
+    #[test]
+    fn allocation_rounds_individual_files_for_each_volume() {
+        let mut space = OccupiedSpace { source: Some(0), target: Some(0), ..Default::default() };
+        for size in [0, 1, 1, 4096] {
+            space.add_allocation(size, Some(4096), Some(1024));
+        }
+        assert_eq!(space.source, Some(12288));
+        assert_eq!(space.target, Some(6144));
+        space.add_allocation(1, None, Some(1024));
+        assert_eq!(space.source, None);
+        assert_eq!(space.target, Some(7168));
     }
 
     #[test]

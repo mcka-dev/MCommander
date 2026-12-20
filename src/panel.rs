@@ -628,6 +628,7 @@ impl Tab {
         }
     }
 
+    #[cfg(test)]
     pub fn has_selection(&self) -> bool {
         self.entries.iter().any(|e| e.selected)
     }

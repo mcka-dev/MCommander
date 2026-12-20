@@ -2,6 +2,8 @@
 
 mod criteria;
 mod form;
+mod scope;
+use crate::vfs::Location;
 use criteria::{Criteria, Limits};
 pub use criteria::Preset;
 
@@ -17,7 +19,7 @@ use std::sync::mpsc::{Receiver, channel};
 pub enum SearchAction {
     None,
     Close,
-    GoTo(PathBuf),
+    GoTo(Location, String),
     Feed(Vec<PathBuf>),
     View(PathBuf),
     PresetsChanged(Vec<Preset>),
@@ -61,7 +63,7 @@ pub struct SearchHandle {
 }
 
 impl SearchHandle {
-    pub fn new(start: PathBuf, selected: Vec<PathBuf>, cfg: &crate::config::Config, pal: &Palette) -> SearchHandle {
+    pub fn new(start: Location, selected: Vec<PathBuf>, cfg: &crate::config::Config, pal: &Palette) -> SearchHandle {
         let mut w = SearchWindow::new(start, cfg.search_history.clone(), pal.clone());
         w.selected_paths = selected;
         w.presets = cfg.search_presets.clone();
@@ -105,21 +107,9 @@ impl SearchHandle {
         ctx.send_viewport_cmd_to(self.id, egui::ViewportCommand::Visible(false));
     }
 
-    pub fn reveal(&self, ctx: &egui::Context, start: PathBuf, selected: Vec<PathBuf>) {
+    pub fn reveal(&self, ctx: &egui::Context, start: Location, selected: Vec<PathBuf>) {
         let mut w = self.state.lock().unwrap();
-        w.selected_paths = selected;
-        if w.hidden || w.selected_paths.is_empty() {
-            w.only_selected = false;
-        }
-        if w.hidden {
-            if w.criteria.use_everything {
-                w.saved_start = start.to_string_lossy().into_owned();
-            } else {
-                w.start = start.to_string_lossy().into_owned();
-            }
-            w.focus_pattern = true;
-            w.page = Page::General;
-        }
+        w.set_location(start, selected);
         w.hidden = false;
         ctx.send_viewport_cmd_to(self.id, egui::ViewportCommand::Visible(true));
         ctx.send_viewport_cmd_to(self.id, egui::ViewportCommand::Focus);
@@ -136,6 +126,7 @@ pub struct SearchWindow {
     actions: Vec<SearchAction>,
     criteria: Criteria,
     page: Page,
+    location: Location,
     selected_paths: Vec<PathBuf>,
     only_selected: bool,
     presets: Vec<Preset>,
@@ -155,7 +146,7 @@ pub struct SearchWindow {
 }
 
 impl SearchWindow {
-    fn new(start: PathBuf, history: Vec<String>, pal: Palette) -> SearchWindow {
+    fn new(start: Location, history: Vec<String>, pal: Palette) -> SearchWindow {
         SearchWindow {
             id: ViewportId::from_hash_of("find-files"),
             pal,
@@ -166,7 +157,8 @@ impl SearchWindow {
             only_selected: false,
             presets: Vec::new(),
             preset_name: String::new(),
-            start: start.to_string_lossy().into_owned(),
+            start: Self::start_field(&start),
+            location: start,
             saved_start: String::new(),
             saved_depth: None,
             running: None,
@@ -178,6 +170,37 @@ impl SearchWindow {
             focus_pattern: true,
             title_dark: None,
             hidden: false,
+        }
+    }
+
+    fn start_field(location: &Location) -> String {
+        location.fs_path().map_or_else(|| location.display(), |p| p.to_string_lossy().into_owned())
+    }
+
+    fn set_location(&mut self, location: Location, selected: Vec<PathBuf>) {
+        if self.hidden || self.location != location || self.selected_paths != selected {
+            self.cancel();
+            self.running = None;
+            self.results.clear();
+            self.status.clear();
+            self.only_selected = false;
+            if self.criteria.use_everything && location.fs_path().is_none() {
+                self.criteria.use_everything = false;
+                self.criteria.depth = self.saved_depth.take();
+            }
+            if self.criteria.use_everything {
+                self.saved_start = Self::start_field(&location);
+                if !self.start.is_empty() {
+                    self.start.clone_from(&self.saved_start);
+                }
+            } else {
+                self.start = Self::start_field(&location);
+                self.saved_start.clear();
+            }
+            self.location = location;
+            self.selected_paths = selected;
+            self.focus_pattern = true;
+            self.page = Page::General;
         }
     }
 
@@ -204,8 +227,14 @@ impl SearchWindow {
             }
         };
         query.selection = self.only_selected && !self.criteria.use_everything;
+        let location = self.location.clone();
         let roots: Vec<PathBuf> = if query.selection {
             self.selected_paths.clone()
+        } else if let Location::Results { items, .. } = &location {
+            query.selection = true;
+            items.as_ref().clone()
+        } else if self.virtual_folder() {
+            Vec::new()
         } else if self.criteria.use_everything && self.start.trim().is_empty() {
             if query.depth == Some(0) {
                 self.status = "Enter a folder to search the current folder only.".into();
@@ -215,7 +244,7 @@ impl SearchWindow {
         } else {
             self.start.split(';').map(str::trim).filter(|s| !s.is_empty()).map(PathBuf::from).collect()
         };
-        if roots.is_empty() {
+        if roots.is_empty() && !self.virtual_folder() {
             self.status = "The start directory does not exist.".into();
             return;
         }
@@ -227,10 +256,11 @@ impl SearchWindow {
         let (c2, d2, s2, e2, ctx2, id) = (cancel.clone(), done.clone(), scanned.clone(), error.clone(), ctx.clone(), self.id);
         let capped = query.everything.is_some() && query.cap_results();
         std::thread::spawn(move || {
-            let result = run_search(&roots, &query, &c2, &s2, |batch| {
+            let emit = |batch| {
                 let _ = tx.send(batch);
                 ctx2.request_repaint_of(id);
-            });
+            };
+            let result = scope::run(&location, &roots, &query, &c2, &s2, emit);
             *e2.lock().unwrap() = result.err();
             d2.store(true, Ordering::Release);
             ctx2.request_repaint_of(id);
@@ -329,13 +359,14 @@ impl SearchWindow {
                     }
                     let has = !self.results.is_empty();
                     if ui.add_enabled(has, egui::Button::new("Go to file")).clicked() {
-                        action = SearchAction::GoTo(self.results[self.selected.min(self.results.len() - 1)].clone());
+                        action = self.go_to(self.selected.min(self.results.len() - 1));
                     }
-                    if ui.add_enabled(has, egui::Button::new("Feed to listbox")).clicked() {
+                    let local_results = has && !self.virtual_folder();
+                    if ui.add_enabled(local_results, egui::Button::new("Feed to listbox")).clicked() {
                         self.cancel();
                         action = SearchAction::Feed(self.results.clone());
                     }
-                    if ui.add_enabled(has, egui::Button::new("View (F3)")).clicked() {
+                    if ui.add_enabled(local_results, egui::Button::new("View (F3)")).clicked() {
                         action = SearchAction::View(self.results[self.selected.min(self.results.len() - 1)].clone());
                     }
                     if self.running.is_some() {
@@ -360,7 +391,7 @@ impl SearchWindow {
             // must not also open the first result.
             if !ctx.text_edit_focused() && !egui::Popup::is_any_open(&ctx) && !self.results.is_empty() && !enter_in_pattern {
                 ctx.input(|i| {
-                    if i.key_pressed(Key::F3) {
+                    if !self.virtual_folder() && i.key_pressed(Key::F3) {
                         action = SearchAction::View(self.results[self.selected].clone());
                     }
                 });
@@ -440,10 +471,24 @@ impl SearchWindow {
             painter.text(row.left_center() + egui::vec2(6.0, 0.0), egui::Align2::LEFT_CENTER,
                 self.results[i].to_string_lossy(), font.clone(), color);
             if resp.double_clicked() || (keys_active && resp.has_focus() && crate::dialogs::enter(ui)) {
-                action = SearchAction::GoTo(self.results[i].clone());
+                action = self.go_to(i);
             }
         }
         action
+    }
+
+    fn virtual_folder(&self) -> bool {
+        matches!(self.location, Location::Remote { .. } | Location::Archive { .. })
+    }
+
+    fn go_to(&self, index: usize) -> SearchAction {
+        let path = &self.results[index];
+        let entry = match &self.location {
+            Location::Archive { archive, .. } => Location::Archive { archive: archive.clone(), inner: path.to_string_lossy().into_owned() },
+            Location::Remote { conn, .. } => Location::Remote { conn: conn.clone(), path: path.to_string_lossy().into_owned() },
+            _ => Location::Fs(path.clone()),
+        };
+        entry.parent().map_or(SearchAction::None, |(dir, name)| SearchAction::GoTo(dir, name))
     }
 
     fn cancel(&mut self) {
@@ -624,11 +669,14 @@ impl Query {
         }
         let Some(name) = path.file_name() else { return false };
         let name = name.to_string_lossy();
-        let matches = match &self.name_regex {
-            Some(regex) => regex.is_match(&name),
-            None => self.mask.matches(&name, meta.is_dir()),
-        };
-        matches && self.limits.matches(meta) && matcher.is_none_or(|m| m.accepts(path, self.exclude_text, cancel))
+        self.matches_name(&name, meta.is_dir()) && self.limits.matches(meta) && matcher.is_none_or(|m| m.accepts(path, self.exclude_text, cancel))
+    }
+
+    fn matches_name(&self, name: &str, is_dir: bool) -> bool {
+        match &self.name_regex {
+            Some(regex) => regex.is_match(name),
+            None => self.mask.matches(name, is_dir),
+        }
     }
 }
 
@@ -753,7 +801,10 @@ impl TextMatcher {
     }
 
     fn file_contains(&self, path: &Path, cancel: &AtomicBool) -> std::io::Result<bool> {
-        let mut f = std::fs::File::open(path)?;
+        self.reader_contains(&mut std::fs::File::open(path)?, cancel)
+    }
+
+    fn reader_contains(&self, mut f: &mut dyn Read, cancel: &AtomicBool) -> std::io::Result<bool> {
         if let Self::Decoded(re, overlap) = self {
             return contains_decoded(&mut f, re, *overlap, cancel);
         }
@@ -864,7 +915,7 @@ mod tests {
         let ctx = egui::Context::default();
         ctx.set_visuals(pal.visuals());
         crate::app::setup_font_style(&ctx, 14.0);
-        let mut search = SearchWindow::new(PathBuf::from(r"C:\results"), Vec::new(), pal.clone());
+        let mut search = SearchWindow::new(Location::fs(r"C:\results"), Vec::new(), pal.clone());
         search.focus_pattern = false;
         let long_path = "long-folder\\".repeat(16);
         search.results = (0..262).map(|i| PathBuf::from(format!(r"C:\{long_path}{i}.txt"))).collect();

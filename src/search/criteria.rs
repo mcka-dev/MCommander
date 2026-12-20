@@ -73,14 +73,15 @@ pub struct Limits {
 
 impl Limits {
     pub fn matches(&self, meta: &Metadata) -> bool {
-        if self.min.is_some_and(|min| meta.len() < min)
-            || self.max.is_some_and(|max| meta.len() > max)
-            || (self.read_only && !meta.permissions().readonly())
-        {
+        self.matches_values(meta.len(), meta.permissions().readonly(), || meta.modified().ok())
+    }
+
+    pub(super) fn matches_values(&self, size: u64, read_only: bool, modified: impl FnOnce() -> Option<std::time::SystemTime>) -> bool {
+        if self.min.is_some_and(|min| size < min) || self.max.is_some_and(|max| size > max) || (self.read_only && !read_only) {
             return false;
         }
         if self.from.is_some() || self.to.is_some() {
-            let Ok(modified) = meta.modified() else { return false };
+            let Some(modified) = modified() else { return false };
             let day = DateTime::<Local>::from(modified).date_naive();
             return !self.from.is_some_and(|from| day < from) && !self.to.is_some_and(|to| day > to);
         }

@@ -168,6 +168,20 @@ pub fn volume_label(root: &Path) -> Option<String> {
     Some(String::from_utf16_lossy(&buf[..len]))
 }
 
+/// Allocation unit of the volume containing a directory (including mount points).
+pub fn cluster_size(dir: &Path) -> Option<u64> {
+    use windows::Win32::Storage::FileSystem::{GetDiskFreeSpaceW, GetVolumePathNameW};
+    let path = wide_path(dir);
+    let mut root = vec![0u16; path.len().max(261) + 1];
+    let (mut sectors, mut bytes) = (0, 0);
+    unsafe {
+        GetVolumePathNameW(pcwstr(&path), &mut root).ok()?;
+        GetDiskFreeSpaceW(pcwstr(&root), Some(&mut sectors), Some(&mut bytes), None, None).ok()?;
+    }
+    let size = u64::from(sectors) * u64::from(bytes);
+    (size != 0).then_some(size)
+}
+
 /// (free bytes available to the caller, total bytes).
 pub fn disk_space(path: &Path) -> Option<(u64, u64)> {
     let w = wide_path(path);

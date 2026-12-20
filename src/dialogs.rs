@@ -92,7 +92,7 @@ pub enum Dialog {
     Attributes(AttrState),
     RemotePermissions(Box<crate::remote_permissions::RemotePermissions>),
     RemoteProperties(Box<crate::remote_properties::RemotePropertiesDialog>),
-    Occupied { what: String, result: Option<(u64, u64, u64)> },
+    Occupied { what: String, result: Option<crate::vfs::OccupiedSpace> },
     Hotlist { entries: Vec<HotlistEntry>, sel: usize, reveal: bool },
     Options { config: Box<Config>, font_error: Option<String> },
     MultiRename(Box<crate::rename::RenameTool>),
@@ -713,16 +713,24 @@ pub fn draw(app: &mut App, ctx: &Context) {
                             ui.label("Calculating...");
                         });
                     }
-                    Some((b, f, d)) => {
+                    Some(space) => {
+                        if space.incomplete {
+                            ui.colored_label(pal.error, "Incomplete result. Some items could not be read.");
+                        }
                         egui::Grid::new("occ").num_columns(2).spacing([16.0, 4.0]).show(ui, |ui| {
                             ui.label("Total size:");
-                            ui.label(format!("{} bytes ({})", format::thousands(*b), format::human(*b)));
+                            ui.label(format!("{} bytes ({})", format::thousands(space.bytes), format::human(space.bytes)));
                             ui.end_row();
+                            for (label, size) in [("On source:", space.source), ("On target:", space.target)] {
+                                ui.label(label);
+                                ui.label(size.map_or_else(|| "Unavailable".into(), |n| format!("{} bytes", format::thousands(n))));
+                                ui.end_row();
+                            }
                             ui.label("Files:");
-                            ui.label(format::thousands(*f));
+                            ui.label(format::thousands(space.files));
                             ui.end_row();
                             ui.label("Directories:");
-                            ui.label(format::thousands(*d));
+                            ui.label(format::thousands(space.dirs));
                             ui.end_row();
                         });
                     }

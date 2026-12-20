@@ -79,13 +79,17 @@ impl SearchWindow {
         ui.horizontal(|ui| {
             label(ui, "Search in:");
             let hint = if c.use_everything { "(empty = everywhere)" } else { "Separate folders with ;" };
-            ui.add_enabled(!self.only_selected, field(&mut self.start, f32::INFINITY).hint_text(hint))
-                .on_hover_text("Separate multiple folders with a semicolon.");
+            if self.location.fs_path().is_some() {
+                ui.add_enabled(!self.only_selected, field(&mut self.start, f32::INFINITY).hint_text(hint))
+                    .on_hover_text("Separate multiple folders with a semicolon.");
+            } else {
+                ui.add(egui::Label::new(&self.start).truncate()).on_hover_text(&self.start);
+            }
         });
         ui.horizontal_wrapped(|ui| {
             ui.add_enabled(!c.use_everything, egui::Checkbox::new(&mut c.name_regex, "RegEx (name)"));
             toggle = ui
-                .checkbox(&mut c.use_everything, "'Everything'")
+                .add_enabled(self.location.fs_path().is_some(), egui::Checkbox::new(&mut c.use_everything, "'Everything'"))
                 .on_hover_text("Instant name search using Everything's es.exe and search syntax.")
                 .changed();
             let selected = format!("Only selected files and folders ({})", self.selected_paths.len());
@@ -175,12 +179,13 @@ impl SearchWindow {
     }
 
     pub(super) fn load_preset(&mut self, i: usize) {
-        let everything = self.presets[i].criteria.use_everything;
+        let everything = self.presets[i].criteria.use_everything && self.location.fs_path().is_some();
         if everything != self.criteria.use_everything {
             self.criteria.use_everything = everything;
             self.switch_scope(true);
         }
         self.criteria.clone_from(&self.presets[i].criteria);
+        self.criteria.use_everything = everything;
         self.page = Page::General;
         self.focus_pattern = true;
     }

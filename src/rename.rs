@@ -254,6 +254,9 @@ pub fn new_name(path: &Path, e: &FileEntry, index: usize, rules: &Rules) -> Resu
         }
     }
     let full = apply_case(&full, rules.case);
+    if full.ends_with(['.', ' ']) {
+        return Err("names cannot end in a dot or space".into());
+    }
     if full.trim().is_empty() {
         return Err("empty name".into());
     }
@@ -400,47 +403,87 @@ impl RenameTool {
     /// Renames in two phases (via temporary names) so chains and swaps work.
     fn execute(&self, preview: &[Result<String, String>]) -> RenameResult {
         let mut plan = Vec::new();
+        let mut reserved = HashSet::new();
+        let key = |p: &Path| p.to_string_lossy().to_lowercase();
         for ((path, e), p) in self.items.iter().zip(preview) {
-            let Ok(new) = p else { continue };
-            if *new == e.name {
-                continue;
-            }
+            let Ok(new) = p else { return RenameResult::Error("Invalid rename preview.".into()) };
             let target = path.with_file_name(new);
-            let is_case_only = new.eq_ignore_ascii_case(&e.name);
-            let renamed_away = self.items.iter().any(|(p2, _)| *p2 == target);
-            if target.exists() && !is_case_only && !renamed_away {
-                return RenameResult::Error(format!("\"{new}\" already exists - nothing was renamed."));
+            if !reserved.insert(key(&target)) {
+                return RenameResult::Error(format!("Duplicate target: {}", target.display()));
             }
-            plan.push((path.clone(), target));
+            if *new != e.name {
+                plan.push((path.as_path(), target));
+            }
         }
         if plan.is_empty() {
             return RenameResult::Close;
         }
-        let mut errors = Vec::new();
-        let mut staged = Vec::new();
-        for (i, (from, to)) in plan.iter().enumerate() {
-            let tmp = from.with_file_name(format!("~mcren{i}_{}", std::process::id()));
-            match std::fs::rename(from, &tmp) {
-                Ok(()) => staged.push((tmp, to.clone(), from.clone())),
-                Err(e) => errors.push(format!("{}: {e}", from.display())),
+        let sources: HashSet<_> = plan.iter().map(|(from, _)| key(from)).collect();
+        for (_, to) in &plan {
+            if !sources.contains(&key(to)) && !is_vacant(to) {
+                return RenameResult::Error(format!("Target already exists or is inaccessible: {}", to.display()));
             }
         }
-        let mut done = 0;
-        for (tmp, to, from) in staged {
-            match std::fs::rename(&tmp, &to) {
-                Ok(()) => done += 1,
-                Err(e) => {
-                    errors.push(format!("{}: {e}", to.display()));
-                    let _ = std::fs::rename(&tmp, &from);
+        reserved.extend(sources);
+        let mut steps = Vec::with_capacity(plan.len());
+        for (i, (from, to)) in plan.into_iter().enumerate() {
+            let temp = (0..100).map(|attempt| {
+                from.with_file_name(format!("~mcren{i}_{}_{attempt}", std::process::id()))
+            }).find(|p| !reserved.contains(&key(p)) && is_vacant(p));
+            let Some(temp) = temp else {
+                return RenameResult::Error(format!("No free temporary name for {}", from.display()));
+            };
+            steps.push(RenameStep { from, temp, to });
+        }
+        apply_steps(&steps, move_new)
+    }
+}
+
+struct RenameStep<'a> {
+    from: &'a Path,
+    temp: PathBuf,
+    to: PathBuf,
+}
+
+fn is_vacant(path: &Path) -> bool {
+    std::fs::symlink_metadata(path).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+}
+
+// std::fs::rename can replace an unrelated file created after the preview.
+fn move_new(from: &Path, to: &Path) -> std::io::Result<()> {
+    use windows::Win32::Storage::FileSystem::{MoveFileExW, MOVE_FILE_FLAGS};
+    use windows_core::PCWSTR;
+    let (src, dst) = (crate::win::wide_path(from), crate::win::wide_path(to));
+    unsafe { MoveFileExW(PCWSTR(src.as_ptr()), PCWSTR(dst.as_ptr()), MOVE_FILE_FLAGS(0)) }.map_err(Into::into)
+}
+
+fn apply_steps(steps: &[RenameStep<'_>], mut rename: impl FnMut(&Path, &Path) -> std::io::Result<()>) -> RenameResult {
+    // Undo successful moves in reverse order, including completed swaps.
+    let mut undo = Vec::with_capacity(steps.len() * 2);
+    for (from, to) in steps.iter().map(|s| (s.from, s.temp.as_path()))
+        .chain(steps.iter().map(|s| (s.temp.as_path(), s.to.as_path())))
+    {
+        if let Err(error) = rename(from, to) {
+            let mut message = format!("Could not rename {} to {}: {error}", from.display(), to.display());
+            let mut blocked = HashSet::new();
+            for (current, original) in undo.into_iter().rev() {
+                if blocked.contains(current) {
+                    continue;
+                }
+                if let Err(e) = rename(current, original) {
+                    blocked.insert(original);
+                    let source = steps.iter().find(|s| s.temp == original).map_or(original, |s| s.from);
+                    message.push_str(&format!("\nCould not restore {}. File remains at {}: {e}", source.display(), current.display()));
                 }
             }
+            if blocked.is_empty() {
+                message.push_str("\nNo names were changed.");
+            }
+            return RenameResult::Error(message);
         }
-        if errors.is_empty() {
-            RenameResult::Done(format!("Renamed {done} file(s)"))
-        } else {
-            RenameResult::Error(format!("Renamed {done} file(s), {} error(s):\n{}", errors.len(), errors.join("\n")))
-        }
+        undo.push((to, from));
     }
+    RenameResult::Done(format!("Renamed {} file(s)", steps.len()))
 }
 
 #[cfg(test)]
@@ -499,6 +542,49 @@ mod tests {
     }
 
     #[test]
+    fn failure_in_either_phase_restores_the_entire_swap() {
+        let d = tempfile::tempdir().unwrap();
+        let (a, b) = (d.path().join("a"), d.path().join("b"));
+        std::fs::write(&a, b"A").unwrap();
+        std::fs::write(&b, b"B").unwrap();
+        let steps = [
+            RenameStep { from: &a, temp: d.path().join("tmp1"), to: b.clone() },
+            RenameStep { from: &b, temp: d.path().join("tmp2"), to: a.clone() },
+        ];
+        for failure in 1..=4 {
+            let mut calls = 0;
+            let result = apply_steps(&steps, |from, to| {
+                calls += 1;
+                if calls == failure { return Err(std::io::ErrorKind::PermissionDenied.into()); }
+                move_new(from, to)
+            });
+            assert!(matches!(result, RenameResult::Error(_)));
+            assert_eq!(std::fs::read(&a).unwrap(), b"A");
+            assert_eq!(std::fs::read(&b).unwrap(), b"B");
+            assert_eq!(d.path().read_dir().unwrap().count(), 2);
+        }
+    }
+
+    #[test]
+    fn conflict_during_rollback_preserves_both_files_and_reports_location() {
+        let d = tempfile::tempdir().unwrap();
+        let (a, tmp, target) = (d.path().join("a"), d.path().join("tmp"), d.path().join("b"));
+        std::fs::write(&a, b"original").unwrap();
+        let steps = [RenameStep { from: &a, temp: tmp.clone(), to: target.clone() }];
+        let result = apply_steps(&steps, |from, to| {
+            if to == target {
+                std::fs::write(&a, b"external").unwrap();
+                std::fs::write(&target, b"new").unwrap();
+            }
+            move_new(from, to)
+        });
+        assert!(matches!(result, RenameResult::Error(msg) if msg.contains(&*tmp.to_string_lossy())));
+        assert_eq!(std::fs::read(&a).unwrap(), b"external");
+        assert_eq!(std::fs::read(&target).unwrap(), b"new");
+        assert_eq!(std::fs::read(&tmp).unwrap(), b"original");
+    }
+
+    #[test]
     fn swap_names_via_two_phase_rename() {
         let dir = tempfile::tempdir().unwrap();
         let a = dir.path().join("a.txt");
@@ -506,8 +592,11 @@ mod tests {
         std::fs::write(&a, b"A").unwrap();
         std::fs::write(&b, b"B").unwrap();
         let tool = RenameTool::new(vec![(a.clone(), entry("a.txt")), (b.clone(), entry("b.txt"))]);
+        let conflict = dir.path().join(format!("~mcren0_{}_0", std::process::id()));
+        std::fs::write(&conflict, b"keep").unwrap();
         let preview = vec![Ok("b.txt".to_string()), Ok("a.txt".to_string())];
         assert!(matches!(tool.execute(&preview), RenameResult::Done(_)));
+        assert_eq!(std::fs::read(conflict).unwrap(), b"keep");
         assert_eq!(std::fs::read(&a).unwrap(), b"B");
         assert_eq!(std::fs::read(&b).unwrap(), b"A");
     }
