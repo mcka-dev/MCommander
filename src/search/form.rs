@@ -126,6 +126,7 @@ impl SearchWindow {
                 changed = true;
             }
             ui.add_enabled(!c.use_everything, egui::Checkbox::new(&mut c.include_hidden, "Include hidden/system"));
+            ui.add_enabled(!c.use_everything, egui::Checkbox::new(&mut c.search_archives, "Search archives"));
         });
         ui.separator();
         ui.horizontal(|ui| {
@@ -135,13 +136,27 @@ impl SearchWindow {
         ui.add_enabled_ui(c.use_text, |ui| {
             ui.horizontal_wrapped(|ui| {
                 ui.checkbox(&mut c.case_sensitive, "Case sensitive");
-                ui.checkbox(&mut c.regex, "RegEx (text)");
-                if c.regex {
+                ui.add_enabled(!c.hex_text, egui::Checkbox::new(&mut c.regex, "RegEx (text)"));
+                ui.checkbox(&mut c.hex_text, "Hex");
+                if c.hex_text { c.regex = false; }
+                if c.regex || c.hex_text {
                     c.whole_words = false;
                 }
-                ui.add_enabled(!c.regex, egui::Checkbox::new(&mut c.whole_words, "Whole words only"));
+                ui.add_enabled(!c.regex && !c.hex_text, egui::Checkbox::new(&mut c.whole_words, "Whole words only"));
                 ui.checkbox(&mut c.exclude_text, "Not containing text");
             });
+            ui.add_enabled_ui(!c.hex_text && !c.regex && !c.whole_words, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    if ui.selectable_label(c.encodings == 0, "Automatic encoding").clicked() { c.encodings = 0; }
+                    for (label, flag) in super::criteria::ENCODINGS {
+                        let mut enabled = c.encodings & flag != 0;
+                        if ui.checkbox(&mut enabled, label).changed() {
+                            if enabled { c.encodings |= flag } else { c.encodings &= !flag }
+                        }
+                    }
+                });
+            });
+            ui.add_enabled(!c.use_everything && !c.hex_text, egui::Checkbox::new(&mut c.office_xml, "Office XML and EPUB text"));
         });
         if toggle {
             self.switch_scope(false);
@@ -184,14 +199,21 @@ impl SearchWindow {
             self.criteria.use_everything = everything;
             self.switch_scope(true);
         }
+        let current_pattern = self.criteria.pattern.clone();
         self.criteria.clone_from(&self.presets[i].criteria);
+        if self.criteria.pattern.trim() == ">" {
+            self.criteria.pattern = current_pattern;
+        }
         self.criteria.use_everything = everything;
+        if !self.virtual_folder() && let Some(start) = &self.presets[i].start {
+            self.start.clone_from(start);
+        }
         self.page = Page::General;
         self.focus_pattern = true;
     }
 
     fn presets(&mut self, ui: &mut Ui) {
-        ui.weak("Filters and search text are saved in plain text. The folder and panel selection are excluded.");
+          ui.weak("Filters, text and the search folder are stored in the preset. Enter > to keep the current folder on load.");
         ui.horizontal(|ui| {
             ui.label("Name:");
             ui.add(field(&mut self.preset_name, f32::INFINITY).hint_text("Name this search"));
@@ -214,7 +236,12 @@ impl SearchWindow {
                 if !criteria.use_text {
                     criteria.text.clear();
                 }
-                let preset = Preset { name: name.clone(), criteria };
+                let start = self.start.trim();
+                let preset = Preset {
+                    name: name.clone(),
+                    criteria,
+                    start: (!self.virtual_folder() && !start.is_empty() && start != ">").then(|| start.to_owned()),
+                };
                 if let Some(i) = index {
                     self.presets[i] = preset;
                 } else {
@@ -264,6 +291,12 @@ fn advanced(ui: &mut Ui, a: &mut Advanced) {
             }
         }
     });
+    ui.horizontal_wrapped(|ui| {
+        ui.label("Older than");
+        ui.add(field(&mut a.min_age, 60.0).hint_text("Days"));
+        ui.label("Not older than");
+        ui.add(field(&mut a.max_age, 60.0).hint_text("Days"));
+    });
     ui.separator();
     ui.label("File size (inclusive)");
     ui.horizontal_wrapped(|ui| {
@@ -274,10 +307,39 @@ fn advanced(ui: &mut Ui, a: &mut Advanced) {
         ComboBox::from_id_salt("size-unit").width(84.0).show_index(ui, &mut a.unit, UNITS.len(), |i| UNITS[i]);
     });
     ui.weak("Leave either end blank for an open range.");
+    ui.label("Attributes");
     ui.horizontal_wrapped(|ui| {
-        ui.checkbox(&mut a.read_only, "Read-only items");
+        for (label, flag) in super::criteria::ATTRIBUTES {
+            let state = if a.exclude_attrs & flag != 0 {
+                "No"
+            } else if a.require_attrs & flag != 0 || flag == crate::format::ATTR_READONLY && a.read_only {
+                "Yes"
+            } else {
+                "Any"
+            };
+            if ui.button(format!("{label} · {state}")).on_hover_text("Click to cycle Any, Yes and No").clicked() {
+                match state {
+                    "Any" => a.require_attrs |= flag,
+                    "Yes" => { a.require_attrs &= !flag; a.exclude_attrs |= flag; }
+                    _ => a.exclude_attrs &= !flag,
+                }
+                if flag == crate::format::ATTR_READONLY { a.read_only = false; }
+            }
+        }
+    });
+    ui.horizontal_wrapped(|ui| {
         if ui.button("Clear advanced filters").clicked() {
             *a = Advanced::default();
+        }
+    });
+    ui.label("Find duplicate files");
+    ui.horizontal_wrapped(|ui| {
+        use super::duplicates::{CONTENT, NAME, SIZE};
+        for (flag, label) in [(NAME, "Matching name"), (SIZE, "Matching size"), (CONTENT, "Identical contents")] {
+            let mut active = a.duplicates & flag != 0;
+            if ui.checkbox(&mut active, label).changed() {
+                if active { a.duplicates |= flag } else { a.duplicates &= !flag }
+            }
         }
     });
 }

@@ -19,7 +19,7 @@ pub enum Location {
     /// A directory inside an archive. `inner` uses `/`, no leading or trailing slash.
     Archive { archive: PathBuf, inner: String },
     /// A flat list of search results.
-    Results { title: String, items: Arc<Vec<PathBuf>> },
+    Results { title: String, items: Arc<Vec<PathBuf>>, origin: Option<Arc<Location>> },
     /// A Windows namespace folder. Its parsing name is not a filesystem path.
     Shell { title: String, name: String, parent: Option<Arc<Location>> },
     /// Windows Network, or the shared folders on a selected computer.
@@ -31,6 +31,16 @@ pub enum Location {
 impl Location {
     pub fn fs(p: impl Into<PathBuf>) -> Location {
         Location::Fs(normalize_dir(&p.into()))
+    }
+
+    pub fn provider_result(&self, path: &Path) -> Option<Location> {
+        let Self::Results { origin: Some(origin), .. } = self else { return None; };
+        let path = path.to_str()?.to_owned();
+        match &**origin {
+            Self::Archive { archive, .. } => Some(Self::Archive { archive: archive.clone(), inner: path }),
+            Self::Remote { conn, .. } => Some(Self::Remote { conn: conn.clone(), path }),
+            _ => None,
+        }
     }
 
     fn linux() -> Location {
@@ -218,7 +228,8 @@ impl Location {
                     Some((Location::Archive { archive: archive.clone(), inner: up }, name))
                 }
             }
-            Location::Results { .. } | Location::Network(None) => None,
+            Location::Results { origin, .. } => origin.as_deref().map(|loc| (loc.clone(), String::new())),
+            Location::Network(None) => None,
             Location::Shell { title, parent, .. } => Some((parent.as_deref()?.clone(), title.clone())),
             Location::Network(Some(host)) => Some((Location::Network(None), host.clone())),
             Location::Remote { conn, path } => {
@@ -251,7 +262,7 @@ impl Location {
             return Some(target.clone());
         }
         if let Some(path) = &entry.full_path {
-            return Some(Location::fs(path));
+            return self.provider_result(path).or_else(|| Some(Location::fs(path)));
         }
         (!matches!(self, Location::Shell { .. })).then(|| self.child_dir(&entry.name))
     }
@@ -307,6 +318,9 @@ impl Location {
 
     /// Full path of a child entry on disk (not valid inside archives).
     pub fn child_path(&self, entry: &FileEntry) -> Option<PathBuf> {
+        if matches!(self, Self::Results { origin: Some(_), .. }) {
+            return None;
+        }
         if let Some(p) = &entry.full_path {
             return Some(p.clone());
         }
@@ -383,6 +397,7 @@ pub struct FileEntry {
     pub is_parent: bool,
     pub size: u64,
     pub modified: Option<SystemTime>,
+    pub created: Option<SystemTime>,
     pub attrs: u32,
     pub selected: bool,
     /// Size of a directory's contents once computed (Space / Ctrl+L).
@@ -415,6 +430,7 @@ impl FileEntry {
             is_parent: true,
             size: 0,
             modified,
+            created: None,
             attrs,
             selected: false,
             dir_size: None,
@@ -464,6 +480,7 @@ pub enum SortColumn {
     Date,
     Attr,
     Unsorted,
+    Created,
 }
 
 impl SortColumn {
@@ -474,6 +491,7 @@ impl SortColumn {
             3 => SortColumn::Date,
             4 => SortColumn::Attr,
             5 => SortColumn::Unsorted,
+            6 => SortColumn::Created,
             _ => SortColumn::Name,
         }
     }
@@ -486,7 +504,12 @@ impl SortColumn {
             SortColumn::Date => 3,
             SortColumn::Attr => 4,
             SortColumn::Unsorted => 5,
+            SortColumn::Created => 6,
         }
+    }
+
+    pub(crate) fn descending(self) -> bool {
+        matches!(self, Self::Size | Self::Date | Self::Created)
     }
 }
 
@@ -526,6 +549,7 @@ pub fn sort_entries(entries: &mut [FileEntry], spec: SortSpec) {
             SortColumn::Size if a.is_dir && a.dir_size.is_none() && b.dir_size.is_none() => by_name(a, b),
             SortColumn::Size => b.effective_size().cmp(&a.effective_size()).then_with(|| by_name(a, b)),
             SortColumn::Date => b.modified.cmp(&a.modified).then_with(|| by_name(a, b)),
+            SortColumn::Created => b.created.cmp(&a.created).then_with(|| by_name(a, b)),
             SortColumn::Attr => a.attr_text().cmp(&b.attr_text())
                 .then_with(|| by_name(a, b)),
             SortColumn::Unsorted => Ordering::Equal,
@@ -573,22 +597,7 @@ pub fn list_fs(dir: &Path, opts: ListOptions) -> std::io::Result<Vec<FileEntry>>
         if !opts.shows(attrs) {
             continue;
         }
-        let is_dir = attrs & ATTR_DIRECTORY != 0;
-        out.push(FileEntry {
-            name: entry.file_name().to_string_lossy().into_owned(),
-            is_dir,
-            is_parent: false,
-            size: if is_dir { 0 } else { meta.file_size() },
-            modified: meta.modified().ok(),
-            attrs,
-            selected: false,
-            dir_size: None,
-            shell: None,
-            wsl_link: None,
-            full_path: None,
-            display: None,
-            mode: None,
-        });
+        out.push(fs_entry(&entry, &meta));
     }
     if out.iter().any(|entry| !entry.is_parent && entry.is_link()) {
         let mut links = crate::win::wsl::resolve_links(dir);
@@ -603,6 +612,28 @@ pub fn list_fs(dir: &Path, opts: ListOptions) -> std::io::Result<Vec<FileEntry>>
         }
     }
     Ok(out)
+}
+
+fn fs_entry(entry: &std::fs::DirEntry, meta: &std::fs::Metadata) -> FileEntry {
+    use std::os::windows::fs::MetadataExt;
+    let attrs = meta.file_attributes();
+    let is_dir = attrs & ATTR_DIRECTORY != 0;
+    FileEntry {
+        name: entry.file_name().to_string_lossy().into_owned(),
+        is_dir,
+        is_parent: false,
+        size: if is_dir { 0 } else { meta.file_size() },
+        modified: meta.modified().ok(),
+        created: meta.created().ok(),
+        attrs,
+        selected: false,
+        dir_size: None,
+        shell: None,
+        wsl_link: None,
+        full_path: None,
+        display: None,
+        mode: None,
+    }
 }
 
 /// Lists an archive directory from a cached index.
@@ -627,6 +658,7 @@ pub fn list_results(items: &[PathBuf]) -> Vec<FileEntry> {
                 is_parent: false,
                 size: if is_dir { 0 } else { meta.file_size() },
                 modified: meta.modified().ok(),
+                created: meta.created().ok(),
                 attrs,
                 selected: false,
                 dir_size: None,
@@ -641,29 +673,76 @@ pub fn list_results(items: &[PathBuf]) -> Vec<FileEntry> {
 }
 
 /// Recursively lists all files below `dir` (branch view, Ctrl+B).
-pub fn list_branch(dir: &Path, opts: ListOptions, limit: usize) -> Vec<FileEntry> {
+pub fn list_branch(dir: &Path, opts: ListOptions, limit: usize, cancel: &std::sync::atomic::AtomicBool) -> (Vec<FileEntry>, bool) {
+    use std::os::windows::fs::MetadataExt;
+    use std::sync::atomic::Ordering;
     let mut out = Vec::new();
     let mut stack = vec![dir.to_path_buf()];
+    let mut incomplete = false;
     while let Some(d) = stack.pop() {
-        let Ok(list) = list_fs(&d, ListOptions { show_parent_in_root: false, ..opts }) else { continue };
-        for mut e in list.into_iter().filter(|e| !e.is_parent) {
-            let full = d.join(&e.name);
+        if cancel.load(Ordering::Relaxed) {
+            return (out, true);
+        }
+        let Ok(list) = std::fs::read_dir(&d) else {
+            incomplete = true;
+            continue;
+        };
+        let mut links = None;
+        for entry in list {
+            if cancel.load(Ordering::Relaxed) {
+                return (out, true);
+            }
+            let Ok(entry) = entry else { incomplete = true; continue; };
+            let Ok(meta) = entry.metadata() else { incomplete = true; continue; };
+            if !opts.shows(meta.file_attributes()) {
+                continue;
+            }
+            let mut e = fs_entry(&entry, &meta);
+            if e.is_link()
+                && let Some(link) = links.get_or_insert_with(|| crate::win::wsl::resolve_links(&d)).remove(&e.name)
+            {
+                e.is_dir = matches!(link, WslLink::Directory(_));
+                e.wsl_link = Some(Arc::new(link));
+            }
+            let full = entry.path();
             if e.is_dir {
                 if !e.is_link() {
                     stack.push(full);
                 }
                 continue;
             }
+            if out.len() >= limit {
+                return (out, true);
+            }
             let rel = full.strip_prefix(dir).unwrap_or(&full).to_string_lossy().into_owned();
             e.display = Some(rel);
             e.full_path = Some(full);
             out.push(e);
-            if out.len() >= limit {
-                return out;
-            }
         }
     }
-    out
+    (out, incomplete)
+}
+
+#[cfg(test)]
+#[test]
+fn branch_listing_marks_limits_and_cancellation_and_retains_relative_paths() {
+    let dir = tempfile::tempdir().unwrap();
+    let sub = dir.path().join("nested");
+    std::fs::create_dir(&sub).unwrap();
+    std::fs::write(sub.join("one"), "").unwrap();
+    std::fs::write(sub.join("two"), "").unwrap();
+    let opts = ListOptions::default();
+    let cancel = std::sync::atomic::AtomicBool::new(false);
+    let (all, incomplete) = list_branch(dir.path(), opts, 2, &cancel);
+    assert_eq!(all.len(), 2);
+    assert!(!incomplete);
+    assert!(all.iter().all(|e| e.display.as_deref().is_some_and(|p| p.starts_with("nested\\"))));
+    let (partial, incomplete) = list_branch(dir.path(), opts, 1, &cancel);
+    assert_eq!(partial.len(), 1);
+    assert!(incomplete);
+    cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+    let (cancelled, incomplete) = list_branch(dir.path(), opts, 2, &cancel);
+    assert!(cancelled.is_empty() && incomplete);
 }
 
 #[derive(Default, Debug)]
@@ -687,7 +766,7 @@ impl OccupiedSpace {
     }
 }
 
-pub fn occupied_space(paths: &[PathBuf], target: Option<&Path>, cancel: &std::sync::atomic::AtomicBool) -> OccupiedSpace {
+pub fn occupied_space(paths: &[PathBuf], target: Option<&Path>, cancel: &std::sync::atomic::AtomicBool, ignored: &crate::ignore_list::IgnoreList) -> OccupiedSpace {
     let target_unit = target.and_then(crate::win::cluster_size);
     let mut total = OccupiedSpace { source: Some(0), target: target_unit.map(|_| 0), ..Default::default() };
     let mut previous = None;
@@ -708,7 +787,7 @@ pub fn occupied_space(paths: &[PathBuf], target: Option<&Path>, cancel: &std::sy
         if meta.is_dir() {
             total.dirs += 1;
             let before = (total.source, total.target);
-            match scan_dir_size(path, cancel, true, |size| total.add_allocation(size, unit, target_unit)) {
+            match scan_dir_size(path, cancel, true, ignored, |size| total.add_allocation(size, unit, target_unit)) {
                 Ok((bytes, files, dirs)) => {
                     total.bytes = total.bytes.saturating_add(bytes);
                     total.files += files;
@@ -730,15 +809,15 @@ pub fn occupied_space(paths: &[PathBuf], target: Option<&Path>, cancel: &std::sy
 }
 
 /// Total size and counts of a directory tree; stops early when `cancel` is set.
-pub fn dir_size(dir: &Path, cancel: &std::sync::atomic::AtomicBool) -> (u64, u64, u64) {
-    scan_dir_size(dir, cancel, false, |_| {}).unwrap_or_default()
+pub fn dir_size(dir: &Path, cancel: &std::sync::atomic::AtomicBool, ignored: &crate::ignore_list::IgnoreList) -> (u64, u64, u64) {
+    scan_dir_size(dir, cancel, false, ignored, |_| {}).unwrap_or_default()
 }
 
-pub fn directory_bytes(dir: &Path, cancel: &std::sync::atomic::AtomicBool) -> std::io::Result<u64> {
-    scan_dir_size(dir, cancel, true, |_| {}).map(|(bytes, _, _)| bytes)
+pub fn directory_bytes(dir: &Path, cancel: &std::sync::atomic::AtomicBool, ignored: &crate::ignore_list::IgnoreList) -> std::io::Result<u64> {
+    scan_dir_size(dir, cancel, true, ignored, |_| {}).map(|(bytes, _, _)| bytes)
 }
 
-fn scan_dir_size(dir: &Path, cancel: &std::sync::atomic::AtomicBool, strict: bool, mut on_file: impl FnMut(u64)) -> std::io::Result<(u64, u64, u64)> {
+fn scan_dir_size(dir: &Path, cancel: &std::sync::atomic::AtomicBool, strict: bool, ignored: &crate::ignore_list::IgnoreList, mut on_file: impl FnMut(u64)) -> std::io::Result<(u64, u64, u64)> {
     use std::os::windows::fs::MetadataExt;
     use std::sync::atomic::Ordering;
 
@@ -763,7 +842,11 @@ fn scan_dir_size(dir: &Path, cancel: &std::sync::atomic::AtomicBool, strict: boo
             let Some(e) = read(item, strict)? else { continue };
             let Some(m) = read(e.metadata(), strict)? else { continue };
             let attrs = m.file_attributes();
-            if attrs & ATTR_DIRECTORY != 0 {
+            let is_dir = attrs & ATTR_DIRECTORY != 0;
+            if !ignored.is_empty() && ignored.hides_below(&e.path(), is_dir, Some(&d)) {
+                continue;
+            }
+            if is_dir {
                 dirs += 1;
                 if attrs & ATTR_REPARSE == 0 {
                     stack.push(e.path());
@@ -940,6 +1023,7 @@ mod tests {
             is_parent: false,
             size,
             modified: None,
+            created: None,
             attrs: 0,
             selected: false,
             dir_size: None,
@@ -1083,6 +1167,23 @@ mod tests {
         assert_eq!(file.size, 5);
         assert!(list.iter().any(|e| e.name == "sub" && e.is_dir));
         let cancel = std::sync::atomic::AtomicBool::new(false);
-        assert_eq!(dir_size(dir.path(), &cancel), (5, 1, 1));
+        assert_eq!(dir_size(dir.path(), &cancel, &Default::default()), (5, 1, 1));
+    }
+
+    #[test]
+    fn recursive_counts_skip_ignored_files_and_subtrees() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("folder");
+        std::fs::create_dir_all(dir.join("cache")).unwrap();
+        std::fs::write(dir.join("cache/retained.log"), b"cache").unwrap();
+        std::fs::write(dir.join("hidden.bak"), b"backup").unwrap();
+        std::fs::write(dir.join("visible.txt"), b"abc").unwrap();
+        let ignored = crate::ignore_list::IgnoreList::parse("*.bak\ncache\\");
+        let cancel = std::sync::atomic::AtomicBool::new(false);
+        assert_eq!(directory_bytes(&dir, &cancel, &ignored).unwrap(), 3);
+        assert_eq!(dir_size(&dir, &cancel, &ignored), (3, 1, 0));
+        let totals = occupied_space(&[dir], Some(root.path()), &cancel, &ignored);
+        assert_eq!((totals.bytes, totals.files, totals.dirs), (3, 1, 1));
+        assert!(!totals.incomplete);
     }
 }

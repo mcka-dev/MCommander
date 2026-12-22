@@ -147,10 +147,12 @@ pub fn checked(app: &App, cmd: &Cmd) -> Option<bool> {
         Cmd::Thumbnails => tab.view == ViewMode::Thumbs,
         Cmd::SortBy(c) => tab.sort.column == *c,
         Cmd::ReverseSort => tab.sort.reverse,
-        Cmd::ShowAll => tab.filter == FileFilter::All,
+        Cmd::ShowAll => tab.filter == FileFilter::All && !tab.only_selected,
+        Cmd::ShowOnlySelected => tab.only_selected,
         Cmd::ShowPrograms => tab.filter == FileFilter::Programs,
         Cmd::ShowCustom => matches!(tab.filter, FileFilter::Custom(_)),
         Cmd::ToggleHidden => app.cfg.show_hidden && app.cfg.show_system,
+        Cmd::ToggleIgnoreList => app.cfg.ignore_enabled,
         Cmd::QuickView => app.quick_view,
         Cmd::BranchView => tab.branch,
         Cmd::QuickFilter => !tab.search_text.is_empty(),
@@ -263,6 +265,9 @@ fn fkey_bar(app: &mut App, ui: &mut Ui) {
     for (i, (label, cmd)) in keys.into_iter().enumerate() {
         let r = Rect::from_min_size(pos2(full.left() + i as f32 * w, full.top()), vec2(w, full.height()));
         let resp = ui.allocate_rect(r, Sense::click());
+        if ui.rect_contains_pointer(r) && matches!(cmd, Cmd::View | Cmd::Edit | Cmd::Delete | Cmd::DeleteNow) {
+            app.drop_target = Some(DropTarget::Key(cmd.clone()));
+        }
         if resp.hovered() {
             ui.painter().rect_filled(r.shrink(1.0), 2.0, pal.hover);
         }
@@ -639,6 +644,9 @@ fn tab_bar(app: &mut App, ui: &mut Ui, rect: Rect, side: Side) {
         let w = (galley.size().x + 16.0).max(40.0).min(max_width);
         let r = Rect::from_min_size(pos2(x, rect.top() + 2.0), vec2(w, rect.height() - 2.0));
         let resp = ui.interact(r, egui::Id::unique(("tab", side.index(), i)), Sense::click());
+        if ui.rect_contains_pointer(r) {
+            app.drop_target = Some(DropTarget::Folder(tab.loc.clone()));
+        }
         let fill = if i == panel_active { pal.tab_active } else if resp.hovered() { pal.hover } else { pal.tab_inactive };
         ui.painter().rect(r, egui::CornerRadius { nw: 3, ne: 3, sw: 0, se: 0 }, fill, Stroke::new(1.0, pal.border), StrokeKind::Inside);
         ui.painter().with_clip_rect(r.shrink(2.0)).galley(pos2(r.left() + 8.0, r.center().y - galley.size().y / 2.0), galley, pal.text);
@@ -665,7 +673,13 @@ fn path_header(app: &mut App, ui: &mut Ui, rect: Rect, side: Side) {
         filter => filter.mask().to_owned(),
     };
     if tab.branch {
-        suffix.push_str("  [branch view]");
+        suffix.push_str(if tab.loading.is_some() {
+            "  [scanning subfolders… Esc to cancel]"
+        } else if tab.branch_incomplete {
+            "  [branch view incomplete]"
+        } else {
+            "  [branch view]"
+        });
     }
     if !tab.search_text.is_empty() {
         suffix.push_str(&format!("  [search: {}]", tab.search_text));
@@ -970,7 +984,7 @@ fn column_header(app: &mut App, ui: &mut Ui, rect: Rect, side: Side, list_width:
             _ => left,
         };
         if sorted {
-            let descending = matches!(column, SortColumn::Size | SortColumn::Date) != sort.reverse;
+            let descending = column.descending() != sort.reverse;
             let center = pos2(tx - arrow_space + arrow_size * 0.5, r.center().y);
             let arrow_rect = Rect::from_center_size(center, vec2(arrow_size, arrow_size));
             paint_icons::paint(&content, arrow_rect, Icon::SortArrow { descending }, pal.text);
@@ -1078,7 +1092,9 @@ fn draw_icon(app: &mut App, ui: &Ui, r: Rect, e: &FileEntry, full: Option<std::p
         paint_drive_icon(&mut app.icons, ui.painter(), letter, r, app.pal.text);
         return;
     }
-    match app.icons.for_entry(e, full) {
+    let custom = (!e.is_dir).then(|| crate::associations::icon(&app.cfg.associations, &e.name)).flatten()
+        .and_then(|path| app.icons.for_resource(std::path::Path::new(path), 0, 16));
+    match custom.or_else(|| app.icons.for_entry(e, full)) {
         Some(tex) => {
             let tint = if e.is_hidden() { Color32::from_white_alpha(140) } else { Color32::WHITE };
             ui.painter().image(tex, r, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), tint);
@@ -1154,6 +1170,10 @@ fn file_list(app: &mut App, ui: &mut Ui, body: Rect, side: Side) {
     let pal = app.pal.clone();
     let rh = file_row_height(app);
     let view = app.tab(side).view;
+    let custom = match view {
+        ViewMode::Custom(index) if index < app.cfg.column_sets.len() => Some(index),
+        _ => None,
+    };
     let n = app.tab(side).entries.len();
     let fnt = font(app);
     let cells_in = |span: f32, cell: f32| (span / cell).floor().max(1.0) as usize;
@@ -1169,24 +1189,49 @@ fn file_list(app: &mut App, ui: &mut Ui, body: Rect, side: Side) {
     let cell = vec2(THUMB_CELL, THUMB_CELL + rh);
     let trows = cells_in(rect.height(), cell.y);
     let mut tcols = cells_in(rect.width(), cell.x);
-    let hscroll = view == ViewMode::Brief && n.div_ceil(rows) > ncols_vis;
     let vscroll = match view {
-        ViewMode::Full => n > rows,
+        ViewMode::Full | ViewMode::Custom(_) => n > rows,
         ViewMode::Thumbs => n.div_ceil(tcols) > trows,
         ViewMode::Brief => false,
     };
+    let available = rect.width() - if vscroll { SCROLL_W } else { 0.0 };
+    let custom_scroll = custom.is_some_and(|index| {
+        let set = &app.cfg.column_sets[index];
+        set.scroll && set.width(available).1.ceil() > available.ceil()
+    });
+    let hscroll = custom_scroll || view == ViewMode::Brief && n.div_ceil(rows) > ncols_vis;
     let mut list_rect = rect;
     if hscroll {
         list_rect.max.y = (rect.bottom() - SCROLL_W).max(rect.top());
         rows = cells_in(list_rect.height(), rh);
     }
+    let vscroll = vscroll || view.detailed() && n > rows;
     if vscroll {
         list_rect.max.x = (rect.right() - SCROLL_W).max(rect.left());
         tcols = cells_in(list_rect.width(), cell.x);
     }
-    column_header(app, ui, header, side, list_rect.width());
+    let custom_scroll_id = egui::Id::unique(("custom-column-scroll", app.tab(side).id, custom));
+    let (custom_name_width, custom_width, offset) = if let Some(index) = custom {
+        let set = &app.cfg.column_sets[index];
+        let (name_width, width) = set.width(list_rect.width());
+        let max_offset = if custom_scroll { (width.ceil() - list_rect.width().ceil()).max(0.0) as usize } else { 0 };
+        let offset = ui.data_mut(|data| data.get_temp::<usize>(custom_scroll_id)).unwrap_or(0).min(max_offset);
+        let sort = app.tab(side).sort;
+        if let Some((column, menu, point)) = set.header(ui, &pal, header.with_max_x(list_rect.right()), header.left() - offset as f32, name_width, side, &fnt, sort) {
+            if menu {
+                app.open_view_mode_menu(side, point);
+            } else {
+                app.active = side;
+                app.pending.push(Cmd::SortBy(column));
+            }
+        }
+        (name_width, width, offset)
+    } else {
+        column_header(app, ui, header, side, list_rect.width());
+        (0.0, 0.0, 0)
+    };
     let max_top = match view {
-        ViewMode::Full => n.saturating_sub(rows),
+        ViewMode::Full | ViewMode::Custom(_) => n.saturating_sub(rows),
         ViewMode::Brief => n.div_ceil(rows).saturating_sub(ncols_vis) * rows,
         ViewMode::Thumbs => n.div_ceil(tcols).saturating_sub(trows) * tcols,
     };
@@ -1202,7 +1247,7 @@ fn file_list(app: &mut App, ui: &mut Ui, body: Rect, side: Side) {
         tab.grid_cols = if view == ViewMode::Thumbs { tcols } else { ncols_vis };
         if tab.follow_cursor {
             match view {
-                ViewMode::Full => {
+                ViewMode::Full | ViewMode::Custom(_) => {
                     if tab.cursor < tab.top {
                         tab.top = tab.cursor;
                     } else if tab.cursor >= tab.top + rows {
@@ -1240,7 +1285,7 @@ fn file_list(app: &mut App, ui: &mut Ui, body: Rect, side: Side) {
         if lines != 0 {
             let tab = app.tab_mut(side);
             let step = match view {
-                ViewMode::Full => lines.unsigned_abs(),
+                ViewMode::Full | ViewMode::Custom(_) => lines.unsigned_abs(),
                 ViewMode::Brief => lines.unsigned_abs() * rows,
                 // One grid row per wheel notch (three "lines").
                 ViewMode::Thumbs => lines.unsigned_abs().div_ceil(3) * tcols,
@@ -1256,7 +1301,7 @@ fn file_list(app: &mut App, ui: &mut Ui, body: Rect, side: Side) {
         }
         let row = ((p.y - list_rect.top()) / rh).floor() as usize;
         let i = match view {
-            ViewMode::Full => top + row,
+            ViewMode::Full | ViewMode::Custom(_) => top + row,
             ViewMode::Brief => {
                 let col = ((p.x - list_rect.left()) / col_w).floor() as usize;
                 if row >= rows || col >= ncols_vis {
@@ -1310,6 +1355,16 @@ fn file_list(app: &mut App, ui: &mut Ui, body: Rect, side: Side) {
     let top = app.tab(side).top;
     let n = app.tab(side).entries.len();
     let hit_at = |p| index_at(p, top).filter(|&i| i < n);
+    if (app.drag.is_some() || ui.input(|input| !input.raw.dropped_files.is_empty()))
+        && let Some(index) = ui.input(|input| input.pointer.latest_pos()).and_then(hit_at)
+    {
+        let tab = app.tab(side);
+        let entry = &tab.entries[index];
+        let same = app.drag.as_ref().is_some_and(|drag| drag.side == side && drag.names.contains(&entry.name));
+        if !same && let Some(target) = entry_drop_location(&tab.loc, entry) {
+            app.drop_target = Some(DropTarget::Folder(target));
+        }
+    }
     if let Some((pos, mods)) = primary_press
         && let Some(i) = hit_at(pos)
     {
@@ -1365,7 +1420,7 @@ fn file_list(app: &mut App, ui: &mut Ui, body: Rect, side: Side) {
     let cols = columns(app, list_rect.width(), side);
     let loc = app.tab(side).loc.clone();
     let visible_count = match view {
-        ViewMode::Full => rows + 1,
+        ViewMode::Full | ViewMode::Custom(_) => rows + 1,
         ViewMode::Brief => rows * ncols_vis,
         ViewMode::Thumbs => tcols * (trows + 1),
     };
@@ -1395,9 +1450,10 @@ fn file_list(app: &mut App, ui: &mut Ui, body: Rect, side: Side) {
             continue;
         }
         let (row_rect, name_w) = match view {
-            ViewMode::Full => {
+            ViewMode::Full | ViewMode::Custom(_) => {
                 let y = list_rect.top() + (i - top) as f32 * rh;
-                (Rect::from_min_size(pos2(list_rect.left(), y), vec2(list_rect.width(), rh)), cols[0] + cols[1])
+                let name_width = if custom.is_some() { custom_name_width } else { cols[0] + cols[1] };
+                (Rect::from_min_size(pos2(list_rect.left(), y), vec2(list_rect.width(), rh)), name_width)
             }
             ViewMode::Brief => (brief_cell_rect(i - top), col_w),
             ViewMode::Thumbs => unreachable!("drawn above"),
@@ -1412,14 +1468,17 @@ fn file_list(app: &mut App, ui: &mut Ui, body: Rect, side: Side) {
             painter.rect_stroke(row_rect.shrink(1.0), 0.0, Stroke::new(1.0, pal.accent), StrokeKind::Inside);
         }
         let color = if e.selected { pal.marked } else if e.is_hidden() { pal.text_dim } else { pal.text };
-        let icon_r = Rect::from_min_size(pos2(row_rect.left() + FILE_ICON_INSET, row_rect.center().y - FILE_ICON_W / 2.0), vec2(FILE_ICON_W, FILE_ICON_W));
-        draw_icon(app, ui, icon_r, &e, loc.child_path(&e), matches!(loc, Location::Network(None)));
-        let name_x = row_rect.left() + FILE_NAME_INSET;
+        let name_left = row_rect.left() - offset as f32;
+        let icon_r = Rect::from_min_size(pos2(name_left + FILE_ICON_INSET, row_rect.center().y - FILE_ICON_W / 2.0), vec2(FILE_ICON_W, FILE_ICON_W));
+        if icon_r.intersects(list_rect) {
+            draw_icon(app, ui, icon_r, &e, loc.child_path(&e), matches!(loc, Location::Network(None)));
+        }
+        let name_x = name_left + FILE_NAME_INSET;
         if renaming == Some(i) {
             continue;
         }
         let name = entry_name(&e, app.cfg.dir_brackets);
-        let name_rect = Rect::from_min_max(pos2(name_x, row_rect.top()), pos2(row_rect.left() + name_w - FILE_NAME_PAD, row_rect.bottom())).intersect(list_rect);
+        let name_rect = Rect::from_min_max(pos2(name_x, row_rect.top()), pos2(name_left + name_w - FILE_NAME_PAD, row_rect.bottom())).intersect(list_rect);
         let name_painter = painter.with_clip_rect(name_rect);
         let galley = if view == ViewMode::Brief && name_rect.is_positive() {
             name_painter.layout_job(brief_name_job(name, &fnt, name_rect.width()))
@@ -1439,7 +1498,9 @@ fn file_list(app: &mut App, ui: &mut Ui, body: Rect, side: Side) {
             active_name = Some(Rect::from_min_size(name_rect.min, vec2(galley.size().x, name_rect.height())).intersect(name_rect));
         }
         name_painter.galley(pos2(name_x, row_rect.center().y - galley.size().y / 2.0), galley, color);
-        if view == ViewMode::Full {
+        if let Some(index) = custom {
+            app.cfg.column_sets[index].draw_row(&painter, list_rect, pos2(name_left + name_w, row_rect.top()), rh, &e, &fnt, color);
+        } else if view.detailed() {
             let mut x = list_rect.left() + cols[0] + cols[1];
             painter.text(pos2(x + cols[2] - 4.0, row_rect.center().y), Align2::RIGHT_CENTER, entry_size_text(&e), fnt.clone(), color);
             x += cols[2];
@@ -1468,13 +1529,16 @@ fn file_list(app: &mut App, ui: &mut Ui, body: Rect, side: Side) {
     // Inline rename editor.
     if let Some(r) = app.rename.as_mut().filter(|r| r.side == side) {
         let page_size = match view {
-            ViewMode::Full => rows,
+            ViewMode::Full | ViewMode::Custom(_) => rows,
             ViewMode::Brief => rows * ncols_vis,
             ViewMode::Thumbs => trows * tcols,
         };
         if (top..top + page_size).contains(&r.index) {
             let row_rect = match view {
-                ViewMode::Full => Rect::from_min_size(pos2(list_rect.left() + 21.0, list_rect.top() + (r.index - top) as f32 * rh - 1.0), vec2(cols[0] + cols[1] - 22.0, rh + 2.0)),
+                ViewMode::Full | ViewMode::Custom(_) => {
+                    let width = if custom.is_some() { custom_name_width } else { cols[0] + cols[1] };
+                    Rect::from_min_size(pos2(list_rect.left() + 21.0, list_rect.top() + (r.index - top) as f32 * rh - 1.0), vec2(width.min(list_rect.width()) - 22.0, rh + 2.0))
+                }
                 ViewMode::Brief => {
                     let cell = brief_cell_rect(r.index - top);
                     let left = cell.left() + FILE_NAME_INSET - 2.0;
@@ -1532,15 +1596,23 @@ fn file_list(app: &mut App, ui: &mut Ui, body: Rect, side: Side) {
 
     // Scroll bar (full and thumbnails view: vertical; brief view: horizontal).
     // `unit` = entries per scroll step (a row, a column or a grid row).
-    let vtrack = Rect::from_min_max(pos2(list_rect.right(), rect.top()), rect.max);
+    let vtrack = Rect::from_min_max(pos2(list_rect.right(), rect.top()), pos2(rect.right(), list_rect.bottom()));
     match view {
-        ViewMode::Full if vscroll => scrollbar(app, ui, vtrack, side, n, rows, true, 1),
+        ViewMode::Full | ViewMode::Custom(_) if vscroll => scrollbar(app, ui, vtrack, side, n, rows, true, 1),
         ViewMode::Thumbs if vscroll => scrollbar(app, ui, vtrack, side, n.div_ceil(tcols), trows, true, tcols),
         ViewMode::Brief if hscroll => {
             let track = Rect::from_min_max(pos2(rect.left(), list_rect.bottom()), rect.max);
             scrollbar(app, ui, track, side, n.div_ceil(rows), ncols_vis, false, rows);
         }
         _ => {}
+    }
+    if custom_scroll {
+        let track = Rect::from_min_max(pos2(rect.left(), list_rect.bottom()), pos2(list_rect.right(), rect.bottom()));
+        if let Some(next) = scroll_track_with_step(ui, &pal, custom_scroll_id, track, custom_width.ceil() as usize,
+            list_rect.width().ceil() as usize, false, offset, 24)
+        {
+            ui.data_mut(|data| data.insert_temp(custom_scroll_id, next));
+        }
     }
 }
 
@@ -1617,7 +1689,7 @@ fn right_button_select(app: &mut App, ui: &Ui, side: Side, list_rect: Rect, inde
             _ => (p.y < list_rect.top(), p.y > list_rect.bottom()),
         };
         let step = match view {
-            ViewMode::Full => 1,
+            ViewMode::Full | ViewMode::Custom(_) => 1,
             ViewMode::Brief => tab.page_rows.max(1),
             ViewMode::Thumbs => tab.grid_cols.max(1),
         };
@@ -1946,69 +2018,57 @@ fn quick_view(app: &mut App, ui: &mut Ui, rect: Rect) {
     let side = app.active;
     let tab = app.tab(side);
     let entry = tab.cursor_entry().cloned();
-    let path = entry.as_ref().and_then(|e| tab.loc.child_path(e));
-    let Some((path, entry)) = path.zip(entry) else {
+    let source = app.source_at(side, tab.cursor);
+    let Some((mut source, entry)) = source.zip(entry) else {
+        app.preview = None;
         ui.painter().text(rect.center(), Align2::CENTER_CENTER, "Quick view: no file under cursor", font(app), pal.text_dim);
         return;
     };
-    if app.preview.as_ref().is_none_or(|(p, _)| *p != path) {
-        let preview = build_preview(ui.ctx(), &path, &entry);
-        app.preview = Some((path.clone(), preview));
+    if let Some(crate::win::wsl::WslLink::File(path) | crate::win::wsl::WslLink::Directory(path)) = entry.wsl_link.as_deref() {
+        source = crate::ops::Source::Fs(path.clone());
+    }
+    if app.preview.as_ref().is_none_or(|preview| !preview.is_current(&source, entry.modified)) {
+        app.preview = Some(crate::quick_preview::QuickPreview::start(ui.ctx(), source, entry, tab.ignored.clone()));
     }
     let inner = rect.shrink(6.0);
-    match &app.preview {
-        Some((_, Preview::Text(t))) => {
+    let font = font(app);
+    match app.preview.as_mut().map(crate::quick_preview::QuickPreview::get) {
+        Some(Preview::Text(t)) => {
             let galley = ui.painter().layout(t.clone(), FontId::monospace(app.cfg.font_size - 0.5), pal.text, inner.width());
             ui.painter().with_clip_rect(inner).galley(inner.min, galley, pal.text);
         }
-        Some((_, Preview::Image(tex, [w, h]))) => {
+        Some(Preview::Image(tex, [w, h])) => {
             let scale = (inner.width() / *w as f32).min(inner.height() / *h as f32).min(1.0);
             let size = vec2(*w as f32 * scale, *h as f32 * scale);
             let r = Rect::from_center_size(inner.center(), size);
             ui.painter().image(tex.id(), r, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
         }
-        Some((_, Preview::Info(t))) => {
-            let galley = ui.painter().layout(t.clone(), font(app), pal.text, inner.width());
+        Some(Preview::Info(t)) => {
+            let galley = ui.painter().layout(t.clone(), font, pal.text, inner.width());
             ui.painter().galley(inner.min, galley, pal.text);
         }
         None => {}
     }
 }
 
-fn build_preview(ctx: &egui::Context, path: &std::path::Path, e: &FileEntry) -> Preview {
-    if e.is_dir {
-        let cancel = std::sync::atomic::AtomicBool::new(false);
-        let (bytes, files, dirs) = if e.is_parent { (0, 0, 0) } else { crate::vfs::dir_size(path, &cancel) };
-        return Preview::Info(format!(
-            "{}\n\nFolder\n{} bytes in {} file(s) and {} folder(s)",
-            path.display(),
-            format::thousands(bytes),
-            files,
-            dirs
-        ));
-    }
-    if crate::viewer::is_image(path) {
-        if let Ok(img) = image::open(path) {
-            // `thumbnail` would also enlarge small images.
-            let img = if img.width() > 1600 || img.height() > 1600 { img.thumbnail(1600, 1600) } else { img }.to_rgba8();
-            let size = [img.width() as usize, img.height() as usize];
-            let tex = ctx.load_texture("quickview", egui::ColorImage::from_rgba_unmultiplied(size, img.as_raw()), egui::TextureOptions::LINEAR);
-            return Preview::Image(tex, size);
-        }
-    }
-    match crate::viewer::read_head(path, 64 * 1024) {
-        Ok(bytes) if !crate::viewer::looks_binary(&bytes) => Preview::Text(crate::viewer::decode(&bytes)),
-        _ => Preview::Info(format!(
-            "{}\n\n{}\n{} bytes\nModified {}",
-            path.display(),
-            crate::win::type_name(&e.name, false),
-            format::thousands(e.size),
-            e.modified.map(format::datetime_secs).unwrap_or_default()
-        )),
-    }
+// ---- drag & drop ---------------------------------------------------------------------------
+
+pub(crate) enum DropTarget {
+    Key(Cmd),
+    Folder(Location),
 }
 
-// ---- drag & drop ---------------------------------------------------------------------------
+fn entry_drop_location(loc: &Location, entry: &FileEntry) -> Option<Location> {
+    if entry.is_parent {
+        return loc.parent().map(|(parent, _)| parent);
+    }
+    if let Some(directory) = loc.entry_dir(entry) {
+        return Some(directory);
+    }
+    let path = loc.child_path(entry)?;
+    crate::archive::format_of(&entry.name).filter(|format| format.writable())
+        .map(|_| Location::Archive { archive: path, inner: String::new() })
+}
 
 fn draw_drag_overlay(app: &mut App, ui: &mut Ui) {
     let Some(drag) = &mut app.drag else { return };
@@ -2024,8 +2084,10 @@ fn draw_drag_overlay(app: &mut App, ui: &mut Ui) {
                 (None, 1) => drag.names[0].clone(),
                 (None, n) => format!("{n} items"),
             };
-            let shift = ui.input(|i| i.modifiers.shift);
-            let label = format!("{} {}", if shift { "Move" } else { "Copy" }, text);
+            let modifiers = ui.input(|i| i.modifiers);
+            let verb = if modifiers.ctrl && modifiers.shift { "Create shortcut" }
+                else if modifiers.shift || modifiers.alt { "Move" } else { "Copy" };
+            let label = format!("{verb} {text}");
             let painter = ui.ctx().layer_painter(egui::LayerId::new(egui::Order::Tooltip, egui::Id::unique("dragtip")));
             let galley = painter.layout_no_wrap(label, FontId::proportional(app.cfg.font_size), app.pal.text);
             let r = Rect::from_min_size(p + vec2(14.0, 10.0), galley.size() + vec2(10.0, 6.0));
@@ -2057,60 +2119,35 @@ fn draw_drag_overlay(app: &mut App, ui: &mut Ui) {
     }
     let drag = app.drag.take().unwrap();
     let Some(p) = pointer.filter(|_| drag.active) else { return };
-    let shift = ui.input(|i| i.modifiers.shift);
+    let modifiers = ui.input(|i| i.modifiers);
     if app.bar_areas.iter().any(|r| r.contains(p)) {
         // On a button bar: start the button's program with the files.
         let files = app.dragged_paths(&drag);
         let ctx = ui.ctx().clone();
-        app.drop_on_bar(&ctx, p, files, shift);
+        app.drop_on_bar(&ctx, p, files, modifiers.shift);
+        return;
+    }
+    if let Some(target) = app.drop_target.take() {
+        let sources = app.drag_sources(&drag);
+        app.active = drag.side;
+        app.drop_at_target(sources, target, modifiers);
         return;
     }
     if let Some(dest) = app.tree_folder_at(p) {
         // On a separate tree: into the folder under the pointer.
         let sources = app.drag_sources(&drag);
-        app.drop_into_folder(sources, &dest, shift);
+        app.drop_at_target(sources, DropTarget::Folder(Location::fs(dest)), modifiers);
         return;
     }
-    // Drop target: a directory row under the pointer, else the panel's directory.
+    // Drop on the panel's directory when no more specific target was hit.
     let target_side = [Side::Left, Side::Right].into_iter().find(|s| app.list_rects[s.index()].contains(p));
     let Some(ts) = target_side else { return };
-    let rh = file_row_height(app);
     let tab = app.tab(ts);
-    let row = tab.top + ((p.y - app.list_rects[ts.index()].top()) / rh).floor() as usize;
-    let over_dir = tab
-        .entries
-        .get(row)
-        .filter(|e| e.is_dir && tab.view == ViewMode::Full && !(ts == drag.side && drag.names.contains(&e.name)))
-        .cloned();
-    let dest_loc = match over_dir {
-        Some(e) if e.is_parent => tab.loc.parent().map(|(l, _)| l),
-        Some(e) => tab.loc.entry_dir(&e),
-        // A folder from a tree may also go into its own panel's directory.
-        None if ts != drag.side || !drag.paths.is_empty() => Some(tab.loc.clone()),
-        None => None,
-    };
-    let Some(dest_loc) = dest_loc else { return };
-    if let (Some(dir), false) = (dest_loc.fs_path(), drag.paths.is_empty()) {
-        let sources = app.drag_sources(&drag);
-        app.drop_into_folder(sources, &dir.to_path_buf(), shift);
-        return;
-    }
-    // Select the dragged entries so the transfer dialog acts on them.
+    if ts == drag.side && drag.paths.is_empty() { return; }
+    let dest_loc = tab.loc.clone();
     let sources = app.drag_sources(&drag);
     app.active = drag.side;
-    let target = match &dest_loc {
-        Location::Fs(_) | Location::WslAlias { .. } | Location::Archive { .. } | Location::Remote { .. } => format!("{}*.*", dest_loc.transfer_path()),
-        _ => return,
-    };
-    let src_dir = app.tab(drag.side).loc.host_dir();
-    app.dialog = Some(crate::dialogs::Dialog::Transfer {
-        mv: shift,
-        label: format!("{} {} item(s) to:", if shift { "Move" } else { "Copy" }, sources.len()),
-        sources,
-        target,
-        src_dir,
-        init: true,
-    });
+    app.drop_at_target(sources, DropTarget::Folder(dest_loc), modifiers);
 }
 
 fn handle_external_drop(app: &mut App, ui: &mut Ui) {
@@ -2122,6 +2159,10 @@ fn handle_external_drop(app: &mut App, ui: &mut Ui) {
     if let Some(at) = p.filter(|at| app.bar_areas.iter().any(|r| r.contains(*at))) {
         let (ctx, shift) = (ui.ctx().clone(), ui.input(|i| i.modifiers.shift));
         app.drop_on_bar(&ctx, at, dropped, shift);
+        return;
+    }
+    if let Some(target) = app.drop_target.take() {
+        app.drop_at_target(dropped.into_iter().map(crate::ops::Source::Fs).collect(), target, ui.input(|i| i.modifiers));
         return;
     }
     if let Some(dest) = p.and_then(|at| app.tree_folder_at(at)) {
@@ -2142,6 +2183,8 @@ fn handle_external_drop(app: &mut App, ui: &mut Ui) {
         sources: dropped.into_iter().map(crate::ops::Source::Fs).collect(),
         target: format!("{}*.*", loc.transfer_path()),
         src_dir,
+        verify: app.cfg.verify_copy && loc.fs_path().is_some(),
+        extra: Default::default(),
         init: true,
     });
 }
@@ -2368,6 +2411,206 @@ pub fn wheel_lines(ui: &Ui, row_h: f32, page: usize) -> isize {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn new_folder_dialog_creates_zip_and_ftp_subfolders_and_preserves_a_file_collision() {
+        use crate::remote::live_tests::servers;
+        use std::{io::Write, time::{Duration, Instant}};
+
+        let root = tempfile::tempdir().unwrap();
+        let zip_path = root.path().join("archive.zip");
+        let mut archive = zip::ZipWriter::new(std::fs::File::create(&zip_path).unwrap());
+        archive.start_file("file.txt", zip::write::SimpleFileOptions::default()).unwrap();
+        archive.write_all(b"preserve").unwrap();
+        drop(archive.finish().unwrap());
+        let (mut app, ctx) = test_app(root.path(), ViewMode::Full);
+        app.active = Side::Left;
+        app.go(Side::Left, Location::Archive { archive: zip_path.clone(), inner: String::new() }, None);
+        let mkdir = |app: &mut App, name: &str| {
+            app.exec(&ctx, Cmd::MkDir);
+            let Some(crate::dialogs::Dialog::Input { text, .. }) = &mut app.dialog else { panic!("Expected F7 dialog") };
+            *text = name.into();
+            draw_frame(app, &ctx, vec![]);
+            draw_frame(app, &ctx, dialog_key(Key::Enter));
+        };
+        let wait = |app: &mut App, ready: &dyn Fn(&App) -> bool| {
+            let deadline = Instant::now() + Duration::from_secs(8);
+            while !ready(app) {
+                draw_frame(app, &ctx, vec![]);
+                assert!(Instant::now() < deadline);
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        };
+        let finished = |app: &App| matches!(app.dialog, Some(crate::dialogs::Dialog::Message { .. }));
+        mkdir(&mut app, "Резервная папка");
+        wait(&mut app, &finished);
+        assert!(matches!(app.dialog, Some(crate::dialogs::Dialog::Message { error: false, .. })));
+        assert!(crate::archive::ArchiveIndex::open(&zip_path).unwrap().items.iter()
+            .any(|entry| entry.path == "Резервная папка" && entry.is_dir));
+        app.dialog = None;
+        let original = std::fs::read(&zip_path).unwrap();
+        mkdir(&mut app, "file.txt/child");
+        wait(&mut app, &finished);
+        assert!(matches!(app.dialog, Some(crate::dialogs::Dialog::Message { error: true, .. })));
+        assert_eq!(std::fs::read(&zip_path).unwrap(), original);
+
+        app.dialog = None;
+        let remote_root = tempfile::tempdir().unwrap();
+        let port = servers::ftp(remote_root.path(), None);
+        app.startup_paths.push_back((Side::Left, format!("ftp://127.0.0.1:{port}"), false, false, false));
+        wait(&mut app, &|app| app.atab().loc.remote().is_some() && app.atab().loading.is_none());
+        mkdir(&mut app, "<1-2>Folder [C]");
+        wait(&mut app, &|app| app.atab().index_of("Folder 2").is_some());
+        assert!(remote_root.path().join("Folder 1").is_dir());
+        assert!(remote_root.path().join("Folder 2").is_dir());
+    }
+
+    #[test]
+    fn archive_test_logs_failure_and_success_without_file_names() {
+        use std::time::{Duration, Instant};
+        let root = tempfile::tempdir().unwrap();
+        let good = root.path().join("good.zip");
+        let bad = root.path().join("bad.zip");
+        let archive = zip::ZipWriter::new(std::fs::File::create(good).unwrap());
+        drop(archive.finish().unwrap());
+        std::fs::write(bad, b"broken zip").unwrap();
+        let log = root.path().join("operations.log");
+        let (mut app, ctx) = test_app(root.path(), ViewMode::Full);
+        app.cfg.operation_log.enabled = true;
+        app.cfg.operation_log.path = log.to_string_lossy().into_owned();
+        app.cfg.operation_log.flags = crate::operation_log::ARCHIVES;
+        for entry in &mut app.atab_mut().entries {
+            entry.selected = matches!(entry.name.as_str(), "good.zip" | "bad.zip");
+        }
+        app.exec(&ctx, Cmd::TestArchive);
+        let deadline = Instant::now() + Duration::from_secs(8);
+        while app.dialog.is_none() {
+            draw_frame(&mut app, &ctx, vec![]);
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(matches!(app.dialog, Some(crate::dialogs::Dialog::Message { error: true, .. })));
+        let text = std::fs::read_to_string(log).unwrap();
+        assert!(text.contains("Test archives: partial failure processed=1/2 bytes=0 errors=1"));
+        assert!(!text.contains(".zip"));
+    }
+
+    #[test]
+    fn custom_columns_persist_and_numbered_commands_sort_the_intended_panel() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::write(root.path().join("a.txt"), b"a").unwrap();
+        std::fs::write(root.path().join("z.txt"), b"larger").unwrap();
+        let (mut app, ctx) = test_app(root.path(), ViewMode::Full);
+        let ini = crate::ini::Ini::parse(concat!(
+            "[ColumnSet0]\nName=File details\nNameWidth=128\nStretch=0\nScroll=1\n",
+            "Field0=2\nTitle0=Bytes on disk\nWidth0=112\nRight0=1\n",
+            "Field1=6\nTitle1=Creation time\nWidth1=128\n",
+        ));
+        app.cfg.column_sets = crate::custom_columns::read(&ini);
+        app.active = Side::Left;
+        app.exec(&ctx, crate::commands::tc_command("cm_RightCustomView1").unwrap().cmd.clone());
+        assert_eq!(app.active, Side::Left);
+        assert_eq!(app.tab(Side::Right).view, ViewMode::Custom(0));
+        app.exec(&ctx, crate::commands::tc_command("6302").unwrap().cmd.clone());
+        let tab = app.tab(Side::Right);
+        assert_eq!(tab.sort.column, SortColumn::Size);
+        assert!(tab.index_of("z.txt") < tab.index_of("a.txt"));
+        assert!(tab.entries[tab.index_of("a.txt").unwrap()].created.is_some());
+        let frame = render_frame(&mut app, &ctx, egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1400.0, 620.0))),
+            ..Default::default()
+        });
+        assert!(popup_label_visible(&frame, "Creation time"));
+        app.save_config();
+        let saved = crate::config::Config::load(app.cfg.file.clone());
+        assert_eq!(saved.column_sets, app.cfg.column_sets);
+        assert_eq!(saved.right.view, ViewMode::Custom(0));
+        app.cfg.column_sets.clear();
+        app.save_config();
+        assert!(crate::config::Config::load(app.cfg.file.clone()).column_sets.is_empty());
+    }
+
+    #[test]
+    fn drop_targets_keep_the_selected_folder_archive_and_files() {
+        let root = tempfile::tempdir().unwrap();
+        let folder = root.path().join("sub dir");
+        let archive = root.path().join("archive.zip");
+        let file = root.path().join("selected.txt");
+        std::fs::create_dir(&folder).unwrap();
+        std::fs::write(&archive, b"").unwrap();
+        std::fs::write(&file, b"selected").unwrap();
+        let (mut app, _) = test_app(root.path(), ViewMode::Full);
+        let tab = app.tab(Side::Right);
+        let target = |name| entry_drop_location(&tab.loc, &tab.entries[tab.index_of(name).unwrap()]);
+        let Some(Location::Archive { archive: candidate, inner }) = target("archive.zip") else {
+            panic!("expected a writable archive destination");
+        };
+        assert_eq!(candidate, archive);
+        assert!(inner.is_empty());
+        assert!(target("selected.txt").is_none());
+        let dest = target("sub dir").unwrap();
+        assert_eq!(dest.fs_path(), Some(folder.as_path()));
+        app.drop_at_target(vec![crate::ops::Source::Fs(file.clone())], DropTarget::Folder(dest), egui::Modifiers::ALT);
+        let Some(crate::dialogs::Dialog::Transfer { mv, sources, target, .. }) = app.dialog.take() else {
+            panic!("expected the drop to open the transfer dialog");
+        };
+        assert!(mv);
+        assert!(matches!(sources.as_slice(), [crate::ops::Source::Fs(path)] if path == &file));
+        assert!(target.contains("sub dir"));
+        app.drop_at_target(vec![crate::ops::Source::Fs(file.clone())], DropTarget::Key(Cmd::View), egui::Modifiers::NONE);
+        assert_eq!(app.viewers.len(), 1);
+        assert!(file.is_file());
+    }
+
+    #[test]
+    fn startup_loads_two_servers_in_separate_tabs_without_stealing_panel_focus() {
+        use crate::remote::live_tests::servers;
+        use std::time::{Duration, Instant};
+
+        let root = tempfile::tempdir().unwrap();
+        let left = tempfile::tempdir().unwrap();
+        let right = tempfile::tempdir().unwrap();
+        std::fs::write(left.path().join("left.txt"), b"left").unwrap();
+        std::fs::write(right.path().join("right.txt"), b"right").unwrap();
+        let left_port = servers::ftp(left.path(), None);
+        let right_port = servers::ftp(right.path(), None);
+        let (mut app, ctx) = test_app(root.path(), ViewMode::Full);
+        app.active = Side::Left;
+        app.startup_paths.extend([
+            (Side::Left, format!("ftp://anonymous:sample-password@127.0.0.1:{left_port}"), false, false, true),
+            (Side::Right, format!("ftp://127.0.0.1:{right_port}"), false, false, true),
+        ]);
+        let deadline = Instant::now() + Duration::from_secs(8);
+        while app.tab(Side::Left).index_of("left.txt").is_none() || app.tab(Side::Right).index_of("right.txt").is_none() {
+            draw_frame(&mut app, &ctx, vec![]);
+            if let Some(crate::dialogs::Dialog::Message { text, .. }) = &app.dialog {
+                panic!("{text}");
+            }
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(app.active, Side::Left);
+        assert_eq!(app.panels[0].tabs.len(), 2);
+        assert_eq!(app.panels[1].tabs.len(), 2);
+        assert_eq!(app.remote_drives.len(), 2);
+        assert!(app.cfg.ftp_history.iter().all(|url| !url.contains("sample-password")));
+    }
+
+    #[test]
+    fn startup_file_list_can_open_in_a_new_tab() {
+        let root = tempfile::tempdir().unwrap();
+        let file = root.path().join("файл.txt");
+        let list = root.path().join("list.txt");
+        std::fs::write(&file, b"").unwrap();
+        std::fs::write(&list, file.to_str().unwrap()).unwrap();
+        let (mut app, ctx) = test_app(root.path(), ViewMode::Full);
+        app.startup_paths.push_back((Side::Right, format!("LOADLIST:{}", list.display()), false, false, true));
+        draw_frame(&mut app, &ctx, vec![]);
+        assert!(matches!(app.tab(Side::Right).loc, Location::Results { .. }));
+        assert_eq!(app.panels[1].tabs.len(), 2);
+        assert_eq!(app.tab(Side::Right).entries.len(), 1);
+        assert_eq!(app.tab(Side::Right).entries[0].name, "файл.txt");
+    }
 
     #[test]
     fn alt_shift_enter_counts_local_and_remote_folders_in_the_active_panel() {
@@ -3032,6 +3275,62 @@ mod tests {
     }
 
     #[test]
+    fn new_item_dialog_creates_ranges_in_the_right_panel_and_handles_quoted_local_lists() {
+        let dirs = tempfile::tempdir().unwrap();
+        let left = dirs.path().join("left");
+        let right = dirs.path().join("right");
+        std::fs::create_dir(&left).unwrap();
+        std::fs::create_dir(&right).unwrap();
+        let (mut app, ctx) = test_app(&left, ViewMode::Brief);
+        app.go(Side::Right, Location::fs(&right), None);
+        app.active = Side::Left;
+        app.cfg.editor.clear();
+        app.exec(&ctx, Cmd::MkDirOther);
+        let Some(crate::dialogs::Dialog::Input { text, .. }) = &mut app.dialog else { panic!("Expected F7 dialog") };
+        *text = "<2-3>Folder [C:2]".into();
+        draw_frame(&mut app, &ctx, vec![]);
+        draw_frame(&mut app, &ctx, dialog_key(Key::Enter));
+        wait_for_job(&app.jobs[0], |progress| progress.finished);
+        assert!(right.join("Folder 02").is_dir() && right.join("Folder 03").is_dir());
+        assert!(!left.join("Folder 02").exists());
+        draw_frame(&mut app, &ctx, vec![]);
+
+        app.exec(&ctx, Cmd::EditNew);
+        let Some(crate::dialogs::Dialog::Input { text, .. }) = &mut app.dialog else { panic!("Expected Shift+F4 dialog") };
+        *text = "\"Документ 1.txt\" \"Документ 2.txt\"".into();
+        draw_frame(&mut app, &ctx, vec![]);
+        draw_frame(&mut app, &ctx, dialog_key(Key::Enter));
+        assert!(left.join("Документ 1.txt").is_file() && left.join("Документ 2.txt").is_file());
+    }
+
+    #[test]
+    fn saved_search_selects_and_copies_the_same_files_with_an_independent_rename_mask() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("source");
+        let dest = dir.path().join("dest");
+        std::fs::create_dir(&root).unwrap();
+        std::fs::create_dir(&dest).unwrap();
+        for (name, data) in [("small.txt", "a"), ("large.txt", "large"), ("other.md", "large")] {
+            std::fs::write(root.join(name), data).unwrap();
+        }
+        let (mut app, ctx) = test_app(&root, ViewMode::Brief);
+        let mut criteria = crate::search::Criteria { pattern: r"\.txt$".into(), name_regex: true, ..Default::default() };
+        criteria.advanced.min_size = "4".into();
+        app.cfg.search_presets.push(crate::search::Preset { name: "Text files".into(), criteria, start: None });
+        app.select_by_filter(">Text files", true, true);
+        let names: Vec<_> = app.atab().entries.iter().filter(|e| e.selected).map(|e| e.name.as_str()).collect();
+        assert_eq!(names, ["large.txt"]);
+        app.exec(&ctx, Cmd::SelectAll);
+        let sources = app.sources(app.active);
+        app.start_transfer(false, sources, &format!("{}\\new_**.bak", dest.display()), Some(root), false,
+            crate::dialogs::TransferOptions { filter: ">Text files".into(), ..Default::default() });
+        wait_for_job(&app.jobs[0], |progress| progress.finished);
+        assert!(app.jobs[0].progress().errors.is_empty());
+        assert_eq!(std::fs::read(dest.join("new_large.bak")).unwrap(), b"large");
+        assert_eq!(std::fs::read_dir(dest).unwrap().count(), 1);
+    }
+
+    #[test]
     fn form_enter_uses_focused_cancel_or_submits_from_the_text_field() {
         use crate::dialogs::{Dialog, InputKind};
 
@@ -3052,6 +3351,14 @@ mod tests {
         assert!(frame.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Rect(r)
             if r.stroke.color == app.pal.accent && r.rect.contains(ok) && !r.rect.contains(cancel))));
         draw_frame(&mut app, &ctx, dialog_key(Key::Tab));
+        let focused = ctx.memory(|m| m.focused()).and_then(|id| ctx.read_response(id)).unwrap();
+        assert!(focused.rect.contains(dialog_label(&frame, "Verify after copying")));
+        for _ in 0..3 {
+            draw_frame(&mut app, &ctx, dialog_key(Key::Tab));
+            if ctx.memory(|m| m.focused()).and_then(|id| ctx.read_response(id)).is_some_and(|r| r.rect.contains(cancel)) {
+                break;
+            }
+        }
         let focused = ctx.memory(|m| m.focused()).and_then(|id| ctx.read_response(id)).unwrap();
         assert!(focused.rect.contains(cancel));
         draw_frame(&mut app, &ctx, dialog_key(Key::Enter));
@@ -3129,7 +3436,7 @@ mod tests {
             std::fs::write(&destination, b"Keep destination content").unwrap();
             let (mut app, ctx) = test_app(dir.path(), ViewMode::Brief);
             ctx.all_styles_mut(|style| style.animation_time = 0.0);
-            app.start_transfer(false, vec![crate::ops::Source::Fs(source)], destination.to_str().unwrap(), None);
+            app.start_transfer(false, vec![crate::ops::Source::Fs(source)], destination.to_str().unwrap(), None, false, Default::default());
             wait_for_job(&app.jobs[0], |progress| progress.conflict.is_some());
 
             draw_frame(&mut app, &ctx, vec![]);
@@ -3432,7 +3739,7 @@ mod tests {
             }
             app.start_connect(ConnectRequest {
                 side: Side::Left, name: name.into(), params, site: None, store_password: false,
-                accepted: Vec::new(), adhoc: false, filter: None,
+                accepted: Vec::new(), adhoc: false, filter: None, startup: None,
             });
         };
         let wait_for = |app: &mut App, action, ready: &dyn Fn(&App) -> bool| {
@@ -4166,9 +4473,9 @@ mod tests {
         ctx.all_styles_mut(|style| style.animation_time = 0.0);
         let screen = Rect::from_min_size(Pos2::ZERO, vec2(1200.0, 420.0));
         let long_text = (0..40).map(|i| format!("Line {i}")).collect::<Vec<_>>().join("\n");
-        let entries = (0..40).map(|i| crate::config::HotlistEntry {
-            name: format!("Folder {i}"), path: dir.path().to_string_lossy().into_owned(),
-        }).collect();
+        let entries = (0..40).map(|i| crate::config::HotlistEntry::path(
+            format!("Folder {i}"), dir.path().to_string_lossy(),
+        )).collect();
         app.cfg.sites = (0..40).map(|i| Site::new(&format!("Connection {i}"), ConnParams::new(Protocol::Ftp, "localhost"))).collect();
 
         for (dialog, title, action, scrolls) in [
@@ -4312,22 +4619,26 @@ mod tests {
             app.go(side, Location::fs(&current), None);
             app.active = side.other();
             let path = favorite.to_string_lossy().into_owned();
-            app.cfg.hotlist.push(crate::config::HotlistEntry { name: "Favorite".into(), path: path.clone() });
-            let frame = timed_frame(&mut app, &ctx, 0.0, vec![]);
+            app.cfg.hotlist.push(crate::config::HotlistEntry::path("Favorite", path.clone()));
+            let render = |app: &mut App, time: f64, events| render_frame(app, &ctx, egui::RawInput {
+                time: Some(time), events, screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1600.0, 500.0))),
+                ..Default::default()
+            });
+            let frame = render(&mut app, 0.0, vec![]);
             let rect = ctx.read_response(egui::Id::unique(("hdrpath", side.index()))).unwrap().rect;
             let at = rect.right_center() - vec2(8.0, 0.0);
             assert!(painted_text(&frame, rect).all(|(text, _)| text.pos.x + text.galley.size().x < at.x));
             let click = || [true, false].into_iter().flat_map(|pressed| pointer_button(at, pressed, egui::Modifiers::NONE));
             let delay = ctx.options(|o| o.input_options.max_double_click_delay);
             if same_frame {
-                timed_frame(&mut app, &ctx, 1.0, click().chain(click()).collect());
+                render(&mut app, 1.0, click().chain(click()).collect());
             } else {
-                timed_frame(&mut app, &ctx, 1.0, click().collect());
+                render(&mut app, 1.0, click().collect());
                 assert!(app.popup.is_none() && app.path_edit.is_none());
                 assert_eq!(app.tab(side).loc, Location::fs(&current));
-                timed_frame(&mut app, &ctx, 1.0 + delay / 2.0, click().collect());
+                render(&mut app, 1.0 + delay / 2.0, click().collect());
             }
-            timed_frame(&mut app, &ctx, 1.0 + delay * 2.0, vec![]);
+            render(&mut app, 1.0 + delay * 2.0, vec![]);
             assert_eq!(app.active, side);
             assert_eq!(app.tab(side).loc, Location::fs(&current));
             assert!(app.path_edit.is_none());
@@ -4335,7 +4646,7 @@ mod tests {
             assert!(matches!(popup.placement, PopupPlacement::Point(pos) if pos == at));
             assert_eq!(popup.items.iter().filter_map(|item| item.cmd.as_ref()).cloned().collect::<Vec<_>>(),
                 [Cmd::GotoPath(path), Cmd::AddToHotlist, Cmd::ConfigureHotlist]);
-            timed_frame(&mut app, &ctx, 2.0 + delay * 2.0, dialog_key(Key::Enter));
+            render(&mut app, 2.0 + delay * 2.0, dialog_key(Key::Enter));
             assert_eq!(app.tab(side).loc, Location::fs(&favorite));
             assert_eq!(app.tab(side.other()).loc, Location::fs(dir.path()));
         }
@@ -4432,6 +4743,37 @@ mod tests {
     }
 
     #[test]
+    fn hotlist_import_restores_nested_menus_commands_and_both_panel_paths() {
+        let root = tempfile::tempdir().unwrap();
+        let left = root.path().join("Два слова");
+        let right = root.path().join("Target");
+        std::fs::create_dir(&left).unwrap();
+        std::fs::create_dir(&right).unwrap();
+        let (mut app, ctx) = test_app(root.path(), ViewMode::Brief);
+        let ini = crate::ini::Ini::parse(&format!(
+            "[DirMenu]\nmenu1=-Work\nmenu2=-Nested\nmenu3=Two panels\ncmd3=Cd \"{}\"\npath3=cd \"{}\"\nmenu4=Brief\ncmd4=cm_SrcShort\nmenu5=--\nmenu6=--\n",
+            left.display(), right.display(),
+        ));
+        app.cfg.import_tc(&ini);
+        app.cfg.save().unwrap();
+        assert_eq!(crate::config::Config::load(app.cfg.file.clone()).hotlist, app.cfg.hotlist);
+
+        app.active = Side::Left;
+        app.exec(&ctx, Cmd::Hotlist);
+        for title in ["Work", "Nested", "Two panels"] {
+            let command = app.popup.take().unwrap().items.into_iter().find(|item| item.label == title).unwrap().cmd.unwrap();
+            app.exec(&ctx, command);
+        }
+        assert_eq!(app.active, Side::Left);
+        assert_eq!(app.tab(Side::Left).loc.fs_path().unwrap(), left);
+        assert_eq!(app.tab(Side::Right).loc.fs_path().unwrap(), right);
+
+        app.exec(&ctx, Cmd::Full);
+        app.exec(&ctx, Cmd::ApplyHotlist(app.cfg.hotlist[3].clone()));
+        assert_eq!(app.tab(Side::Left).view, ViewMode::Brief);
+    }
+
+    #[test]
     fn hotlist_editor_edits_the_selected_entry_and_saves_only_on_ok() {
         use crate::config::{Config, HotlistEntry};
         use egui::{Event, Modifiers};
@@ -4439,8 +4781,8 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let (mut app, ctx) = test_app(dir.path(), ViewMode::Brief);
         let original = [
-            HotlistEntry { name: "First shortcut".into(), path: r"D:\First".into() },
-            HotlistEntry { name: "Second shortcut".into(), path: r"\\server\Second".into() },
+            HotlistEntry::path("First shortcut", r"D:\First"),
+            HotlistEntry::path("Second shortcut", r"\\server\Second"),
         ];
         app.cfg.hotlist = original.to_vec();
         let screen = Rect::from_min_size(Pos2::ZERO, vec2(640.0, 420.0));
@@ -4483,8 +4825,8 @@ mod tests {
         click(&mut app, "OK");
         assert!(app.dialog.is_none());
         assert_eq!(app.cfg.hotlist[..2], original);
-        assert_eq!(app.cfg.hotlist[2], HotlistEntry { name: "-".into(), path: String::new() });
-        assert_eq!(app.cfg.hotlist[3], HotlistEntry { name: "Archive shortcut".into(), path: r"D:\Archive".into() });
+        assert_eq!(app.cfg.hotlist[2], HotlistEntry::path("-", ""));
+        assert_eq!(app.cfg.hotlist[3], HotlistEntry::path("Archive shortcut", r"D:\Archive"));
         assert_eq!(Config::load(app.cfg.file.clone()).hotlist, app.cfg.hotlist);
     }
 
@@ -4944,7 +5286,7 @@ mod tests {
         std::fs::create_dir_all(&child).unwrap();
         let file = folder.join("item.txt");
         std::fs::write(&file, b"test").unwrap();
-        let results = Location::Results { title: "Search".into(), items: std::sync::Arc::new(vec![child.clone(), file]) };
+        let results = Location::Results { title: "Search".into(), items: std::sync::Arc::new(vec![child.clone(), file]), origin: None };
         for (name, expected) in [("child", child), ("item.txt", folder)] {
             let (mut app, ctx) = test_app(dir.path(), ViewMode::Full);
             app.go(app.active, results.clone(), Some(name));

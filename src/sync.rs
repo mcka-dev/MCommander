@@ -4,9 +4,11 @@
 use crate::mask::MaskSet;
 use crate::theme::Palette;
 use egui::{RichText, Ui};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, channel};
 use std::time::SystemTime;
 
@@ -47,7 +49,96 @@ fn default_action(s: State) -> Action {
     }
 }
 
+pub(crate) fn compare_dates(
+    left: Option<SystemTime>, right: Option<SystemTime>,
+) -> std::cmp::Ordering {
+    let (Some(left), Some(right)) = (left, right) else { return std::cmp::Ordering::Equal };
+    let tolerance = std::time::Duration::from_secs(2);
+    if left.duration_since(right).is_ok_and(|delta| delta > tolerance) {
+        std::cmp::Ordering::Greater
+    } else if right.duration_since(left).is_ok_and(|delta| delta > tolerance) {
+        std::cmp::Ordering::Less
+    } else {
+        std::cmp::Ordering::Equal
+    }
+}
 type FileMap = BTreeMap<String, (String, u64, Option<SystemTime>)>;
+type FileInfo = (u64, Option<SystemTime>);
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct SyncCopy {
+    pub from: PathBuf,
+    pub to: PathBuf,
+    pub size: u64,
+    source: FileInfo,
+    target: Option<FileInfo>,
+    from_root: PathBuf,
+    to_root: PathBuf,
+}
+
+impl SyncCopy {
+    pub fn validate(&self) -> Result<(), String> {
+        for (root, path, expected) in [
+            (&self.from_root, &self.from, Some(self.source)),
+            (&self.to_root, &self.to, self.target),
+        ] {
+            let relative = path.strip_prefix(root).map_err(|e| e.to_string())?;
+            if crate::archive::safe_join(root, &relative.to_string_lossy()).as_deref() != Some(path) {
+                return Err(format!("Path changed since comparison: {}", path.display()));
+            }
+            match path.symlink_metadata() {
+                Ok(m) if m.is_file() && Some((m.len(), Some(m.modified().map_err(|e| e.to_string())?))) == expected => {}
+                Err(e) if e.kind() == io::ErrorKind::NotFound && expected.is_none() => {}
+                Ok(_) | Err(_) => return Err(format!("File changed since comparison: {}", path.display())),
+            }
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct SyncPlan {
+    pub copies: Vec<SyncCopy>,
+    pub ask_overwrites: bool,
+    directions: [(usize, u64); 2],
+}
+
+impl SyncPlan {
+    pub fn summary(&self) -> String {
+        let [(lr, lb), (rl, rb)] = self.directions;
+        format!("Left to right: {lr} file(s), {}\nRight to left: {rl} file(s), {}", crate::format::human(lb), crate::format::human(rb))
+    }
+}
+
+type ContentCache = HashMap<(PathBuf, PathBuf), (FileInfo, FileInfo, bool)>;
+
+struct CompareState {
+    cache: Option<Arc<Mutex<ContentCache>>>,
+    cancel: Arc<AtomicBool>,
+    ignored: Arc<crate::ignore_list::IgnoreList>,
+}
+
+impl CompareState {
+    fn check(&self) -> Result<(), String> {
+        if self.cancel.load(Ordering::Relaxed) { Err("Cancelled.".into()) } else { Ok(()) }
+    }
+
+    fn matches(&self, left: PathBuf, right: PathBuf, a: FileInfo, b: FileInfo) -> Result<bool, String> {
+        let Some(cache) = &self.cache else { return Ok(true) };
+        let key = (left, right);
+        if let Some((_, _, equal)) = cache.lock().unwrap().get(&key).filter(|(old_a, old_b, _)| *old_a == a && *old_b == b) {
+            return Ok(*equal);
+        }
+        let equal = crate::ops::compare_files_while(&key.0, &key.1, || !self.cancel.load(Ordering::Relaxed))
+            .map_err(|e| format!("{} / {}: {e}", key.0.display(), key.1.display()))?.is_none();
+        let mut cache = cache.lock().unwrap();
+        if cache.len() >= 8192 {
+            cache.clear();
+        }
+        cache.insert(key, (a, b, equal));
+        Ok(equal)
+    }
+}
 
 fn check_name(names: &mut BTreeMap<String, String>, root: &Path, key: &str, path: &str) -> Result<(), String> {
     if let Some(other) = names.insert(key.to_owned(), path.to_owned()) {
@@ -56,7 +147,7 @@ fn check_name(names: &mut BTreeMap<String, String>, root: &Path, key: &str, path
     Ok(())
 }
 
-fn collect(root: &Path, subdirs: bool, mask: &MaskSet) -> Result<(FileMap, BTreeMap<String, String>), String> {
+fn collect(root: &Path, subdirs: bool, mask: &MaskSet, state: &CompareState) -> Result<(FileMap, BTreeMap<String, String>), String> {
     let mut out = BTreeMap::new();
     let mut names = BTreeMap::new();
     let mut dirs = BTreeMap::new();
@@ -66,8 +157,12 @@ fn collect(root: &Path, subdirs: bool, mask: &MaskSet) -> Result<(FileMap, BTree
         let explain = |e: io::Error| format!("{}: {e}", dir.display());
         let rd = std::fs::read_dir(&dir).map_err(explain)?;
         for e in rd {
+            state.check()?;
             let e = e.map_err(explain)?;
             let m = e.metadata().map_err(|error| format!("{}: {error}", e.path().display()))?;
+            if !state.ignored.is_empty() && state.ignored.hides(&e.path(), m.is_dir()) {
+                continue;
+            }
             let name = e.file_name();
             let name = name.to_str().ok_or_else(|| format!("Unsupported file name: {}", e.path().display()))?;
             let path = rel.join(name).into_os_string().into_string().unwrap();
@@ -94,9 +189,10 @@ fn collect(root: &Path, subdirs: bool, mask: &MaskSet) -> Result<(FileMap, BTree
 }
 
 /// Compares two directory trees (case-insensitive paths, 2 s time tolerance).
-pub fn compare(left: &Path, right: &Path, subdirs: bool, mask: &MaskSet, ignore_date: bool) -> Result<Vec<Item>, String> {
-    let (l, ld) = collect(left, subdirs, mask)?;
-    let (r, rd) = collect(right, subdirs, mask)?;
+fn compare_with(left: &Path, right: &Path, subdirs: bool, mask: &MaskSet, ignore_date: bool, options: &CompareState) -> Result<Vec<Item>, String> {
+    options.check()?;
+    let (l, ld) = collect(left, subdirs, mask, options)?;
+    let (r, rd) = collect(right, subdirs, mask, options)?;
     for (key, path) in &ld {
         if r.contains_key(key) || rd.get(key).is_some_and(|other| other != path) {
             return Err(format!("Conflicting directory in the comparison: {path}"));
@@ -108,22 +204,31 @@ pub fn compare(left: &Path, right: &Path, subdirs: bool, mask: &MaskSet, ignore_
     let mut keys: Vec<&String> = l.keys().chain(r.keys()).collect();
     keys.sort();
     keys.dedup();
-    Ok(keys.into_iter()
+    if !options.ignored.is_empty() {
+        keys.retain(|key| {
+            let lpath = l.get(*key).or_else(|| r.get(*key)).map(|(rel, _, _)| left.join(rel));
+            let rpath = r.get(*key).or_else(|| l.get(*key)).map(|(rel, _, _)| right.join(rel));
+            !lpath.is_some_and(|path| options.ignored.hides(&path, false))
+                && !rpath.is_some_and(|path| options.ignored.hides(&path, false))
+        });
+    }
+    keys.into_iter()
         .map(|k| {
+            options.check()?;
             let a = l.get(k);
             let b = r.get(k);
             let state = match (a, b) {
                 (Some(_), None) => State::LeftOnly,
                 (None, Some(_)) => State::RightOnly,
-                (Some((_, sa, ta)), Some((_, sb, tb))) => {
-                    let secs = |t: &Option<SystemTime>| t.and_then(|t| t.duration_since(SystemTime::UNIX_EPOCH).ok()).map(|d| d.as_secs() as i64);
-                    let diff = match (secs(ta), secs(tb)) {
-                        (Some(x), Some(y)) => x - y,
-                        _ => 0,
-                    };
-                    if ignore_date || diff.abs() <= 2 {
-                        if sa == sb { State::Equal } else { State::Differ }
-                    } else if diff > 0 {
+                (Some((left_path, sa, ta)), Some((right_path, sb, tb))) => {
+                    let order = compare_dates(*ta, *tb);
+                    if ignore_date || order.is_eq() {
+                        if sa == sb && options.matches(left.join(left_path), right.join(right_path), (*sa, *ta), (*sb, *tb))? {
+                            State::Equal
+                        } else {
+                            State::Differ
+                        }
+                    } else if order.is_gt() {
                         State::LeftNewer
                     } else {
                         State::RightNewer
@@ -132,7 +237,7 @@ pub fn compare(left: &Path, right: &Path, subdirs: bool, mask: &MaskSet, ignore_
                 (None, None) => State::Equal,
             };
             let rel = a.or(b).map(|(s, _, _)| s.clone()).unwrap_or_default();
-            Item {
+            Ok(Item {
                 rel,
                 left_rel: a.map(|(path, _, _)| path.clone()),
                 right_rel: b.map(|(path, _, _)| path.clone()),
@@ -140,15 +245,15 @@ pub fn compare(left: &Path, right: &Path, subdirs: bool, mask: &MaskSet, ignore_
                 right: b.map(|(_, s, t)| (*s, *t)),
                 state,
                 action: default_action(state),
-            }
+            })
         })
-        .collect())
+        .collect()
 }
 
 pub enum SyncResult {
     Open,
     Close,
-    Start(Vec<(PathBuf, PathBuf)>),
+    Start(SyncPlan),
 }
 
 pub struct SyncTool {
@@ -157,10 +262,15 @@ pub struct SyncTool {
     mask: String,
     subdirs: bool,
     ignore_date: bool,
+    by_content: bool,
+    content_cache: Arc<Mutex<ContentCache>>,
+    cancel: Arc<AtomicBool>,
     show: [bool; 4],
     items: Vec<Item>,
     running: Option<Receiver<Result<Vec<Item>, String>>>,
     status: String,
+    confirm: Option<SyncPlan>,
+    pub(crate) ignored: Arc<crate::ignore_list::IgnoreList>,
 }
 
 impl SyncTool {
@@ -171,29 +281,41 @@ impl SyncTool {
             mask: "*.*".into(),
             subdirs: true,
             ignore_date: false,
+            by_content: false,
+            content_cache: Arc::default(),
+            cancel: Arc::default(),
             show: [false, true, true, true],
             items: Vec::new(),
             running: None,
             status: "Press Compare to start.".into(),
+            confirm: None,
+            ignored: Arc::default(),
         }
     }
 
     fn start(&mut self, ctx: &egui::Context) {
         let (l, r) = (PathBuf::from(self.left.trim()), PathBuf::from(self.right.trim()));
         self.items.clear();
-        self.running = None;
+        self.stop();
         if !l.is_dir() || !r.is_dir() {
             self.status = "Both directories must exist.".into();
             return;
         }
         let (tx, rx) = channel();
+        self.cancel = Arc::default();
+        let state = CompareState { cache: self.by_content.then(|| self.content_cache.clone()), cancel: self.cancel.clone(), ignored: self.ignored.clone() };
         let (subdirs, ignore, mask, ctx) = (self.subdirs, self.ignore_date, MaskSet::parse(&self.mask), ctx.clone());
         std::thread::spawn(move || {
-            let _ = tx.send(compare(&l, &r, subdirs, &mask, ignore));
+            let _ = tx.send(compare_with(&l, &r, subdirs, &mask, ignore, &state));
             ctx.request_repaint();
         });
         self.running = Some(rx);
         self.status = "Comparing...".into();
+    }
+
+    fn stop(&mut self) {
+        self.cancel.store(true, Ordering::Relaxed);
+        self.running = None;
     }
 
     fn visible(&self, it: &Item) -> bool {
@@ -216,16 +338,35 @@ impl SyncTool {
         })
     }
 
-    fn pairs(&self, rows: &[usize]) -> Vec<(PathBuf, PathBuf)> {
+    fn plan(&self, rows: &[usize]) -> SyncPlan {
         let (left, right) = (Path::new(self.left.trim()), Path::new(self.right.trim()));
-        self.transfers(rows).map(|item| {
+        let mut directions = [(0, 0u64); 2];
+        let copies = self.transfers(rows).map(|item| {
             let l = left.join(item.left_rel.as_deref().unwrap_or(&item.rel));
             let r = right.join(item.right_rel.as_deref().unwrap_or(&item.rel));
-            if item.action == Action::ToRight { (l, r) } else { (r, l) }
-        }).collect()
+            let (index, from, to, source, target, from_root, to_root) = if item.action == Action::ToRight {
+                (0, l, r, item.left.unwrap(), item.right, left, right)
+            } else {
+                (1, r, l, item.right.unwrap(), item.left, right, left)
+            };
+            directions[index].0 += 1;
+            directions[index].1 = directions[index].1.saturating_add(source.0);
+            SyncCopy { from, to, source, target, size: source.0, from_root: from_root.into(), to_root: to_root.into() }
+        }).collect();
+        SyncPlan { copies, directions, ask_overwrites: true }
     }
 
     pub fn ui(&mut self, ui: &mut Ui, pal: &Palette) -> SyncResult {
+        if let Some(plan) = &mut self.confirm {
+            ui.label(plan.summary());
+            ui.checkbox(&mut plan.ask_overwrites, "Confirm overwrites");
+            match crate::dialogs::buttons(ui, &["OK", "Cancel"], Some(1)) {
+                Some(0) => return SyncResult::Start(self.confirm.take().unwrap()),
+                Some(1) => self.confirm = None,
+                _ => {}
+            }
+            return SyncResult::Open;
+        }
         if let Some(rx) = &self.running {
             match rx.try_recv() {
                 Ok(Ok(items)) => {
@@ -269,12 +410,13 @@ impl SyncTool {
                 changed |= ui.add(crate::text_edit::field(&mut self.mask, 160.0)).changed();
                 changed |= ui.checkbox(&mut self.subdirs, "Subdirectories").changed();
                 changed |= ui.checkbox(&mut self.ignore_date, "Ignore date (size only)").changed();
+                changed |= ui.checkbox(&mut self.by_content, "By content").changed();
             });
             ui.end_row();
         });
         if changed {
             // Drop the receiver too: a late comparison belongs to the old paths.
-            self.running = None;
+            self.stop();
             self.items.clear();
             self.status = "Press Compare to start.".into();
         }
@@ -287,6 +429,10 @@ impl SyncTool {
             }
             if busy {
                 ui.spinner();
+                if ui.button("Cancel comparison").clicked() {
+                    self.stop();
+                    self.status = "Comparison cancelled.".into();
+                }
             }
             ui.separator();
             ui.label("Show:");
@@ -366,15 +512,21 @@ impl SyncTool {
                 }
                 let go = ui.add_enabled(to_left + to_right > 0 && self.running.is_none(), egui::Button::new("Synchronize").min_size(egui::vec2(110.0, 24.0)));
                 if go.clicked() {
-                    let pairs = self.pairs(&rows);
-                    result = SyncResult::Start(pairs);
+                    self.confirm = Some(self.plan(&rows));
                 }
             });
         });
-        if matches!(result, SyncResult::Open) && self.running.is_none() && crate::dialogs::default_enter(ui) {
+        if matches!(result, SyncResult::Open) && self.confirm.is_none()
+            && self.running.is_none() && crate::dialogs::default_enter(ui) {
             self.start(ui.ctx());
         }
         result
+    }
+}
+
+impl Drop for SyncTool {
+    fn drop(&mut self) {
+        self.stop();
     }
 }
 
@@ -387,6 +539,16 @@ impl Color {
 mod tests {
     use super::*;
     use std::time::Duration;
+
+    fn compare(left: &Path, right: &Path, subdirs: bool, mask: &MaskSet, ignore_date: bool) -> Result<Vec<Item>, String> {
+        compare_with(left, right, subdirs, mask, ignore_date, &CompareState { cache: None, cancel: Arc::default(), ignored: Arc::default() })
+    }
+
+    impl SyncTool {
+        fn pairs(&self, rows: &[usize]) -> Vec<(PathBuf, PathBuf)> {
+            self.plan(rows).copies.into_iter().map(|copy| (copy.from, copy.to)).collect()
+        }
+    }
 
     fn touch(p: &Path, data: &[u8], age_secs: u64) {
         std::fs::create_dir_all(p.parent().unwrap()).unwrap();
@@ -486,5 +648,67 @@ mod tests {
         check_name(&mut names, root, &"A.txt".to_lowercase(), "A.txt").unwrap();
         let error = check_name(&mut names, root, &"a.txt".to_lowercase(), "a.txt").unwrap_err();
         assert!(error.contains("A.txt and a.txt"));
+    }
+
+    #[test]
+    fn confirmation_plan_rejects_modified_and_new_destinations() {
+        let dir = tempfile::tempdir().unwrap();
+        let (left, right) = (dir.path().join("left"), dir.path().join("right"));
+        touch(&left.join("new"), b"new", 10);
+        touch(&left.join("old"), b"new", 10);
+        touch(&right.join("old"), b"old", 100);
+        let mut tool = SyncTool::new(&left, &right);
+        tool.items = compare(&left, &right, true, &MaskSet::parse("*.*"), false).unwrap();
+        let plan = tool.plan(&tool.visible_rows());
+        assert_eq!(plan.directions, [(2, 6), (0, 0)]);
+        assert!(plan.ask_overwrites);
+        for copy in &plan.copies { copy.validate().unwrap(); }
+        std::fs::write(right.join("new"), b"added").unwrap();
+        std::fs::write(right.join("old"), b"modified").unwrap();
+        for copy in &plan.copies { assert!(copy.validate().is_err()); }
+    }
+
+    #[test]
+    fn by_content_checks_same_date_and_size_caches_and_can_be_cancelled() {
+        let dir = tempfile::tempdir().unwrap();
+        let (left, right) = (dir.path().join("left"), dir.path().join("right"));
+        touch(&left.join("a"), b"a", 10);
+        touch(&right.join("a"), b"b", 10);
+        let mask = MaskSet::parse("*.*");
+        let state = CompareState { cache: Some(Arc::default()), cancel: Arc::default(), ignored: Arc::default() };
+        assert_eq!(compare(&left, &right, true, &mask, false).unwrap()[0].state, State::Equal);
+        let items = compare_with(&left, &right, true, &mask, false, &state).unwrap();
+        assert_eq!((items[0].state, items[0].action), (State::Differ, Action::None));
+        assert_eq!(state.cache.as_ref().unwrap().lock().unwrap().len(), 1);
+        touch(&right.join("a"), b"a", 11);
+        assert_eq!(compare_with(&left, &right, true, &mask, false, &state).unwrap()[0].state, State::Equal);
+        state.cancel.store(true, Ordering::Relaxed);
+        assert!(compare_with(&left, &right, true, &mask, false, &state).is_err());
+    }
+
+    #[test]
+    fn ignore_list_blocks_a_visible_source_from_replacing_an_ignored_destination() {
+        let temp = tempfile::tempdir().unwrap();
+        let left = temp.path().join("left");
+        let right = temp.path().join("right");
+        touch(&left.join("same.txt"), b"new", 1);
+        touch(&right.join("same.txt"), b"old", 20);
+        touch(&left.join("ordinary.txt"), b"ordinary", 10);
+        let ignored = Arc::new(crate::ignore_list::IgnoreList::parse(&right.join("same.txt").to_string_lossy()));
+        let state = CompareState { cache: None, cancel: Arc::default(), ignored };
+        let items = compare_with(&left, &right, true, &MaskSet::parse("*"), false, &state).unwrap();
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].rel, "ordinary.txt");
+        assert_eq!(std::fs::read(right.join("same.txt")).unwrap(), b"old");
+    }
+
+    #[test]
+    fn dates_within_two_seconds_are_equal_in_both_directions() {
+        let t = SystemTime::UNIX_EPOCH + Duration::from_secs(10);
+        assert!(compare_dates(Some(t + Duration::from_secs(2)), Some(t)).is_eq());
+        assert!(compare_dates(Some(t), Some(t + Duration::from_secs(2))).is_eq());
+        assert!(compare_dates(Some(t + Duration::from_millis(2001)), Some(t)).is_gt());
+        assert!(compare_dates(Some(t), Some(t + Duration::from_millis(2001))).is_lt());
+        assert!(compare_dates(Some(t), None).is_eq());
     }
 }

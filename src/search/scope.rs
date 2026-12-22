@@ -11,10 +11,12 @@ pub(super) fn run(
     scanned: &AtomicU64, mut emit: impl FnMut(Vec<PathBuf>),
 ) -> Result<(), String> {
     match location {
-        Location::Fs(_) | Location::WslAlias { .. } | Location::Results { .. } => {
+        Location::Fs(_) | Location::WslAlias { .. } | Location::Results { origin: None, .. } => {
             return run_search(roots, query, cancel, scanned, emit);
         }
-        Location::Network(_) | Location::Shell { .. } => return Err("Open a folder before searching.".into()),
+        Location::Network(_) | Location::Shell { .. } | Location::Results { origin: Some(_), .. } => {
+            return Err("Open the source folder before starting a new search.".into());
+        }
         _ => {}
     }
     if query.everything.is_some() {
@@ -53,11 +55,11 @@ struct Search<'a> {
 }
 
 impl Search<'_> {
-    fn accepts(&self, name: &str, dir: bool, size: u64, read_only: bool, modified: Option<std::time::SystemTime>) -> bool {
+    fn accepts(&self, name: &str, dir: bool, size: u64, attrs: u32, modified: Option<std::time::SystemTime>) -> bool {
         self.scanned.fetch_add(1, Ordering::Relaxed);
         (!dir || (self.query.include_dirs && self.matcher.is_none()))
             && self.query.matches_name(name, dir)
-            && self.query.limits.matches_values(size, read_only, || modified)
+            && self.query.limits.matches_values(size, attrs, || modified)
     }
 
     fn server(&mut self, session: &mut remote::JobSession, root: &str) -> io::Result<()> {
@@ -87,7 +89,10 @@ impl Search<'_> {
                 if e.is_dir && (selected_root || q.depth.is_none_or(|n| relative_depth < n)) {
                     stack.push((remote::join(&dir, name), depth + 1));
                 }
-                if selected_root && e.is_dir || !self.accepts(name, e.is_dir, e.size, e.mode.is_some_and(|m| m & 0o222 == 0), e.modified) {
+                use crate::format::{ATTR_DIRECTORY, ATTR_HIDDEN, ATTR_READONLY};
+                let attrs = u32::from(e.is_dir) * ATTR_DIRECTORY | u32::from(name.starts_with('.')) * ATTR_HIDDEN
+                    | u32::from(e.mode.is_some_and(|m| m & 0o222 == 0)) * ATTR_READONLY;
+                if selected_root && e.is_dir || !self.accepts(name, e.is_dir, e.size, attrs, e.modified) {
                     continue;
                 }
                 let path = remote::join(&dir, name);
@@ -142,7 +147,8 @@ impl Search<'_> {
             for (offset, _) in item.path[base..].match_indices('/') {
                 if self.query.depth.is_some_and(|n| depth > n) { break; }
                 let dir = &item.path[..base + offset];
-                if self.query.include_dirs && !explicit_dirs.contains(dir) && dirs.insert(dir) && self.accepts(&dir[start..], true, 0, false, None) {
+                if self.query.include_dirs && !explicit_dirs.contains(dir) && dirs.insert(dir)
+                    && self.accepts(&dir[start..], true, 0, crate::format::ATTR_DIRECTORY, None) {
                     (self.report)(dir.into());
                 }
                 depth += 1;
@@ -151,7 +157,8 @@ impl Search<'_> {
             if self.query.depth.is_some_and(|n| depth > n) || (item.is_dir && !dirs.insert(&item.path)) {
                 continue;
             }
-            if self.accepts(&item.path[start..], item.is_dir, item.size, false, item.modified) {
+            let attrs = u32::from(item.is_dir) * crate::format::ATTR_DIRECTORY;
+            if self.accepts(&item.path[start..], item.is_dir, item.size, attrs, item.modified) {
                 if self.matcher.is_some() {
                     wanted.insert(item.path.as_str());
                 } else {
@@ -161,7 +168,18 @@ impl Search<'_> {
         }
         if let Some(matcher) = &self.matcher && !wanted.is_empty() {
             archive::for_each_entry(&index, &|name| wanted.contains(name), &mut |entry, reader| {
-                if matcher.reader_contains(reader, self.cancel)? != self.query.exclude_text {
+                let found = matcher.reader_contains(reader, self.cancel)?;
+                if found {
+                    // Finish reading a positive match so a late decompression or CRC error is noticed.
+                    let mut buffer = [0; 65536];
+                    loop {
+                        if self.cancel.load(Ordering::Relaxed) {
+                            return Err(io::ErrorKind::Interrupted.into());
+                        }
+                        if reader.read(&mut buffer)? == 0 { break; }
+                    }
+                }
+                if found != self.query.exclude_text {
                     (self.report)(PathBuf::from(&entry.path));
                 }
                 Ok(true)
@@ -196,6 +214,28 @@ mod tests {
     }
 
     #[test]
+    fn directory_search_groups_members_by_archive_and_reports_damaged_archives() {
+        let d = fixture();
+        let archive = d.path().join("matches.zip");
+        let broken = d.path().join("broken.zip");
+        std::fs::write(broken, "bad archive").unwrap();
+        let add = archive::expand_sources(&[d.path().join("hello.txt")], "nested").unwrap();
+        archive::rebuild(&archive, &|_| true, &add, &mut |_, _| true, &AtomicBool::new(false)).unwrap();
+        let mut w = window(Location::fs(d.path()));
+        w.criteria.pattern = "hello.txt".into();
+        w.criteria.search_archives = true;
+        search(&mut w);
+        assert!(w.status.contains("1 archive(s) could not be fully searched"));
+        let (&row, (outer, inner)) = w.archive_hits.iter().next().unwrap();
+        assert_eq!(outer, &archive);
+        assert_eq!(inner, Path::new("nested/hello.txt"));
+        assert!(matches!(w.go_to(row, false), SearchAction::GoTo(Location::Archive { archive: path, inner }, _, false)
+            if path == archive && inner == "nested"));
+        let mixed = w.result_location();
+        assert!(matches!(mixed, Location::Results { origin: None, items, .. } if items.contains(&archive)));
+    }
+
+    #[test]
     fn archive_search_stays_under_current_prefix_and_honors_selection() {
         let d = fixture();
         let archive = d.path().join("test.zip");
@@ -212,7 +252,17 @@ mod tests {
         w.criteria.text = "inner".into();
         search(&mut w);
         assert_eq!(w.results, [PathBuf::from("nested/sub dir/inner.txt")]);
-        assert!(matches!(w.go_to(0), SearchAction::GoTo(dir, name) if dir == location && name == "inner.txt"));
+        assert!(matches!(w.go_to(0, true), SearchAction::GoTo(dir, name, true) if dir == location && name == "inner.txt"));
+        let results = w.result_location();
+        let Location::Results { origin: Some(origin), items, .. } = &results else { panic!("no search origin"); };
+        let (rows, index) = crate::search::read_provider_results(origin, items, Default::default()).unwrap();
+        assert!(index.is_some());
+        assert_eq!(rows.len(), 1);
+        assert!(results.child_path(&rows[0]).is_none());
+        assert_eq!(results.provider_result(rows[0].full_path.as_deref().unwrap()), Some(Location::Archive {
+            archive: archive.clone(), inner: "nested/sub dir/inner.txt".into(),
+        }));
+        assert!(matches!(w.view(0), SearchAction::View(origin, path) if origin == location && path == items[0]));
 
         let parent = Location::Archive { archive, inner: "nested".into() };
         w.set_location(parent, vec!["sub dir".into()]);
@@ -260,7 +310,22 @@ mod tests {
             assert_eq!(w.start, dir.display());
             search(&mut w);
             assert_eq!(w.results, [PathBuf::from("/sub dir/inner.txt")]);
-            assert!(matches!(w.go_to(0), SearchAction::GoTo(loc, name) if loc == dir && name == "inner.txt"));
+            assert!(matches!(w.go_to(0, false), SearchAction::GoTo(loc, name, false) if loc == dir && name == "inner.txt"));
+            let results = w.result_location();
+            let Location::Results { origin: Some(origin), items, .. } = &results else { panic!("no remote search origin"); };
+            let (entries, _) = crate::search::read_provider_results(origin, items, Default::default()).unwrap();
+            assert_eq!(entries.len(), 1);
+            assert!(!entries[0].is_dir);
+            assert!(results.child_path(&entries[0]).is_none());
+            assert_eq!(results.provider_result(entries[0].full_path.as_deref().unwrap()), Some(Location::Remote {
+                conn: conn.clone(), path: "/sub dir/inner.txt".into(),
+            }));
+            let source = crate::ops::Source::Remote {
+                conn: conn.clone(), path: "/sub dir/inner.txt".into(), is_dir: false, is_link: false,
+                size: entries[0].size, modified: entries[0].modified,
+            };
+            let bytes = crate::quick_preview::read_sample(&source, 3, &std::sync::Arc::default()).unwrap();
+            assert_eq!(bytes, &std::fs::read(d.path().join("sub dir/inner.txt")).unwrap()[..3]);
             w.set_location(Location::Remote { conn, path: "/".into() }, vec!["sub dir".into()]);
             w.only_selected = true;
             w.criteria.depth = Some(0);

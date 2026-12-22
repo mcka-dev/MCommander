@@ -449,6 +449,19 @@ impl Connection {
         }
     }
 
+    /// Mutating commands can have succeeded before a connection error arrived.
+    pub(crate) fn with_once<T>(&self, f: impl FnOnce(&mut dyn RemoteFs) -> io::Result<T>) -> io::Result<T> {
+        let mut session = self.session.lock().unwrap_or_else(|error| error.into_inner());
+        if session.is_none() {
+            *session = Some(connect(&self.params, &self.trust())?);
+        }
+        let result = f(session.as_mut().unwrap().as_mut());
+        if result.as_ref().is_err_and(is_disconnect) {
+            *session = None;
+        }
+        result
+    }
+
     /// A session for a file operation: a new connection so the panels stay
     /// usable, or the shared one when the server allows only one login.
     pub fn borrow_session(&self) -> io::Result<Box<dyn RemoteFs>> {
@@ -671,6 +684,7 @@ pub fn to_file_entries(list: Vec<RemoteEntry>, show_hidden: bool) -> Vec<crate::
                 is_parent: false,
                 size: if e.is_dir { 0 } else { e.size },
                 modified: e.modified,
+                created: None,
                 attrs,
                 selected: false,
                 dir_size: None,

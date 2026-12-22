@@ -9,6 +9,14 @@ pub(crate) fn is_reparse(meta: &fs::Metadata) -> bool {
     meta.file_attributes() & crate::format::ATTR_REPARSE != 0
 }
 
+pub(crate) fn move_new(source: &Path, target: &Path) -> io::Result<()> {
+    use windows::Win32::Storage::FileSystem::{MOVE_FILE_FLAGS, MoveFileExW};
+    use windows::core::PCWSTR;
+    let (source, target) = (crate::win::wide_path(source), crate::win::wide_path(target));
+    unsafe { MoveFileExW(PCWSTR(source.as_ptr()), PCWSTR(target.as_ptr()), MOVE_FILE_FLAGS(0)) }
+        .map_err(|error| io::Error::from_raw_os_error((error.code().0 & 0xFFFF) as i32))
+}
+
 /// Keep the old contents in place until the rename. Restore read-only if it fails.
 pub(crate) fn replace(source: &Path, target: &Path) -> io::Result<()> {
     let restore = match fs::symlink_metadata(target) {

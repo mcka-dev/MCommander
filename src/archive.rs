@@ -230,6 +230,7 @@ impl ArchiveIndex {
                     is_parent: false,
                     size: item.size,
                     modified: item.modified,
+                    created: None,
                     attrs: ATTR_ARCHIVE,
                     selected: false,
                     dir_size: None,
@@ -249,6 +250,7 @@ impl ArchiveIndex {
                 is_parent: false,
                 size: 0,
                 modified,
+                created: None,
                 attrs: ATTR_DIRECTORY,
                 selected: false,
                 dir_size: None,
@@ -536,8 +538,23 @@ pub fn rebuild(
     progress: &mut ProgressFn,
     cancel: &AtomicBool,
 ) -> io::Result<()> {
+    rebuild_checked(archive, keep, add, progress, cancel, || Ok(()))
+}
+
+pub(crate) fn rebuild_checked(
+    archive: &Path,
+    keep: &dyn Fn(&str) -> bool,
+    add: &[AddItem],
+    progress: &mut ProgressFn,
+    cancel: &AtomicBool,
+    check_destination: impl FnOnce() -> io::Result<()>,
+) -> io::Result<()> {
     let (out, tmp) = temp_output(archive.parent().unwrap_or(Path::new(".")))?;
     write_zip(out, archive, keep, add, progress, cancel)?;
+    if cancel.load(Ordering::Relaxed) {
+        return Err(io::ErrorKind::Interrupted.into());
+    }
+    check_destination()?;
     std::fs::rename(tmp, archive)
 }
 
@@ -554,6 +571,9 @@ fn write_zip(
     if archive.try_exists()? {
         let mut zip = open_archive(archive)?;
         for i in 0..zip.len() {
+            if cancel.load(Ordering::Relaxed) {
+                return Err(io::ErrorKind::Interrupted.into());
+            }
             let f = zip.by_index_raw(i).map_err(other)?;
             let name = f.name().map_err(other)?.into_owned();
             let norm = normalize_inner(&name).unwrap_or_default();
@@ -581,7 +601,9 @@ fn write_zip(
         let mut reader = ProgressReader { inner: File::open(&item.source)?, name: &item.name, progress, cancel };
         io::copy(&mut reader, &mut writer)?;
     }
-    writer.finish().map_err(other)?.flush()
+    let mut output = writer.finish().map_err(other)?;
+    output.flush()?;
+    output.get_ref().sync_all()
 }
 
 /// Write into a staging file while reading existing ZIP entries from the real destination.
@@ -639,6 +661,28 @@ pub fn write_pack(out: File, archive: &Path, add: &[AddItem], progress: &mut Pro
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn checked_archive_rebuild_never_publishes_over_a_changed_destination() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("archive.zip");
+        let initial = zip::ZipWriter::new(File::create(&target).unwrap());
+        drop(initial.finish().unwrap());
+        let stamp = crate::archive_edit::Stamp::read(&target).unwrap();
+        let source = dir.path().join("new directory");
+        std::fs::create_dir(&source).unwrap();
+        let additions = [AddItem { source, name: "new directory".into() }];
+        let result = rebuild_checked(&target, &|_| true, &additions, &mut |_, _| true, &AtomicBool::new(false), || {
+            std::fs::write(&target, b"replacement by another process")?;
+            if crate::archive_edit::Stamp::read(&target)? != stamp {
+                return Err(io::Error::other("The archive changed"));
+            }
+            Ok(())
+        });
+        assert!(result.is_err());
+        assert_eq!(std::fs::read(&target).unwrap(), b"replacement by another process");
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 2);
+    }
 
     #[test]
     fn normalizes_and_rejects_traversal() {

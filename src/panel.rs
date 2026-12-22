@@ -115,7 +115,7 @@ static NEXT_TAB_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64:
 /// Reads a file-system directory; safe to call from a worker thread.
 pub fn read_fs(path: &std::path::Path, branch: bool, opts: ListOptions) -> Listing {
     if branch {
-        Ok((vfs::list_branch(path, opts, 200_000), None))
+        Ok((vfs::list_branch(path, opts, 200_000, &std::sync::atomic::AtomicBool::new(false)).0, None))
     } else {
         vfs::list_fs(path, opts).map(|v| (v, None)).map_err(|e| ListingError::filesystem(path, e))
     }
@@ -177,7 +177,8 @@ pub fn read_shell(loc: &Location, opts: ListOptions) -> Listing {
         entries.push(FileEntry {
             name, is_dir, is_parent: false, attrs,
             size: if is_dir { 0 } else { meta.as_ref().map_or(item.size, |m| m.file_size()) },
-            modified: meta.and_then(|m| m.modified().ok()).or(item.modified),
+            modified: meta.as_ref().and_then(|m| m.modified().ok()).or(item.modified),
+            created: meta.and_then(|m| m.created().ok()),
             selected: false, dir_size: None, full_path: path, shell, wsl_link: None, display: None, mode: None,
         });
     }).map_err(|e| format!("{title}: {e}"))?;
@@ -191,7 +192,7 @@ fn linux_entries(host: &str, names: Vec<String>) -> Vec<FileEntry> {
         let path = Location::fs(format!(r"\\{host}\{name}\"));
         FileEntry {
             name, is_dir: true, is_parent: false, attrs: crate::format::ATTR_DIRECTORY,
-            size: 0, modified: None, selected: false, dir_size: None, full_path: None, display: None, mode: None,
+            size: 0, modified: None, created: None, selected: false, dir_size: None, full_path: None, display: None, mode: None,
             shell: Some(Arc::new(vfs::ShellTarget { navigation: Some(path), id: None, original_path: None })),
             wsl_link: None,
         }
@@ -238,6 +239,7 @@ fn network_rows<'a>(host: Option<&str>, paths: impl IntoIterator<Item = (&'a str
             is_parent: false,
             size: 0,
             modified: None,
+            created: None,
             attrs: crate::format::ATTR_DIRECTORY,
             selected: false,
             dir_size: None,
@@ -268,10 +270,14 @@ pub struct Tab {
     pub filter: FileFilter,
     /// Quick search filter (Ctrl+S): only matching names are shown.
     pub search_text: String,
+    pub only_selected: bool,
     search_match: QuickMatch,
     /// The rows the search filter hides, with their index in the full listing.
     search_hidden: Vec<(usize, FileEntry)>,
     pub branch: bool,
+    pub branch_incomplete: bool,
+    pub branch_cancel: Option<Arc<std::sync::atomic::AtomicBool>>,
+    pub(crate) ignored: Arc<crate::ignore_list::IgnoreList>,
     pub history: Vec<Location>,
     pub hist_pos: usize,
     pub error: Option<String>,
@@ -305,9 +311,13 @@ impl Tab {
             view,
             filter: FileFilter::All,
             search_text: String::new(),
+            only_selected: false,
             search_match: QuickMatch::default(),
             search_hidden: Vec::new(),
             branch: false,
+            branch_incomplete: false,
+            branch_cancel: None,
+            ignored: Arc::default(),
             hist_pos: 0,
             error: None,
             saved_selection: Vec::new(),
@@ -329,12 +339,16 @@ impl Tab {
         for entry in copy.entries.iter_mut().chain(copy.search_hidden.iter_mut().map(|(_, e)| e)) {
             entry.selected = false;
         }
+        copy.restore_search_rows();
         copy.cursor = self.cursor;
         copy.top = self.top;
         copy.filter = self.filter.clone();
         copy.search_text = self.search_text.clone();
         copy.search_match = self.search_match;
+        copy.partition_search();
         copy.branch = self.branch;
+        copy.branch_incomplete = self.branch_incomplete;
+        copy.ignored = self.ignored.clone();
         copy.zip = self.zip.clone();
         copy.error = self.error.clone();
         copy
@@ -347,7 +361,8 @@ impl Tab {
                 let idx = zips.get(archive)?;
                 Ok((vfs::list_archive(&idx, inner), Some(idx)))
             }
-            Location::Results { items, .. } => Ok((vfs::list_results(items), None)),
+            Location::Results { items, origin: Some(origin), .. } => crate::search::read_provider_results(origin, items, opts),
+            Location::Results { items, origin: None, .. } => Ok((vfs::list_results(items), None)),
             Location::Shell { .. } => read_shell(loc, opts),
             Location::Network(host) => read_network(host.as_deref(), &[]),
             Location::Remote { conn, path } => read_remote(conn, path, opts),
@@ -355,6 +370,13 @@ impl Tab {
     }
 
     fn apply(&mut self, mut entries: Vec<FileEntry>) {
+        if !self.ignored.is_empty() {
+            entries.retain(|entry| entry.is_parent || self.loc.child_path(entry)
+                .is_none_or(|path| {
+                    let base = if self.branch { self.loc.fs_path() } else { path.parent() };
+                    !self.ignored.hides_below(&path, entry.is_dir, base)
+                }));
+        }
         if self.filter != FileFilter::All {
             let filter = MaskSet::parse(self.filter.mask());
             entries.retain(|e| e.is_parent || e.is_dir || filter.matches(&e.name, false));
@@ -366,13 +388,13 @@ impl Tab {
 
     fn partition_search(&mut self) {
         self.search_hidden.clear();
-        if self.search_text.is_empty() {
+        if self.search_text.is_empty() && !self.only_selected {
             return;
         }
         // `..` stays, as in TC.
         let matches = quick_matcher(&self.search_text, self.search_match);
         for (index, entry) in std::mem::take(&mut self.entries).into_iter().enumerate() {
-            if entry.is_parent || matches(&entry.name) {
+            if entry.is_parent || ((!self.only_selected || entry.selected) && (self.search_text.is_empty() || matches(&entry.name))) {
                 self.entries.push(entry);
             } else {
                 self.search_hidden.push((index, entry));
@@ -441,6 +463,24 @@ impl Tab {
         self.follow_cursor = true;
     }
 
+    pub fn set_only_selected(&mut self, enabled: bool) {
+        self.only_selected = enabled;
+        self.update_selected_visibility();
+    }
+
+    pub fn update_selected_visibility(&mut self) {
+        if self.only_selected && self.entries.iter().all(|e| e.is_parent || e.selected) {
+            return;
+        }
+        let focus = self.cursor_entry().map(key_of);
+        self.restore_search_rows();
+        self.partition_search();
+        self.cursor = focus.and_then(|k| self.index_of_key(&k))
+            .unwrap_or_else(|| self.cursor.min(self.entries.len().saturating_sub(1)));
+        self.anchor = None;
+        self.follow_cursor = true;
+    }
+
     /// Changes to a new location. On failure the tab stays where it was.
     pub fn go(&mut self, loc: Location, focus: Option<&str>, opts: ListOptions, zips: &mut ArchiveCache) -> Result<(), ListingError> {
         self.go_filtered(loc, focus, opts, zips, None)
@@ -459,6 +499,8 @@ impl Tab {
             Ok((entries, zip)) => {
                 if loc != self.loc {
                     self.branch = false;
+                    self.branch_incomplete = false;
+                    self.only_selected = false;
                 }
                 self.zip = zip;
                 self.error = None;
@@ -494,6 +536,13 @@ impl Tab {
     pub fn refresh(&mut self, opts: ListOptions, zips: &mut ArchiveCache) -> Option<ListingError> {
         let listing = self.read(&self.loc.clone(), self.branch, opts, zips);
         self.finish_refresh(listing, opts, zips)
+    }
+
+    pub fn cancel_branch_listing(&mut self) -> bool {
+        let Some(cancel) = self.branch_cancel.take() else { return false; };
+        cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+        self.loading = None;
+        true
     }
 
     /// Applies a re-read of the current location.
@@ -1126,5 +1175,23 @@ mod tests {
         assert!(m("wincmd.ini") && !m("win.ini"));
         let m = quick_matcher("w?n", begin);
         assert!(m("wincmd.ini") && m("WAN.txt") && !m("ww"));
+    }
+    #[test]
+    fn only_selected_and_quick_filter_compose_and_restore_marks() {
+        let (_dir, mut tab, _) = tab_with_files();
+        tab.toggle(tab.index_of("a.rs").unwrap());
+        tab.toggle(tab.index_of("b.txt").unwrap());
+        tab.set_only_selected(true);
+        assert!(tab.index_of("d.md").is_none());
+        tab.set_search_text("b".into(), QuickMatch::default());
+        assert!(tab.index_of("a.rs").is_none());
+        tab.set_search_text(String::new(), QuickMatch::default());
+        assert!(tab.entries[tab.index_of("a.rs").unwrap()].selected);
+        tab.toggle(tab.index_of("b.txt").unwrap());
+        tab.update_selected_visibility();
+        assert!(tab.index_of("b.txt").is_none());
+        tab.set_only_selected(false);
+        assert!(!tab.entries[tab.index_of("b.txt").unwrap()].selected);
+        assert!(tab.entries[tab.index_of("a.rs").unwrap()].selected);
     }
 }

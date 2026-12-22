@@ -1,11 +1,17 @@
 //! Find files (Alt+F7): a separate window that searches on a background thread.
 
 mod criteria;
+mod duplicates;
+mod archive_files;
+mod import;
+pub(crate) use import::presets as import_presets;
 mod form;
 mod scope;
+mod results;
+pub use results::read_provider_results;
 use crate::vfs::Location;
-use criteria::{Criteria, Limits};
-pub use criteria::Preset;
+use criteria::Limits;
+pub use criteria::{Criteria, Preset};
 
 use crate::mask::MaskSet;
 use crate::theme::Palette;
@@ -19,9 +25,9 @@ use std::sync::mpsc::{Receiver, channel};
 pub enum SearchAction {
     None,
     Close,
-    GoTo(Location, String),
-    Feed(Vec<PathBuf>),
-    View(PathBuf),
+    GoTo(Location, String, bool),
+    Feed(Location, bool, Vec<PathBuf>),
+    View(Location, PathBuf),
     PresetsChanged(Vec<Preset>),
 }
 
@@ -35,12 +41,70 @@ pub struct Query {
     pub depth: Option<usize>,
     pub whole_words: bool,
     pub exclude_text: bool,
+    pub hex_text: bool,
+    pub encodings: u8,
     pub limits: Limits,
     pub selection: bool,
     pub include_dirs: bool,
     pub include_hidden: bool,
     /// Raw search string; when set, names are looked up through Everything (es.exe).
     pub everything: Option<String>,
+}
+
+pub struct EntryFilter {
+    query: Query,
+    text: Option<TextMatcher>,
+}
+
+impl EntryFilter {
+    pub fn parse(spec: &str, presets: &[Preset]) -> Result<Self, String> {
+        let query = if let Some(name) = spec.trim().strip_prefix('>') {
+            let mut criteria = presets.iter().find(|p| p.name.eq_ignore_ascii_case(name.trim()))
+                .ok_or_else(|| format!("No saved search named {}", name.trim()))?.criteria.clone();
+            criteria.use_everything = false;
+            criteria.depth = None;
+            criteria.query()?
+        } else if let Some(pattern) = spec.trim().strip_prefix('<') {
+            Criteria { pattern: pattern.to_owned(), name_regex: true, ..Default::default() }.query()?
+        } else {
+            Query { mask: MaskSet::parse(spec), include_dirs: true, ..Default::default() }
+        };
+        let text = query.text_matcher()?;
+        Ok(Self { query, text })
+    }
+
+    pub fn reads_contents(&self) -> bool {
+        self.text.is_some()
+    }
+
+    pub fn accepts_directory(&self, name: &str) -> bool {
+        self.query.mask.allows_directory(name)
+    }
+
+    pub fn matches_path(&self, path: &Path, meta: &std::fs::Metadata, cancel: &AtomicBool) -> std::io::Result<bool> {
+        let Some(name) = path.file_name() else { return Ok(false); };
+        if !self.query.matches_name(&name.to_string_lossy(), meta.is_dir()) || !self.query.limits.matches(meta) {
+            return Ok(false);
+        }
+        match &self.text {
+            Some(matcher) => matcher.file_contains(path, cancel).map(|found| found != self.query.exclude_text),
+            None => Ok(true),
+        }
+    }
+
+    pub fn matches(&self, entry: &crate::vfs::FileEntry, path: Option<&Path>, cancel: &AtomicBool) -> std::io::Result<bool> {
+        if entry.is_parent || entry.is_dir && !self.query.include_dirs
+            || !self.query.matches_name(&entry.name, entry.is_dir)
+            || !self.query.limits.matches_values(entry.size, entry.attrs, || entry.modified)
+        {
+            return Ok(false);
+        }
+        match (&self.text, path) {
+            (Some(matcher), Some(path)) => matcher.file_contains(path, cancel).map(|found| found != self.query.exclude_text),
+            (Some(_), None) => Err(std::io::Error::other("Content filters require a file-system path.")),
+            _ => Ok(true),
+        }
+    }
 }
 
 struct Running {
@@ -50,6 +114,9 @@ struct Running {
     scanned: Arc<AtomicU64>,
     error: Arc<Mutex<Option<String>>>,
     capped: bool,
+    duplicate_groups: Arc<Mutex<Option<Vec<Vec<PathBuf>>>>>,
+    archive_hits: Arc<Mutex<Vec<(PathBuf, PathBuf)>>>,
+    archive_errors: Arc<AtomicU64>,
 }
 
 /// The most results asked of Everything when no file contents are searched.
@@ -115,6 +182,20 @@ impl SearchHandle {
         ctx.send_viewport_cmd_to(self.id, egui::ViewportCommand::Focus);
         ctx.request_repaint_of(self.id);
     }
+
+    pub(crate) fn select_preset(&self, name: &str, ctx: &egui::Context) -> bool {
+        let mut window = self.state.lock().unwrap();
+        let autostart = name.starts_with('=');
+        let auto_feed = name.starts_with("==");
+        let name = name.trim_start_matches('=');
+        let Some(index) = window.presets.iter().position(|p| p.name.eq_ignore_ascii_case(name)) else { return false };
+        window.load_preset(index);
+        if autostart {
+            window.start_search(ctx);
+            window.feed_when_done = auto_feed && window.running.is_some();
+        }
+        true
+    }
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -136,6 +217,8 @@ pub struct SearchWindow {
     saved_depth: Option<usize>,
     running: Option<Running>,
     results: Vec<PathBuf>,
+    duplicate_groups: Vec<std::ops::Range<usize>>,
+    archive_hits: std::collections::BTreeMap<usize, (PathBuf, PathBuf)>,
     first_result: usize,
     selected: usize,
     status: String,
@@ -143,6 +226,7 @@ pub struct SearchWindow {
     focus_pattern: bool,
     title_dark: Option<bool>,
     hidden: bool,
+    feed_when_done: bool,
 }
 
 impl SearchWindow {
@@ -163,6 +247,8 @@ impl SearchWindow {
             saved_depth: None,
             running: None,
             results: Vec::new(),
+            duplicate_groups: Vec::new(),
+            archive_hits: Default::default(),
             first_result: 0,
             selected: 0,
             status: String::new(),
@@ -170,6 +256,7 @@ impl SearchWindow {
             focus_pattern: true,
             title_dark: None,
             hidden: false,
+            feed_when_done: false,
         }
     }
 
@@ -182,6 +269,8 @@ impl SearchWindow {
             self.cancel();
             self.running = None;
             self.results.clear();
+            self.duplicate_groups.clear();
+            self.archive_hits.clear();
             self.status.clear();
             self.only_selected = false;
             if self.criteria.use_everything && location.fs_path().is_none() {
@@ -217,6 +306,9 @@ impl SearchWindow {
             r.cancel.store(true, Ordering::Relaxed);
         }
         self.results.clear();
+        self.feed_when_done = false;
+        self.duplicate_groups.clear();
+        self.archive_hits.clear();
         self.first_result = 0;
         self.selected = 0;
         let mut query = match self.criteria.query() {
@@ -228,6 +320,21 @@ impl SearchWindow {
         };
         query.selection = self.only_selected && !self.criteria.use_everything;
         let location = self.location.clone();
+        let duplicate_rules = self.criteria.advanced.duplicates;
+        let file_system = !self.virtual_folder() && !matches!(location, Location::Results { origin: Some(_), .. });
+        let archive_search = self.criteria.search_archives && query.everything.is_none() && file_system;
+        let office_search = self.criteria.office_xml && query.everything.is_none() && file_system && query.text.is_some();
+        if duplicate_rules != 0 && archive_search {
+            self.status = "Turn off Search archives before finding duplicate files.".into();
+            return;
+        }
+        if duplicate_rules != 0 && (self.virtual_folder() || matches!(location, Location::Results { origin: Some(_), .. })) {
+            self.status = "Duplicate search requires a folder on the file system.".into();
+            return;
+        }
+        if duplicate_rules != 0 {
+            query.include_dirs = false;
+        }
         let roots: Vec<PathBuf> = if query.selection {
             self.selected_paths.clone()
         } else if let Location::Results { items, .. } = &location {
@@ -255,17 +362,48 @@ impl SearchWindow {
         let error = Arc::new(Mutex::new(None));
         let (c2, d2, s2, e2, ctx2, id) = (cancel.clone(), done.clone(), scanned.clone(), error.clone(), ctx.clone(), self.id);
         let capped = query.everything.is_some() && query.cap_results();
+        let duplicate_groups = Arc::new(Mutex::new(None));
+        let grouped = duplicate_groups.clone();
+        let archive_hits = Arc::new(Mutex::new(Vec::new()));
+        let archive_errors = Arc::new(AtomicU64::new(0));
+        let found_members = archive_hits.clone();
+        let failed_members = archive_errors.clone();
         std::thread::spawn(move || {
             let emit = |batch| {
                 let _ = tx.send(batch);
                 ctx2.request_repaint_of(id);
             };
-            let result = scope::run(&location, &roots, &query, &c2, &s2, emit);
+            let result = if archive_search || office_search {
+                let mut candidates = Vec::new();
+                let result = walk_search(&roots, &query, &c2, &s2, office_search, |path| {
+                    if archive_search && crate::archive::is_archive_name(&path.to_string_lossy()) {
+                        candidates.push(path.to_owned());
+                    }
+                }, emit);
+                for archive in candidates {
+                    if c2.load(Ordering::Relaxed) { break; }
+                    match archive_files::members(&archive, &query, &c2, &s2) {
+                        Ok(items) => found_members.lock().unwrap().extend(items.into_iter().map(|inner| (archive.clone(), inner))),
+                        Err(_) => { failed_members.fetch_add(1, Ordering::Relaxed); }
+                    }
+                    ctx2.request_repaint_of(id);
+                }
+                result
+            } else if duplicate_rules == 0 {
+                scope::run(&location, &roots, &query, &c2, &s2, emit)
+            } else {
+                let mut candidates = Vec::new();
+                scope::run(&location, &roots, &query, &c2, &s2, |batch| candidates.extend(batch)).and_then(|_| {
+                    let groups = duplicates::groups(candidates, duplicate_rules, &c2).map_err(|e| e.to_string())?;
+                    *grouped.lock().unwrap() = Some(groups);
+                    Ok(())
+                })
+            };
             *e2.lock().unwrap() = result.err();
             d2.store(true, Ordering::Release);
             ctx2.request_repaint_of(id);
         });
-        self.running = Some(Running { rx, cancel, done, scanned, error, capped });
+        self.running = Some(Running { rx, cancel, done, scanned, error, capped, duplicate_groups, archive_hits, archive_errors });
         self.status = "Searching...".into();
     }
 
@@ -279,8 +417,20 @@ impl SearchWindow {
         }
         let scanned = r.scanned.load(Ordering::Relaxed);
         if done {
+            for (archive, member) in std::mem::take(&mut *r.archive_hits.lock().unwrap()) {
+                let index = self.results.len();
+                self.results.push(archive.join(&member));
+                self.archive_hits.insert(index, (archive, member));
+            }
             let cancelled = r.cancel.load(Ordering::Relaxed);
             let error = r.error.lock().unwrap().take();
+            if !cancelled && let Some(groups) = r.duplicate_groups.lock().unwrap().take() {
+                for group in groups {
+                    let start = self.results.len();
+                    self.results.extend(group);
+                    self.duplicate_groups.push(start..self.results.len());
+                }
+            }
             let capped = r.capped && self.results.len() >= ES_MAX_RESULTS;
             self.status = match error {
                 Some(e) if !cancelled => e,
@@ -292,6 +442,10 @@ impl SearchWindow {
                     if capped { " (Everything's list was cut off here: refine the search)" } else { "" }
                 ),
             };
+            let skipped = r.archive_errors.load(Ordering::Relaxed);
+            if skipped > 0 {
+                self.status.push_str(&format!(" · {skipped} archive(s) could not be fully searched"));
+            }
             self.running = None;
         } else {
             self.status = format!("Searching... {} found, {} items checked", self.results.len(), scanned);
@@ -308,6 +462,10 @@ impl SearchWindow {
             return;
         }
         self.poll();
+        if self.running.is_none() && std::mem::take(&mut self.feed_when_done) && self.status.starts_with("Done") {
+            self.act(ui.ctx(), SearchAction::Feed(self.result_location(), false, Vec::new()));
+            return;
+        }
         let pal = &self.pal.clone();
         let mut action = SearchAction::None;
         let mut enter_in_pattern = false;
@@ -359,15 +517,17 @@ impl SearchWindow {
                     }
                     let has = !self.results.is_empty();
                     if ui.add_enabled(has, egui::Button::new("Go to file")).clicked() {
-                        action = self.go_to(self.selected.min(self.results.len() - 1));
+                        action = self.go_to(self.selected.min(self.results.len() - 1), ui.input(|input| input.modifiers.shift));
                     }
-                    let local_results = has && !self.virtual_folder();
-                    if ui.add_enabled(local_results, egui::Button::new("Feed to listbox")).clicked() {
+                    if ui.add_enabled(has, egui::Button::new("Feed to listbox")).clicked() {
                         self.cancel();
-                        action = SearchAction::Feed(self.results.clone());
+                        action = SearchAction::Feed(self.result_location(), ui.input(|input| input.modifiers.shift), Vec::new());
                     }
-                    if ui.add_enabled(local_results, egui::Button::new("View (F3)")).clicked() {
-                        action = SearchAction::View(self.results[self.selected.min(self.results.len() - 1)].clone());
+                    if !self.duplicate_groups.is_empty() && ui.button("Feed and mark duplicates").clicked() {
+                        action = SearchAction::Feed(self.result_location(), ui.input(|input| input.modifiers.shift), self.duplicate_marks());
+                    }
+                    if ui.add_enabled(has, egui::Button::new("View (F3)")).clicked() {
+                        action = self.view(self.selected.min(self.results.len() - 1));
                     }
                     if self.running.is_some() {
                         ui.spinner();
@@ -391,8 +551,8 @@ impl SearchWindow {
             // must not also open the first result.
             if !ctx.text_edit_focused() && !egui::Popup::is_any_open(&ctx) && !self.results.is_empty() && !enter_in_pattern {
                 ctx.input(|i| {
-                    if !self.virtual_folder() && i.key_pressed(Key::F3) {
-                        action = SearchAction::View(self.results[self.selected].clone());
+                    if i.key_pressed(Key::F3) {
+                        action = self.view(self.selected);
                     }
                 });
             }
@@ -465,13 +625,16 @@ impl SearchWindow {
                 (None, v.text_color())
             };
             let painter = ui.painter().with_clip_rect(visible_row);
+            if i != 0 && self.duplicate_groups.binary_search_by_key(&i, |group| group.start).is_ok() {
+                painter.hline(row.x_range(), row.top(), egui::Stroke::new(1.0, pal.border));
+            }
             if let Some(fill) = fill {
                 painter.rect_filled(row, 0.0, fill);
             }
             painter.text(row.left_center() + egui::vec2(6.0, 0.0), egui::Align2::LEFT_CENTER,
                 self.results[i].to_string_lossy(), font.clone(), color);
             if resp.double_clicked() || (keys_active && resp.has_focus() && crate::dialogs::enter(ui)) {
-                action = self.go_to(i);
+                action = self.go_to(i, ui.input(|input| input.modifiers.shift));
             }
         }
         action
@@ -481,14 +644,52 @@ impl SearchWindow {
         matches!(self.location, Location::Remote { .. } | Location::Archive { .. })
     }
 
-    fn go_to(&self, index: usize) -> SearchAction {
-        let path = &self.results[index];
-        let entry = match &self.location {
+    fn result_location(&self) -> Location {
+        if let Some((archive, _)) = self.archive_hits.values().next()
+            && self.archive_hits.len() == self.results.len()
+            && self.archive_hits.values().all(|(path, _)| path == archive)
+        {
+            return Location::Results {
+                title: format!("Search results ({})", self.results.len()),
+                items: Arc::new(self.archive_hits.values().map(|(_, inner)| inner.clone()).collect()),
+                origin: Some(Arc::new(Location::Archive { archive: archive.clone(), inner: String::new() })),
+            };
+        }
+        let mut seen = std::collections::HashSet::new();
+        let items: Vec<_> = self.results.iter().enumerate().filter_map(|(index, path)| {
+            let path = self.archive_hits.get(&index).map_or(path, |(outer, _)| outer);
+            seen.insert(path).then(|| path.clone())
+        }).collect();
+        Location::Results {
+            title: format!("Search results ({})", items.len()),
+            items: Arc::new(items),
+            origin: self.virtual_folder().then(|| Arc::new(self.location.clone())),
+        }
+    }
+
+    fn duplicate_marks(&self) -> Vec<PathBuf> {
+        self.duplicate_groups.iter().flat_map(|group| self.results[group.start + 1..group.end].iter().cloned()).collect()
+    }
+
+    fn view(&self, index: usize) -> SearchAction {
+        if let Some((archive, inner)) = self.archive_hits.get(&index) {
+            return SearchAction::View(Location::Archive { archive: archive.clone(), inner: String::new() }, inner.clone());
+        }
+        let Some(path) = self.results.get(index) else { return SearchAction::None; };
+        let location = if self.virtual_folder() { self.location.clone() } else { Location::fs(path) };
+        SearchAction::View(location, path.clone())
+    }
+
+    fn go_to(&self, index: usize, new_tab: bool) -> SearchAction {
+        let Some(path) = self.results.get(index) else { return SearchAction::None; };
+        let entry = if let Some((archive, inner)) = self.archive_hits.get(&index) {
+            Location::Archive { archive: archive.clone(), inner: inner.to_string_lossy().into_owned() }
+        } else { match &self.location {
             Location::Archive { archive, .. } => Location::Archive { archive: archive.clone(), inner: path.to_string_lossy().into_owned() },
             Location::Remote { conn, .. } => Location::Remote { conn: conn.clone(), path: path.to_string_lossy().into_owned() },
             _ => Location::Fs(path.clone()),
-        };
-        entry.parent().map_or(SearchAction::None, |(dir, name)| SearchAction::GoTo(dir, name))
+        }};
+        entry.parent().map_or(SearchAction::None, |(dir, name)| SearchAction::GoTo(dir, name, new_tab))
     }
 
     fn cancel(&mut self) {
@@ -655,8 +856,16 @@ fn run_everything(es: &Path, roots: &[PathBuf], q: &Query, search: &str, matcher
 
 impl Query {
     fn text_matcher(&self) -> Result<Option<TextMatcher>, String> {
-        self.text.as_ref().map(|t| TextMatcher::new(t, self.case_sensitive, self.regex, self.whole_words))
-            .transpose().map_err(|e| format!("Invalid regular expression: {e}"))
+        let Some(text) = &self.text else { return Ok(None); };
+        let result = if self.hex_text {
+            TextMatcher::hex(text, self.case_sensitive)
+        } else if self.encodings != 0 && !self.regex && !self.whole_words {
+            TextMatcher::encoded(text, self.case_sensitive, self.encodings)
+        } else {
+            TextMatcher::new(text, self.case_sensitive, self.regex, self.whole_words)
+                .map_err(|error| format!("Invalid regular expression: {error}"))
+        };
+        result.map(Some)
     }
 
     fn cap_results(&self) -> bool {
@@ -682,9 +891,22 @@ impl Query {
 
 /// Finds files and reports them in batches: by walking the roots, or through
 /// Everything if the query asks for it. An error is for the user to read.
-pub fn run_search(roots: &[PathBuf], q: &Query, cancel: &AtomicBool, scanned: &AtomicU64, mut emit: impl FnMut(Vec<PathBuf>)) -> Result<(), String> {
+pub fn run_search(roots: &[PathBuf], q: &Query, cancel: &AtomicBool, scanned: &AtomicU64, emit: impl FnMut(Vec<PathBuf>)) -> Result<(), String> {
+    walk_search(roots, q, cancel, scanned, false, |_| {}, emit)
+}
+
+fn walk_search(roots: &[PathBuf], q: &Query, cancel: &AtomicBool, scanned: &AtomicU64,
+    office: bool, mut archive_candidate: impl FnMut(&Path), mut emit: impl FnMut(Vec<PathBuf>),
+) -> Result<(), String> {
     use std::os::windows::fs::MetadataExt;
     let matcher = q.text_matcher()?;
+    let office_matcher = if office {
+        let mut adjusted = q.clone();
+        adjusted.encodings = 0;
+        adjusted.text_matcher()?
+    } else {
+        None
+    };
     if let Some(search) = &q.everything {
         if let Some(root) = roots.iter().find(|p| !p.as_os_str().is_empty() && !p.is_dir()) {
             return Err(format!("Invalid search folder: {}", root.display()));
@@ -703,6 +925,14 @@ pub fn run_search(roots: &[PathBuf], q: &Query, cancel: &AtomicBool, scanned: &A
             last_emit = std::time::Instant::now();
         }
     };
+    let match_path = |path: &Path, meta: &std::fs::Metadata| {
+        if let Some(office) = &office_matcher && meta.is_file() && archive_files::is_office_document(path) {
+            q.accepts(path, meta, None, cancel)
+                && archive_files::office_matches(path, office, cancel).is_ok_and(|found| found != q.exclude_text)
+        } else {
+            q.accepts(path, meta, matcher.as_ref(), cancel)
+        }
+    };
     for root in roots {
         if cancel.load(Ordering::Relaxed) {
             return Ok(());
@@ -717,7 +947,10 @@ pub fn run_search(roots: &[PathBuf], q: &Query, cancel: &AtomicBool, scanned: &A
             };
             if !meta.is_dir() {
                 scanned.fetch_add(1, Ordering::Relaxed);
-                if q.accepts(root, &meta, matcher.as_ref(), cancel) {
+                if meta.is_file() && meta.file_attributes() & crate::format::ATTR_REPARSE == 0 {
+                    archive_candidate(root);
+                }
+                if match_path(root, &meta) {
                     report(root.clone());
                 }
                 continue;
@@ -752,7 +985,10 @@ pub fn run_search(roots: &[PathBuf], q: &Query, cancel: &AtomicBool, scanned: &A
             if meta.is_dir() && q.depth.is_none_or(|limit| depth < limit) && attrs & crate::format::ATTR_REPARSE == 0 {
                 stack.push((path.clone(), depth + 1));
             }
-            if q.accepts(&path, &meta, matcher.as_ref(), cancel) {
+            if meta.is_file() && attrs & crate::format::ATTR_REPARSE == 0 {
+                archive_candidate(&path);
+            }
+            if match_path(&path, &meta) {
                 report(path);
             }
         }
@@ -767,9 +1003,71 @@ pub enum TextMatcher {
     Bytes { needles: Vec<Vec<u8>>, case_sensitive: bool },
     Regex(regex::bytes::Regex),
     Decoded(regex::Regex, usize),
+    Pattern(regex::bytes::Regex, usize),
 }
 
 impl TextMatcher {
+    fn hex(input: &str, case_sensitive: bool) -> Result<Self, String> {
+        let bytes = crate::viewer::hex_pattern(input)?;
+        let mut pattern = String::new();
+        for &byte in &bytes {
+            if !case_sensitive && byte.is_ascii_lowercase() {
+                pattern.push_str(&format!("[\\x{byte:02x}\\x{:02x}]", byte.to_ascii_uppercase()));
+            } else {
+                pattern.push_str(&format!("\\x{byte:02x}"));
+            }
+        }
+        Self::byte_pattern(&pattern, bytes.len())
+    }
+
+    fn encoded(input: &str, case_sensitive: bool, encodings: u8) -> Result<Self, String> {
+        use std::fmt::Write as _;
+        let mut alternatives = Vec::new();
+        let mut overlap = 0;
+        // UTF-16 can be stored in either byte order.
+        for (flag, encoding) in [(1, 0), (2, 1), (4, 2), (8, 3), (8, 4)] {
+            if encodings & flag == 0 { continue; }
+            let mut pattern = String::new();
+            let mut length = 0usize;
+            let mut all_representable = true;
+            for ch in input.chars() {
+                let mut encoded = Vec::new();
+                let original = ch.to_string();
+                let lower = ch.to_lowercase().collect::<String>();
+                let upper = ch.to_uppercase().collect::<String>();
+                for value in [&original, &lower, &upper].into_iter().take(if case_sensitive { 1 } else { 3 }) {
+                    if let Some(bytes) = encode_needle(value, encoding) && !encoded.contains(&bytes) {
+                        encoded.push(bytes);
+                    }
+                }
+                if encoded.is_empty() {
+                    all_representable = false;
+                    break;
+                }
+                length += encoded.iter().map(Vec::len).max().unwrap_or(0);
+                if encoded.len() > 1 { pattern.push_str("(?:"); }
+                for (i, bytes) in encoded.iter().enumerate() {
+                    if i > 0 { pattern.push('|'); }
+                    for byte in bytes { write!(pattern, "\\x{byte:02x}").unwrap(); }
+                }
+                if encoded.len() > 1 { pattern.push(')'); }
+            }
+            if all_representable {
+                alternatives.push(pattern);
+                overlap = overlap.max(length);
+            }
+        }
+        if alternatives.is_empty() {
+            return Err("The search text cannot be represented in the selected code pages.".into());
+        }
+        Self::byte_pattern(&alternatives.join("|"), overlap)
+    }
+
+    fn byte_pattern(pattern: &str, overlap: usize) -> Result<Self, String> {
+        regex::bytes::RegexBuilder::new(pattern).unicode(false).build().map(|re| Self::Pattern(re, overlap))
+            .map_err(|error| format!("Invalid byte search: {error}"))
+    }
+
     pub fn new(text: &str, case_sensitive: bool, regex: bool, whole_words: bool) -> Result<TextMatcher, String> {
         if regex {
             let pat = if case_sensitive { text.to_string() } else { format!("(?i){text}") };
@@ -810,6 +1108,7 @@ impl TextMatcher {
         }
         let overlap = match self {
             Self::Bytes { needles, .. } => needles.iter().map(Vec::len).max().unwrap_or(0),
+            Self::Pattern(_, overlap) => *overlap,
             _ => 1024,
         };
         let mut buf = vec![0u8; 1 << 20];
@@ -833,7 +1132,7 @@ impl TextMatcher {
     fn matches(&self, data: &[u8]) -> bool {
         match self {
             TextMatcher::Decoded(..) => unreachable!("decoded text uses a separate stream"),
-            TextMatcher::Regex(re) => re.is_match(data),
+            TextMatcher::Regex(re) | TextMatcher::Pattern(re, _) => re.is_match(data),
             TextMatcher::Bytes { needles, case_sensitive } => {
                 let lowered;
                 let hay: &[u8] = if *case_sensitive {
@@ -846,6 +1145,25 @@ impl TextMatcher {
             }
         }
     }
+}
+
+fn encode_needle(text: &str, encoding: u8) -> Option<Vec<u8>> {
+    use windows::Win32::Globalization::{GetACP, GetOEMCP, WC_NO_BEST_FIT_CHARS, WideCharToMultiByte};
+    match encoding {
+        2 => return Some(text.as_bytes().to_vec()),
+        3 => return Some(text.encode_utf16().flat_map(u16::to_le_bytes).collect()),
+        4 => return Some(text.encode_utf16().flat_map(u16::to_be_bytes).collect()),
+        _ => {}
+    }
+    let cp = unsafe { if encoding == 0 { GetACP() } else { GetOEMCP() } };
+    if cp == 65001 { return Some(text.as_bytes().to_vec()); }
+    let wide: Vec<_> = text.encode_utf16().collect();
+    let mut buffer = vec![0; wide.len() * 4];
+    let mut replaced = windows::core::BOOL(0);
+    let count = unsafe { WideCharToMultiByte(cp, WC_NO_BEST_FIT_CHARS, &wide, Some(&mut buffer), windows::core::PCSTR::null(), Some(&mut replaced)) };
+    if count <= 0 || replaced.as_bool() { return None; }
+    buffer.truncate(count as usize);
+    Some(buffer)
 }
 
 /// Retain both word boundaries when a match crosses a read or a UTF-16 code unit.
@@ -952,6 +1270,7 @@ mod tests {
             let saved = search.criteria.clone();
             click(&mut search, "Load/Save");
             search.preset_name = "Recent".into();
+            search.start = ">".into();
             click(&mut search, "Save");
             assert!(matches!(search.actions.pop(), Some(SearchAction::PresetsChanged(p)) if p.len() == 1));
             search.criteria = Criteria::default();
@@ -1067,6 +1386,50 @@ mod tests {
     }
 
     #[test]
+    fn duplicate_group_marking_keeps_the_first_file_of_each_group() {
+        let mut window = SearchWindow::new(Location::fs("C:\\"), vec![], Palette::light());
+        window.results = ["first", "second", "third", "fourth", "fifth"].map(PathBuf::from).to_vec();
+        window.duplicate_groups = vec![0..2, 2..5];
+        assert_eq!(window.duplicate_marks(), ["second", "fourth", "fifth"].map(PathBuf::from));
+    }
+
+    #[test]
+    fn advanced_search_combines_age_attributes_and_binary_or_explicit_encoding() {
+        let temp = tempfile::tempdir().unwrap();
+        let fixture = temp.path().join("archive.bin");
+        let mut data = b"xxPK\x01\x02".to_vec();
+        data.extend("ПрИвЕт".encode_utf16().flat_map(u16::to_be_bytes));
+        std::fs::write(&fixture, data).unwrap();
+        let file = std::fs::OpenOptions::new().write(true).open(&fixture).unwrap();
+        file.set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(8 * 86400)).unwrap();
+        drop(file);
+        let cancel = AtomicBool::new(false);
+        let mut criteria = Criteria { pattern: "*.bin".into(), use_text: true, text: "\"pk\"0102".into(), hex_text: true, ..Default::default() };
+        criteria.advanced.min_age = "7".into();
+        criteria.advanced.max_age = "10".into();
+        criteria.advanced.exclude_attrs = crate::format::ATTR_DIRECTORY;
+        criteria.advanced.unit = 1;
+        criteria.advanced.max_size = "0.5".into();
+        let matches = |criteria: &Criteria| {
+            let q = criteria.query().unwrap();
+            q.accepts(&fixture, &fixture.metadata().unwrap(), q.text_matcher().unwrap().as_ref(), &cancel)
+        };
+        assert!(matches(&criteria));
+        criteria.hex_text = false;
+        criteria.text = "привет".into();
+        criteria.encodings = 8;
+        assert!(matches(&criteria));
+        criteria.encodings = 4;
+        assert!(!matches(&criteria));
+        criteria.encodings = 8;
+        criteria.advanced.min_age = "9".into();
+        assert!(!matches(&criteria));
+        criteria.advanced.min_age = "7".into();
+        criteria.advanced.require_attrs = crate::format::ATTR_HIDDEN;
+        assert!(!matches(&criteria));
+    }
+
+    #[test]
     fn advanced_limits_are_inclusive_and_applied_after_descending_into_subfolders() {
         let dir = tempfile::tempdir().unwrap();
         let folder = dir.path().join("child");
@@ -1078,7 +1441,7 @@ mod tests {
         let day = chrono::DateTime::<chrono::Local>::from(path.metadata().unwrap().modified().unwrap()).date_naive();
         let advanced = criteria::Advanced {
             min_size: "1".into(), max_size: "1".into(), unit: 1,
-            from: day.format("%d.%m.%Y").to_string(), to: day.to_string(), read_only: false,
+            from: day.format("%d.%m.%Y").to_string(), to: day.to_string(), ..Default::default()
         };
         let mut c = Criteria { advanced, ..Default::default() };
         let mut paths = Vec::new();
@@ -1139,7 +1502,7 @@ mod tests {
             advanced: criteria::Advanced { min_size: "12".into(), unit: 2, read_only: true, ..Default::default() },
             ..Default::default()
         };
-        cfg.search_presets.push(Preset { name: "Логи".into(), criteria });
+        cfg.search_presets.push(Preset { name: "Логи".into(), criteria, start: None });
         cfg.save().unwrap();
         assert_eq!(crate::config::Config::load(cfg.file).search_presets, cfg.search_presets);
     }

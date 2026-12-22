@@ -46,7 +46,7 @@ fn matches(p: &[char], n: &[char]) -> bool {
 
 /// A set of include and exclude patterns, e.g. `*.rs;*.toml | target\`.
 /// Patterns ending in a backslash only apply to directories.
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct MaskSet {
     include: Vec<String>,
     exclude: Vec<String>,
@@ -92,6 +92,10 @@ impl MaskSet {
             self.include.iter().filter(|p| !p.ends_with('\\')).any(|p| wildcard(p, name))
         };
         included && !hit(&self.exclude)
+    }
+
+    pub fn allows_directory(&self, name: &str) -> bool {
+        !self.exclude.iter().filter_map(|pattern| pattern.strip_suffix('\\')).any(|pattern| wildcard(pattern, name))
     }
 }
 

@@ -3,22 +3,31 @@
 
 mod app;
 mod archive;
+mod archive_edit;
+mod associations;
 mod attributes;
 mod bar_ui;
 mod buttonbar;
 mod checksum;
 mod commands;
+mod compare_view;
 mod config;
+mod create_names;
+mod custom_columns;
 mod dialogs;
+mod file_list;
 mod fonts;
 mod format;
 mod icons;
+mod ignore_list;
 mod ini;
 mod mask;
 mod menu;
+mod operation_log;
 mod ops;
 mod paint_icons;
 mod panel;
+mod quick_preview;
 mod params;
 mod remote;
 mod remote_permissions;
@@ -28,18 +37,23 @@ mod rename;
 mod safe_output;
 mod search;
 mod septree;
+mod shortcuts;
 mod sync;
+mod tab_file;
 mod text_edit;
 mod theme;
 mod thumbs;
+mod transfer_queue;
 mod tree;
 mod ui;
+mod user_commands;
 mod vfs;
 mod viewer;
 mod watch;
 mod win;
 
 use app::{Options, Step};
+use panel::Side;
 use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::sync::OnceLock;
@@ -54,6 +68,14 @@ fn usage() -> &'static str {
      /L=path        left panel directory\n\
      /R=path        right panel directory\n\
      /I=file.ini    use this settings file\n\
+     /F=file.ini    use this FTP settings file\n\
+     /D=seconds     delay startup\n\
+     /A             focus an archive in its containing directory\n\
+     /P             open the parent and focus the supplied name\n\
+     /P=L or /P=R   select the active panel\n\
+     /T             open paths in new tabs\n\
+     /S             interpret left and right as source and target\n\
+     /M=0|1|2       set light, system or dark mode\n\
      --size=WxH     initial window size\n\
      --keys=K1,K2   scripted input for tests (Down, Ctrl+F3, Text:abc, Wait:300,\n\
                     NumPlus, NumMinus, NumStar, CtrlC, CtrlV, Click:x;y, RClick:x;y,\n\
@@ -137,11 +159,24 @@ fn parse_step(token: &str) -> Option<Step> {
     Some(Step::Key(key, mods))
 }
 
-fn parse_args() -> Result<(Options, Option<[f32; 2]>), String> {
+#[derive(Default)]
+struct Startup {
+    size: Option<[f32; 2]>,
+    parent: bool,
+    focus_archive: bool,
+    tabs: bool,
+    source_target: bool,
+    side: Option<Side>,
+    theme: Option<config::ThemeMode>,
+    ftp_file: Option<PathBuf>,
+    delay: u64,
+}
+
+fn parse_args(args: impl IntoIterator<Item = String>) -> Result<(Options, Startup), String> {
     let mut opts = Options { config: config::default_config_path(), left: None, right: None, steps: VecDeque::new() };
-    let mut size = None;
+    let mut start = Startup::default();
     let mut positional = Vec::new();
-    for arg in std::env::args().skip(1) {
+    for arg in args {
         let lower = arg.to_lowercase();
         if lower == "/?" || lower == "--help" || lower == "-h" {
             return Err(usage().to_string());
@@ -151,19 +186,44 @@ fn parse_args() -> Result<(Options, Option<[f32; 2]>), String> {
             opts.right = Some(arg[3..].trim_matches('"').to_string());
         } else if lower.starts_with("/i=") {
             opts.config = PathBuf::from(arg[3..].trim_matches('"'));
+        } else if lower.starts_with("/f=") {
+            let path = arg[3..].trim_matches('"');
+            if path.is_empty() { return Err("/F requires the FTP settings file name.".into()); }
+            start.ftp_file = Some(PathBuf::from(path));
+        } else if let Some(seconds) = lower.strip_prefix("/d=") {
+            start.delay = seconds.parse().map_err(|_| "/D requires a non-negative number of seconds.")?;
+        } else if lower == "/a" {
+            start.focus_archive = true;
+        } else if lower == "/p" {
+            start.parent = true;
+        } else if lower == "/t" || lower == "/b" {
+            start.tabs = true;
+        } else if lower == "/s" {
+            start.source_target = true;
+        } else if lower == "/p=l" || lower == "/p=r" {
+            start.side = Some(if lower.ends_with('l') { Side::Left } else { Side::Right });
+        } else if let Some(value) = lower.strip_prefix("/m=") {
+            start.theme = Some(match value {
+                "0" => config::ThemeMode::Light,
+                "1" => config::ThemeMode::System,
+                "2" => config::ThemeMode::Dark,
+                _ => return Err("/M requires 0, 1 or 2.".into()),
+            });
         } else if let Some(v) = arg.strip_prefix("--size=") {
             let (w, h) = v.split_once('x').ok_or("bad --size")?;
             let dimensions: [f32; 2] = [w.parse().map_err(|_| "bad --size")?, h.parse().map_err(|_| "bad --size")?];
             if dimensions.iter().any(|d| !d.is_finite() || *d <= 0.0) {
                 return Err("bad --size".into());
             }
-            size = Some(dimensions);
+            start.size = Some(dimensions);
         } else if let Some(v) = arg.strip_prefix("--keys=") {
             for tok in v.split(',').filter(|t| !t.trim().is_empty()) {
                 opts.steps.push_back(parse_step(tok).ok_or_else(|| format!("unknown key step: {tok}"))?);
             }
-        } else if arg.starts_with("--") || arg.starts_with('/') && arg.len() <= 3 {
-            // Unknown switches (e.g. TC's /O, /T) are ignored.
+        } else if arg.starts_with('-') || arg.starts_with('/') && !arg.starts_with("//") {
+            if !matches!(lower.as_str(), "/n" | "/o") {
+                return Err(format!("Unsupported startup option: {arg}"));
+            }
         } else {
             positional.push(arg);
         }
@@ -175,7 +235,10 @@ fn parse_args() -> Result<(Options, Option<[f32; 2]>), String> {
     if opts.right.is_none() {
         opts.right = pos.next();
     }
-    Ok((opts, size))
+    if pos.next().is_some() {
+        return Err("Supply at most two startup paths.".into());
+    }
+    Ok((opts, start))
 }
 
 fn window_icon() -> Option<egui::IconData> {
@@ -199,15 +262,31 @@ fn main() -> eframe::Result {
             .and_then(|mut f| std::io::Write::write_all(&mut f, line.as_bytes()));
         default_hook(info);
     }));
-    let (opts, size) = match parse_args() {
+    let (mut opts, start) = match parse_args(std::env::args().skip(1)) {
         Ok(v) => v,
         Err(msg) => {
-            let _ = win::shell_execute("open", "cmd.exe", &format!("/K echo {}", msg.lines().next().unwrap_or("")), None);
-            eprintln!("{msg}");
+            startup_message(&msg);
             return Ok(());
         }
     };
-    let cfg = config::Config::load(opts.config.clone());
+    if start.delay > 0 {
+        std::thread::sleep(std::time::Duration::from_secs(start.delay));
+    }
+    let mut cfg = config::Config::load(opts.config.clone());
+    if let Some(file) = &start.ftp_file {
+        let file = std::env::current_dir().map_or_else(|_| file.clone(), |base| vfs::resolve_input_path(&base, &file.to_string_lossy()));
+        if let Err(error) = cfg.use_site_file(file.clone()) {
+            startup_message(&format!("{}: {error}", file.display()));
+            return Ok(());
+        }
+    }
+    if let Some(theme) = start.theme {
+        cfg.theme = theme;
+    }
+    let active = start.side.unwrap_or(if cfg.active_right { Side::Right } else { Side::Left });
+    cfg.active_right = active == Side::Right;
+    let paths = [opts.left.take(), opts.right.take()];
+    let size = start.size;
     let saved = cfg.window.filter(|_| size.is_none());
     let center = saved.is_none();
     let maximized = cfg.maximized && size.is_none();
@@ -235,14 +314,44 @@ fn main() -> eframe::Result {
                 cc.egui_ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(true));
             }
             let _ = CTX.set(cc.egui_ctx.clone());
-            Ok(Box::new(app::App::new(cc, cfg, opts)))
+            let mut app = app::App::new(cc, cfg, opts);
+            let first = if start.source_target { active } else { Side::Left };
+            for (side, path) in [first, first.other()].into_iter().zip(paths) {
+                if let Some(path) = path {
+                    app.startup_paths.push_back((side, path, start.parent, start.focus_archive, start.tabs));
+                }
+            }
+            app.active = active;
+            Ok(Box::new(app))
         }),
     )
+}
+
+fn startup_message(message: &str) {
+    use windows::{Win32::UI::WindowsAndMessaging::{MB_OK, MessageBoxW}, core::PCWSTR};
+    let wide: Vec<_> = message.encode_utf16().chain(std::iter::once(0)).collect();
+    unsafe { MessageBoxW(None, PCWSTR(wide.as_ptr()), windows::core::w!("MCommander"), MB_OK) };
+    eprintln!("{message}");
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parses_startup_flags_and_does_not_turn_invalid_options_into_paths() {
+        let args = ["/P=R", "/M=2", "/T", "/S", "/A", "/P", "/L=FTPOPEN:work", "/R=D:\\data files", "/F=ftp profile.ini", "/D=5"];
+        let (opts, start) = parse_args(args.map(str::to_owned)).unwrap();
+        assert_eq!(opts.left.as_deref(), Some("FTPOPEN:work"));
+        assert_eq!(opts.right.as_deref(), Some("D:\\data files"));
+        assert!(start.tabs && start.source_target && start.focus_archive && start.parent);
+        assert_eq!(start.side, Some(Side::Right));
+        assert_eq!(start.theme, Some(config::ThemeMode::Dark));
+        assert_eq!(start.ftp_file, Some(PathBuf::from("ftp profile.ini")));
+        assert_eq!(start.delay, 5);
+        assert!(parse_args(["/D=-1".to_owned()]).is_err());
+        assert!(parse_args(["/unexpected=bad".to_owned()]).is_err());
+    }
 
     #[test]
     fn parses_key_steps() {

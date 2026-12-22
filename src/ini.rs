@@ -5,7 +5,8 @@
 //! UTF-16 LE/BE and UTF-8 byte-order marks. Legacy Total Commander settings
 //! use the Windows ANSI code page.
 
-use std::path::Path;
+use std::io::{self, Write};
+use std::path::{Path, PathBuf};
 
 #[derive(Clone, Debug, Default)]
 pub struct Section {
@@ -53,14 +54,88 @@ impl Ini {
         Ok(Ini::parse(&decode_tc_text(&bytes, windows::Win32::Globalization::CP_ACP)))
     }
 
-    pub fn save(&self, path: &Path) -> std::io::Result<()> {
-        if let Some(dir) = path.parent() {
-            std::fs::create_dir_all(dir)?;
+    pub fn load_tc_profile(path: &Path) -> io::Result<(Ini, Vec<PathBuf>)> {
+        const GLOBAL_EXCEPTIONS: &[&str] = &[
+            "Configuration", "Layout", "Packer", "Confirmation", "Extensions", "Associations",
+            "Shortcuts", "ShortcutsWin", "PackerPlugins", "FileSystemPlugins", "ListerPlugins", "ContentPlugins",
+        ];
+        let main = Self::load_tc(path)?;
+        let dir = path.parent().unwrap_or(Path::new("."));
+        let resolve = |value: &str| dir.join(crate::vfs::expand_env(value.trim_matches('"')));
+        let alternate = main.get("Configuration", "AlternateUserIni").filter(|s| !s.is_empty()).map(resolve);
+        let mut files = std::collections::HashMap::new();
+        let mut failed = Vec::new();
+        let mut load = |p: &Path| -> Option<Ini> {
+            files.entry(p.to_path_buf()).or_insert_with(|| match Self::load_tc(p) {
+                Ok(ini) => Some(ini),
+                Err(_) => {
+                    failed.push(p.to_owned());
+                    None
+                }
+            }).clone()
+        };
+        let mut result = main.clone();
+        for section in &mut result.sections {
+            let redirect = section.get("RedirectSection");
+            let globally_redirected = !GLOBAL_EXCEPTIONS.iter().any(|name| section.name.eq_ignore_ascii_case(name));
+            let target = match redirect {
+                Some("0") => None,
+                Some("1") => alternate.clone(),
+                Some(other) if !other.is_empty() => Some(resolve(other)),
+                _ if globally_redirected => alternate.clone(),
+                _ => None,
+            };
+            if let Some(target) = target {
+                // A missing redirected section is empty. The main copy can
+                // contain old settings left over before the redirection.
+                let library = load(&target);
+                let source = library.as_ref().and_then(|ini| ini.section(&section.name));
+                let reserved = section.name.eq_ignore_ascii_case("Configuration").then(|| {
+                    ["AlternateUserIni", "UseIniInProgramDir"].into_iter().filter_map(|key| {
+                        section.get(key).map(|value| (key.to_owned(), value.to_owned()))
+                    }).collect::<Vec<_>>()
+                }).unwrap_or_default();
+                section.entries = source.map_or_else(Vec::new, |s| s.entries.clone());
+                if section.name.eq_ignore_ascii_case("Configuration") {
+                    section.entries.retain(|(key, _)| !key.eq_ignore_ascii_case("AlternateUserIni") && !key.eq_ignore_ascii_case("UseIniInProgramDir"));
+                    section.entries.extend(reserved);
+                }
+            }
+            section.entries.retain(|(k, _)| !k.eq_ignore_ascii_case("RedirectSection"));
         }
-        // Write atomically so a crash mid-save never truncates the settings.
-        let tmp = path.with_extension("ini.tmp");
-        std::fs::write(&tmp, self.to_string())?;
-        std::fs::rename(&tmp, path)
+        if let Some(path) = alternate && let Some(library) = load(&path) {
+            for mut section in library.sections {
+                if result.section(&section.name).is_none() && !GLOBAL_EXCEPTIONS.iter().any(|name| section.name.eq_ignore_ascii_case(name)) {
+                    section.entries.retain(|(k, _)| !k.eq_ignore_ascii_case("RedirectSection"));
+                    result.sections.push(section);
+                }
+            }
+        }
+        Ok((result, failed))
+    }
+
+    pub fn save(&self, path: &Path) -> std::io::Result<()> {
+        self.save_as(path, false)
+    }
+
+    pub(crate) fn save_utf16(&self, path: &Path) -> io::Result<()> {
+        self.save_as(path, true)
+    }
+
+    fn save_as(&self, path: &Path, unicode: bool) -> io::Result<()> {
+        let dir = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
+        std::fs::create_dir_all(dir)?;
+        let (mut file, temp) = crate::archive::temp_output(dir)?;
+        if unicode {
+            let mut bytes = vec![0xFF, 0xFE];
+            bytes.extend(self.to_string().encode_utf16().flat_map(u16::to_le_bytes));
+            file.write_all(&bytes)?;
+        } else {
+            write!(file, "{self}")?;
+        }
+        file.sync_all()?;
+        drop(file);
+        crate::safe_output::replace(&temp, path)
     }
 
     pub fn section(&self, name: &str) -> Option<&Section> {
@@ -175,6 +250,25 @@ pub(crate) fn decode_tc_text(bytes: &[u8], code_page: u32) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tc_profile_honors_explicit_global_and_cancelled_redirections_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("wincmd.ini");
+        std::fs::write(&root, "[Configuration]\nAlternateUserIni=user.ini\nRedirectSection=desk.ini\nUseIniInProgramDir=7\n[DirMenu]\nRedirectSection=0\nmenu1=main\n[SearchName]\n0=stale\n[Focused]\nRedirectSection=missing.ini\nold=ignored\n").unwrap();
+        std::fs::write(dir.path().join("user.ini"), "[SearchName]\nRedirectSection=another.ini\n0=correct\n[Command line history]\n0=cd work\n[Layout]\nKeep=1\n").unwrap();
+        std::fs::write(dir.path().join("desk.ini"), "[Configuration]\nDarkMode=2\nUseIniInProgramDir=0\n").unwrap();
+        let (ini, missing) = Ini::load_tc_profile(&root).unwrap();
+        assert_eq!(missing, [dir.path().join("missing.ini")]);
+        assert_eq!(ini.get("Configuration", "DarkMode"), Some("2"));
+        assert_eq!(ini.get("Configuration", "UseIniInProgramDir"), Some("7"));
+        assert_eq!(ini.get("DirMenu", "menu1"), Some("main"));
+        assert_eq!(ini.get("SearchName", "0"), Some("correct"));
+        assert_eq!(ini.get("SearchName", "RedirectSection"), None);
+        assert_eq!(ini.get("Command line history", "0"), Some("cd work"));
+        assert_eq!(ini.get("Layout", "Keep"), None);
+        assert_eq!(ini.get("Focused", "old"), None);
+    }
 
     #[test]
     fn parse_and_lookup_is_case_insensitive() {

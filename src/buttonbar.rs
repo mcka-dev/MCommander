@@ -145,6 +145,10 @@ pub fn parse_action(cmd: &str) -> Action {
     if t.is_empty() || t == "-2" {
         return Action::Nothing;
     }
+    let parameter_steps = split_commands(t);
+    if parameter_steps.first().and_then(|step| parameterized(step)).is_some() {
+        return Action::Internal(parameter_steps.iter().map(|step| parse_step(step)).collect());
+    }
     let (first, rest) = t.split_once(char::is_whitespace).map_or((t, ""), |(a, b)| (a, b.trim()));
     if ["OPENBARMENU", "OPENBAR", "OPENBAR1", "OPENBAR2"].contains(&first) && !rest.is_empty() {
         return Action::SubBar(PathBuf::from(crate::vfs::expand_env(rest.trim_matches('"'))));
@@ -190,6 +194,9 @@ fn split_commands(t: &str) -> Vec<String> {
 }
 
 fn parse_step(s: &str) -> Step {
+    if let Some(cmd) = parameterized(s) {
+        return Step::Cmd(cmd);
+    }
     let (name, arg) = s.split_once(char::is_whitespace).map_or((s, ""), |(a, b)| (a, b.trim()));
     let lower = name.to_ascii_lowercase();
     if lower == "cd" {
@@ -197,6 +204,9 @@ fn parse_step(s: &str) -> Step {
     }
     if lower == "cm_wait" {
         return Step::Wait(arg.parse().unwrap_or(0).min(10_000));
+    }
+    if lower.starts_with("em_") {
+        return Step::Cmd(Cmd::UserCommand { name: name.into(), params: arg.into() });
     }
     // "cm_QuickFilter 1" brings back the last filter, like Ctrl+Shift+S.
     if (lower == "cm_quickfilter" || lower == "3019") && arg == "1" {
@@ -206,6 +216,42 @@ fn parse_step(s: &str) -> Step {
         Some(c) => Step::Cmd(c.cmd.clone()),
         None => Step::Unknown(name.to_string()),
     }
+}
+
+pub(crate) fn parameterized(input: &str) -> Option<Cmd> {
+    let (name, value) = input.trim().split_once(char::is_whitespace)?;
+    let value = value.trim().trim_matches('"');
+    if value.is_empty() { return None; }
+    let upper = name.to_ascii_uppercase();
+    for (prefix, append) in [("OPENTABS", false), ("APPENDTABS", true)] {
+        if let Some(suffix) = upper.strip_prefix(prefix) {
+            let side = match suffix { "" => None, "L" => Some(crate::panel::Side::Left), "R" => Some(crate::panel::Side::Right), _ => return None };
+            return Some(Cmd::LoadTabs { name: value.into(), side, append });
+        }
+    }
+    if let Some(suffix) = upper.strip_prefix("SAVETABS") {
+        let both = suffix.starts_with('2');
+        let side = match suffix.trim_start_matches('2') {
+            "" => None, "L" => Some(crate::panel::Side::Left), "R" => Some(crate::panel::Side::Right), _ => return None,
+        };
+        return Some(Cmd::SaveTabs { name: value.into(), side, both });
+    }
+    if let Some((details, flags)) = upper.strip_prefix("SAVEDETAILS").map(|flags| (true, flags))
+        .or_else(|| upper.strip_prefix("SAVESELECTION").map(|flags| (false, flags)))
+    {
+        let (headers, encoding) = if details { flags.strip_prefix('H').map_or((false, flags), |rest| (true, rest)) } else { (false, flags) };
+        if matches!(encoding, "" | "A" | "W") {
+            return Some(Cmd::SaveFileSelection { name: value.into(), details, ansi: encoding == "A", headers });
+        }
+    }
+    Some(match upper.as_str() {
+        "FTPOPEN" => Cmd::OpenNamedSite(value.into()),
+        "LOADLIST" | "LOADLIST0" => Cmd::LoadFileList { name: value.into(), quiet: name.ends_with('0') },
+        "LOADSELECTION" => Cmd::LoadFileSelection(value.into()),
+        "SELECTFILES" => Cmd::SelectBySpec(value.into()),
+        "LOADSEARCH" => Cmd::LoadSearchPreset(value.into()),
+        _ => return None,
+    })
 }
 
 /// Where a button's picture comes from.
@@ -576,7 +622,7 @@ mod tests {
         assert_eq!(parse_action(r"d:\bars\tools.bar"), Action::SubBar(PathBuf::from(r"d:\bars\tools.bar")));
         assert_eq!(parse_action("OPENBARMENU extra.bar"), Action::SubBar(PathBuf::from("extra.bar")));
         assert_eq!(parse_action("905"), Action::Internal(vec![Step::Cmd(Cmd::Copy)]));
-        assert_eq!(parse_action("FTPOPEN mysite"), Action::Internal(vec![Step::Unknown("FTPOPEN".into())]));
+        assert_eq!(parse_action("FTPOPEN mysite"), Action::Internal(vec![Step::Cmd(Cmd::OpenNamedSite("mysite".into()))]));
         assert_eq!(parse_action(""), Action::Nothing);
     }
 

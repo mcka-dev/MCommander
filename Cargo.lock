@@ -2597,6 +2597,7 @@ dependencies = [
  "lzma-rust2",
  "md-5",
  "notify",
+ "quick-xml",
  "raw-window-handle",
  "rcgen",
  "regex",

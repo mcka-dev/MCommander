@@ -30,12 +30,14 @@ pub struct ConnectRequest {
     /// Made with Ctrl+N (offer to save it when disconnecting).
     pub adhoc: bool,
     pub filter: Option<FileFilter>,
+    pub(crate) startup: Option<bool>,
 }
 
 /// What to do once a server file has been downloaded to a temporary folder.
 pub enum After {
     Open(PathBuf),
     View(PathBuf),
+    ExternalView(PathBuf),
     Edit { local: PathBuf, conn: Arc<Connection>, remote_dir: String },
 }
 
@@ -190,8 +192,15 @@ impl App {
                     dirs: [home.clone(), home.clone()],
                     adhoc: req.adhoc,
                 });
-                self.active = req.side;
-                self.go_filtered(req.side, Location::Remote { conn, path: home }, None, req.filter);
+                let loc = Location::Remote { conn, path: home };
+                match req.startup {
+                    Some(true) => self.open_new_tab(req.side, loc, None, true, req.filter),
+                    Some(false) => self.go_filtered(req.side, loc, None, req.filter),
+                    None => {
+                        self.active = req.side;
+                        self.go_filtered(req.side, loc, None, req.filter);
+                    }
+                }
             }
             Err(ConnectError::HostKey(info)) => self.dialog = Some(Dialog::HostKey { req: Box::new(req), info }),
             Err(ConnectError::Certificate(info)) => self.dialog = Some(Dialog::Certificate { req: Box::new(req), info }),
@@ -204,9 +213,13 @@ impl App {
     }
 
     pub fn connect_site(&mut self, index: usize) {
+        self.connect_site_at(index, self.active, None);
+    }
+
+    pub(crate) fn connect_site_at(&mut self, index: usize, side: Side, startup: Option<bool>) {
         let Some(site) = self.cfg.sites.get(index) else { return };
         let req = ConnectRequest {
-            side: self.active,
+            side,
             name: site.name.clone(),
             params: site.resolved(),
             site: Some(index),
@@ -214,14 +227,31 @@ impl App {
             accepted: Vec::new(),
             adhoc: false,
             filter: None,
+            startup,
         };
         self.start_connect(req);
     }
 
     pub fn connect_url(&mut self, text: &str, filter: Option<FileFilter>) -> Result<(), String> {
+        self.connect_url_at(text, filter, self.active, None)
+    }
+
+    pub(crate) fn connect_url_at(&mut self, text: &str, filter: Option<FileFilter>, side: Side, startup: Option<bool>) -> Result<(), String> {
         let params = remote::parse_url(text)?;
-        crate::config::Config::push_history(&mut self.cfg.ftp_history, text.trim());
-        let req = ConnectRequest { side: self.active, name: params.host.clone(), params, site: None, store_password: false, accepted: Vec::new(), adhoc: true, filter };
+        let text = text.trim();
+        let address = text.split_once("://").map_or(text, |(_, address)| address);
+        let end = address.find('/').unwrap_or(address.len());
+        let authority = &address[..end];
+        let path = &address[end..];
+        if let Some((userinfo, host)) = authority.rsplit_once('@')
+            && let Some((user, _)) = userinfo.split_once(':')
+        {
+            let prefix = &text[..text.len() - address.len()];
+            crate::config::Config::push_history(&mut self.cfg.ftp_history, &format!("{prefix}{user}@{host}{path}"));
+        } else {
+            crate::config::Config::push_history(&mut self.cfg.ftp_history, text);
+        }
+        let req = ConnectRequest { side, name: params.host.clone(), params, site: None, store_password: false, accepted: Vec::new(), adhoc: true, filter, startup };
         self.start_connect(req);
         Ok(())
     }
@@ -305,21 +335,26 @@ impl App {
     /// Downloads the entry at `index` of a server panel to a temporary
     /// folder, then opens, views or edits it.
     pub fn fetch_then(&mut self, side: Side, index: usize, what: &str) {
-        let tab = self.tab(side);
-        let Some((conn, dir)) = tab.loc.remote().map(|(c, d)| (c.clone(), d.to_string())) else { return };
-        let Some(e) = tab.entries.get(index).filter(|e| !e.is_dir).cloned() else { return };
-        let tmp = std::env::temp_dir()
-            .join("MCommander")
-            .join("remote")
-            .join(format!("{:x}", crate::app::fxhash(&format!("{}{}", conn.url_prefix(), dir))));
-        let local = tmp.join(&e.name);
+        if let Some(source) = self.source_at(side, index) {
+            self.fetch_source(source, what);
+        }
+    }
+
+    pub(crate) fn fetch_source(&mut self, source: Source, what: &str) {
+        let Source::Remote { conn, path, is_dir: false, .. } = &source else { return; };
+        let Some((dir, name)) = remote::split(path) else { return; };
+        let stage = match tempfile::Builder::new().prefix("mcommander-remote-").tempdir() {
+            Ok(stage) => stage,
+            Err(error) => { self.error(format!("Could not create temporary directory: {error}")); return; }
+        };
+        let Some(local) = crate::archive::safe_join(stage.path(), &name) else { self.error("Unsafe remote file name."); return; };
+        let tmp = stage.keep();
         let after = match what {
             "view" => After::View(local),
-            "edit" => After::Edit { local, conn: conn.clone(), remote_dir: dir.clone() },
+            "external view" => After::ExternalView(local),
+            "edit" => After::Edit { local, conn: conn.clone(), remote_dir: dir },
             _ => After::Open(local),
         };
-        let path = remote::join(&dir, &e.name);
-        let source = Source::Remote { conn, path, is_dir: false, is_link: e.is_link(), size: e.size, modified: e.modified };
         let id = self.start_job(OpRequest { kind: OpKind::CopyReplace, sources: vec![source], dest: Some(Dest::Dir(tmp)), mask: "*.*".into() });
         self.job_after.insert(id, crate::app::JobAfter::Download(after));
     }
@@ -328,9 +363,12 @@ impl App {
         match after {
             After::Open(p) => self.shell_open(&p),
             After::View(p) => self.open_viewer(p),
+            After::ExternalView(p) => self.launch_file_program(&p, true),
             After::Edit { local, conn, remote_dir } => {
-                let editor = self.cfg.editor.clone();
-                match crate::win::spawn_detached(&editor, &format!("\"{}\"", local.display()), local.parent()) {
+                let name = local.file_name().unwrap_or_default().to_string_lossy();
+                let editor = self.cfg.file_program(&name, false);
+                if editor.trim().is_empty() || editor.eq_ignore_ascii_case("none") { return; }
+                match crate::associations::launch(editor, &local) {
                     Ok(()) => {
                         let modified = std::fs::metadata(&local).and_then(|m| m.modified()).ok();
                         self.remote_edits.retain(|e| e.local != local);
@@ -339,6 +377,22 @@ impl App {
                     Err(e) => self.error(format!("Could not start editor \"{editor}\": {e}")),
                 }
             }
+        }
+    }
+
+    pub(crate) fn edit_new_remote(&mut self, name: &str, conn: Arc<Connection>, remote_dir: String) {
+        let result = (|| -> std::io::Result<PathBuf> {
+            let stage = tempfile::Builder::new().prefix("mc-remote-edit-").tempdir()?;
+            let name = crate::archive::normalize_inner(name).filter(|name| !name.contains('/'))
+                .ok_or(std::io::ErrorKind::InvalidInput)?;
+            let local = crate::archive::safe_join(stage.path(), &name).ok_or(std::io::ErrorKind::InvalidInput)?;
+            std::fs::File::create_new(&local)?;
+            let _ = stage.keep();
+            Ok(local)
+        })();
+        match result {
+            Ok(local) => self.run_after(After::Edit { local, conn, remote_dir }),
+            Err(e) => self.error(format!("{name}: {e}")),
         }
     }
 
@@ -374,11 +428,7 @@ impl App {
         let tx = self.bg_tx.clone();
         let ctx = crate::CTX.get().cloned().unwrap_or_default();
         std::thread::spawn(move || {
-            let mut op = Some(op);
-            let result = conn.with(|fs| match op.take() {
-                Some(f) => f(fs),
-                None => Ok(()),
-            });
+            let result = conn.with_once(op);
             let _ = tx.send(BgMsg::RemoteDone { side, focus, error: result.err().map(|e| e.to_string()) });
             ctx.request_repaint();
         });

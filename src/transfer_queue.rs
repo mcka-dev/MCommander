@@ -1,0 +1,196 @@
+use crate::ops::{Dest, OpKind, OpRequest};
+use crate::remote::Cancellation;
+use std::collections::VecDeque;
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::{Duration, Instant};
+
+#[derive(Default)]
+struct Limits {
+    paused: bool,
+    kibps: u64,
+}
+
+#[derive(Default)]
+pub(crate) struct Control {
+    limits: Mutex<Limits>,
+    changed: Condvar,
+}
+
+impl Control {
+    fn set(&self, paused: bool, kibps: u64) {
+        *self.limits.lock().unwrap() = Limits { paused, kibps };
+        self.changed.notify_all();
+    }
+
+    pub fn hold(&self, bytes: u64, cancel: &Cancellation) {
+        let mut settings = self.limits.lock().unwrap();
+        let mut remaining = bytes as f64;
+        while !cancel.is_cancelled() {
+            if settings.paused {
+                settings = self.changed.wait_timeout(settings, Duration::from_millis(100)).unwrap().0;
+                continue;
+            }
+            if remaining <= 0.0 || settings.kibps == 0 { break; }
+            let rate = settings.kibps as f64 * 1024.0;
+            let delay = Duration::from_secs_f64((remaining / rate).min(0.1));
+            let start = Instant::now();
+            settings = self.changed.wait_timeout(settings, delay).unwrap().0;
+            remaining -= start.elapsed().as_secs_f64() * rate;
+        }
+    }
+
+    pub fn wake(&self) {
+        self.changed.notify_all();
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct Queue {
+    pub tasks: VecDeque<OpRequest>,
+    pub active: Option<u64>,
+    pub control: Arc<Control>,
+    pub visible: bool,
+    paused: bool,
+    kibps: u64,
+    selected: usize,
+}
+
+impl Queue {
+    pub fn next(&mut self) -> Option<OpRequest> {
+        if self.paused || self.active.is_some() {
+            return None;
+        }
+        let next = self.tasks.pop_front()?;
+        self.selected = self.selected.saturating_sub(1);
+        Some(next)
+    }
+
+    pub fn finished(&mut self, job: u64) {
+        if self.active == Some(job) {
+            self.active = None;
+        }
+    }
+
+    pub fn draw(app: &mut crate::app::App, ctx: &egui::Context) {
+        if !app.transfer_queue.visible {
+            return;
+        }
+        let queue = &mut app.transfer_queue;
+        let active = queue.active.and_then(|id| app.jobs.iter().find(|job| job.id == id));
+        let mut open = true;
+        let mut add = None;
+        let mut abort = false;
+        egui::Window::new("Background transfer manager").open(&mut open).default_width(510.0).show(ctx, |ui| {
+            if let Some(job) = active {
+                let progress = job.progress();
+                ui.label(format!("{} {}", progress.title, progress.current));
+                let fraction = |done: u64, total: u64| if total == 0 { 0.0 } else { (done as f32 / total as f32).min(1.0) };
+                ui.add(egui::ProgressBar::new(fraction(progress.cur_done, progress.cur_total)));
+                ui.add(egui::ProgressBar::new(fraction(progress.bytes_done, progress.bytes_total)));
+            }
+            egui::ScrollArea::vertical().max_height(240.0).show(ui, |ui| {
+                for (i, request) in queue.tasks.iter().enumerate() {
+                    if ui.selectable_label(i == queue.selected, description(request)).clicked() {
+                        queue.selected = i;
+                    }
+                }
+            });
+            ui.horizontal_wrapped(|ui| {
+                if ui.button(if queue.paused { "Resume" } else { "Pause" }).clicked() {
+                    queue.paused = !queue.paused;
+                    queue.control.set(queue.paused, queue.kibps);
+                }
+                ui.label("Limit (KiB/s)");
+                if ui.add(egui::DragValue::new(&mut queue.kibps).range(0..=1_000_000)).changed() {
+                    queue.control.set(queue.paused, queue.kibps);
+                }
+            });
+            ui.horizontal_wrapped(|ui| {
+                ui.menu_button("Add", |ui| {
+                    if ui.button("Copy or download…").clicked() { add = Some(crate::commands::Cmd::QueueTransfer { moving: false }); ui.close(); }
+                    if ui.button("Move…").clicked() { add = Some(crate::commands::Cmd::QueueTransfer { moving: true }); ui.close(); }
+                });
+                let selected = queue.selected;
+                let exists = selected < queue.tasks.len();
+                if ui.add_enabled(exists && selected > 0, egui::Button::new("Up")).clicked() {
+                    queue.tasks.swap(selected, selected - 1);
+                    queue.selected -= 1;
+                }
+                if ui.add_enabled(exists && selected + 1 < queue.tasks.len(), egui::Button::new("Down")).clicked() {
+                    queue.tasks.swap(selected, selected + 1);
+                    queue.selected += 1;
+                }
+                if ui.add_enabled(exists, egui::Button::new("Remove")).clicked() {
+                    queue.tasks.remove(selected);
+                    queue.selected = selected.min(queue.tasks.len().saturating_sub(1));
+                }
+                abort = ui.add_enabled(active.is_some(), egui::Button::new("Cancel active")).clicked();
+            });
+        });
+        queue.visible = open;
+        if abort && let Some(job) = active { job.cancel(); }
+        if let Some(cmd) = add {
+            app.pending.push(cmd);
+        }
+    }
+}
+
+fn description(request: &OpRequest) -> String {
+    let moving = matches!(request.kind, OpKind::Move | OpKind::VerifiedTransfer { moving: true } | OpKind::FilteredTransfer { moving: true, .. });
+    let target = match &request.dest {
+        Some(Dest::Dir(path)) => path.display().to_string(),
+        Some(Dest::Archive { archive, inner }) => format!("{}\\{inner}", archive.display()),
+        Some(Dest::Remote { conn, dir }) => format!("{}{dir}", conn.url_prefix()),
+        None => String::new(),
+    };
+    format!("{} {} item(s) → {target}", if moving { "Move" } else { "Copy" }, request.sources.len())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn queue_starts_one_job_at_a_time_and_keeps_captured_targets() {
+        let request = |path: &str| OpRequest { kind: OpKind::Copy, sources: vec![], dest: Some(Dest::Dir(path.into())), mask: "*.*".into() };
+        let mut queue = Queue::default();
+        queue.tasks.extend([request(r"C:\a"), request(r"D:\b"), request(r"E:\c")]);
+        queue.paused = true;
+        assert!(queue.next().is_none());
+        queue.tasks.swap(0, 1);
+        queue.tasks.remove(2);
+        queue.paused = false;
+        assert_eq!(queue.next().unwrap().dest, request(r"D:\b").dest);
+        queue.active = Some(12);
+        assert!(queue.next().is_none());
+        queue.finished(13);
+        assert!(queue.next().is_none());
+        queue.finished(12);
+        assert_eq!(queue.next().unwrap().dest, request(r"C:\a").dest);
+        assert!(queue.next().is_none());
+    }
+
+    #[test]
+    fn throttle_pauses_a_running_worker_and_cancel_releases_it() {
+        let control = Arc::new(Control::default());
+        let cancel = Arc::new(Cancellation::default());
+        control.set(true, 0);
+        let (send, receive) = std::sync::mpsc::channel();
+        let worker_control = control.clone();
+        let worker_cancel = cancel.clone();
+        let worker = std::thread::spawn(move || {
+            worker_control.hold(1024, &worker_cancel);
+            send.send(()).unwrap();
+        });
+        assert!(receive.recv_timeout(Duration::from_millis(30)).is_err());
+        cancel.cancel();
+        control.wake();
+        receive.recv_timeout(Duration::from_secs(2)).unwrap();
+        worker.join().unwrap();
+
+        control.set(false, 20);
+        let started = Instant::now();
+        control.hold(1024, &Cancellation::default());
+        assert!(started.elapsed() >= Duration::from_millis(45));
+    }
+}

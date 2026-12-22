@@ -11,6 +11,7 @@ use std::sync::{Arc, Mutex};
 use unicode_segmentation::UnicodeSegmentation;
 
 const TEXT_CAP: u64 = 32 * 1024 * 1024;
+const TEXT_PAGE_BYTES: u64 = 1024 * 1024;
 const HEX_ROW_BYTES: u64 = 16;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -49,6 +50,7 @@ fn hex_values(bytes: &[u8]) -> String {
     text
 }
 
+#[cfg(test)]
 fn find_match(line: &str, needle: &str) -> Option<Range<usize>> {
     let start = line.to_lowercase().find(needle)?;
     let end = start + needle.len();
@@ -67,6 +69,55 @@ fn find_match(line: &str, needle: &str) -> Option<Range<usize>> {
         }
     }
     None
+}
+
+pub(crate) fn hex_pattern(input: &str) -> Result<Vec<u8>, String> {
+    let mut out = Vec::new();
+    let mut chars = input.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c.is_whitespace() {
+            continue;
+        }
+        if c == '"' {
+            let mut quoted = String::new();
+            loop {
+                match chars.next() {
+                    Some('"') => break,
+                    Some(c) => quoted.push(c),
+                    None => return Err("Close the quoted text in the hex pattern.".into()),
+                }
+            }
+            out.extend_from_slice(quoted.as_bytes());
+        } else {
+            let byte = c.to_digit(16).zip(chars.next().and_then(|c| c.to_digit(16)))
+                .map(|(h, l)| (h * 16 + l) as u8)
+                .ok_or("Enter hexadecimal byte pairs such as 00 FF, or quoted text.")?;
+            out.push(byte);
+        }
+    }
+    if out.is_empty() { Err("Enter a hex pattern.".into()) } else { Ok(out) }
+}
+
+fn find_bytes(file: &mut File, size: u64, needle: &[u8], range: Range<u64>, backwards: bool) -> io::Result<Option<u64>> {
+    let mut buf = vec![0; 65536 + needle.len() - 1];
+    let mut block = range;
+    while block.start < block.end {
+        let start = if backwards { block.end.saturating_sub(65536).max(block.start) } else { block.start };
+        let stop = if backwards { block.end } else { block.end.min(start + 65536) };
+        let end = (stop + needle.len() as u64 - 1).min(size);
+        if start >= end { break; }
+        let data = &mut buf[..(end - start) as usize];
+        file.seek(SeekFrom::Start(start))?;
+        file.read_exact(data)?;
+        let limit = (stop - start) as usize;
+        let mut candidates = data.windows(needle.len()).take(limit);
+        let found = if backwards { candidates.rposition(|w| w == needle) } else { candidates.position(|w| w == needle) };
+        if let Some(position) = found {
+            return Ok(Some(start + position as u64));
+        }
+        if backwards { block.end = start } else { block.start = stop }
+    }
+    Ok(None)
 }
 
 pub fn is_image(p: &Path) -> bool {
@@ -97,7 +148,7 @@ impl ViewerFile {
 
     pub fn read(mut file: File) -> io::Result<Self> {
         let size = file.metadata()?.len();
-        let head = read_prefix(&mut file, TEXT_CAP)?;
+        let head = read_prefix(&mut file, if size > TEXT_CAP { TEXT_PAGE_BYTES } else { TEXT_CAP })?;
         Ok(Self { file, size, head })
     }
 }
@@ -130,6 +181,76 @@ fn encoding_name(bytes: &[u8]) -> &'static str {
     }
 }
 
+fn read_text_page(file: &mut File, size: u64, index: u64, code_page: u32) -> io::Result<(u64, Vec<u8>)> {
+    let align = |file: &mut File, offset: u64| -> io::Result<u64> {
+        if offset == 0 || offset >= size { return Ok(offset.min(size)); }
+        let unit = if matches!(code_page, 1200 | 1201) { 2 } else { 1 };
+        let before = offset - unit;
+        let mut bytes = [0; 6];
+        let len = (size - before).min(bytes.len() as u64) as usize;
+        file.seek(SeekFrom::Start(before))?;
+        file.read_exact(&mut bytes[..len])?;
+        if unit == 2 && len >= 4 {
+            let pair = |i| [bytes[i], bytes[i + 1]];
+            let word = |i| if code_page == 1200 { u16::from_le_bytes(pair(i)) } else { u16::from_be_bytes(pair(i)) };
+            if (0xDC00..=0xDFFF).contains(&word(2)) || word(0) == 13 && word(2) == 10 {
+                return Ok(offset + 2);
+            }
+        } else if unit == 1 {
+            if bytes[0] == b'\r' && bytes[1] == b'\n' { return Ok(offset + 1); }
+            if code_page == 65001 {
+                let continuation = bytes[1..len].iter().take(3).take_while(|b| *b & 0xC0 == 0x80).count();
+                return Ok(offset + continuation as u64);
+            }
+        }
+        Ok(offset)
+    };
+    let start = align(file, index.saturating_mul(TEXT_PAGE_BYTES))?;
+    let end = align(file, index.saturating_add(1).saturating_mul(TEXT_PAGE_BYTES))?;
+    file.seek(SeekFrom::Start(start))?;
+    let bytes = read_prefix(file, end.saturating_sub(start))?;
+    Ok((start, bytes))
+}
+
+const CODE_PAGES: &[(Option<u32>, &str)] = &[
+    (None, "Automatic"), (Some(65001), "UTF-8"), (Some(1200), "UTF-16 LE"),
+    (Some(1201), "UTF-16 BE"), (Some(0), "ANSI"), (Some(1), "OEM"),
+    (Some(10000), "Macintosh"), (Some(1250), "Central European (1250)"),
+    (Some(1251), "Cyrillic (1251)"), (Some(20866), "KOI8-R (20866)"),
+];
+
+fn code_page_supported(cp: u32) -> bool {
+    cp <= 1 || matches!(cp, 1200 | 1201 | 65001)
+        || unsafe { windows::Win32::Globalization::IsValidCodePage(cp) }.as_bool()
+}
+
+fn decode_forced(bytes: &[u8], code_page: u32) -> Cow<'_, str> {
+    use windows::Win32::Globalization::{MULTI_BYTE_TO_WIDE_CHAR_FLAGS, MultiByteToWideChar};
+    match code_page {
+        65001 => String::from_utf8_lossy(bytes),
+        1200 => encoding_rs::UTF_16LE.decode_without_bom_handling(bytes).0,
+        1201 => encoding_rs::UTF_16BE.decode_without_bom_handling(bytes).0,
+        _ => {
+            let flags = MULTI_BYTE_TO_WIDE_CHAR_FLAGS(0);
+            let size = unsafe { MultiByteToWideChar(code_page, flags, bytes, None) };
+            if size <= 0 { return Cow::Borrowed(""); }
+            let mut out = vec![0; size as usize];
+            let written = unsafe { MultiByteToWideChar(code_page, flags, bytes, Some(&mut out)) };
+            Cow::Owned(String::from_utf16_lossy(&out[..written.max(0) as usize]))
+        }
+    }
+}
+
+fn matching_bom(bytes: &[u8], code_page: u32) -> usize {
+    let bom: &[u8] = match code_page {
+        65001 => &[0xef, 0xbb, 0xbf],
+        1200 => &[0xff, 0xfe],
+        1201 => &[0xfe, 0xff],
+        _ => return 0,
+    };
+    if bytes.starts_with(bom) { bom.len() } else { 0 }
+}
+
 fn caption_colors(pal: &Palette, system_theme: Option<egui::Theme>) -> Option<(Color32, Color32)> {
     let system_dark = system_theme.map(|theme| theme == egui::Theme::Dark);
     (system_dark != Some(pal.dark)).then_some((pal.face, pal.text))
@@ -144,8 +265,10 @@ pub struct ViewerWindow {
 }
 
 impl ViewerWindow {
-    pub fn open(id: u64, path: PathBuf, file: ViewerFile, pal: &Palette) -> ViewerWindow {
-        let viewer = Viewer::new(ViewportId::from_hash_of(("lister", id)), path, file, pal.clone());
+    pub fn open(id: u64, path: PathBuf, file: ViewerFile, pal: &Palette, code_page: Option<u32>) -> ViewerWindow {
+        let mut viewer = Viewer::new(ViewportId::from_hash_of(("lister", id)), path, file, pal.clone());
+        viewer.set_code_page(code_page);
+        viewer.encoding_changed = false;
         ViewerWindow { id: viewer.id, state: Arc::new(Mutex::new(viewer)), title_dark: None }
     }
 
@@ -157,8 +280,17 @@ impl ViewerWindow {
         self.state.lock().unwrap().open_error.take()
     }
 
+    pub fn take_encoding_change(&self) -> Option<Option<u32>> {
+        let mut viewer = self.state.lock().unwrap();
+        std::mem::take(&mut viewer.encoding_changed).then_some(viewer.code_page)
+    }
+
     pub fn replace_file(&mut self, path: PathBuf, file: ViewerFile) {
         self.state.lock().unwrap().load(path, file);
+    }
+
+    pub(crate) fn set_file_sequence(&mut self, paths: Vec<PathBuf>) {
+        self.state.lock().unwrap().sequence = Some(paths);
     }
 
     /// Keeps the window alive for this frame. Returns false once it was closed.
@@ -196,12 +328,23 @@ pub struct Viewer {
     pal: Palette,
     closed: bool,
     path: PathBuf,
+    sequence: Option<Vec<PathBuf>>,
     mode: Mode,
     size: u64,
     head: Vec<u8>,
-    truncated: bool,
+    paged: bool,
+    text_page: u64,
+    page_offset: u64,
+    auto_code_page: u32,
+    auto_encoding: &'static str,
+    percent_text: String,
+    last_rows: usize,
     lines: Vec<String>,
-    encoding: &'static str,
+    encoding: String,
+    code_page: Option<u32>,
+    code_page_input: String,
+    encoding_changed: bool,
+    top_source: Option<(usize, usize)>,
     wrap: bool,
     /// Wrapped display lines: (source line, start byte, end byte).
     visual: Vec<(usize, usize, usize)>,
@@ -214,6 +357,11 @@ pub struct Viewer {
     find: String,
     find_open: bool,
     find_focus: bool,
+    find_case: bool,
+    find_words: bool,
+    find_regex: bool,
+    find_hex: bool,
+    hex_found: Option<Range<u64>>,
     found: Option<(TextPosition, TextPosition)>,
     message: String,
     open_error: Option<(PathBuf, io::Error)>,
@@ -228,12 +376,23 @@ impl Viewer {
             pal,
             closed: false,
             path,
+            sequence: None,
             mode: Mode::Text,
             size: 0,
             head: Vec::new(),
-            truncated: false,
+            paged: false,
+            text_page: 0,
+            page_offset: 0,
+            auto_code_page: 65001,
+            auto_encoding: "UTF-8",
+            percent_text: String::new(),
+            last_rows: 1,
             lines: Vec::new(),
-            encoding: "",
+            encoding: String::new(),
+            code_page: None,
+            code_page_input: String::new(),
+            encoding_changed: false,
+            top_source: None,
             wrap: true,
             visual: Vec::new(),
             visual_cols: 0,
@@ -245,6 +404,11 @@ impl Viewer {
             find: String::new(),
             find_open: false,
             find_focus: false,
+            find_case: false,
+            find_words: false,
+            find_regex: false,
+            find_hex: false,
+            hex_found: None,
             found: None,
             message: String::new(),
             open_error: None,
@@ -264,13 +428,31 @@ impl Viewer {
     fn set_preview(&mut self, size: u64, head: Vec<u8>) {
         self.size = size;
         self.head = head;
-        self.truncated = self.size > self.head.len() as u64;
+        self.paged = size > TEXT_CAP;
+        self.text_page = 0;
+        self.page_offset = 0;
+        let encoding = encoding_name(&self.head);
+        self.auto_encoding = if self.paged && encoding == "ANSI (Windows-1252)"
+            && std::str::from_utf8(&self.head).is_err_and(|error| error.error_len().is_none())
+        {
+            "UTF-8"
+        } else {
+            encoding
+        };
+        self.auto_code_page = match self.auto_encoding {
+            "UTF-16 LE" => 1200,
+            "UTF-16 BE" => 1201,
+            "ANSI (Windows-1252)" => 1252,
+            _ => 65001,
+        };
         self.hex_cache = (u64::MAX, Vec::new());
         self.image = None;
         self.top = 0;
+        self.top_source = None;
         self.sel = None;
         self.hex_sel = None;
         self.found = None;
+        self.hex_found = None;
         self.message.clear();
         self.mode = if is_image(&self.path) {
             Mode::Image
@@ -279,17 +461,87 @@ impl Viewer {
         } else {
             Mode::Text
         };
-        self.decode_text();
+        if self.paged { self.load_page(0); } else { self.decode_text(); }
     }
 
     fn decode_text(&mut self) {
-        self.encoding = encoding_name(&self.head);
-        let text = decode(&self.head);
+        let text = if let Some(cp) = self.code_page {
+            self.encoding = CODE_PAGES.iter().find(|(code, _)| *code == Some(cp)).map_or_else(|| format!("CP {cp}"), |(_, name)| (*name).into());
+            let bom = if self.page_offset == 0 { matching_bom(&self.head, cp) } else { 0 };
+            decode_forced(&self.head[bom..], cp).replace("\r\n", "\n").replace('\r', "\n")
+        } else if self.paged {
+            self.encoding = self.auto_encoding.into();
+            let bom = if self.page_offset == 0 { matching_bom(&self.head, self.auto_code_page) } else { 0 };
+            decode_forced(&self.head[bom..], self.auto_code_page)
+                .replace("\r\n", "\n").replace('\r', "\n")
+        } else {
+            self.encoding = encoding_name(&self.head).into();
+            decode(&self.head)
+        };
         self.lines = text.split('\n').map(str::to_owned).collect();
         self.visual_cols = 0;
     }
 
+    fn load_page(&mut self, index: u64) {
+        let index = index.min(self.size.div_ceil(TEXT_PAGE_BYTES).saturating_sub(1));
+        match read_text_page(&mut self.file, self.size, index, self.code_page.unwrap_or(self.auto_code_page)) {
+            Ok((offset, bytes)) => {
+                self.text_page = index;
+                self.page_offset = offset;
+                self.head = bytes;
+                self.top = 0;
+                self.top_source = None;
+                self.sel = None;
+                self.found = None;
+                self.decode_text();
+                self.message.clear();
+            }
+            Err(error) => self.message = error.to_string(),
+        }
+    }
+
+    fn goto_percent(&mut self, text: &str) -> bool {
+        let Ok(value) = text.trim().replace(',', ".").parse::<f64>() else { return false; };
+        if !(0.0..=100.0).contains(&value) { return false; }
+        let fraction = value / 100.0;
+        let offset = (self.size.saturating_sub(1) as f64 * fraction) as u64;
+        match self.mode {
+            Mode::Hex => self.top = (offset / HEX_ROW_BYTES) as usize,
+            Mode::Text if self.paged => {
+                self.load_page(offset / TEXT_PAGE_BYTES);
+                let count = offset.saturating_sub(self.page_offset).min(self.head.len() as u64) as usize;
+                let cp = self.code_page.unwrap_or(self.auto_code_page);
+                let prefix = decode_forced(&self.head[..count], cp).replace("\r\n", "\n").replace('\r', "\n");
+                let line = prefix.bytes().filter(|&ch| ch == b'\n').count();
+                let column = prefix.rsplit('\n').next().unwrap_or("").len();
+                self.top_source = Some((line, column));
+            }
+            Mode::Text => self.top = (self.visual.len().saturating_sub(1) as f64 * fraction) as usize,
+            Mode::Image => return false,
+        }
+        true
+    }
+
+    fn set_code_page(&mut self, cp: Option<u32>) {
+        if self.code_page == cp || cp.is_some_and(|id| !code_page_supported(id)) {
+            return;
+        }
+        self.top_source = if self.mode == Mode::Text { self.visual.get(self.top).map(|&(line, from, _)| (line, from)) } else { None };
+        self.code_page = cp;
+        self.encoding_changed = true;
+        self.sel = None;
+        self.found = None;
+        self.mode = Mode::Text;
+        if self.paged { self.load_page(self.text_page); } else { self.decode_text(); }
+    }
+
     fn next_file(&mut self, ctx: &egui::Context, delta: isize) {
+        if let Some(paths) = &self.sequence {
+            let next = paths.iter().position(|path| *path == self.path)
+                .and_then(|index| index.checked_add_signed(delta)).and_then(|index| paths.get(index)).cloned();
+            if let Some(path) = next { self.open_next(ctx, path); }
+            return;
+        }
         let Some(dir) = self.path.parent() else { return };
         let Ok(rd) = std::fs::read_dir(dir) else { return };
         let mut files: Vec<PathBuf> = rd.flatten().map(|e| e.path()).filter(|p| p.is_file()).collect();
@@ -298,13 +550,17 @@ impl Viewer {
             let j = i as isize + delta;
             if j >= 0 && (j as usize) < files.len() {
                 let path = files.swap_remove(j as usize);
-                match ViewerFile::open(&path) {
-                    Ok(file) => self.load(path, file),
-                    Err(error) => {
-                        self.open_error = Some((path, error));
-                        ctx.request_repaint_of(ViewportId::ROOT);
-                    }
-                }
+                self.open_next(ctx, path);
+            }
+        }
+    }
+
+    fn open_next(&mut self, ctx: &egui::Context, path: PathBuf) {
+        match ViewerFile::open(&path) {
+            Ok(file) => self.load(path, file),
+            Err(error) => {
+                self.open_error = Some((path, error));
+                ctx.request_repaint_of(ViewportId::ROOT);
             }
         }
     }
@@ -340,10 +596,13 @@ impl Viewer {
             }
             self.visual.push((line, start, text.len()));
         }
+        if let Some((line, start)) = self.top_source.take() {
+            self.top = self.visual.partition_point(|&(i, s, _)| (i, s) <= (line, start)).saturating_sub(1);
+        }
     }
 
     fn hex_bytes(&mut self, offset: u64, len: usize) -> &[u8] {
-        if offset.saturating_add(len as u64) <= self.head.len() as u64 {
+        if self.page_offset == 0 && offset.saturating_add(len as u64) <= self.head.len() as u64 {
             return &self.head[offset as usize..offset as usize + len];
         }
         let block = offset / 65536 * 65536;
@@ -363,24 +622,85 @@ impl Viewer {
         if self.find.is_empty() {
             return;
         }
-        let needle = self.find.to_lowercase();
-        let start = self.found.map_or_else(|| self.visual.get(self.top).map_or(0, |row| row.0), |(pos, _)| pos.line);
-        let n = self.lines.len();
-        for k in 1..=n {
-            let i = if backwards { (start + n - k % n) % n } else { (start + k) % n };
-            let i = if self.found.is_none() && k == 1 && !backwards { start } else { i };
-            if let Some(range) = find_match(&self.lines[i], &needle) {
-                let selection = (TextPosition { line: i, byte: range.start }, TextPosition { line: i, byte: range.end });
+        if self.find_hex {
+            if let Err(e) = self.find_hex_next(backwards) {
+                self.message = e;
+            }
+            return;
+        }
+        let find = if self.find_regex { self.find.clone() } else { regex::escape(&find_escapes(&self.find)) };
+        let find = if self.find_words { format!(r"\b(?:{find})\b") } else { find };
+        let regex = match regex::RegexBuilder::new(&find).case_insensitive(!self.find_case).build() {
+            Ok(regex) => regex,
+            Err(error) => { self.message = error.to_string(); return; }
+        };
+        let start = self.found.map_or_else(|| {
+            let (line, byte, _) = self.visual.get(self.top).copied().unwrap_or((0, 0, 0));
+            TextPosition { line, byte }
+        }, |(first, end)| if backwards { first } else { end });
+        let matched = if find.contains('\n') || self.find_regex {
+            let document = self.lines.join("\n");
+            let mut line_start = 0usize;
+            for line in self.lines.iter().take(start.line) {
+                line_start += line.len() + 1;
+            }
+            let at = line_start + start.byte;
+            let hits = || regex.find_iter(&document).filter(|m| !m.is_empty());
+            let hit = if backwards {
+                hits().take_while(|m| m.start() < at).last().or_else(|| hits().last())
+            } else {
+                hits().find(|m| m.start() >= at).or_else(|| hits().next())
+            };
+            hit.map(|hit| {
+                let position = |offset| {
+                    let prefix = &document[..offset];
+                    let line = prefix.bytes().filter(|&b| b == b'\n').count();
+                    let byte = prefix.rsplit('\n').next().unwrap().len();
+                    TextPosition { line, byte }
+                };
+                (position(hit.start()), position(hit.end()))
+            })
+        } else {
+            let n = self.lines.len();
+            (0..=n).find_map(|step| {
+                let i = if backwards { (start.line + n - step % n) % n } else { (start.line + step) % n };
+                let hits = regex.find_iter(&self.lines[i]).filter(|m| !m.is_empty() && (step != 0
+                    || if backwards { m.start() < start.byte } else { m.start() >= start.byte }));
+                let hit = if backwards { hits.last() } else { hits.into_iter().next() }?;
+                Some((TextPosition { line: i, byte: hit.start() }, TextPosition { line: i, byte: hit.end() }))
+            })
+        };
+        if let Some(selection) = matched {
                 self.found = Some(selection);
                 self.sel = Some(selection);
-                if let Some(v) = self.visual.iter().position(|&(li, s, e)| li == i && (s..e).contains(&range.start)) {
+                self.mode = Mode::Text;
+                if let Some(v) = self.visual.iter().position(|&(li, s, e)| li == selection.0.line && (s..e).contains(&selection.0.byte)) {
                     self.top = v.saturating_sub(5);
                 }
                 self.message.clear();
                 return;
+        }
+        self.message = if self.paged { format!("\"{}\" not found on this page", self.find) }
+            else { format!("\"{}\" not found", self.find) };
+    }
+
+    fn find_hex_next(&mut self, backwards: bool) -> Result<(), String> {
+        let needle = hex_pattern(&self.find)?;
+        let here = if self.mode == Mode::Hex { self.top as u64 * HEX_ROW_BYTES } else { 0 };
+        let at = self.hex_found.as_ref().map_or(here, |m| if backwards { m.start } else { m.end });
+        let mut ranges = if backwards { [0..at, at..self.size] } else { [at..self.size, 0..at] };
+        for range in &mut ranges {
+            if let Some(start) = find_bytes(&mut self.file, self.size, &needle, range.clone(), backwards).map_err(|e| e.to_string())? {
+                let end = start + needle.len() as u64;
+                self.hex_found = Some(start..end);
+                self.hex_sel = Some((start, end));
+                self.mode = Mode::Hex;
+                self.top = (start / HEX_ROW_BYTES) as usize;
+                self.message.clear();
+                return Ok(());
             }
         }
-        self.message = format!("\"{}\" not found", self.find);
+        Err("Hex pattern not found.".into())
     }
 
     fn selected_text_range(&self) -> Option<Range<TextPosition>> {
@@ -412,7 +732,12 @@ impl Viewer {
         use encoding_rs::{Encoding, UTF_8, UTF_16BE, UTF_16LE, WINDOWS_1252};
 
         let Range { start, end } = self.selected_text_range()?;
-        let (encoding, bytes) = match Encoding::for_bom(&self.head) {
+        let forced = self.code_page.or(self.paged.then_some(self.auto_code_page));
+        let (encoding, bytes) = if let Some(code_page) = forced {
+            let encoding = match code_page { 65001 => UTF_8, 1200 => UTF_16LE, 1201 => UTF_16BE, _ => WINDOWS_1252 };
+            let bom = if self.page_offset == 0 { matching_bom(&self.head, code_page) } else { 0 };
+            (encoding, &self.head[bom..])
+        } else { match Encoding::for_bom(&self.head) {
             Some((encoding, bom_len)) => {
                 let bytes = &self.head[bom_len..];
                 if encoding == UTF_8 && std::str::from_utf8(bytes).is_err() {
@@ -424,7 +749,7 @@ impl Viewer {
                 }
             }
             None => (if self.encoding == "UTF-8" { UTF_8 } else { WINDOWS_1252 }, self.head.as_slice()),
-        };
+        } };
         let utf16 = encoding == UTF_16LE || encoding == UTF_16BE;
         let unit_width = if utf16 { 2 } else { 1 };
         let low = usize::from(encoding == UTF_16BE);
@@ -456,6 +781,14 @@ impl Viewer {
                 prefix.encode_utf16().count() * 2
             } else if encoding == UTF_8 {
                 position.byte
+            } else if let Some(cp) = self.code_page {
+                use windows::Win32::Globalization::WideCharToMultiByte;
+                let prefix: Vec<_> = prefix.encode_utf16().collect();
+                if prefix.is_empty() { 0 } else {
+                    let n = unsafe { WideCharToMultiByte(cp, 0, &prefix, None, windows_core::PCSTR::null(), None) };
+                    if n <= 0 { return None; }
+                    n as usize
+                }
             } else {
                 prefix.chars().count()
             };
@@ -493,6 +826,7 @@ impl Viewer {
             (encoding, 0)
         });
         let starts_at_zero = range.start == 0;
+        let cp = self.code_page;
         let bytes = match self.read_hex_selection(range) {
             Ok(bytes) => bytes,
             Err(error) => {
@@ -504,8 +838,11 @@ impl Viewer {
         let text = match format {
             CopyFormat::Hex => hex_values(&bytes),
             CopyFormat::Text => {
-                let bytes = if starts_at_zero && bytes.len() >= bom_len { &bytes[bom_len..] } else { &bytes };
-                let decoded = encoding.decode_without_bom_handling(bytes).0;
+                let start = if !starts_at_zero { 0 } else if let Some(cp) = cp {
+                    matching_bom(&bytes, cp)
+                } else { bom_len.min(bytes.len()) };
+                let bytes = &bytes[start..];
+                let decoded = cp.map_or_else(|| encoding.decode_without_bom_handling(bytes).0, |cp| decode_forced(bytes, cp));
                 decoded.chars().map(|ch| if ch.is_control() && !matches!(ch, '\r' | '\n' | '\t') { '.' } else { ch }).collect()
             }
         };
@@ -643,12 +980,12 @@ impl Viewer {
         if pressed(Key::P) && !mods.ctrl {
             self.next_file(ctx, -1);
         }
-        if pressed(Key::F7) || (mods.ctrl && pressed(Key::F)) {
+        if (pressed(Key::F7) && !mods.shift) || (mods.ctrl && pressed(Key::F)) {
             self.find_open = true;
             self.find_focus = true;
         }
-        if pressed(Key::F3) {
-            self.find_next(mods.shift);
+        if pressed(Key::F3) || pressed(Key::F5) || (mods.shift && pressed(Key::F7)) {
+            self.find_next(mods.shift && !pressed(Key::F7) || mods.ctrl);
         }
         if mods.ctrl && pressed(Key::A) {
             if self.mode == Mode::Hex {
@@ -678,6 +1015,27 @@ impl Viewer {
                 self.find_open = true;
                 self.find_focus = true;
             }
+            ui.menu_button("Encoding", |ui| {
+                for &(code, name) in CODE_PAGES {
+                    if ui.selectable_label(self.code_page == code, name).clicked() {
+                        self.set_code_page(code);
+                        ui.close();
+                    }
+                }
+                ui.horizontal(|ui| {
+                    ui.add(crate::text_edit::field(&mut self.code_page_input, 80.0));
+                    if ui.button("Set code page").clicked() {
+                        match self.code_page_input.trim().parse::<u32>() {
+                            Ok(cp) if code_page_supported(cp) => {
+                                self.set_code_page(Some(cp));
+                                self.message.clear();
+                                ui.close();
+                            }
+                            _ => self.message = "Enter an installed Windows code page.".into(),
+                        }
+                    }
+                });
+            });
             ui.separator();
             if ui.button("P Prev file").clicked() {
                 self.next_file(ui.ctx(), -1);
@@ -693,19 +1051,46 @@ impl Viewer {
 
     fn status(&mut self, ui: &mut egui::Ui) {
         ui.horizontal(|ui| {
-            let total = match self.mode {
-                Mode::Text => self.visual.len().max(1),
-                _ => 1,
-            };
-            let pct = if total > 1 { self.top * 100 / total } else { 0 };
             ui.label(format!(
-                "{}   {} bytes   {}   {}%{}",
+                "{}   {} bytes   {}",
                 self.path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default(),
                 crate::format::thousands(self.size),
-                if self.mode == Mode::Text { self.encoding } else { "" },
-                pct,
-                if self.truncated && self.mode == Mode::Text { "   (first 32 MB shown; use Hex for the rest)" } else { "" }
+                if self.mode == Mode::Text { self.encoding.as_str() } else { "" }
             ));
+            if self.mode != Mode::Image {
+                let last = self.top.saturating_add(self.last_rows);
+                let size = self.size.max(1);
+                let total = self.visual.len().max(1);
+                let visible = last.min(total) as f64 / total as f64;
+                let percent = match self.mode {
+                    Mode::Hex => last.saturating_mul(HEX_ROW_BYTES as usize).min(self.size as usize) as f64 / size as f64,
+                    Mode::Text if self.paged => (self.page_offset as f64 + self.head.len() as f64 * visible) / size as f64,
+                    _ => visible,
+                } * 100.0;
+                ui.menu_button(format!("{percent:.1}%"), |ui| {
+                    ui.label("Go to position (%)");
+                    ui.add(crate::text_edit::field(&mut self.percent_text, 96.0));
+                    if ui.button("Go").clicked() || crate::dialogs::default_enter(ui) {
+                        let text = std::mem::take(&mut self.percent_text);
+                        if self.goto_percent(&text) {
+                            ui.close();
+                        } else {
+                            self.percent_text = text;
+                            self.message = "Enter a position from 0 to 100 percent.".into();
+                        }
+                    }
+                });
+            }
+            if self.paged && self.mode == Mode::Text {
+                let pages = self.size.div_ceil(TEXT_PAGE_BYTES);
+                if ui.add_enabled(self.text_page > 0, egui::Button::new("Previous page")).clicked() {
+                    self.load_page(self.text_page - 1);
+                }
+                ui.label(format!("{}/{}", self.text_page + 1, pages));
+                if ui.add_enabled(self.text_page + 1 < pages, egui::Button::new("Next page")).clicked() {
+                    self.load_page(self.text_page + 1);
+                }
+            }
             if !self.message.is_empty() {
                 ui.label(egui::RichText::new(&self.message).color(Color32::from_rgb(0xD0, 0x40, 0x30)));
             }
@@ -723,8 +1108,18 @@ impl Viewer {
             let find = crate::dialogs::action_button(ui, "Find next (F3)", 0.0, true);
             let find = ui.add(find);
             let close = ui.button("Close").clicked();
-            if !close && (find.clicked() || crate::dialogs::default_enter(ui)) {
+            let mut changed = resp.changed();
+            changed |= ui.checkbox(&mut self.find_hex, "Hex").changed();
+            if !self.find_hex {
+                changed |= ui.checkbox(&mut self.find_case, "Case").changed();
+                changed |= ui.checkbox(&mut self.find_words, "Words").changed();
+                changed |= ui.checkbox(&mut self.find_regex, "RegEx").changed();
+            }
+            if changed {
                 self.found = None;
+                self.hex_found = None;
+            }
+            if !close && (find.clicked() || crate::dialogs::default_enter(ui)) {
                 self.find_next(false);
             }
             if close {
@@ -740,6 +1135,22 @@ impl Viewer {
         let cols = ((inner.width() - 14.0) / cw).floor().max(10.0) as usize;
         self.rewrap(cols);
         let rows = (inner.height() / lh).floor().max(1.0) as usize;
+        self.last_rows = rows;
+        if self.paged && !ui.ctx().text_edit_focused() && !egui::Popup::is_any_open(ui.ctx()) {
+            let wheel = if ui.rect_contains_pointer(rect) { crate::ui::wheel_lines(ui, lh, rows) } else { 0 };
+            let (up, down) = ui.input(|input| {
+                (wheel > 0 || input.key_pressed(Key::PageUp),
+                    wheel < 0 || input.key_pressed(Key::PageDown) || input.key_pressed(Key::Space))
+            });
+            if up && self.top == 0 && self.text_page > 0 {
+                self.load_page(self.text_page - 1);
+                self.rewrap(cols);
+                self.top = self.visual.len().saturating_sub(rows);
+            } else if down && self.top >= self.visual.len().saturating_sub(rows) && self.text_page + 1 < self.size.div_ceil(TEXT_PAGE_BYTES) {
+                self.load_page(self.text_page + 1);
+                self.rewrap(cols);
+            }
+        }
         let total = self.visual.len();
         let content = self.scroll(ui, rect, rows, total, lh, pal);
         let inner = inner.intersect(content);
@@ -875,6 +1286,7 @@ impl Viewer {
         let (cw, lh) = ui.fonts_mut(|f| (f.glyph_width(&font, 'M'), f.row_height(&font)));
         let inner = rect.shrink2(vec2(6.0, 4.0));
         let rows = (inner.height() / lh).floor().max(1.0) as usize;
+        self.last_rows = rows;
         let total = self.size.div_ceil(HEX_ROW_BYTES) as usize;
         let inner = inner.intersect(self.scroll(ui, rect, rows, total, lh, pal));
         if total == 0 || !inner.is_positive() {
@@ -1005,9 +1417,79 @@ impl Viewer {
     }
 }
 
+fn find_escapes(input: &str) -> String {
+    let mut out = String::new();
+    let mut chars = input.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\\' {
+            match chars.peek() {
+                Some('t' | 'n' | '\\') => {
+                    out.push(match chars.next().unwrap() { 't' => '\t', 'n' => '\n', _ => '\\' });
+                    continue;
+                }
+                _ => {}
+            }
+        }
+        out.push(c);
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn text_pages_keep_utf8_and_utf16_characters_whole_at_both_sides_of_the_boundary() {
+        use std::io::Write;
+        let cp = 65001;
+        let prefix = "A".repeat(TEXT_PAGE_BYTES as usize - 1);
+        let mut file = tempfile::tempfile().unwrap();
+        file.write_all(prefix.as_bytes()).unwrap();
+        file.write_all("€\r\nСледующая".as_bytes()).unwrap();
+        let size = file.metadata().unwrap().len();
+        let (_, first) = read_text_page(&mut file, size, 0, cp).unwrap();
+        let (offset, second) = read_text_page(&mut file, size, 1, cp).unwrap();
+        assert_eq!(offset, TEXT_PAGE_BYTES + 2);
+        assert!(std::str::from_utf8(&first).unwrap().ends_with('€'));
+        assert_eq!(std::str::from_utf8(&second).unwrap(), "\r\nСледующая");
+
+        let mut file = tempfile::tempfile().unwrap();
+        file.write_all(&vec![0; TEXT_PAGE_BYTES as usize - 2]).unwrap();
+        for word in "🌲следующий".encode_utf16() {
+            file.write_all(&word.to_le_bytes()).unwrap();
+        }
+        let size = file.metadata().unwrap().len();
+        let (_, first) = read_text_page(&mut file, size, 0, 1200).unwrap();
+        let (offset, second) = read_text_page(&mut file, size, 1, 1200).unwrap();
+        assert_eq!(offset, TEXT_PAGE_BYTES + 2);
+        assert!(decode_forced(&first, 1200).ends_with('🌲'));
+        assert_eq!(decode_forced(&second, 1200), "следующий");
+    }
+
+    #[test]
+    fn lister_jumps_beyond_the_old_text_cap_and_keeps_hex_offsets_absolute() {
+        use std::io::Write;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("large.log");
+        let mut file = File::create(&path).unwrap();
+        file.write_all(b"first line\r\n").unwrap();
+        file.seek(SeekFrom::Start(TEXT_CAP + TEXT_PAGE_BYTES)).unwrap();
+        file.write_all("last line — последняя".as_bytes()).unwrap();
+        drop(file);
+        let source = ViewerFile::open(&path).unwrap();
+        assert!(source.head.len() as u64 <= TEXT_PAGE_BYTES);
+        let mut viewer = Viewer::new(ViewportId::ROOT, path, source, Palette::light());
+        viewer.mode = Mode::Text;
+        assert!(viewer.goto_percent("100,0"));
+        assert!(viewer.page_offset > TEXT_CAP);
+        assert_eq!(viewer.lines, ["last line — последняя"]);
+        assert_eq!(viewer.hex_bytes(0, 5), b"first");
+        assert!(!viewer.goto_percent("100.01"));
+        viewer.mode = Mode::Hex;
+        assert!(viewer.goto_percent("100.0"));
+        assert_eq!(viewer.top as u64, (viewer.size - 1) / HEX_ROW_BYTES);
+    }
     use egui::{Event, Modifiers, RawInput};
 
     fn frame(viewer: &mut Viewer, ctx: &egui::Context, screen: Rect, scale: f32, events: Vec<Event>) -> egui::FullOutput {
@@ -1321,6 +1803,21 @@ mod tests {
     }
 
     #[test]
+    fn lister_selected_file_sequence_skips_unselected_siblings() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = ["a.txt", "b.txt", "c.txt"].map(|name| dir.path().join(name));
+        for path in &paths { std::fs::write(path, b"text").unwrap(); }
+        let mut viewer = Viewer::new(ViewportId::from_hash_of("selection-mode"), paths[0].clone(),
+            ViewerFile::open(&paths[0]).unwrap(), Palette::light());
+        viewer.sequence = Some(vec![paths[0].clone(), paths[2].clone()]);
+        let ctx = egui::Context::default();
+        viewer.next_file(&ctx, 1);
+        assert_eq!(viewer.path, paths[2]);
+        viewer.next_file(&ctx, -1);
+        assert_eq!(viewer.path, paths[0]);
+    }
+
+    #[test]
     fn binary_detection_and_decoding() {
         assert!(!looks_binary(b"hello\r\nworld\t!"));
         assert!(looks_binary(&[0u8, 1, 2, 3, 0, 0, 5, 6, 7, 0]));
@@ -1330,5 +1827,67 @@ mod tests {
         assert_eq!(encoding_name(b"caf\xe9"), "ANSI (Windows-1252)");
         assert!(is_image(Path::new("a.PNG")));
         assert!(!is_image(Path::new("a.txt")));
+    }
+    #[test]
+    fn find_next_visits_matches_on_the_same_and_next_line_in_both_directions() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("text.txt");
+        std::fs::write(&path, "Man MAN manager\nlast man").unwrap();
+        let mut viewer = Viewer::new(ViewportId::ROOT, path.clone(), ViewerFile::open(&path).unwrap(), Palette::light());
+        viewer.find = "man".into();
+        viewer.find_words = true;
+        viewer.rewrap(80);
+        let at = |v: &Viewer| {
+            let found = v.found.unwrap().0;
+            (found.line, found.byte)
+        };
+        viewer.find_next(false);
+        assert_eq!(at(&viewer), (0, 0));
+        viewer.find_next(false);
+        assert_eq!(at(&viewer), (0, 4));
+        viewer.find_next(false);
+        assert_eq!(at(&viewer), (1, 5));
+        viewer.find_next(true);
+        assert_eq!(at(&viewer), (0, 4));
+        viewer.find_case = true;
+        viewer.find_regex = true;
+        viewer.find = "m[a]n".into();
+        viewer.found = None;
+        viewer.find_next(false);
+        assert_eq!(at(&viewer), (1, 5));
+    }
+
+    #[test]
+    fn mixed_hex_match_crosses_a_read_block_outside_preview() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("bytes.bin");
+        let mut bytes = vec![0; 65535];
+        bytes.extend_from_slice(b"PK\x01\x02");
+        std::fs::write(&path, bytes).unwrap();
+        let mut viewer = Viewer::new(ViewportId::ROOT, path.clone(), ViewerFile::open(&path).unwrap(), Palette::light());
+        viewer.head.truncate(8);
+        viewer.find = "\"PK\"0102".into();
+        viewer.find_hex = true;
+        viewer.find_next(false);
+        assert_eq!(viewer.hex_sel, Some((65535, 65539)));
+    }
+
+    #[test]
+    fn forced_encoding_switch_keeps_source_line_and_original_bytes() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("codepage.txt");
+        std::fs::write(&path, b"start\r\n\xCF\xF0\xE8\xE2\xE5\xF2\r\nend").unwrap();
+        let mut viewer = Viewer::new(ViewportId::ROOT, path.clone(), ViewerFile::open(&path).unwrap(), Palette::light());
+        viewer.rewrap(80);
+        viewer.top = 1;
+        viewer.set_code_page(Some(1251));
+        viewer.rewrap(80);
+        assert_eq!(viewer.visual[viewer.top].0, 1);
+        assert_eq!(viewer.lines[1], "Привет");
+        viewer.sel = Some((TextPosition { line: 1, byte: 0 }, TextPosition { line: 1, byte: 4 }));
+        assert_eq!(viewer.selected_source_bytes(), Some(&b"\xCF\xF0"[..]));
+        assert_eq!(decode_forced(b"\x1f\x04", 1200), "П");
+        assert_eq!(decode_forced(b"\x04\x1f", 1201), "П");
+        assert_eq!(decode_forced("П".as_bytes(), 65001), "П");
     }
 }

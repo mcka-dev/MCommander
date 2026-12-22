@@ -264,11 +264,14 @@ impl Worker {
 
     /// Progress callback for one file starting at `base` bytes.
     fn file_progress(&self, base: u64) -> impl FnMut(u64) -> bool + '_ {
+        let mut last = 0u64;
         move |done| {
             self.update(|p| {
                 p.cur_done = done;
                 p.bytes_done = base + done;
             });
+            self.hold_transfer(done.saturating_sub(last));
+            last = done;
             !self.cancelled()
         }
     }
@@ -360,7 +363,7 @@ impl Worker {
                 return Ok(false);
             }
             Resolution::RenameTo(p) => target = p,
-            Resolution::Cancel => return Err(CANCELLED.into()),
+            Resolution::Cancel | Resolution::Append => return Err(CANCELLED.into()),
         }
         let parent = target.parent().unwrap_or_else(|| Path::new("."));
         let base = self.start_file(&format!("{}{}", conn.url_prefix(), item.src), &target.to_string_lossy(), item.size);
@@ -524,7 +527,7 @@ impl Worker {
                     let names = Self::listing(sess, cache, parent);
                     name = unique_remote_name(&name, |n| names.contains_key(n));
                 }
-                Choice::Cancel => return Err(CANCELLED.into()),
+                Choice::Cancel | Choice::RenameCopied(_) | Choice::Append => return Err(CANCELLED.into()),
             }
         }
         let target = remote::join(parent, &name);
@@ -630,7 +633,7 @@ impl Worker {
                         let names = Self::listing(&mut sess, &mut cache, dir);
                         new_name = unique_remote_name(&new_name, |n| names.contains_key(n));
                     }
-                    Choice::Cancel => return Err(CANCELLED.into()),
+                    Choice::Cancel | Choice::RenameCopied(_) | Choice::Append => return Err(CANCELLED.into()),
                 }
             }
             if self.cancelled() {

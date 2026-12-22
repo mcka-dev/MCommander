@@ -197,6 +197,26 @@ pub fn shell_open(target: &Path, dir: Option<&Path>) -> Result<(), String> {
     shell_execute("open", &target.to_string_lossy(), "", dir)
 }
 
+pub(crate) fn create_shortcut(target: &Path, shortcut: &Path) -> std::io::Result<()> {
+    use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx, CoUninitialize, IPersistFile};
+    use windows::Win32::UI::Shell::{IShellLinkW, ShellLink};
+    use windows::core::Interface;
+
+    let parent = shortcut.parent().unwrap_or(Path::new("."));
+    let stage = tempfile::Builder::new().prefix("mc-shortcut-").tempdir_in(parent)?;
+    let file = stage.path().join("shortcut.lnk");
+    unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok() }.map_err(std::io::Error::other)?;
+    let result = (|| unsafe {
+        let link: IShellLinkW = CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER)?;
+        link.SetPath(pcwstr(&wide_path(target)))?;
+        let persist: IPersistFile = link.cast()?;
+        persist.Save(pcwstr(&wide_path(&file)), true)
+    })();
+    unsafe { CoUninitialize() };
+    result.map_err(std::io::Error::other)?;
+    crate::safe_output::move_new(&file, shortcut)
+}
+
 pub fn shell_execute(verb: &str, file: &str, params: &str, dir: Option<&Path>) -> Result<(), String> {
     let verb_w = wide(verb);
     let file_w = wide(file);
@@ -1049,6 +1069,7 @@ pub enum MenuOutcome {
     OpenInPanel,
     /// The user picked "Rename"; the file manager renames inline itself.
     Rename,
+    FileAction(usize),
 }
 
 /// Resolves files of one folder to shell items and calls `f` with the
@@ -1119,13 +1140,19 @@ pub fn drag_files_out(hwnd: HWND, paths: &[PathBuf]) -> Result<u32, String> {
 /// `client_pt` is in physical pixels relative to the window's client area;
 /// `None` uses the mouse position.
 pub fn shell_context_menu(hwnd: HWND, paths: &[PathBuf], client_pt: Option<(i32, i32)>, extended: bool) -> Result<MenuOutcome, String> {
+    shell_context_menu_with_actions(hwnd, paths, client_pt, extended, false, &[])
+}
+
+pub(crate) fn shell_context_menu_with_actions(hwnd: HWND, paths: &[PathBuf], client_pt: Option<(i32, i32)>, extended: bool,
+    open_in_panel: bool, labels: &[&str],
+) -> Result<MenuOutcome, String> {
     use windows::Win32::UI::Shell::{CMF_CANRENAME, IContextMenu};
     if paths.is_empty() {
         return Ok(MenuOutcome::Cancelled);
     }
     with_shell_items(paths, |folder, children| unsafe {
         let cm: IContextMenu = folder.GetUIObjectOf(hwnd, children, None)?;
-        track_shell_menu(hwnd, &cm, client_pt, shell_menu_flags(extended) | CMF_CANRENAME, TPM_TOPALIGN, false)
+        track_shell_menu(hwnd, &cm, client_pt, shell_menu_flags(extended) | CMF_CANRENAME, TPM_TOPALIGN, open_in_panel, labels)
     })
 }
 
@@ -1134,13 +1161,13 @@ pub fn shell_context_menu(hwnd: HWND, paths: &[PathBuf], client_pt: Option<(i32,
 pub fn shell_background_menu(hwnd: HWND, dir: &Path, client_pt: Option<(i32, i32)>, extended: bool) -> Result<MenuOutcome, String> {
     use windows::Win32::UI::Shell::CMF_CANRENAME;
     let (cm, _site) = folder_background_menu(hwnd, dir)?;
-    unsafe { track_shell_menu(hwnd, &cm, client_pt, shell_menu_flags(extended) | CMF_CANRENAME, TPM_TOPALIGN, false) }.map_err(|e| e.message())
+    unsafe { track_shell_menu(hwnd, &cm, client_pt, shell_menu_flags(extended) | CMF_CANRENAME, TPM_TOPALIGN, false, &[]) }.map_err(|e| e.message())
 }
 
 /// Shows the Windows Recycle Bin menu above the Delete button.
 pub fn shell_recycle_bin_menu(hwnd: HWND, client_pt: (i32, i32), extended: bool) -> Result<(), String> {
     let cm = recycle_bin_menu(hwnd).map_err(|e| e.message())?;
-    unsafe { track_shell_menu(hwnd, &cm, Some(client_pt), shell_menu_flags(extended), TPM_BOTTOMALIGN, false) }.map(|_| ()).map_err(|e| e.message())
+    unsafe { track_shell_menu(hwnd, &cm, Some(client_pt), shell_menu_flags(extended), TPM_BOTTOMALIGN, false, &[]) }.map(|_| ()).map_err(|e| e.message())
 }
 
 fn recycle_bin_menu(hwnd: HWND) -> windows::core::Result<windows::Win32::UI::Shell::IContextMenu> {
@@ -1185,7 +1212,7 @@ fn shell_menu_flags(extended: bool) -> u32 {
 /// runs the chosen command.
 unsafe fn track_shell_menu(
     hwnd: HWND, cm: &windows::Win32::UI::Shell::IContextMenu, client_pt: Option<(i32, i32)>, flags: u32, alignment: TRACK_POPUP_MENU_FLAGS,
-    open_in_panel: bool,
+    open_in_panel: bool, labels: &[&str],
 ) -> windows::core::Result<MenuOutcome> {
     use windows::Win32::Graphics::Gdi::ClientToScreen;
     use windows::Win32::UI::Shell::{
@@ -1193,13 +1220,21 @@ unsafe fn track_shell_menu(
         GCS_VERBW,
     };
     use windows::Win32::UI::WindowsAndMessaging::{
-        CreatePopupMenu, GetCursorPos, SetForegroundWindow, TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenuEx,
+        AppendMenuW, CreatePopupMenu, GetCursorPos, MF_SEPARATOR, MF_STRING, SetForegroundWindow, TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenuEx,
     };
     use windows::core::{Owned, PCSTR, PSTR};
     const CMIC_MASK_UNICODE: u32 = 0x4000;
+    const FILE_ACTION: usize = 0x8000;
     unsafe {
         let menu = Owned::new(CreatePopupMenu()?);
         cm.QueryContextMenu(*menu, 0, 1, 0x7FFF, flags).ok()?;
+        if !labels.is_empty() {
+            AppendMenuW(*menu, MF_SEPARATOR, 0, PCWSTR::null())?;
+            for (index, label) in labels.iter().enumerate() {
+                let label = wide(label);
+                AppendMenuW(*menu, MF_STRING, FILE_ACTION + index, pcwstr(&label))?;
+            }
+        }
         let mut pt = POINT::default();
         match client_pt {
             Some((x, y)) => {
@@ -1214,7 +1249,9 @@ unsafe fn track_shell_menu(
         let _ = SetForegroundWindow(hwnd);
         let cmd = TrackPopupMenuEx(*menu, (TPM_RETURNCMD | TPM_RIGHTBUTTON | alignment).0, pt.x, pt.y, hwnd, None).0;
         ACTIVE_MENU.with(|m| *m.borrow_mut() = None);
-        let outcome = if cmd > 0 {
+        let outcome = if cmd >= FILE_ACTION as i32 {
+            MenuOutcome::FileAction(cmd as usize - FILE_ACTION)
+        } else if cmd > 0 {
             let id = (cmd - 1) as usize;
             let mut verb = [0u16; 64];
             let verb = if cm.GetCommandString(id, GCS_VERBW, None, PSTR(verb.as_mut_ptr().cast()), verb.len() as u32).is_ok() {
@@ -1250,6 +1287,20 @@ unsafe fn track_shell_menu(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dropping_a_shortcut_creates_a_shell_link_without_replacing_one() {
+        let root = tempfile::tempdir().unwrap();
+        let target = root.path().join("файл с пробелами.txt");
+        let link = root.path().join("shortcut.lnk");
+        std::fs::write(&target, b"target").unwrap();
+        create_shortcut(&target, &link).unwrap();
+        let content = std::fs::read(&link).unwrap();
+        assert!(content.starts_with(&[0x4c, 0, 0, 0]));
+        assert!(create_shortcut(&target, &link).is_err());
+        assert_eq!(std::fs::read(&link).unwrap(), content);
+        assert_eq!(std::fs::read(&target).unwrap(), b"target");
+    }
 
     #[test]
     fn startup_window_fits_the_work_area_with_its_frame() {

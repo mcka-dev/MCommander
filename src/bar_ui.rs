@@ -81,7 +81,7 @@ impl App {
     pub fn param_context(&self) -> crate::params::Context {
         let info = |side: Side| {
             let tab = self.tab(side);
-            let results = matches!(tab.loc, Location::Results { .. });
+            let results = matches!(tab.loc, Location::Results { origin: None, .. });
             let dir = match &tab.loc {
                 Location::Fs(p) | Location::WslAlias { target: p, .. } => {
                     let s = p.to_string_lossy().into_owned();
@@ -92,12 +92,14 @@ impl App {
             };
             let name = |e: &crate::vfs::FileEntry| match (&e.full_path, results) {
                 (Some(p), true) => p.to_string_lossy().into_owned(),
+                (Some(_), false) if tab.branch => e.name_shown().into(),
                 _ => e.name.clone(),
             };
             crate::params::PanelInfo {
                 dir,
                 cursor: tab.cursor_entry().filter(|e| !e.is_parent).map(name),
                 selected: tab.entries.iter().filter(|e| e.selected).map(name).collect(),
+                archive: match &tab.loc { Location::Archive { archive, .. } => Some(archive.to_string_lossy().into_owned()), _ => None },
             }
         };
         crate::params::Context { source: info(self.active), target: info(self.active.other()), source_is_left: self.active == Side::Left }
@@ -118,6 +120,11 @@ impl App {
                 let mut cd = false;
                 for s in steps {
                     let cmd = match s {
+                        Step::Cmd(Cmd::UserCommand { name, params }) if delay == 0 => {
+                            let params = if params.is_empty() { &b.params } else { &params };
+                            self.run_user_command(ctx, &name, params, dropped.clone());
+                            continue;
+                        }
                         Step::Wait(ms) => {
                             delay += ms;
                             continue;

@@ -38,6 +38,8 @@ pub enum Cmd {
     Parent,
     Root,
     Reread,
+    OpenTransferQueue,
+    QueueTransfer { moving: bool },
     OpenInSide(Side),
     TargetEqualsSource,
     Exchange,
@@ -69,9 +71,11 @@ pub enum Cmd {
     SortBy(SortColumn),
     ReverseSort,
     ShowAll,
+    ShowOnlySelected,
     ShowPrograms,
     ShowCustom,
     ToggleHidden,
+    ToggleIgnoreList,
     QuickView,
     /// Quick search box with the filter on (Ctrl+S).
     QuickFilter,
@@ -120,6 +124,9 @@ pub enum Cmd {
     ToggleTreeFocus,
     // File operations
     View,
+    ViewAlternate,
+    ViewExternal,
+    RunFileAction { command: String, paths: Vec<std::path::PathBuf> },
     Edit,
     EditNew,
     Copy,
@@ -127,6 +134,7 @@ pub enum Cmd {
     Move,
     Rename,
     MkDir,
+    MkDirOther,
     Delete,
     DeleteNow,
     RecycleBinMenu(egui::Pos2),
@@ -145,6 +153,9 @@ pub enum Cmd {
     Hotlist,
     HotlistAt { side: Side, at: egui::Pos2 },
     AddToHotlist,
+    RemoveFromHotlist(usize),
+    HotlistSubmenu(Vec<crate::config::HotlistEntry>),
+    ApplyHotlist(crate::config::HotlistEntry),
     ConfigureHotlist,
     ClipCopy,
     ClipCut,
@@ -166,6 +177,9 @@ pub enum Cmd {
     CmdCopyPath,
     FocusCmdLine,
     FocusPanel,
+    FocusPanelAt(PanelRef),
+    PanelCommand(PanelRef, Box<Cmd>),
+    ActivateTab(PanelRef, usize),
     // Application
     Options,
     ToggleTheme,
@@ -178,6 +192,22 @@ pub enum Cmd {
     Run(String),
     /// Run a button bar button; `dropped` are files dragged onto it.
     RunButton { button: Box<crate::buttonbar::BarButton>, dropped: Vec<std::path::PathBuf> },
+    UserCommand { name: String, params: String },
+    StartSubmenu(Vec<crate::user_commands::MenuEntry>),
+    EditUserCommands,
+    ConfigureShortcuts,
+    ConfigureColumns,
+    ColumnSet(usize),
+    CycleColumns(bool),
+    SortColumnNumber(usize),
+    OpenNamedSite(String),
+    LoadTabs { name: String, side: Option<Side>, append: bool },
+    SaveTabs { name: String, side: Option<Side>, both: bool },
+    SaveFileSelection { name: String, details: bool, ansi: bool, headers: bool },
+    LoadFileSelection(String),
+    LoadFileList { name: String, quiet: bool },
+    SelectBySpec(String),
+    LoadSearchPreset(String),
     /// "Change button bar" dialog, optionally with a button selected.
     ConfigureBar(crate::buttonbar::BarKind),
     EditBarButton(crate::buttonbar::BarKind, usize),
@@ -226,7 +256,7 @@ pub fn tc_commands() -> &'static [TcCommand] {
     use Cmd::*;
     static LIST: std::sync::LazyLock<Vec<TcCommand>> = std::sync::LazyLock::new(|| {
         let c = |name, id, cmd, help| TcCommand { name, id, cmd, help };
-        vec![
+        let mut entries = vec![
             c("cm_SrcShort", 301, Brief, "Brief view: only file names"),
             c("cm_SrcLong", 302, Full, "Full view: all file details"),
             c("cm_SrcThumbs", 269, Thumbnails, "Thumbnails view"),
@@ -275,6 +305,7 @@ pub fn tc_commands() -> &'static [TcCommand] {
             c("cm_Exchange", 531, Exchange, "Swap panels"),
             c("cm_CompareDirs", 533, CompareDirs, "Compare directories"),
             c("cm_RereadSource", 540, Reread, "Reread source"),
+            c("cm_OpenTransferManager", 559, OpenTransferQueue, "Background transfer manager"),
             c("cm_FtpConnect", 550, FtpConnect, "Connect to FTP/SFTP server"),
             c("cm_FtpNew", 551, FtpNew, "New FTP/SFTP connection"),
             c("cm_FtpDisconnect", 552, FtpDisconnect, "Disconnect from server"),
@@ -294,6 +325,7 @@ pub fn tc_commands() -> &'static [TcCommand] {
             c("cm_Copy", 905, Copy, "Copy"),
             c("cm_RenMov", 906, Move, "Move / rename"),
             c("cm_MkDir", 907, MkDir, "New folder"),
+            c("cm_MkDirOther", 911, MkDirOther, "New folder in the target panel"),
             c("cm_Delete", 908, Delete, "Delete"),
             c("cm_Return", 1001, Open, "Enter (open)"),
             c("cm_RenameOnly", 1002, Rename, "Rename in place"),
@@ -307,12 +339,14 @@ pub fn tc_commands() -> &'static [TcCommand] {
             c("cm_CopyToClipboard", 2008, ClipCopy, "Copy files to the clipboard"),
             c("cm_PasteFromClipboard", 2009, ClipPaste, "Paste files from the clipboard"),
             c("cm_SwitchHidSys", 2011, ToggleHidden, "Show hidden/system files"),
+            c("cm_SwitchIgnoreList", 2922, ToggleIgnoreList, "Ignore list"),
             c("cm_CountDirContent", 2014, AllDirSizes, "Calculate the size of all directories"),
             c("cm_CopyNamesToClip", 2017, CopyNames, "Copy names to the clipboard"),
             c("cm_CopyFullNamesToClip", 2018, CopyFullNames, "Copy names with path to the clipboard"),
             c("cm_AddPathToCmdline", 2019, CmdCopyPath, "Copy path to the command line"),
             c("cm_FileSync", 2020, SyncDirs, "Synchronize directories"),
             c("cm_CompareFilesByContent", 2022, CompareContent, "Compare by content"),
+            c("cm_ShowOnlySelected", 2023, ShowOnlySelected, "Show only selected files"),
             c("cm_DirBranch", 2026, BranchView, "Branch view (all files in subdirectories)"),
             c("cm_CopyFileDetailsToClip", 2036, CopyDetails, "Copy names with all details to the clipboard"),
             c("cm_OpenDesktop", 2121, OpenDesktop, "Desktop folder"),
@@ -341,13 +375,56 @@ pub fn tc_commands() -> &'static [TcCommand] {
             c("cm_ShowCmdLineHistory", 3023, CmdHistory, "Command line history"),
             c("cm_CopySamePanel", 3100, CopySame, "Copy within the panel"),
             c("cm_FocusCmdLine", 4003, FocusCmdLine, "Focus the command line"),
+            c("cm_FocusLeft", 4001, FocusPanelAt(PanelRef::Left), "Focus left file list"),
+            c("cm_FocusRight", 4002, FocusPanelAt(PanelRef::Right), "Focus right file list"),
+            c("cm_FocusSrc", 4005, FocusPanelAt(PanelRef::Source), "Focus source file list"),
+            c("cm_FocusTrg", 4006, FocusPanelAt(PanelRef::Target), "Focus target file list"),
             c("cm_Exit", 24340, Exit, "Exit"),
             c("cm_ExplorerHere", 0, OpenExplorer, "Open Explorer here"),
             c("cm_AddToHotlist", 0, AddToHotlist, "Add the current directory to the hotlist"),
             c("cm_ConfigDirHotlist", 0, ConfigureHotlist, "Configure the directory hotlist"),
             c("cm_ButtonConfigVertical", 0, ConfigureBar(crate::buttonbar::BarKind::Vertical), "Change vertical button bar"),
             c("cm_ImportTcSettings", 0, ImportTc, "Import Total Commander settings"),
-        ]
+        ];
+        for (prefix, panel, base) in [("Left", PanelRef::Left, 100), ("Right", PanelRef::Right, 200)] {
+            for (suffix, id, action) in [
+                ("Short", base + 1, Brief), ("Long", base + 2, Full), ("Thumbs", base - 31, Thumbnails),
+                ("Execs", base + 11, ShowPrograms), ("AllFiles", base + 12, ShowAll),
+                ("ByName", base + 21, SortBy(SortColumn::Name)), ("ByExt", base + 22, SortBy(SortColumn::Ext)),
+                ("BySize", base + 23, SortBy(SortColumn::Size)), ("ByDateTime", base + 24, SortBy(SortColumn::Date)),
+                ("Unsorted", base + 25, SortBy(SortColumn::Unsorted)), ("NegOrder", base + 30, ReverseSort),
+            ] {
+                let name: &'static str = Box::leak(format!("cm_{prefix}{suffix}").into_boxed_str());
+                entries.push(c(name, id, PanelCommand(panel, Box::new(action)), "Set the indicated panel's view, sort or mask"));
+            }
+        }
+        for (prefix, panel, base) in [
+            ("Src", PanelRef::Source, 5000), ("Trg", PanelRef::Target, 5100),
+            ("Left", PanelRef::Left, 5200), ("Right", PanelRef::Right, 5300),
+        ] {
+            for number in 1..=99 {
+                let name: &'static str = Box::leak(format!("cm_{prefix}ActivateTab{number}").into_boxed_str());
+                entries.push(c(name, base + number, ActivateTab(panel, number as usize - 1), "Activate a folder tab by number"));
+                let name: &'static str = Box::leak(format!("cm_{prefix}SortByCol{number}").into_boxed_str());
+                entries.push(c(name, base + 1000 + number, PanelCommand(panel, Box::new(SortColumnNumber(number as usize - 1))), "Sort by column number"));
+            }
+        }
+        for (prefix, panel, base, cycle) in [
+            ("Src", PanelRef::Source, 270, 5501),
+            ("Trg", PanelRef::Target, 420, 5503),
+            ("Left", PanelRef::Left, 70, 5505),
+            ("Right", PanelRef::Right, 170, 5507),
+        ] {
+            for number in 1..=9 {
+                let name: &'static str = Box::leak(format!("cm_{prefix}CustomView{number}").into_boxed_str());
+                entries.push(c(name, base + number, PanelCommand(panel, Box::new(ColumnSet(number as usize - 1))), "Show custom columns"));
+            }
+            for (suffix, number, forward) in [("Next", cycle, true), ("Prev", cycle + 1, false)] {
+                let name: &'static str = Box::leak(format!("cm_{prefix}{suffix}CustomView").into_boxed_str());
+                entries.push(c(name, number, PanelCommand(panel, Box::new(CycleColumns(forward))), "Switch custom column set"));
+            }
+        }
+        entries
     });
     &LIST
 }
@@ -450,10 +527,13 @@ pub fn map_key(key: Key, m: Modifiers, kc: KeyCtx) -> Option<Cmd> {
         Key::F1 if none => KeyboardHelp,
         Key::F2 if none => Reread,
         Key::F3 if none => View,
+        Key::F3 if shift => ViewAlternate,
+        Key::F3 if alt => ViewExternal,
         Key::F4 if none => Edit,
         Key::F5 if none => Copy,
         Key::F6 if none => Move,
         Key::F7 if none => MkDir,
+        Key::F7 if shift => MkDirOther,
         Key::F8 if none => Delete,
         Key::F2 if shift => CompareDirs,
         Key::F4 if shift => EditNew,
@@ -568,6 +648,7 @@ pub fn main_menu() -> Vec<(&'static str, Vec<MenuItem>)> {
                 item("CD Tree...", "Alt+F10", CdTree),
                 item("Search...", "Alt+F7", Search),
                 item("Synchronize Dirs...", "", SyncDirs),
+                item("Background Transfer Manager…", "", OpenTransferQueue),
                 item("Directory Hotlist", "Ctrl+D", Hotlist),
                 item("Go Back", "Alt+Left", HistoryBack),
                 item("Go Forward", "Alt+Right", HistoryForward),
@@ -576,6 +657,7 @@ pub fn main_menu() -> Vec<(&'static str, Vec<MenuItem>)> {
                 item("Open Explorer Here", "", OpenExplorer),
                 SEP,
                 item("Branch View (With Subdirs)", "Ctrl+B", BranchView),
+                item("Only Selected", "", ShowOnlySelected),
                 item("Open Desktop Folder", "", OpenDesktop),
                 SEP,
                 item("Source <-> Target", "Ctrl+U", Exchange),
@@ -612,6 +694,7 @@ pub fn main_menu() -> Vec<(&'static str, Vec<MenuItem>)> {
                 item("Quick Filter", "Ctrl+S", QuickFilter),
                 item("Last Quick Filter", "Ctrl+Shift+S", QuickFilterLast),
                 item("Hidden/System Files", "Ctrl+H", ToggleHidden),
+                item("Use Ignore List", "", ToggleIgnoreList),
                 SEP,
                 item("Name", "Ctrl+F3", SortBy(SortColumn::Name)),
                 item("Extension", "Ctrl+F4", SortBy(SortColumn::Ext)),
@@ -631,6 +714,8 @@ pub fn main_menu() -> Vec<(&'static str, Vec<MenuItem>)> {
                 item("Dark <-> Normal", "", ToggleTheme),
                 item("Import Total Commander Settings", "", ImportTc),
                 item("Directory Hotlist...", "", ConfigureHotlist),
+                item("Keyboard Shortcuts...", "", ConfigureShortcuts),
+                item("Custom Columns...", "", ConfigureColumns),
                 item("Button Bar...", "", ConfigureBar(crate::buttonbar::BarKind::Main)),
                 item("Vertical Button Bar...", "", ConfigureBar(crate::buttonbar::BarKind::Vertical)),
                 SEP,

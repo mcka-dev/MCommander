@@ -45,6 +45,7 @@ pub enum Dest {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum OpKind {
     CreateDir(PathBuf),
+    CreateDirs(Vec<PathBuf>),
     Rename(PathBuf, PathBuf),
     Copy,
     /// Clipboard copies into the source directory get an unused sibling name.
@@ -53,10 +54,12 @@ pub enum OpKind {
     /// for viewing, uploading an edited file back).
     CopyReplace,
     Move,
+    VerifiedTransfer { moving: bool },
+    FilteredTransfer { moving: bool, verify: bool, rules: Box<TransferRules> },
     Delete { recycle: bool },
     Pack { archive: PathBuf, move_files: bool },
     /// Copy individual files to exact targets, overwriting (directory sync).
-    CopyPairs(Vec<(PathBuf, PathBuf)>),
+    CopyPairs(crate::sync::SyncPlan),
 }
 
 #[derive(Clone, Debug)]
@@ -68,16 +71,29 @@ pub struct OpRequest {
     pub mask: String,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TransferRules {
+    pub spec: String,
+    pub preset: Option<crate::search::Preset>,
+    pub relative_to: Option<PathBuf>,
+    pub(crate) ignored: Arc<crate::ignore_list::IgnoreList>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Decision {
     AsAdministrator,
     Overwrite,
     OverwriteAll,
     OverwriteOlder,
+    OverwriteOlderOrEqual,
+    CopyLarger,
+    CopySmaller,
     Skip,
     SkipAll,
     AutoRename,
     AutoRenameAll,
+    RenameCopied(String),
+    Append,
     Cancel,
 }
 
@@ -88,6 +104,8 @@ pub struct Conflict {
     pub src_time: Option<SystemTime>,
     pub dst_size: u64,
     pub dst_time: Option<SystemTime>,
+    pub local_files: Option<[PathBuf; 2]>,
+    pub allow_append: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -124,16 +142,26 @@ struct Shared {
 pub struct Job {
     pub id: u64,
     pub background: bool,
+    pub log_categories: u16,
+    control: Option<Arc<crate::transfer_queue::Control>>,
     shared: Arc<Shared>,
 }
 
 impl Job {
     pub fn start(id: u64, request: OpRequest, ctx: egui::Context, owner: Option<windows::Win32::Foundation::HWND>) -> Job {
+        Self::start_controlled(id, request, ctx, owner, None)
+    }
+
+    pub(crate) fn start_controlled(id: u64, request: OpRequest, ctx: egui::Context, owner: Option<windows::Win32::Foundation::HWND>,
+        control: Option<Arc<crate::transfer_queue::Control>>,
+    ) -> Job {
+        let log_categories = crate::operation_log::categories(&request);
         let title = match &request.kind {
-            OpKind::CreateDir(_) => "Creating folder",
+            OpKind::CreateDir(_) | OpKind::CreateDirs(_) => "Creating folder",
             OpKind::Rename(..) => "Renaming",
-            OpKind::Copy | OpKind::Paste | OpKind::CopyReplace => "Copying",
-            OpKind::Move => "Moving",
+            OpKind::Copy | OpKind::Paste | OpKind::CopyReplace | OpKind::VerifiedTransfer { moving: false }
+                | OpKind::FilteredTransfer { moving: false, .. } => "Copying",
+            OpKind::Move | OpKind::VerifiedTransfer { moving: true } | OpKind::FilteredTransfer { moving: true, .. } => "Moving",
             OpKind::Delete { .. } => "Deleting",
             OpKind::Pack { .. } => "Packing",
             OpKind::CopyPairs(_) => "Synchronizing",
@@ -170,17 +198,21 @@ impl Job {
             sh: shared.clone(),
             ctx,
             overwrite_all: request.kind == OpKind::CopyReplace,
+            verify: matches!(request.kind, OpKind::VerifiedTransfer { .. } | OpKind::FilteredTransfer { verify: true, .. }),
             skip_all: false,
             older_all: false,
+            equal_dates: false,
+            size_order: None,
             rename_all: false,
             started: Instant::now(),
+            control: control.clone(),
         };
         let req = request;
         std::thread::Builder::new()
             .name(format!("job-{id}"))
             .spawn(move || worker.run(req))
             .expect("spawn job thread");
-        Job { id, background: false, shared }
+        Job { id, background: control.is_some(), log_categories, control, shared }
     }
 
     pub fn progress(&self) -> Progress {
@@ -194,6 +226,9 @@ impl Job {
 
     pub fn cancel(&self) {
         self.shared.cancel.cancel();
+        if let Some(control) = &self.control {
+            control.wake();
+        }
         self.decide(Decision::Cancel);
     }
 
@@ -207,6 +242,7 @@ enum Resolution {
     Write,
     Skip,
     RenameTo(PathBuf),
+    Append,
     Cancel,
 }
 
@@ -216,6 +252,8 @@ enum Choice {
     Write,
     Skip,
     Rename,
+    RenameCopied(String),
+    Append,
     Cancel,
 }
 
@@ -225,10 +263,14 @@ struct Worker {
     sh: Arc<Shared>,
     ctx: egui::Context,
     overwrite_all: bool,
+    verify: bool,
     skip_all: bool,
     older_all: bool,
+    equal_dates: bool,
+    size_order: Option<std::cmp::Ordering>,
     rename_all: bool,
     started: Instant,
+    control: Option<Arc<crate::transfer_queue::Control>>,
 }
 
 type R<T> = Result<T, String>;
@@ -236,6 +278,12 @@ type R<T> = Result<T, String>;
 const CANCELLED: &str = "\u{0}cancelled";
 
 impl Worker {
+    fn hold_transfer(&self, bytes: u64) {
+        if let Some(control) = &self.control {
+            control.hold(bytes, &self.sh.cancel);
+        }
+    }
+
     fn cancelled(&self) -> bool {
         self.sh.cancel.is_cancelled()
     }
@@ -258,14 +306,29 @@ impl Worker {
     }
 
     fn run(mut self, req: OpRequest) {
-        let result = match &req.kind {
+        self.hold_transfer(0);
+        let result = if self.cancelled() { Err(CANCELLED.into()) } else { match &req.kind {
             OpKind::CreateDir(path) => self.create_dir(path),
+            OpKind::CreateDirs(paths) => {
+                self.update(|p| {
+                    p.counting = false;
+                    p.files_total = paths.len() as u64;
+                });
+                paths.iter().try_for_each(|path| {
+                    if self.cancelled() { return Err(CANCELLED.into()); }
+                    self.create_dir(path)?;
+                    self.update(|p| p.files_done += 1);
+                    Ok(())
+                })
+            }
             OpKind::Rename(from, to) => self.retry_denied(std::fs::rename(from, to), Action::Move(from, to)),
             OpKind::Copy | OpKind::Paste | OpKind::CopyReplace | OpKind::Move => self.run_transfer(&req, req.kind == OpKind::Move),
+            OpKind::VerifiedTransfer { moving } => self.run_transfer(&req, *moving),
+            OpKind::FilteredTransfer { moving, rules, .. } => self.run_filtered_transfer(&req, *moving, rules),
             OpKind::Delete { recycle } => self.run_delete(&req.sources, *recycle),
             OpKind::Pack { archive, move_files } => self.run_pack(&req.sources, archive, *move_files),
             OpKind::CopyPairs(pairs) => self.run_pairs(pairs),
-        };
+        }};
         let cancelled = self.cancelled() || matches!(&result, Err(e) if e == CANCELLED);
         if let Err(e) = result {
             if e != CANCELLED {
@@ -361,11 +424,31 @@ impl Worker {
     // ---- conflicts -----------------------------------------------------
 
     fn resolve(&mut self, target: &Path, src_size: u64, src_time: Option<SystemTime>) -> Resolution {
+        self.resolve_local(None, target, src_size, src_time, false)
+    }
+
+    fn resolve_local(&mut self, source: Option<&Path>, target: &Path, src_size: u64, src_time: Option<SystemTime>, allow_append: bool) -> Resolution {
         let Ok(dst) = std::fs::metadata(target) else { return Resolution::Write };
-        match self.ask(&target.to_string_lossy(), src_size, src_time, dst.len(), dst.modified().ok()) {
+        let conflict = Conflict {
+            target: target.to_string_lossy().into_owned(), src_size, src_time, dst_size: dst.len(), dst_time: dst.modified().ok(),
+            local_files: source.map(|source| [target.to_owned(), source.to_owned()]),
+            allow_append: allow_append && dst.is_file(),
+        };
+        match self.ask_conflict(conflict) {
             Choice::Write => Resolution::Write,
             Choice::Skip => Resolution::Skip,
             Choice::Rename => Resolution::RenameTo(unique_name(target)),
+            Choice::RenameCopied(name) => {
+                let path = target.with_file_name(&name);
+                if valid_renamed_component(&name) && path.symlink_metadata().is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound) {
+                    Resolution::RenameTo(path)
+                } else {
+                    self.error(format!("The new file name is invalid or already exists: {name}"));
+                    Resolution::Skip
+                }
+            }
+            Choice::Append if allow_append && dst.is_file() => Resolution::Append,
+            Choice::Append => Resolution::Skip,
             Choice::Cancel => Resolution::Cancel,
         }
     }
@@ -373,6 +456,10 @@ impl Worker {
     /// Decides what to do with an existing target, asking the user unless an
     /// earlier "... all" answer applies.
     fn ask(&mut self, target: &str, src_size: u64, src_time: Option<SystemTime>, dst_size: u64, dst_time: Option<SystemTime>) -> Choice {
+        self.ask_conflict(Conflict { target: target.to_owned(), src_size, src_time, dst_size, dst_time, local_files: None, allow_append: false })
+    }
+
+    fn ask_conflict(&mut self, conflict: Conflict) -> Choice {
         if self.overwrite_all {
             return Choice::Write;
         }
@@ -380,17 +467,20 @@ impl Worker {
             return Choice::Skip;
         }
         if self.older_all {
-            let older = match (dst_time, src_time) {
-                (Some(d), Some(s)) => d < s,
+            let older = match (conflict.dst_time, conflict.src_time) {
+                (Some(d), Some(s)) => s > d || self.equal_dates && s == d,
                 _ => false,
             };
             return if older { Choice::Write } else { Choice::Skip };
+        }
+        if let Some(order) = self.size_order {
+            return if conflict.src_size.cmp(&conflict.dst_size) == order { Choice::Write } else { Choice::Skip };
         }
         if self.rename_all {
             return Choice::Rename;
         }
         *self.sh.decision.lock().unwrap() = None;
-        self.update(|p| p.conflict = Some(Conflict { target: target.to_string(), src_size, src_time, dst_size, dst_time }));
+        self.update(|p| p.conflict = Some(conflict.clone()));
         let decision = self.wait_decision();
         self.update(|p| p.conflict = None);
         match decision {
@@ -399,9 +489,14 @@ impl Worker {
                 self.overwrite_all = true;
                 Choice::Write
             }
-            Decision::OverwriteOlder => {
+            Decision::OverwriteOlder | Decision::OverwriteOlderOrEqual => {
                 self.older_all = true;
-                self.ask(target, src_size, src_time, dst_size, dst_time)
+                self.equal_dates = decision == Decision::OverwriteOlderOrEqual;
+                self.ask_conflict(conflict)
+            }
+            Decision::CopyLarger | Decision::CopySmaller => {
+                self.size_order = Some(if decision == Decision::CopyLarger { std::cmp::Ordering::Greater } else { std::cmp::Ordering::Less });
+                self.ask_conflict(conflict)
             }
             Decision::Skip => Choice::Skip,
             Decision::SkipAll => {
@@ -409,6 +504,8 @@ impl Worker {
                 Choice::Skip
             }
             Decision::AutoRename => Choice::Rename,
+            Decision::RenameCopied(name) => Choice::RenameCopied(name),
+            Decision::Append => Choice::Append,
             Decision::AutoRenameAll => {
                 self.rename_all = true;
                 Choice::Rename
@@ -419,8 +516,123 @@ impl Worker {
 
     // ---- copy / move -----------------------------------------------------
 
+    fn run_filtered_transfer(&mut self, req: &OpRequest, moving: bool, rules: &TransferRules) -> R<()> {
+        let Some(Dest::Dir(dest)) = &req.dest else {
+            return Err("File filters and relative paths require a file-system destination.".into());
+        };
+        let presets = rules.preset.as_ref().map(std::slice::from_ref).unwrap_or_default();
+        let filter = crate::search::EntryFilter::parse(&rules.spec, presets)?;
+        let mut planned = Vec::new();
+        let mut directories = Vec::new();
+        let mut targets = HashSet::new();
+        let mut bytes = 0u64;
+        for source in &req.sources {
+            let Source::Fs(root) = source else { return Err("File filters require file-system sources.".into()); };
+            let name = root.file_name().ok_or("Cannot filter a drive root.")?.to_string_lossy();
+            let top = |path: &Path| path.with_file_name(apply_rename_mask(&req.mask, &name));
+            let relative = match rules.relative_to.as_deref() {
+                Some(base) => top(root.strip_prefix(base).map_err(|_| "Source is outside the branch directory.")?),
+                None => top(Path::new(name.as_ref())),
+            };
+            let initial = crate::archive::safe_join(dest, &relative.to_string_lossy()).ok_or("Unsafe filtered destination.")?;
+            let redirected_inside = root.is_dir()
+                && root.canonicalize().ok().zip(initial.ancestors().find_map(|p| p.canonicalize().ok()))
+                    .is_some_and(|(source, target)| is_inside(&target, &source));
+            if is_inside(&initial, root) || redirected_inside {
+                return Err(format!("Cannot transfer {} into itself", root.display()));
+            }
+            let mut work = vec![(root.clone(), relative)];
+            while let Some((source, relative)) = work.pop() {
+                if self.cancelled() { return Err(CANCELLED.into()); }
+                let info = std::fs::symlink_metadata(&source).map_err(|e| format!("{}: {e}", source.display()))?;
+                if crate::safe_output::is_reparse(&info) || rules.ignored.hides(&source, info.is_dir()) {
+                    continue;
+                }
+                if info.is_dir() {
+                    if filter.accepts_directory(&source.file_name().unwrap_or_default().to_string_lossy()) {
+                        let directory = crate::archive::safe_join(dest, &relative.to_string_lossy()).ok_or("Unsafe filtered destination.")?;
+                        if rules.ignored.hides(&directory, true) { continue; }
+                        let list = std::fs::read_dir(&source).map_err(|e| format!("{}: {e}", source.display()))?;
+                        for item in list {
+                            let item = item.map_err(|e| format!("{}: {e}", source.display()))?;
+                            work.push((item.path(), relative.join(item.file_name())));
+                        }
+                        if rules.spec.trim().is_empty() {
+                            let top = source == *root;
+                            directories.push((source, relative, top));
+                        }
+                    }
+                } else if info.is_file() && filter.matches_path(&source, &info, self.sh.cancel.flag())
+                    .map_err(|e| format!("{}: {e}", source.display()))?
+                {
+                    let path = crate::archive::safe_join(dest, &relative.to_string_lossy()).ok_or("Unsafe filtered destination.")?;
+                    if rules.ignored.hides(&path, false) { continue; }
+                    if !targets.insert(path.to_string_lossy().to_lowercase()) {
+                        return Err(format!("Multiple files would write to {}", path.display()));
+                    }
+                    if same_path(&source, &path) {
+                        return Err(format!("Cannot transfer {} onto itself", source.display()));
+                    }
+                    bytes = bytes.saturating_add(info.len());
+                    let top = source == *root;
+                    planned.push((source, relative, top, info.len(), info.modified().ok()));
+                }
+            }
+        }
+        self.update(|p| {
+            p.counting = false;
+            p.files_total = planned.len() as u64;
+            p.bytes_total = bytes;
+        });
+        for (_, relative, _) in &directories {
+            if self.cancelled() { return Err(CANCELLED.into()); }
+            let directory = crate::archive::safe_join(dest, &relative.to_string_lossy()).ok_or("Unsafe filtered destination.")?;
+            std::fs::create_dir_all(&directory).map_err(|e| format!("{}: {e}", directory.display()))?;
+        }
+        for (source, relative, top_level, size, modified) in planned {
+            if self.cancelled() { return Err(CANCELLED.into()); }
+            let checked = std::fs::symlink_metadata(&source).map_err(|e| format!("{}: {e}", source.display()))?;
+            if !checked.is_file() || crate::safe_output::is_reparse(&checked)
+                || checked.len() != size || checked.modified().ok() != modified
+            {
+                return Err(format!("{} changed during file filtering", source.display()));
+            }
+            let target = crate::archive::safe_join(dest, &relative.to_string_lossy()).ok_or("Unsafe filtered destination.")?;
+            if let Some(parent) = target.parent() {
+                std::fs::create_dir_all(parent).map_err(|e| format!("{}: {e}", parent.display()))?;
+            }
+            let complete = if moving { self.move_item(&source, &target)? } else { self.copy_item(&source, &target)? };
+            if complete && top_level
+                && let Some(name) = source.file_name()
+            {
+                self.update(|p| p.done_sources.push(name.to_string_lossy().into_owned()));
+            }
+        }
+        if moving {
+            for (path, _, top) in directories.into_iter().rev() {
+                if self.cancelled() { return Err(CANCELLED.into()); }
+                if !path.symlink_metadata().is_ok_and(|info| info.is_dir() && !crate::safe_output::is_reparse(&info)) {
+                    continue;
+                }
+                match std::fs::remove_dir(&path) {
+                    Ok(()) if top => self.update(|p| p.done_sources.push(path.file_name().unwrap_or_default().to_string_lossy().into_owned())),
+                    Ok(()) => {}
+                    Err(error) if error.kind() == std::io::ErrorKind::DirectoryNotEmpty => {}
+                    Err(error) => return Err(format!("{}: {error}", path.display())),
+                }
+            }
+        } else if self.sh.progress.lock().unwrap().errors.is_empty() {
+            self.update(|p| p.done_sources.extend(directories.iter().filter(|(_, _, top)| *top)
+                .filter_map(|(path, _, _)| path.file_name().map(|name| name.to_string_lossy().into_owned()))));
+        }
+        Ok(())
+    }
+
     fn run_transfer(&mut self, req: &OpRequest, is_move: bool) -> R<()> {
         let dest = req.dest.clone().ok_or("No target")?;
+        if self.verify && (!matches!(dest, Dest::Dir(_)) || req.sources.iter().any(|s| !matches!(s, Source::Fs(_)))) {
+            return Err("Verification requires files and folders accessible through the file system.".into());
+        }
         if matches!(dest, Dest::Remote { .. }) || req.sources.iter().any(|s| matches!(s, Source::Remote { .. })) {
             return self.run_remote_transfer(req, dest, is_move);
         }
@@ -503,6 +715,7 @@ impl Worker {
         let children = std::fs::read_dir(src).and_then(|rd| rd.collect::<std::io::Result<Vec<_>>>());
         let mut children = match children.and_then(|list| std::fs::create_dir_all(target).map(|_| list)) {
             Ok(list) => list,
+            Err(e) if self.verify => return Err(format!("{}: {e}", target.display())),
             Err(e) => {
                 let ok = if moving {
                     self.item_done(self.retry_denied(Err(e), Action::Move(src, target)))?
@@ -540,6 +753,8 @@ impl Worker {
 
     /// Copies a file or directory tree. Returns false if anything was skipped.
     fn copy_item(&mut self, src: &Path, target: &Path) -> R<bool> {
+        self.hold_transfer(0);
+        if self.cancelled() { return Err(CANCELLED.into()); }
         let meta = std::fs::symlink_metadata(src).map_err(|e| format!("{}: {e}", src.display()))?;
         if let Some(result) = self.transfer_wsl_symlink(src, target, &meta, false) {
             return result;
@@ -554,16 +769,18 @@ impl Worker {
             return self.transfer_dir(src, target, false, meta.modified().ok());
         }
         let mut target = target.to_path_buf();
-        match self.resolve(&target, meta.len(), meta.modified().ok()) {
+        let mut require_new = false;
+        match self.resolve_local(Some(src), &target, meta.len(), meta.modified().ok(), !self.verify) {
             Resolution::Write => {}
             Resolution::Skip => {
                 self.skip_file(meta.len());
                 return Ok(false);
             }
-            Resolution::RenameTo(p) => target = p,
+            Resolution::RenameTo(p) => { target = p; require_new = true; }
+            Resolution::Append => return self.append_file(src, &target, &meta),
             Resolution::Cancel => return Err(CANCELLED.into()),
         }
-        self.copy_file(src, &target, meta.len(), false)
+        self.copy_file(src, &target, meta.len(), false, require_new)
     }
 
     fn transfer_wsl_symlink(&mut self, src: &Path, target: &Path, meta: &std::fs::Metadata, moving: bool) -> Option<R<bool>> {
@@ -614,7 +831,7 @@ impl Worker {
                             self.skip_file(size);
                             return Some(Ok(false));
                         }
-                        Choice::Cancel => return Some(Err(CANCELLED.into())),
+                        Choice::Cancel | Choice::RenameCopied(_) | Choice::Append => return Some(Err(CANCELLED.into())),
                     }
                 }
                 Err(error) => return Some(self.item_done(Err(format!("{} -> {}: {error}", src.display(), target.display())))),
@@ -629,6 +846,45 @@ impl Worker {
         });
     }
 
+    fn append_file(&mut self, source: &Path, target: &Path, source_meta: &std::fs::Metadata) -> R<bool> {
+        use std::io::{Read, Write};
+        let target_meta = target.symlink_metadata().map_err(|error| error.to_string())?;
+        if !target_meta.is_file() || crate::safe_output::is_reparse(&target_meta) || crate::safe_output::is_reparse(source_meta) {
+            return self.item_done(Err("Only regular files can be appended.".into()));
+        }
+        let cancel = self.sh.cancel.flag();
+        let result = prepare_copy(target, cancel, |staged| {
+            let mut output = std::fs::File::create(staged)?;
+            let mut buffer = vec![0; 128 * 1024];
+            for path in [target, source] {
+                let mut input = std::fs::File::open(path)?;
+                loop {
+                    if self.cancelled() { return Err(std::io::ErrorKind::Interrupted.into()); }
+                    let count = input.read(&mut buffer)?;
+                    if count == 0 { break; }
+                    output.write_all(&buffer[..count])?;
+                    if path == source { self.hold_transfer(count as u64); }
+                }
+            }
+            for (path, previous) in [(source, source_meta), (target, &target_meta)] {
+                let current = path.symlink_metadata()?;
+                if crate::safe_output::is_reparse(&current) || current.len() != previous.len() || current.modified()? != previous.modified()? {
+                    return Err(std::io::Error::other("A file changed before the append finished"));
+                }
+            }
+            output.set_permissions(target_meta.permissions())?;
+            output.sync_all()
+        });
+        if self.cancelled() {
+            return Err(CANCELLED.into());
+        }
+        let ok = self.item_done(result.map_err(|error| format!("{}: {error}", target.display())))?;
+        if ok {
+            self.update(|p| { p.files_done += 1; p.bytes_done += source_meta.len(); });
+        }
+        Ok(ok)
+    }
+
     fn copy_result(&mut self, result: std::io::Result<()>, src: &Path, target: &Path) -> R<bool> {
         let action = Action::Copy(src, target);
         if let Err(e) = &result && let Some(items) = &mut self.pending_copies && action.can_retry(e) {
@@ -638,7 +894,7 @@ impl Worker {
         self.item_done(self.retry_denied(result, action))
     }
 
-    fn copy_file(&mut self, src: &Path, target: &Path, size: u64, move_source: bool) -> R<bool> {
+    fn copy_file(&mut self, src: &Path, target: &Path, size: u64, move_source: bool, require_new: bool) -> R<bool> {
         if target.is_dir() {
             self.error(format!("{}: a directory with this name exists", target.display()));
             return Ok(false);
@@ -651,15 +907,25 @@ impl Worker {
             p.cur_total = size;
         });
         let destination_missing = matches!(target.symlink_metadata(), Err(e) if e.kind() == std::io::ErrorKind::NotFound);
-        let result = copy_staged(src, target, self.sh.cancel.flag(), |done| {
-            self.update(|p| {
-                p.cur_done = done;
-                p.bytes_done = base + done;
-            });
+        let cancel = self.sh.cancel.flag();
+        let result = prepare_copy_to(target, cancel, require_new, |temp| {
+            let mut last = 0u64;
+            copy_file_with_progress(src, temp, cancel, |done| {
+                self.update(|p| {
+                    p.cur_done = done;
+                    p.bytes_done = base + done;
+                });
+                self.hold_transfer(done.saturating_sub(last));
+                last = done;
+            })?;
+            if self.verify {
+                verify_copy(src, temp, cancel)?;
+            }
+            Ok(())
         });
         // On a cross-volume move the Shell must own both steps if copying was
         // denied. Never infer permission to delete from a Shell copy result.
-        let ok = if result.is_err() && !destination_missing {
+        let ok = if result.is_err() && (self.verify || !destination_missing || require_new) {
             // A direct Shell retry could truncate an existing destination.
             self.item_done(result.map_err(|e| if self.cancelled() || e.kind() == std::io::ErrorKind::Interrupted {
                 CANCELLED.into()
@@ -687,6 +953,8 @@ impl Worker {
     }
 
     fn move_item(&mut self, src: &Path, target: &Path) -> R<bool> {
+        self.hold_transfer(0);
+        if self.cancelled() { return Err(CANCELLED.into()); }
         use windows::Win32::Foundation::{ERROR_GEN_FAILURE, ERROR_NOT_SAME_DEVICE};
 
         let meta = std::fs::symlink_metadata(src).map_err(|e| format!("{}: {e}", src.display()))?;
@@ -701,11 +969,12 @@ impl Worker {
         }
         let case_rename = src.to_string_lossy().eq_ignore_ascii_case(&target.to_string_lossy());
         let mut target = target.to_path_buf();
+        let mut require_new = false;
         if target.exists() && !case_rename {
             if meta.is_dir() && target.is_dir() {
                 return self.transfer_dir(src, &target, true, None);
             }
-            match self.resolve(&target, meta.len(), meta.modified().ok()) {
+            match self.resolve_local(Some(src), &target, meta.len(), meta.modified().ok(), false) {
                 Resolution::Write => {
                     if target.is_dir() {
                         self.error(format!("{}: a directory with this name exists", target.display()));
@@ -716,15 +985,17 @@ impl Worker {
                     self.skip_file(meta.len());
                     return Ok(false);
                 }
-                Resolution::RenameTo(p) => target = p,
-                Resolution::Cancel => return Err(CANCELLED.into()),
+                Resolution::RenameTo(p) => { target = p; require_new = true; }
+                Resolution::Cancel | Resolution::Append => return Err(CANCELLED.into()),
             }
         }
         self.update(|p| {
             p.current = src.to_string_lossy().into_owned();
             p.target = target.to_string_lossy().into_owned();
         });
-        let result = if meta.is_dir() || case_rename {
+        let result = if require_new {
+            crate::safe_output::move_new(src, &target)
+        } else if meta.is_dir() || case_rename {
             std::fs::rename(src, &target)
         } else {
             crate::safe_output::replace(src, &target)
@@ -739,11 +1010,15 @@ impl Worker {
                 return self.transfer_dir(src, &target, true, meta.modified().ok());
             }
             if meta.is_file() {
-                return self.copy_file(src, &target, meta.len(), true);
+                return self.copy_file(src, &target, meta.len(), true, require_new);
             }
             return Ok(self.copy_item(src, &target)? && !self.cancelled() && self.remove_fs(src)?);
         }
-        let ok = self.item_done(self.retry_denied(result, Action::Move(src, &target)))?;
+        let ok = if self.verify || require_new {
+            self.item_done(result.map_err(|e| format!("{}: {e}", target.display())))?
+        } else {
+            self.item_done(self.retry_denied(result, Action::Move(src, &target)))?
+        };
         if ok {
             let (files, bytes) = if meta.is_dir() { self.count_fs(&[target]) } else { (1, meta.len()) };
             self.update(|p| {
@@ -815,7 +1090,7 @@ impl Worker {
                         return Ok(true);
                     }
                     Resolution::RenameTo(p) => target = p,
-                    Resolution::Cancel => {
+                    Resolution::Cancel | Resolution::Append => {
                         cancelled = true;
                         return Ok(false);
                     }
@@ -958,7 +1233,7 @@ impl Worker {
                             skipped.extend(item.source.ancestors().map(Path::to_path_buf));
                         }
                         Resolution::RenameTo(_) => keep.push(AddItem { name: auto_rename_inner(&item.name, &existing), ..item }),
-                        Resolution::Cancel => return Err(CANCELLED.into()),
+                        Resolution::Cancel | Resolution::Append => return Err(CANCELLED.into()),
                     }
                 } else {
                     keep.push(item);
@@ -1029,6 +1304,8 @@ impl Worker {
                 src_time: time,
                 dst_size: 0,
                 dst_time: None,
+                local_files: None,
+                allow_append: false,
             })
         });
         let decision = self.wait_decision();
@@ -1049,6 +1326,7 @@ impl Worker {
                 self.rename_all = true;
                 Resolution::RenameTo(pseudo.to_path_buf())
             }
+            Decision::OverwriteOlderOrEqual | Decision::CopyLarger | Decision::CopySmaller | Decision::RenameCopied(_) | Decision::Append => Resolution::Skip,
             Decision::Cancel | Decision::AsAdministrator => Resolution::Cancel,
         }
     }
@@ -1101,22 +1379,30 @@ impl Worker {
         Ok(())
     }
 
-    fn run_pairs(&mut self, pairs: &[(PathBuf, PathBuf)]) -> R<()> {
-        let bytes: u64 = pairs.iter().filter_map(|(s, _)| std::fs::metadata(s).ok()).map(|m| m.len()).sum();
+    fn run_pairs(&mut self, plan: &crate::sync::SyncPlan) -> R<()> {
+        for copy in &plan.copies {
+            if self.cancelled() { return Err(CANCELLED.into()); }
+            copy.validate()?;
+        }
+        let bytes = plan.copies.iter().fold(0u64, |total, copy| total.saturating_add(copy.size));
         self.update(|p| {
             p.counting = false;
-            p.files_total = pairs.len() as u64;
+            p.files_total = plan.copies.len() as u64;
             p.bytes_total = bytes;
         });
-        for (src, dst) in pairs {
+        for copy in &plan.copies {
             if self.cancelled() {
                 return Err(CANCELLED.into());
             }
-            if let Some(parent) = dst.parent() && !self.item_done(self.create_dir(parent))? {
+            copy.validate()?;
+            if let Some(parent) = copy.to.parent() && !self.item_done(self.create_dir(parent))? {
                 continue;
             }
-            let size = std::fs::metadata(src).map(|m| m.len()).unwrap_or(0);
-            self.copy_file(src, dst, size, false)?;
+            if plan.ask_overwrites {
+                self.copy_item(&copy.from, &copy.to)?;
+            } else {
+                self.copy_file(&copy.from, &copy.to, copy.size, false, false)?;
+            }
         }
         Ok(())
     }
@@ -1236,12 +1522,19 @@ impl Worker {
 // ---- helpers -----------------------------------------------------------------
 
 pub fn compare_files(a: &Path, b: &Path) -> std::io::Result<Option<u64>> {
+    compare_files_while(a, b, || true)
+}
+
+pub(crate) fn compare_files_while(a: &Path, b: &Path, mut running: impl FnMut() -> bool) -> std::io::Result<Option<u64>> {
     use std::io::Read;
     let mut fa = std::io::BufReader::new(std::fs::File::open(a)?);
     let mut fb = std::io::BufReader::new(std::fs::File::open(b)?);
     let (mut ba, mut bb) = (vec![0u8; 65536], vec![0u8; 65536]);
     let mut offset = 0u64;
     loop {
+        if !running() {
+            return Err(std::io::ErrorKind::Interrupted.into());
+        }
         let na = read_full(&mut fa, &mut ba)?;
         let nb = read_full(&mut fb, &mut bb)?;
         let n = na.min(nb);
@@ -1281,6 +1574,11 @@ fn is_inside(inner: &Path, outer: &Path) -> bool {
     let norm = |p: &Path| p.to_string_lossy().to_lowercase().trim_end_matches('\\').to_string();
     let (i, o) = (norm(inner), norm(outer));
     i == o || i.starts_with(&format!("{o}\\"))
+}
+
+fn valid_renamed_component(name: &str) -> bool {
+    !name.is_empty() && !name.ends_with(['.', ' ']) && !name.contains(['\\', '/', ':', '*', '?', '"', '\0'])
+        && matches!(Path::new(name).components().next(), Some(std::path::Component::Normal(_)))
 }
 
 fn clear_readonly(p: &Path) {
@@ -1323,11 +1621,24 @@ fn auto_rename_inner(name: &str, existing: &HashSet<&str>) -> String {
     (1..).map(|i| format!("{stem}({i}){ext}")).find(|n| !existing.contains(n.as_str())).unwrap()
 }
 
+#[cfg(test)]
 fn copy_staged(src: &Path, dst: &Path, cancel: &AtomicBool, progress: impl FnMut(u64)) -> std::io::Result<()> {
     prepare_copy(dst, cancel, |temp| copy_file_with_progress(src, temp, cancel, progress))
 }
 
+fn verify_copy(source: &Path, staged: &Path, cancel: &AtomicBool) -> std::io::Result<()> {
+    let mismatch = compare_files_while(source, staged, || !cancel.load(Ordering::Relaxed))?;
+    if let Some(offset) = mismatch {
+        return Err(std::io::Error::other(format!("Copy verification failed at byte {offset}")));
+    }
+    Ok(())
+}
+
 fn prepare_copy(dst: &Path, cancel: &AtomicBool, copy: impl FnOnce(&Path) -> std::io::Result<()>) -> std::io::Result<()> {
+    prepare_copy_to(dst, cancel, false, copy)
+}
+
+fn prepare_copy_to(dst: &Path, cancel: &AtomicBool, require_new: bool, copy: impl FnOnce(&Path) -> std::io::Result<()>) -> std::io::Result<()> {
     let parent = dst.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
     let stage = tempfile::Builder::new().prefix("mc-copy-").tempdir_in(parent)?;
     let temp = stage.path().join("file");
@@ -1335,7 +1646,7 @@ fn prepare_copy(dst: &Path, cancel: &AtomicBool, copy: impl FnOnce(&Path) -> std
         if cancel.load(Ordering::Relaxed) {
             return Err(std::io::ErrorKind::Interrupted.into());
         }
-        crate::safe_output::replace(&temp, dst)
+        if require_new { crate::safe_output::move_new(&temp, dst) } else { crate::safe_output::replace(&temp, dst) }
     });
     if result.is_err() {
         clear_readonly(&temp);
@@ -1467,13 +1778,97 @@ mod tests {
         run_with_conflict(req, Decision::OverwriteAll)
     }
 
+    #[test]
+    fn append_uses_staging_and_keeps_source_while_manual_rename_uses_a_free_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("source.txt");
+        let target = dir.path().join("target.txt");
+        std::fs::write(&src, b"source").unwrap();
+        std::fs::write(&target, b"target").unwrap();
+        let req = OpRequest { kind: OpKind::Copy, sources: vec![Source::Fs(src.clone())], dest: Some(Dest::Dir(dir.path().into())), mask: "target.txt".into() };
+        let progress = run_with_conflict(req.clone(), Decision::Append);
+        assert!(progress.errors.is_empty(), "{:?}", progress.errors);
+        assert_eq!(std::fs::read(&target).unwrap(), b"targetsource");
+        assert_eq!(std::fs::read(src).unwrap(), b"source");
+        let renamed = run_with_conflict(req, Decision::RenameCopied("Два слова.txt".into()));
+        assert!(renamed.errors.is_empty(), "{:?}", renamed.errors);
+        assert_eq!(std::fs::read(dir.path().join("Два слова.txt")).unwrap(), b"source");
+        assert_eq!(std::fs::read(&target).unwrap(), b"targetsource");
+        let late = dir.path().join("late.txt");
+        assert!(prepare_copy_to(&late, &AtomicBool::new(false), true, |stage| {
+            std::fs::write(stage, b"copy")?;
+            std::fs::write(&late, b"late file")
+        }).is_err());
+        assert_eq!(std::fs::read(late).unwrap(), b"late file");
+    }
+
+    #[test]
+    fn filtered_move_preserves_relative_paths_and_leaves_excluded_files_at_source() {
+        let root = tempfile::tempdir().unwrap();
+        let source = root.path().join("source");
+        let destination = root.path().join("dest");
+        let sub = source.join("sub");
+        std::fs::create_dir_all(&sub).unwrap();
+        let accepted = sub.join("yes.txt");
+        let rejected = sub.join("no.txt");
+        let excluded = sub.join("notes.bak");
+        for path in [&accepted, &rejected, &excluded] {
+            std::fs::write(path, path.file_name().unwrap().to_string_lossy().as_bytes()).unwrap();
+        }
+        let p = run(OpRequest {
+            kind: OpKind::FilteredTransfer {
+                moving: true, verify: true,
+                rules: Box::new(TransferRules {
+                    spec: "<^yes\\.txt$".into(), preset: None, relative_to: Some(source.clone()), ignored: Arc::default(),
+                }),
+            },
+            sources: vec![Source::Fs(accepted.clone()), Source::Fs(rejected.clone()), Source::Fs(excluded.clone())],
+            dest: Some(Dest::Dir(destination.clone())),
+            mask: "*.*".into(),
+        });
+        assert!(p.errors.is_empty(), "{:?}", p.errors);
+        assert_eq!(p.files_done, 1);
+        assert!(!accepted.exists());
+        assert!(rejected.is_file() && excluded.is_file());
+        assert_eq!(std::fs::read(destination.join("sub/yes.txt")).unwrap(), b"yes.txt");
+        assert!(!destination.join("sub/no.txt").exists());
+    }
+
+    #[test]
+    fn ignored_destination_and_excluded_children_survive_a_filtered_move() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("source");
+        let target = dir.path().join("target");
+        let output = target.join("source");
+        std::fs::create_dir_all(source.join("empty")).unwrap();
+        std::fs::create_dir_all(&output).unwrap();
+        for name in ["kept.bak", "never-replace.txt", "move.txt"] {
+            std::fs::write(source.join(name), "original").unwrap();
+        }
+        let hidden = output.join("never-replace.txt");
+        std::fs::write(&hidden, "target").unwrap();
+        let ignores = format!("*.bak\n{}", hidden.display());
+        let progress = run(OpRequest {
+            kind: OpKind::FilteredTransfer { moving: true, verify: false, rules: Box::new(TransferRules {
+                spec: String::new(), preset: None, relative_to: None,
+                ignored: Arc::new(crate::ignore_list::IgnoreList::parse(&ignores)),
+            }) },
+            sources: vec![Source::Fs(source.clone())], dest: Some(Dest::Dir(target)), mask: "*.*".into(),
+        });
+        assert!(progress.errors.is_empty(), "{:?}", progress.errors);
+        assert_eq!(std::fs::read(hidden).unwrap(), b"target");
+        assert!(source.join("never-replace.txt").is_file() && source.join("kept.bak").is_file());
+        assert!(!source.join("move.txt").exists() && output.join("move.txt").is_file());
+        assert!(!source.join("empty").exists() && output.join("empty").is_dir());
+    }
+
     fn run_with_conflict(req: OpRequest, decision: Decision) -> Progress {
         let job = Job::start(1, req, egui::Context::default(), None);
         let t0 = Instant::now();
         loop {
             let p = job.progress();
             if p.conflict.is_some() {
-                job.decide(decision);
+                job.decide(decision.clone());
             }
             if p.finished {
                 return p;
@@ -1618,8 +2013,9 @@ mod tests {
             mask: "*.*".into(),
         };
         for decision in [Decision::Skip, Decision::Cancel] {
+            let cancelled = decision == Decision::Cancel;
             let p = run_with_conflict(request(), decision);
-            assert_eq!(p.cancelled, decision == Decision::Cancel);
+            assert_eq!(p.cancelled, cancelled);
             assert!(p.done_sources.is_empty());
             assert_eq!(std::fs::read(&existing).unwrap(), b"existing");
             assert_eq!(std::fs::read(&zip).unwrap(), original);
@@ -1817,3 +2213,20 @@ mod tests {
         assert_eq!(unique_name(&t), dir.path().join("a(2).txt"));
     }
 }
+    #[test]
+    fn verified_copy_does_not_publish_or_remove_source_on_mismatch() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("source");
+        let target = dir.path().join("target");
+        std::fs::write(&source, b"source").unwrap();
+        std::fs::write(&target, b"previous target").unwrap();
+        let cancel = AtomicBool::new(false);
+        let mismatch = prepare_copy(&target, &cancel, |temp| {
+            std::fs::write(temp, b"sourfe")?;
+            verify_copy(&source, temp, &cancel)
+        }).unwrap_err();
+        assert!(mismatch.to_string().contains("byte 4"));
+        assert_eq!(std::fs::read(&source).unwrap(), b"source");
+        assert_eq!(std::fs::read(&target).unwrap(), b"previous target");
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 2);
+    }

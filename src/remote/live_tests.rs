@@ -209,3 +209,20 @@ fn connection_reconnects_after_close() {
     assert_eq!(cancelled.unwrap_err().kind(), io::ErrorKind::Interrupted);
     assert_eq!(conn.with(|fs| fs.list("/")).unwrap().len(), 2);
 }
+
+#[test]
+fn shared_mutation_reports_a_lost_reply_and_reconnects_for_the_next_command() {
+    let root = fixture();
+    let state = tempfile::tempdir().unwrap();
+    let trust = trust_in(state.path());
+    let mut params = ConnParams::new(Protocol::Ftp, "127.0.0.1");
+    params.port = servers::ftp(root.path(), None);
+    let fs = connect(&params, &trust).unwrap();
+    let conn = Connection::new(params, "test".into(), trust, fs);
+    let result = conn.with_once(|fs| -> io::Result<()> {
+        fs.mkdir("/created")?;
+        Err(io::ErrorKind::BrokenPipe.into())
+    });
+    assert_eq!(result.unwrap_err().kind(), io::ErrorKind::BrokenPipe);
+    assert!(conn.with(|fs| fs.list("/")).unwrap().iter().any(|entry| entry.name == "created"));
+}

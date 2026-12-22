@@ -74,6 +74,44 @@ pub struct RenameTool {
     focus: u8,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct FileIdentity {
+    volume: u32,
+    index: u64,
+}
+
+fn file_identity(path: &Path) -> std::io::Result<FileIdentity> {
+    use std::os::windows::{fs::OpenOptionsExt, io::AsRawHandle};
+    use windows::Win32::Foundation::HANDLE;
+    use windows::Win32::Storage::FileSystem::{
+        BY_HANDLE_FILE_INFORMATION, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES,
+        GetFileInformationByHandle,
+    };
+
+    let file = std::fs::OpenOptions::new().access_mode(FILE_READ_ATTRIBUTES.0)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS.0 | FILE_FLAG_OPEN_REPARSE_POINT.0).open(path)?;
+    let mut info = BY_HANDLE_FILE_INFORMATION::default();
+    unsafe { GetFileInformationByHandle(HANDLE(file.as_raw_handle()), &mut info) }.map_err(std::io::Error::from)?;
+    let index = (u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow);
+    if index == 0 {
+        return Err(std::io::Error::other("File identity is unavailable"));
+    }
+    Ok(FileIdentity { volume: info.dwVolumeSerialNumber, index })
+}
+
+pub(crate) struct UndoBatch(Vec<(PathBuf, PathBuf, FileIdentity)>);
+
+impl UndoBatch {
+    fn restore(&self) -> RenameResult {
+        for (_, current, original) in &self.0 {
+            if !file_identity(current).is_ok_and(|found| found == *original) {
+                return RenameResult::Error(format!("Cannot undo: the renamed item changed or disappeared at {}", current.display()));
+            }
+        }
+        let plan = self.0.iter().rev().map(|(old, current, _)| (current.as_path(), old.clone())).collect();
+        execute_moves(plan)
+    }
+}
 /// Characters `from..to` (1-based, inclusive; negative counts from the end).
 fn substr(s: &str, spec: &str) -> String {
     let chars: Vec<char> = s.chars().collect();
@@ -295,7 +333,7 @@ impl RenameTool {
             .collect()
     }
 
-    pub fn ui(&mut self, ui: &mut Ui, pal: &Palette) -> RenameResult {
+    pub fn ui(&mut self, ui: &mut Ui, pal: &Palette, undo: &mut Option<UndoBatch>) -> RenameResult {
         let no_focus = ui.memory(|m| m.focused().is_none());
         let r = &mut self.rules;
         egui::Grid::new("mrt").num_columns(4).spacing([10.0, 6.0]).show(ui, |ui| {
@@ -387,9 +425,17 @@ impl RenameTool {
                 if ui.add(close).clicked() {
                     result = RenameResult::Close;
                 }
-                let start = ui.add_enabled(errors == 0, egui::Button::new("Start!").min_size(egui::vec2(84.0, 24.0)));
+                let start = ui.add_enabled(errors == 0 && !preview.is_empty(), egui::Button::new("Start!").min_size(egui::vec2(84.0, 24.0)));
                 if start.clicked() {
-                    result = self.execute(&preview);
+                    result = self.execute(&preview, undo);
+                }
+                if ui.add_enabled(undo.is_some(), egui::Button::new("Undo")).clicked()
+                    && let Some(batch) = undo.as_ref()
+                {
+                    result = batch.restore();
+                    if matches!(result, RenameResult::Done(_)) {
+                        *undo = None;
+                    }
                 }
             });
         });
@@ -401,8 +447,9 @@ impl RenameTool {
     }
 
     /// Renames in two phases (via temporary names) so chains and swaps work.
-    fn execute(&self, preview: &[Result<String, String>]) -> RenameResult {
+    fn execute(&self, preview: &[Result<String, String>], undo: &mut Option<UndoBatch>) -> RenameResult {
         let mut plan = Vec::new();
+        let mut history = Vec::new();
         let mut reserved = HashSet::new();
         let key = |p: &Path| p.to_string_lossy().to_lowercase();
         for ((path, e), p) in self.items.iter().zip(preview) {
@@ -412,13 +459,30 @@ impl RenameTool {
                 return RenameResult::Error(format!("Duplicate target: {}", target.display()));
             }
             if *new != e.name {
+                let identity = file_identity(path);
+                history.push((path.clone(), target.clone(), identity));
                 plan.push((path.as_path(), target));
             }
         }
         if plan.is_empty() {
             return RenameResult::Close;
         }
+        let result = execute_moves(plan);
+        if matches!(result, RenameResult::Done(_)) {
+            *undo = history.into_iter().map(|(from, to, identity)| identity.ok().map(|id| (from, to, id)))
+                .collect::<Option<Vec<_>>>().map(UndoBatch);
+            if undo.is_none() && let RenameResult::Done(message) = result {
+                return RenameResult::Done(format!("{message}. Undo is unavailable because the file system did not report every file identity."));
+            }
+        }
+        result
+    }
+}
+
+fn execute_moves(plan: Vec<(&Path, PathBuf)>) -> RenameResult {
+        let key = |p: &Path| p.to_string_lossy().to_lowercase();
         let sources: HashSet<_> = plan.iter().map(|(from, _)| key(from)).collect();
+        let mut reserved: HashSet<_> = plan.iter().map(|(_, to)| key(to)).collect();
         for (_, to) in &plan {
             if !sources.contains(&key(to)) && !is_vacant(to) {
                 return RenameResult::Error(format!("Target already exists or is inaccessible: {}", to.display()));
@@ -436,7 +500,6 @@ impl RenameTool {
             steps.push(RenameStep { from, temp, to });
         }
         apply_steps(&steps, move_new)
-    }
 }
 
 struct RenameStep<'a> {
@@ -451,10 +514,7 @@ fn is_vacant(path: &Path) -> bool {
 
 // std::fs::rename can replace an unrelated file created after the preview.
 fn move_new(from: &Path, to: &Path) -> std::io::Result<()> {
-    use windows::Win32::Storage::FileSystem::{MoveFileExW, MOVE_FILE_FLAGS};
-    use windows_core::PCWSTR;
-    let (src, dst) = (crate::win::wide_path(from), crate::win::wide_path(to));
-    unsafe { MoveFileExW(PCWSTR(src.as_ptr()), PCWSTR(dst.as_ptr()), MOVE_FILE_FLAGS(0)) }.map_err(Into::into)
+    crate::safe_output::move_new(from, to)
 }
 
 fn apply_steps(steps: &[RenameStep<'_>], mut rename: impl FnMut(&Path, &Path) -> std::io::Result<()>) -> RenameResult {
@@ -490,6 +550,34 @@ fn apply_steps(steps: &[RenameStep<'_>], mut rename: impl FnMut(&Path, &Path) ->
 mod tests {
     use super::*;
 
+    #[test]
+    fn undo_survives_reopening_and_rejects_replaced_items_and_occupied_paths() {
+        let dir = tempfile::tempdir().unwrap();
+        let old = dir.path().join("old.txt");
+        let renamed = dir.path().join("new.txt");
+        std::fs::write(&old, b"original").unwrap();
+        let mut undo = None;
+        {
+            let tool = RenameTool::new(vec![(old.clone(), entry("old.txt"))]);
+            assert!(matches!(tool.execute(&[Ok("new.txt".into())], &mut undo), RenameResult::Done(_)));
+        }
+        let batch = undo.unwrap();
+        std::fs::write(&old, b"unrelated").unwrap();
+        assert!(matches!(batch.restore(), RenameResult::Error(_)));
+        assert_eq!(std::fs::read(&old).unwrap(), b"unrelated");
+        std::fs::remove_file(&old).unwrap();
+        let parked = dir.path().join("parked");
+        std::fs::rename(&renamed, &parked).unwrap();
+        std::fs::write(&renamed, b"replacement").unwrap();
+        assert!(matches!(batch.restore(), RenameResult::Error(_)));
+        assert_eq!(std::fs::read(&renamed).unwrap(), b"replacement");
+        std::fs::remove_file(&renamed).unwrap();
+        std::fs::rename(parked, &renamed).unwrap();
+        assert!(matches!(batch.restore(), RenameResult::Done(_)));
+        assert_eq!(std::fs::read(&old).unwrap(), b"original");
+        assert!(!renamed.exists());
+    }
+
     fn entry(name: &str) -> FileEntry {
         FileEntry {
             name: name.into(),
@@ -497,6 +585,7 @@ mod tests {
             is_parent: false,
             size: 0,
             modified: None,
+            created: None,
             attrs: 0,
             selected: false,
             dir_size: None,
@@ -595,7 +684,7 @@ mod tests {
         let conflict = dir.path().join(format!("~mcren0_{}_0", std::process::id()));
         std::fs::write(&conflict, b"keep").unwrap();
         let preview = vec![Ok("b.txt".to_string()), Ok("a.txt".to_string())];
-        assert!(matches!(tool.execute(&preview), RenameResult::Done(_)));
+        assert!(matches!(tool.execute(&preview, &mut None), RenameResult::Done(_)));
         assert_eq!(std::fs::read(conflict).unwrap(), b"keep");
         assert_eq!(std::fs::read(&a).unwrap(), b"B");
         assert_eq!(std::fs::read(&b).unwrap(), b"A");

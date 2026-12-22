@@ -21,6 +21,7 @@ tempfile = "3"
 encoding_rs = "0.8"
 unicode-segmentation = "1"
 regex = "1"
+quick-xml = "0.41"
 notify = { version = "8", default-features = false }
 crc32fast = "1"
 md-5 = "0.10"

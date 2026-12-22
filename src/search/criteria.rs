@@ -6,8 +6,14 @@ use chrono::{DateTime, Local, NaiveDate};
 use std::fs::Metadata;
 
 pub const UNITS: [&str; 4] = ["bytes", "KiB", "MiB", "GiB"];
+pub const ENCODINGS: [(&str, u8); 4] = [("Windows ANSI", 1), ("DOS OEM", 2), ("UTF-8", 4), ("UTF-16", 8)];
+pub const ATTRIBUTES: [(&str, u32); 7] = [
+    ("Read-only", crate::format::ATTR_READONLY), ("Hidden", crate::format::ATTR_HIDDEN),
+    ("System", crate::format::ATTR_SYSTEM), ("Directory", crate::format::ATTR_DIRECTORY),
+    ("Archive", crate::format::ATTR_ARCHIVE), ("Compressed", 0x0800), ("Encrypted", 0x4000),
+];
 
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Advanced {
     pub min_size: String,
     pub max_size: String,
@@ -15,11 +21,17 @@ pub struct Advanced {
     pub from: String,
     pub to: String,
     pub read_only: bool,
+    pub min_age: String,
+    pub max_age: String,
+    pub require_attrs: u32,
+    pub exclude_attrs: u32,
+    pub duplicates: u8,
 }
 
 impl Advanced {
     pub fn active(&self) -> bool {
-        self.read_only || [&self.min_size, &self.max_size, &self.from, &self.to].iter().any(|s| !s.trim().is_empty())
+        self.read_only || self.require_attrs != 0 || self.exclude_attrs != 0 || self.duplicates != 0
+            || [&self.min_size, &self.max_size, &self.from, &self.to, &self.min_age, &self.max_age].iter().any(|s| !s.trim().is_empty())
     }
 
     fn limits(&self) -> Result<Limits, String> {
@@ -27,12 +39,16 @@ impl Advanced {
             if s.trim().is_empty() {
                 return Ok(None);
             }
-            s.trim()
-                .parse::<u64>()
-                .ok()
-                .and_then(|n| n.checked_mul(1024_u64.pow(self.unit as u32)))
-                .map(Some)
-                .ok_or_else(|| "Enter a non-negative whole file size within range.".to_string())
+            let (whole, fraction) = s.trim().split_once('.').unwrap_or((s.trim(), ""));
+            let unit = 1024_u128.pow(self.unit as u32);
+            let value = || -> Option<u64> {
+                let whole: u128 = whole.parse().ok()?;
+                let scale = 10u128.checked_pow(fraction.len().try_into().ok()?)?;
+                let fraction: u128 = if fraction.is_empty() { 0 } else { fraction.parse().ok()? };
+                let bytes = whole.checked_mul(unit)?.checked_add(fraction.checked_mul(unit)? / scale)?;
+                bytes.try_into().ok()
+            };
+            value().map(Some).ok_or_else(|| "Enter a non-negative file size within range.".to_string())
         };
         let date = |s: &str| {
             let s = s.trim();
@@ -45,12 +61,29 @@ impl Advanced {
                 .map(Some)
                 .ok_or_else(|| "Enter a valid date (YYYY-MM-DD or DD.MM.YYYY).".to_string())
         };
+        let age = |value: &str| {
+            let value = value.trim();
+            if value.is_empty() { return Ok(None); }
+            value.parse::<u64>().ok().and_then(|d| d.checked_mul(86_400)).map(std::time::Duration::from_secs)
+                .map(Some).ok_or_else(|| "Enter an age in whole days.".to_owned())
+        };
+        let (min_age, max_age) = (age(&self.min_age)?, age(&self.max_age)?);
+        if min_age.zip(max_age).is_some_and(|(lo, hi)| lo >= hi) {
+            return Err("The minimum age must be below the maximum age.".into());
+        }
+        let now = std::time::SystemTime::now();
+        let cutoff = |span| now.checked_sub(span).ok_or_else(|| "The file age is outside the supported range.".to_owned());
         let limits = Limits {
             min: size(&self.min_size)?,
             max: size(&self.max_size)?,
             from: date(&self.from)?,
             to: date(&self.to)?,
-            read_only: self.read_only,
+            required: self.require_attrs | if self.read_only && self.exclude_attrs & crate::format::ATTR_READONLY == 0 {
+                crate::format::ATTR_READONLY
+            } else { 0 },
+            excluded: self.exclude_attrs,
+            older_than: min_age.map(cutoff).transpose()?,
+            recent_since: max_age.map(cutoff).transpose()?,
         };
         if limits.min.zip(limits.max).is_some_and(|(lo, hi)| lo > hi) {
             return Err("Minimum size exceeds maximum size.".into());
@@ -68,20 +101,29 @@ pub struct Limits {
     max: Option<u64>,
     from: Option<NaiveDate>,
     to: Option<NaiveDate>,
-    read_only: bool,
+    required: u32,
+    excluded: u32,
+    older_than: Option<std::time::SystemTime>,
+    recent_since: Option<std::time::SystemTime>,
 }
 
 impl Limits {
     pub fn matches(&self, meta: &Metadata) -> bool {
-        self.matches_values(meta.len(), meta.permissions().readonly(), || meta.modified().ok())
+        use std::os::windows::fs::MetadataExt;
+        self.matches_values(meta.len(), meta.file_attributes(), || meta.modified().ok())
     }
 
-    pub(super) fn matches_values(&self, size: u64, read_only: bool, modified: impl FnOnce() -> Option<std::time::SystemTime>) -> bool {
-        if self.min.is_some_and(|min| size < min) || self.max.is_some_and(|max| size > max) || (self.read_only && !read_only) {
+    pub(super) fn matches_values(&self, size: u64, attrs: u32, modified: impl FnOnce() -> Option<std::time::SystemTime>) -> bool {
+        if self.min.is_some_and(|min| size < min) || self.max.is_some_and(|max| size > max)
+            || attrs & self.required != self.required || attrs & self.excluded != 0
+        {
             return false;
         }
-        if self.from.is_some() || self.to.is_some() {
+        if self.from.is_some() || self.to.is_some() || self.older_than.is_some() || self.recent_since.is_some() {
             let Some(modified) = modified() else { return false };
+            if self.older_than.is_some_and(|bound| modified >= bound) || self.recent_since.is_some_and(|bound| modified < bound) {
+                return false;
+            }
             let day = DateTime::<Local>::from(modified).date_naive();
             return !self.from.is_some_and(|from| day < from) && !self.to.is_some_and(|to| day > to);
         }
@@ -89,7 +131,7 @@ impl Limits {
     }
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Criteria {
     pub pattern: String,
     pub name_regex: bool,
@@ -97,12 +139,16 @@ pub struct Criteria {
     pub include_dirs: bool,
     pub include_hidden: bool,
     pub use_everything: bool,
+    pub search_archives: bool,
+    pub office_xml: bool,
     pub use_text: bool,
     pub text: String,
     pub case_sensitive: bool,
     pub regex: bool,
     pub whole_words: bool,
     pub exclude_text: bool,
+    pub hex_text: bool,
+    pub encodings: u8,
     pub advanced: Advanced,
 }
 
@@ -115,12 +161,16 @@ impl Default for Criteria {
             include_dirs: true,
             include_hidden: false,
             use_everything: false,
+            search_archives: false,
+            office_xml: false,
             use_text: false,
             text: String::new(),
             case_sensitive: false,
             regex: false,
             whole_words: false,
             exclude_text: false,
+            hex_text: false,
+            encodings: 0,
             advanced: Advanced::default(),
         }
     }
@@ -160,6 +210,8 @@ impl Criteria {
             regex: self.regex,
             whole_words: self.whole_words,
             exclude_text: self.exclude_text,
+            hex_text: self.hex_text,
+            encodings: self.encodings,
             depth: self.depth,
             include_dirs: self.include_dirs && !self.files_only(),
             include_hidden: self.include_hidden,
@@ -169,10 +221,11 @@ impl Criteria {
     }
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Preset {
     pub name: String,
     pub criteria: Criteria,
+    pub start: Option<String>,
 }
 
 impl Preset {
@@ -181,6 +234,7 @@ impl Preset {
         let c = &self.criteria;
         let a = &c.advanced;
         ini.set(sec, "Name", &self.name);
+        if let Some(start) = &self.start { ini.set(sec, "Start", start); }
         // Quote patterns to retain leading and trailing spaces across INI parsing.
         ini.set(sec, "Pattern", format!("\"{}\"", c.pattern));
         if c.use_text {
@@ -194,10 +248,13 @@ impl Preset {
             ("Folders", c.include_dirs),
             ("Hidden", c.include_hidden),
             ("Everything", c.use_everything),
+            ("SearchArchives", c.search_archives),
+            ("OfficeXml", c.office_xml),
             ("Case", c.case_sensitive),
             ("Regex", c.regex),
             ("WholeWords", c.whole_words),
             ("ExcludeText", c.exclude_text),
+            ("HexText", c.hex_text),
             ("ReadOnly", a.read_only),
         ] {
             ini.set(sec, key, value as u8);
@@ -207,6 +264,12 @@ impl Preset {
         ini.set(sec, "Unit", a.unit);
         ini.set(sec, "From", &a.from);
         ini.set(sec, "To", &a.to);
+        ini.set(sec, "MinAge", &a.min_age);
+        ini.set(sec, "MaxAge", &a.max_age);
+        ini.set(sec, "RequireAttrs", a.require_attrs);
+        ini.set(sec, "ExcludeAttrs", a.exclude_attrs);
+        ini.set(sec, "Duplicates", a.duplicates);
+        ini.set(sec, "Encodings", c.encodings);
     }
 
     pub fn read(ini: &Ini) -> Vec<Self> {
@@ -218,6 +281,7 @@ impl Preset {
                 let unquote = |value: &str| value.strip_prefix('"').and_then(|s| s.strip_suffix('"')).unwrap_or(value).to_string();
                 Some(Self {
                     name: ini.get(sec, "Name")?.to_owned(),
+                    start: ini.get(sec, "Start").map(str::to_owned),
                     criteria: Criteria {
                         pattern: unquote(&get("Pattern")),
                         name_regex: flag("NameRegex"),
@@ -225,12 +289,16 @@ impl Preset {
                         include_dirs: ini.get_bool(sec, "Folders", true),
                         include_hidden: flag("Hidden"),
                         use_everything: flag("Everything"),
+                        search_archives: flag("SearchArchives"),
+                        office_xml: flag("OfficeXml"),
                         use_text: ini.get(sec, "Text").is_some(),
                         text: unquote(&get("Text")),
                         case_sensitive: flag("Case"),
                         regex: flag("Regex"),
                         whole_words: flag("WholeWords"),
                         exclude_text: flag("ExcludeText"),
+                        hex_text: flag("HexText"),
+                        encodings: get("Encodings").parse().unwrap_or(0),
                         advanced: Advanced {
                             min_size: get("MinSize"),
                             max_size: get("MaxSize"),
@@ -238,6 +306,11 @@ impl Preset {
                             from: get("From"),
                             to: get("To"),
                             read_only: flag("ReadOnly"),
+                            min_age: get("MinAge"),
+                            max_age: get("MaxAge"),
+                            require_attrs: get("RequireAttrs").parse().unwrap_or(0),
+                            exclude_attrs: get("ExcludeAttrs").parse().unwrap_or(0),
+                            duplicates: get("Duplicates").parse::<u8>().unwrap_or(0) & 7,
                         },
                     },
                 })

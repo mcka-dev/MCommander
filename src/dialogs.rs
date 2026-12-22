@@ -43,6 +43,7 @@ pub enum ConfirmAction {
 pub enum InputKind {
     RenameTab(Side, u64),
     MkDir,
+    MkDirOther,
     NewFile,
     /// Rename the folder `App::tree_target` (from a separate tree).
     TreeRename,
@@ -109,6 +110,14 @@ impl Drop for ChecksumDialog {
     }
 }
 
+#[derive(Default)]
+pub(crate) struct TransferOptions {
+    pub filter: String,
+    pub branch_base: Option<PathBuf>,
+    pub keep_relative: bool,
+    pub enqueue: bool,
+}
+
 pub enum Dialog {
     Message { title: String, text: String, error: bool },
     AdminView {
@@ -123,9 +132,10 @@ pub enum Dialog {
     CreateChecksums { dir: PathBuf, files: Vec<PathBuf>, algorithm: Algorithm },
     ChecksumVerification(ChecksumDialog),
     FileChange(FileChange),
+    ArchiveEdit(crate::archive_edit::Edit),
     Confirm { title: String, text: String, action: ConfirmAction },
-    Input { kind: InputKind, prompt: String, text: String, history: Vec<String>, init: bool },
-    Transfer { mv: bool, sources: Vec<Source>, label: String, target: String, src_dir: Option<PathBuf>, init: bool },
+    Input { kind: InputKind, prompt: String, text: String, history: Vec<String>, init: bool, opened: std::time::SystemTime },
+    Transfer { mv: bool, sources: Vec<Source>, label: String, target: String, src_dir: Option<PathBuf>, init: bool, verify: bool, extra: TransferOptions },
     Pack { label: String, sources: Vec<Source>, target: String, src_dir: PathBuf, move_files: bool, init: bool },
     Unpack { archives: Vec<PathBuf>, target: String, separate: bool, init: bool },
     Attributes(AttrState),
@@ -134,8 +144,11 @@ pub enum Dialog {
     Occupied { what: String, result: Option<crate::vfs::OccupiedSpace> },
     Hotlist { entries: Vec<HotlistEntry>, sel: usize, reveal: bool },
     Options { config: Box<Config>, font_error: Option<String> },
+    Shortcuts(crate::shortcuts::Editor),
+    CustomColumns(crate::custom_columns::Editor),
     MultiRename(Box<crate::rename::RenameTool>),
     Sync(Box<crate::sync::SyncTool>),
+    Compare(Box<crate::compare_view::CompareView>),
     Tree(Box<crate::tree::TreeDialog>),
     About,
     Keyboard,
@@ -156,7 +169,7 @@ pub enum Dialog {
 
 impl Dialog {
     pub fn input(kind: InputKind, prompt: &str, text: String, history: Vec<String>) -> Dialog {
-        Dialog::Input { kind, prompt: prompt.to_string(), text, history, init: true }
+        Dialog::Input { kind, prompt: prompt.to_string(), text, history, init: true, opened: std::time::SystemTime::now() }
     }
 
     pub(crate) fn verify_checksums(manifests: Vec<(PathBuf, Algorithm)>, ctx: Context) -> Self {
@@ -535,6 +548,33 @@ pub fn draw(app: &mut App, ctx: &Context) {
                 _ => true,
             }
         }
+        Dialog::ArchiveEdit(edit) => {
+            let (r, esc) = modal(ctx, "dlg-archive-edit", "Edit archive member", &pal, 520.0, |ui| {
+                ui.label("Save the file in the editor, then choose Update archive.");
+                ui.label(edit.local.display().to_string());
+                buttons(ui, &["Update archive", "Close"], Some(1))
+            });
+            match (r, esc) {
+                (Some(0), false) => {
+                    match crate::archive_edit::Stamp::read(&edit.local) {
+                        Ok(stamp) if stamp != edit.local_stamp => {
+                            let edit = edit.clone();
+                            app.dialog = Some(FileChange::start(ctx, "Update archive", move |cancel| {
+                                match crate::archive_edit::save_edit(&edit, cancel) {
+                                    Ok(()) => ("Archive updated.".into(), false),
+                                    Err(e) => (format!("{e}\nWorking file: {}", edit.local.display()), true),
+                                }
+                            }));
+                        }
+                        Ok(_) => app.toast("No changes to save"),
+                        Err(e) => app.error(e.to_string()),
+                    }
+                    false
+                }
+                (Some(_), _) | (_, true) => false,
+                _ => true,
+            }
+        }
         Dialog::ChecksumVerification(state) => checksum_dialog(ctx, &pal, state),
         Dialog::FileChange(state) => {
             match state.result.try_recv() {
@@ -601,9 +641,9 @@ pub fn draw(app: &mut App, ctx: &Context) {
                 _ => true,
             }
         }
-        Dialog::Input { kind, prompt, text, history, init } => {
+        Dialog::Input { kind, prompt, text, history, init, opened } => {
             let title = match kind {
-                InputKind::MkDir | InputKind::TreeMkDir => "New folder",
+                InputKind::MkDir | InputKind::MkDirOther | InputKind::TreeMkDir => "New folder",
                 InputKind::NewFile => "Edit new file",
                 InputKind::TreeRename => "Rename folder",
                 InputKind::RenameTab(..) => "Rename/Lock tab",
@@ -616,6 +656,24 @@ pub fn draw(app: &mut App, ctx: &Context) {
             let (r, esc) = modal(ctx, "dlg-input", title, &pal, 420.0, |ui| {
                 ui.label(prompt.as_str());
                 text_field(ui, text, "dlg-input-text", first);
+                if matches!(kind, InputKind::MkDir | InputKind::MkDirOther | InputKind::NewFile) {
+                    egui::ComboBox::from_id_salt("new-item-placeholder").selected_text("Insert placeholder").show_ui(ui, |ui| {
+                        for (label, placeholder) in [
+                            ("Current name", "[N]"), ("Date", "[Y]-[M]-[D]"),
+                            ("Time", "[h]-[m]-[s]"), ("Counter", "[C]"),
+                        ] {
+                            if ui.selectable_label(false, label).clicked() {
+                                if !text.starts_with('<') {
+                                    text.insert(0, '<');
+                                }
+                                text.push_str(placeholder);
+                            }
+                        }
+                    });
+                }
+                if matches!(kind, InputKind::SelectGroup { .. }) && !app.cfg.search_presets.is_empty() {
+                    search_filter_choices(ui, "mark-filter-presets", text, &app.cfg.search_presets);
+                }
                 if !history.is_empty() {
                     ui.horizontal_wrapped(|ui| {
                         ui.label(RichText::new("History:").weak());
@@ -631,14 +689,14 @@ pub fn draw(app: &mut App, ctx: &Context) {
             match (r, esc) {
                 (Some(0), _) => {
                     let (kind, value) = (*kind, text.clone());
-                    finish_input(app, kind, value);
+                    finish_input(app, ctx, kind, value, *opened);
                     false
                 }
                 (Some(_), _) | (_, true) => false,
                 _ => true,
             }
         }
-        Dialog::Transfer { mv, sources, label, target, src_dir, init } => {
+        Dialog::Transfer { mv, sources, label, target, src_dir, init, verify, extra } => {
             let first = *init;
             *init = false;
             let title = if *mv { "Move / rename" } else { "Copy" };
@@ -651,12 +709,30 @@ pub fn draw(app: &mut App, ctx: &Context) {
                 ui.add(crate::text_edit::field(target, f32::INFINITY).id(id));
                 ui.add_space(4.0);
                 ui.label(RichText::new("Wildcards rename on the fly: *.bak, new_*.*, h?.txt").weak().small());
-                buttons(ui, &["OK", "Cancel"], Some(0))
+                if sources.iter().all(|s| matches!(s, Source::Fs(_))) {
+                    ui.checkbox(verify, "Verify after copying");
+                    egui::CollapsingHeader::new("Filter options").show(ui, |ui| {
+                        let label = ui.label("Only files of this type");
+                        ui.add(crate::text_edit::field(&mut extra.filter, f32::INFINITY).hint_text("*.*"))
+                            .labelled_by(label.id);
+                        if !app.cfg.search_presets.is_empty() {
+                            search_filter_choices(ui, "transfer-filter-presets", &mut extra.filter, &app.cfg.search_presets);
+                        }
+                        if extra.branch_base.is_some() {
+                            ui.checkbox(&mut extra.keep_relative, "Keep relative paths");
+                        }
+                    });
+                }
+                if ui.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::F2)) {
+                    return Some(2);
+                }
+                buttons(ui, &["OK", "Cancel", "F2 Queue"], Some(0))
             });
             match (r, esc) {
-                (Some(0), _) => {
+                (Some(choice @ (0 | 2)), false) => {
                     let (mv, sources, target, src_dir) = (*mv, std::mem::take(sources), target.clone(), src_dir.clone());
-                    app.start_transfer(mv, sources, &target, src_dir);
+                    extra.enqueue |= choice == 2;
+                    app.start_transfer(mv, sources, &target, src_dir, *verify, std::mem::take(extra));
                     false
                 }
                 (Some(_), _) | (_, true) => false,
@@ -823,16 +899,45 @@ pub fn draw(app: &mut App, ctx: &Context) {
             }
         }
         Dialog::Hotlist { entries, sel, reveal } => {
-            let current = app.atab().loc.fs_path().map(|p| HotlistEntry {
-                name: app.atab().loc.caption(),
-                path: p.to_string_lossy().into_owned(),
-            });
+            let current = app.atab().loc.fs_path().map(|p| HotlistEntry::path(app.atab().loc.caption(), p.to_string_lossy()));
             let width = (ctx.content_rect().width() - 48.0).clamp(0.0, 640.0);
             let (r, esc) = modal_layout(ctx, "dlg-hotlist", "Directory hotlist", &pal, width,
                 |ui| hotlist_editor(ui, &pal, entries, sel, reveal, current, &app.cfg.hotlist));
             match (r, esc) {
                 (Some(0), _) => {
                     app.cfg.hotlist = std::mem::take(entries);
+                    app.save_config();
+                    false
+                }
+                (Some(_), _) | (_, true) => false,
+                _ => true,
+            }
+        }
+        Dialog::Shortcuts(editor) => {
+            let (r, esc) = modal(ctx, "dlg-shortcuts", "Keyboard shortcuts", &pal, 590.0, |ui| editor.draw(ui, &pal));
+            match (r, esc) {
+                (Some(0), false) => {
+                    app.cfg.shortcuts = std::mem::take(&mut editor.pending);
+                    app.save_config();
+                    false
+                }
+                (Some(_), _) | (_, true) => false,
+                _ => true,
+            }
+        }
+        Dialog::CustomColumns(editor) => {
+            let (r, esc) = modal(ctx, "dlg-custom-columns", "Custom columns", &pal, 590.0, |ui| editor.draw(ui));
+            match (r, esc) {
+                (Some(0), false) => {
+                    for panel in &mut app.panels {
+                        for tab in &mut panel.tabs {
+                            if let crate::config::ViewMode::Custom(index) = tab.view {
+                                tab.view = editor.original.iter().position(|old| *old == Some(index))
+                                    .map_or(crate::config::ViewMode::Full, crate::config::ViewMode::Custom);
+                            }
+                        }
+                    }
+                    app.cfg.column_sets = std::mem::take(&mut editor.sets);
                     app.save_config();
                     false
                 }
@@ -851,6 +956,7 @@ pub fn draw(app: &mut App, ctx: &Context) {
                     let new = (**config).clone();
                     let size_changed = new.font_size != app.cfg.font_size;
                     let list_changed = new.show_hidden != app.cfg.show_hidden || new.show_system != app.cfg.show_system;
+                    let ignore_changed = new.ignore_enabled != app.cfg.ignore_enabled || new.ignore_text != app.cfg.ignore_text;
                     let tree_changed = new.separate_tree != app.cfg.separate_tree;
                     app.cfg = new;
                     if tree_changed {
@@ -860,7 +966,9 @@ pub fn draw(app: &mut App, ctx: &Context) {
                         crate::app::setup_font_style(ctx, app.cfg.font_size);
                     }
                     app.reapply_theme();
-                    if list_changed {
+                    if ignore_changed {
+                        app.update_ignore_list();
+                    } else if list_changed {
                         app.refresh_visibility();
                     }
                     app.save_config();
@@ -871,7 +979,7 @@ pub fn draw(app: &mut App, ctx: &Context) {
             }
         }
         Dialog::MultiRename(tool) => {
-            let (r, esc) = modal(ctx, "dlg-mrt", "Multi-Rename Tool", &pal, 820.0, |ui| tool.ui(ui, &pal));
+            let (r, esc) = modal(ctx, "dlg-mrt", "Multi-Rename Tool", &pal, 820.0, |ui| tool.ui(ui, &pal, &mut app.rename_undo));
             match r {
                 crate::rename::RenameResult::Done(msg) => {
                     app.refresh_all();
@@ -886,6 +994,11 @@ pub fn draw(app: &mut App, ctx: &Context) {
                 crate::rename::RenameResult::Close => false,
                 crate::rename::RenameResult::Open => !esc,
             }
+        }
+        Dialog::Compare(compare) => {
+            let width = (ctx.content_rect().width() - 48.0).clamp(340.0, 1060.0);
+            let (close, esc) = modal_layout(ctx, "compare-by-content", "Compare by content", &pal, width, |ui| compare.draw(ui, &pal));
+            !close && !(esc && compare.close_requested())
         }
         Dialog::Sync(tool) => {
             let (r, esc) = modal(ctx, "dlg-sync", "Synchronize directories", &pal, 940.0, |ui| tool.ui(ui, &pal));
@@ -1006,7 +1119,18 @@ fn checksum_dialog(ctx: &Context, pal: &Palette, state: &mut ChecksumDialog) -> 
     !(close || esc)
 }
 
-fn finish_input(app: &mut App, kind: InputKind, value: String) {
+fn planned_names(app: &App, side: Side, value: &str, opened: std::time::SystemTime) -> Result<Vec<String>, String> {
+    let tab = app.tab(side);
+    let base = tab.loc.fs_path().unwrap_or(std::path::Path::new("."));
+    let entry = tab.cursor_entry().filter(|e| !e.is_parent);
+    let selected = entry.and_then(|e| tab.loc.child_path(e)).unwrap_or_else(|| base.join(""));
+    crate::create_names::expand(value, &selected, entry, opened, |name| {
+        tab.index_of(name).is_some() || tab.loc.fs_path().is_some_and(|path| !crate::vfs::resolve_input_path(path, name)
+            .symlink_metadata().is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound))
+    })
+}
+
+fn finish_input(app: &mut App, ctx: &Context, kind: InputKind, value: String, opened: std::time::SystemTime) {
     let side = app.active;
     match kind {
         InputKind::RenameTab(side, id) => {
@@ -1014,26 +1138,38 @@ fn finish_input(app: &mut App, kind: InputKind, value: String) {
                 tab.locked_name = Some(value.trim().replace(['\r', '\n'], " "));
             }
         }
-        InputKind::MkDir => {
-            let name = value.trim().to_string();
-            if name.is_empty() {
+        InputKind::MkDir | InputKind::MkDirOther => {
+            if value.trim().is_empty() {
                 return;
             }
-            match app.atab().loc.clone() {
+            let side = if kind == InputKind::MkDirOther { side.other() } else { side };
+            let names = match planned_names(app, side, &value, opened) {
+                Ok(names) => names,
+                Err(e) => { app.error(e); return; }
+            };
+            match app.tab(side).loc.clone() {
                 crate::vfs::Location::Fs(dir) | crate::vfs::Location::WslAlias { target: dir, .. } => {
-                    let target = crate::vfs::resolve_input_path(&dir, &name);
-                    app.create_folder(side, target, None);
+                    let mut paths = names.iter().map(|name| crate::vfs::resolve_input_path(&dir, name));
+                    if names.len() == 1 {
+                        app.create_folder(side, paths.next().unwrap(), None);
+                    } else {
+                        app.start_job(OpRequest { kind: OpKind::CreateDirs(paths.collect()), sources: vec![], dest: None, mask: String::new() });
+                    }
                 }
                 crate::vfs::Location::Remote { path, .. } => {
-                    let dirs: Vec<String> = name.split(['/', '\\']).filter(|p| !p.is_empty()).map(str::to_string).collect();
-                    let first = dirs.first().cloned();
+                    let dirs = names.iter().map(|name| crate::archive::normalize_inner(name).filter(|p| !p.is_empty()))
+                        .collect::<Option<Vec<_>>>();
+                    let Some(dirs) = dirs else { app.error("Enter a relative folder name."); return; };
+                    let first = dirs.last().and_then(|d| d.split('/').next()).map(str::to_owned);
                     app.remote_op(side, first, move |fs| {
-                        let mut at = path;
-                        for d in &dirs {
-                            at = crate::remote::join(&at, d);
-                            if let Err(e) = fs.mkdir(&at) {
-                                // An existing parent is fine for "a/b".
-                                if d == dirs.last().unwrap() {
+                        for dir in dirs {
+                            let mut parts = dir.split('/').peekable();
+                            let mut at = path.clone();
+                            while let Some(d) = parts.next() {
+                                at = crate::remote::join(&at, d);
+                                if let Err(e) = fs.mkdir(&at)
+                                    && (parts.peek().is_none() || fs.list(&at).is_err())
+                                {
                                     return Err(e);
                                 }
                             }
@@ -1042,14 +1178,12 @@ fn finish_input(app: &mut App, kind: InputKind, value: String) {
                     });
                 }
                 crate::vfs::Location::Archive { archive, inner } => {
-                    let tmp = std::env::temp_dir().join("MCommander").join("mkdir").join(&name);
-                    let _ = std::fs::create_dir_all(&tmp);
-                    let item = crate::archive::AddItem { source: tmp, name: if inner.is_empty() { name.clone() } else { format!("{inner}/{name}") } };
-                    let cancel = std::sync::atomic::AtomicBool::new(false);
-                    if let Err(e) = crate::archive::rebuild(&archive, &|_| true, &[item], &mut |_, _| true, &cancel) {
-                        app.error(e.to_string());
-                    }
-                    app.refresh(side);
+                    app.dialog = Some(FileChange::start(ctx, "Create archive folder", move |cancel| {
+                        match create_archive_dirs(&archive, &inner, &names, cancel) {
+                            Ok(()) => ("Archive updated.".into(), false),
+                            Err(error) => (error.to_string(), true),
+                        }
+                    }));
                 }
                 _ => {}
             }
@@ -1082,24 +1216,52 @@ fn finish_input(app: &mut App, kind: InputKind, value: String) {
             app.create_folder(side, target, Some(dir));
         }
         InputKind::NewFile => {
-            let Some(dir) = app.atab().loc.fs_path().map(|p| p.to_path_buf()) else { return };
-            let path = crate::vfs::resolve_input_path(&dir, value.trim());
-            if !path.exists() {
-                if let Err(e) = std::fs::write(&path, b"") {
+            let names = match planned_names(app, side, &value, opened) {
+                Ok(names) => names,
+                Err(e) => { app.error(e); return; }
+            };
+            let multi = names.len() > 1;
+            let loc = app.atab().loc.clone();
+            if let crate::vfs::Location::Archive { archive, .. } = &loc {
+                if let [name] = names.as_slice()
+                    && let Some(name) = crate::archive::normalize_inner(name).filter(|n| !n.contains('/'))
+                    && let Some(inner) = loc.inner_path(&name)
+                {
+                    app.edit_archive_entry(archive.clone(), inner, true);
+                } else {
+                    app.error("Enter one new file name in the archive.");
+                }
+                return;
+            }
+            if let crate::vfs::Location::Remote { conn, path } = &loc {
+                if let [name] = names.as_slice() {
+                    app.edit_new_remote(name, conn.clone(), path.clone());
+                } else {
+                    app.error("Enter one new file name on the server.");
+                }
+                return;
+            }
+            let Some(dir) = loc.fs_path().map(|p| p.to_path_buf()) else { return };
+            let mut last = None;
+            for name in names {
+                let path = crate::vfs::resolve_input_path(&dir, &name);
+                if let Err(e) = std::fs::File::create_new(&path)
+                    && !(e.kind() == std::io::ErrorKind::AlreadyExists && !multi && path.is_file())
+                {
+                    app.refresh(side);
                     app.error(format!("{}: {e}", path.display()));
                     return;
                 }
-                app.refresh(side);
+                last = Some(path);
             }
-            let editor = app.cfg.editor.clone();
-            if let Err(e) = crate::win::spawn_detached(&editor, &format!("\"{}\"", path.display()), Some(&dir)) {
-                app.error(format!("Could not start editor: {e}"));
+            app.refresh(side);
+            if let Some(path) = last.filter(|_| !multi) {
+                app.launch_file_program(&path, false);
             }
         }
         InputKind::SelectGroup { select, include_dirs } => {
             Config::push_history(&mut app.cfg.select_history, &value);
-            let n = app.atab_mut().select_mask(&value, select, include_dirs);
-            app.toast(format!("{} {n} item(s)", if select { "Selected" } else { "Unselected" }));
+            app.select_by_filter(&value, select, include_dirs);
         }
         InputKind::CustomFilter => {
             Config::push_history(&mut app.cfg.select_history, &value);
@@ -1107,6 +1269,46 @@ fn finish_input(app: &mut App, kind: InputKind, value: String) {
             app.refresh(side);
         }
     }
+}
+
+fn search_filter_choices(ui: &mut Ui, id: &str, spec: &mut String, presets: &[crate::search::Preset]) {
+    egui::ComboBox::from_id_salt(id).selected_text("Saved searches").show_ui(ui, |ui| {
+        for preset in presets {
+            if ui.selectable_label(spec.strip_prefix('>') == Some(&preset.name), &preset.name).clicked() {
+                *spec = format!(">{}", preset.name);
+            }
+        }
+    });
+}
+
+fn create_archive_dirs(archive: &std::path::Path, inner: &str, names: &[String], cancel: &AtomicBool) -> std::io::Result<()> {
+    let stamp = crate::archive_edit::Stamp::read(archive)?;
+    let index = crate::archive::ArchiveIndex::open(archive)?;
+    if !index.format.writable() {
+        return Err(std::io::Error::other("This archive can only be read."));
+    }
+    let temp = tempfile::tempdir()?;
+    let mut items = Vec::new();
+    for name in names {
+        let name = crate::archive::normalize_inner(name).filter(|n| !n.is_empty())
+            .ok_or_else(|| std::io::Error::other("Enter a relative folder name."))?;
+        let name = if inner.is_empty() { name } else { format!("{inner}/{name}") };
+        if index.items.iter().any(|entry| !entry.is_dir && (entry.path == name || crate::archive::within(&name, &entry.path))) {
+            return Err(std::io::Error::other(format!("A file exists with this name: {name}")));
+        }
+        if !index.items.iter().any(|entry| entry.path == name || crate::archive::within(&entry.path, &name))
+            && !items.iter().any(|item: &crate::archive::AddItem| item.name == name)
+        {
+            items.push(crate::archive::AddItem { source: temp.path().to_owned(), name });
+        }
+    }
+    if items.is_empty() { return Ok(()); }
+    crate::archive::rebuild_checked(archive, &|_| true, &items, &mut |_, _| true, cancel, || {
+        if crate::archive_edit::Stamp::read(archive)? != stamp {
+            return Err(std::io::Error::other("The archive changed."));
+        }
+        Ok(())
+    })
 }
 
 fn hotlist_editor(
@@ -1117,11 +1319,11 @@ fn hotlist_editor(
         New,
         Current,
         Separator,
+        Submenu,
         Move(usize),
         Delete,
     }
 
-    let is_separator = |entry: &HotlistEntry| entry.name == "-" && entry.path.is_empty();
     let actions_width = 132.0;
     let list_width = ui.available_width() - actions_width - ui.spacing().item_spacing.x;
     let height = list_height(ui, 260.0, action_footer_height(ui) + 84.0);
@@ -1133,12 +1335,17 @@ fn hotlist_editor(
             ui.set_width((list_width - frame.total_margin().sum().x).max(0.0));
             scroll_panel_with(ui, pal, "hotlist-entries", height, |area, ui| {
                 area.auto_shrink([false, false]).min_scrolled_height(height).show(ui, |ui| {
+                    let mut depth = 0usize;
                     for (index, entry) in entries.iter().enumerate() {
-                        let label = if is_separator(entry) {
+                        if entry.closes_submenu() { depth = depth.saturating_sub(1); }
+                        let label = if entry.separator() {
                             RichText::new("Separator").weak()
+                        } else if entry.closes_submenu() {
+                            RichText::new(format!("{}End of submenu", "    ".repeat(depth))).weak()
                         } else {
-                            RichText::new(&entry.name)
+                            RichText::new(format!("{}{}", "    ".repeat(depth), entry.name))
                         };
+                        if entry.submenu().is_some() { depth += 1; }
                         let selected = *sel == index;
                         let row = ui.add(egui::Button::selectable(selected, "").left_text(label).truncate()
                             .min_size(egui::vec2(ui.available_width(), ACTION_HEIGHT)));
@@ -1159,6 +1366,7 @@ fn hotlist_editor(
                 ("Add item", true, Action::New),
                 ("Add current dir", current.is_some(), Action::Current),
                 ("Add separator", true, Action::Separator),
+                ("Add submenu", true, Action::Submenu),
                 ("Move up", selected && *sel > 0, Action::Move(sel.saturating_sub(1))),
                 ("Move down", *sel + 1 < entries.len(), Action::Move(*sel + 1)),
                 ("Delete", selected, Action::Delete),
@@ -1171,18 +1379,23 @@ fn hotlist_editor(
         }).inner
     }).inner;
 
-    let focus_title = matches!(action, Some(Action::New));
+    let focus_title = matches!(action, Some(Action::New | Action::Submenu));
     if let Some(action) = action {
         match action {
-            Action::New => entries.push(HotlistEntry { name: "New item".into(), path: String::new() }),
+            Action::New => entries.push(HotlistEntry::path("New item", "")),
             Action::Current => entries.extend(current),
-            Action::Separator => entries.push(HotlistEntry { name: "-".into(), path: String::new() }),
+            Action::Separator => entries.push(HotlistEntry::path("-", "")),
+            Action::Submenu => {
+                entries.push(HotlistEntry::path("-New submenu", ""));
+                entries.push(HotlistEntry::path("--", ""));
+            }
             Action::Move(index) => entries.swap(*sel, index),
             Action::Delete => { entries.remove(*sel); }
         }
         *sel = match action {
             Action::Move(index) => index,
             Action::Delete => (*sel).min(entries.len().saturating_sub(1)),
+            Action::Submenu => entries.len() - 2,
             _ => entries.len() - 1,
         };
         *reveal = true;
@@ -1190,10 +1403,11 @@ fn hotlist_editor(
     }
 
     ui.add_space(8.0);
-    let mut empty = HotlistEntry { name: String::new(), path: String::new() };
-    let selected = entries.get_mut(*sel).filter(|entry| !is_separator(entry));
+    let mut empty = HotlistEntry::default();
+    let selected = entries.get_mut(*sel).filter(|entry| !entry.separator() && !entry.closes_submenu());
     let editable = selected.is_some();
     let entry = selected.unwrap_or(&mut empty);
+    let submenu = entry.submenu().is_some();
     let field_width = (ui.available_width() - 96.0).max(0.0);
     ui.add_enabled_ui(editable, |ui| {
         egui::Grid::new("hotlist-fields").num_columns(2).min_col_width(76.0).spacing([8.0, 4.0]).show(ui, |ui| {
@@ -1202,19 +1416,36 @@ fn hotlist_editor(
             let label = ui.label("Title");
             ui.add(crate::text_edit::field(&mut entry.name, field_width).id(title_id)).labelled_by(label.id);
             ui.end_row();
-            let label = ui.label("Folder path");
-            ui.add(crate::text_edit::field(&mut entry.path, field_width).id(egui::Id::unique("hotlist-path"))).labelled_by(label.id);
+            let label = ui.label("Path / command");
+            ui.add_enabled(!submenu, crate::text_edit::field(&mut entry.path, field_width).id(egui::Id::unique("hotlist-path")))
+                .labelled_by(label.id);
+            ui.end_row();
+            let label = ui.label("Target path");
+            ui.add_enabled(!submenu, crate::text_edit::field(&mut entry.target, field_width).id(egui::Id::unique("hotlist-target")))
+                .labelled_by(label.id);
             ui.end_row();
         });
     });
 
     // Keep old entries readable, including separators written by older versions.
-    let incomplete = entries.iter().position(|entry| (entry.name.trim().is_empty() || entry.path.trim().is_empty())
-        && !is_separator(entry) && !saved.contains(entry));
+    let incomplete = entries.iter().position(|entry|
+        (entry.name.trim().is_empty() || entry.path.trim().is_empty() && entry.target.trim().is_empty())
+        && !entry.separator() && entry.submenu().is_none() && !entry.closes_submenu() && !saved.contains(entry));
+    let mut depth = 0i32;
+    let unbalanced = entries.iter().any(|entry| {
+        depth += i32::from(entry.submenu().is_some()) - i32::from(entry.closes_submenu());
+        depth < 0
+    }) || depth != 0;
+    if unbalanced {
+        ui.colored_label(pal.error, "Each submenu needs a matching end marker.");
+    }
     if incomplete.is_some() {
         ui.colored_label(pal.error, "Enter a title and folder path for each item.");
     }
     let result = buttons(ui, &["OK", "Cancel"], Some(0));
+    if result == Some(0) && unbalanced {
+        return None;
+    }
     if result == Some(0)
         && let Some(index) = incomplete
     {
@@ -1327,6 +1558,7 @@ fn options_fields(ui: &mut Ui, cfg: &mut Config, font_error: &mut Option<String>
         ui.vertical(|ui| {
             ui.checkbox(&mut cfg.use_recycle_bin, "Delete to recycle bin (Shift+Del deletes permanently)");
             ui.checkbox(&mut cfg.confirm_delete, "Confirm before deleting");
+            ui.checkbox(&mut cfg.verify_copy, "Verify after copying");
         });
         ui.end_row();
         ui.label(RichText::new("Programs").strong());
@@ -1336,6 +1568,58 @@ fn options_fields(ui: &mut Ui, cfg: &mut Config, font_error: &mut Option<String>
         ui.end_row();
         ui.label("Command prompt");
         ui.add(crate::text_edit::field(&mut cfg.terminal, 320.0));
+        ui.end_row();
+        ui.label("Additional options");
+        egui::CollapsingHeader::new("File rules and logging").show(ui, |ui| {
+            ui.label("External viewer (Alt+F3)");
+            ui.add(crate::text_edit::field(&mut cfg.viewer, 320.0));
+            ui.checkbox(&mut cfg.view_selected, "Browse selected files in Lister (F3)");
+            egui::CollapsingHeader::new("File rules").show(ui, |ui| crate::associations::draw(ui, &mut cfg.associations));
+            ui.checkbox(&mut cfg.ignore_enabled, "Use ignore list");
+            egui::CollapsingHeader::new("Ignore patterns").show(ui, |ui| {
+                ui.add(egui::TextEdit::multiline(&mut cfg.ignore_text).desired_rows(5).desired_width(320.0)
+                    .hint_text("One mask or full path per line"));
+            });
+            use crate::operation_log::{self as log, Rotation};
+            let settings = &mut cfg.operation_log;
+            ui.checkbox(&mut settings.enabled, "Write operation log");
+            if !settings.enabled {
+                return;
+            }
+            ui.add(crate::text_edit::field(&mut settings.path, 320.0).hint_text("Log file"));
+            for (flag, label) in [
+                (log::TRANSFER, "Copy, move and rename"),
+                (log::DELETE, "Delete"),
+                (log::FOLDERS, "Create folders"),
+                (log::ARCHIVES, "Archives"),
+                (log::REMOTE, "FTP, FTPS and SFTP"),
+            ] {
+                let mut selected = settings.flags & flag != 0;
+                if ui.checkbox(&mut selected, label).changed() {
+                    if selected { settings.flags |= flag } else { settings.flags &= !flag }
+                }
+            }
+            let mut size = if let Rotation::Size(kib) = settings.rotation { kib } else { 1024 };
+            ui.horizontal(|ui| {
+                ui.radio_value(&mut settings.rotation, Rotation::Never, "Never rotate");
+                ui.radio_value(&mut settings.rotation, Rotation::Daily, "Daily");
+                ui.radio_value(&mut settings.rotation, Rotation::Size(size), "By size");
+            });
+            if matches!(settings.rotation, Rotation::Size(_)) {
+                ui.horizontal(|ui| {
+                    ui.label("Maximum size (KiB)");
+                    if ui.add(egui::DragValue::new(&mut size).range(1..=1_000_000)).changed() {
+                        settings.rotation = Rotation::Size(size);
+                    }
+                });
+            }
+            if settings.rotation != Rotation::Never {
+                ui.horizontal(|ui| {
+                    ui.label("Keep copies");
+                    ui.add(egui::DragValue::new(&mut settings.keep).range(1..=1000));
+                });
+            }
+        });
         ui.end_row();
     });
 }
@@ -1418,6 +1702,7 @@ fn draw_job(app: &mut App, ctx: &Context) {
         return;
     }
     if let Some(c) = &p.conflict {
+        enum Action { Decide(Decision), View(PathBuf), Compare([PathBuf; 2]) }
         let (r, esc) = modal(ctx, "dlg-overwrite", "File exists!", &pal, 560.0, |ui| {
             ui.label("Overwrite:");
             ui.label(RichText::new(&c.target).strong());
@@ -1444,18 +1729,53 @@ fn draw_job(app: &mut App, ctx: &Context) {
                 ("Auto-rename all", Decision::AutoRenameAll),
                 ("Cancel", Decision::Cancel),
             ];
-            let labels = choices.map(|(label, _)| label);
-            let default = choices.iter().position(|&(_, decision)| decision == Decision::Skip);
-            ui.horizontal_wrapped(|ui| button_choices(ui, &labels, 96.0, default)).inner
-                .map(|(i, _)| choices[i].1)
-                .or_else(|| default_enter(ui).then_some(Decision::Skip))
-        });
-        if let Some(d) = if esc { Some(Decision::Cancel) } else { r } {
-            if d == Decision::Cancel {
-                app.jobs[idx].cancel();
-            } else {
-                app.jobs[idx].decide(d);
+            let labels = choices.each_ref().map(|(label, _)| *label);
+            let default = choices.iter().position(|(_, decision)| *decision == Decision::Skip);
+            let main = ui.horizontal_wrapped(|ui| button_choices(ui, &labels, 96.0, default)).inner
+                .map(|(i, _)| Action::Decide(choices[i].1.clone()));
+            let mut action = main;
+            if let Some(paths) = &c.local_files {
+                ui.horizontal_wrapped(|ui| {
+                    if ui.button("View target (F3)").clicked()
+                        || ui.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::F3)) {
+                        action = Some(Action::View(paths[0].clone()));
+                    }
+                    if ui.button("View source (Shift+F3)").clicked()
+                        || ui.input_mut(|input| input.consume_key(egui::Modifiers::SHIFT, egui::Key::F3)) {
+                        action = Some(Action::View(paths[1].clone()));
+                    }
+                    if ui.button("Compare").clicked()
+                        || ui.input_mut(|input| input.consume_key(egui::Modifiers::CTRL, egui::Key::F3)) {
+                        action = Some(Action::Compare(paths.clone()));
+                    }
+                });
             }
+            if c.local_files.is_some() {
+                egui::CollapsingHeader::new("More options").show(ui, |ui| {
+                    for (label, decision) in [
+                        ("Overwrite older or equal", Decision::OverwriteOlderOrEqual),
+                        ("Copy larger files", Decision::CopyLarger), ("Copy smaller files", Decision::CopySmaller),
+                    ] {
+                        if ui.button(label).clicked() { action = Some(Action::Decide(decision)); }
+                    }
+                    if c.allow_append && ui.button("Append source to target").clicked() { action = Some(Action::Decide(Decision::Append)); }
+                    let id = egui::Id::unique(("overwrite-new-name", app.jobs[idx].id, c.target.as_str()));
+                    let mut name = ui.data_mut(|data| data.get_temp::<String>(id)).unwrap_or_default();
+                    ui.add(crate::text_edit::field(&mut name, f32::INFINITY).hint_text("New name for the copied file"));
+                    if ui.add_enabled(!name.trim().is_empty(), egui::Button::new("Copy with new name")).clicked() {
+                        action = Some(Action::Decide(Decision::RenameCopied(name.trim().to_owned())));
+                    }
+                    ui.data_mut(|data| data.insert_temp(id, name));
+                });
+            }
+            action.or_else(|| default_enter(ui).then_some(Action::Decide(Decision::Skip)))
+        });
+        match if esc { Some(Action::Decide(Decision::Cancel)) } else { r } {
+            Some(Action::Decide(Decision::Cancel)) => app.jobs[idx].cancel(),
+            Some(Action::Decide(decision)) => app.jobs[idx].decide(decision),
+            Some(Action::View(path)) => app.open_viewer(path),
+            Some(Action::Compare(paths)) => app.dialog = Some(Dialog::Compare(Box::new(crate::compare_view::CompareView::new(ctx, paths).read_only()))),
+            None => {}
         }
         return;
     }

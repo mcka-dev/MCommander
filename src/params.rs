@@ -2,7 +2,8 @@
 //! Commander: `%P%N` (file under the cursor with path), `%T` (target
 //! directory), `%S` (selected names), `%L` (list file of the selection)...
 
-use std::path::PathBuf;
+use std::io::Write;
+use std::path::{Path, PathBuf};
 
 /// What a panel shows, as far as the placeholders need it.
 #[derive(Clone, Debug, Default)]
@@ -13,6 +14,7 @@ pub struct PanelInfo {
     pub cursor: Option<String>,
     /// Selected names, in list order.
     pub selected: Vec<String>,
+    pub archive: Option<String>,
 }
 
 impl PanelInfo {
@@ -46,6 +48,7 @@ pub struct Expanded {
 #[derive(Clone, Copy, PartialEq)]
 enum ListKind {
     Ansi,
+    Oem,
     Utf8,
     Utf16,
 }
@@ -57,11 +60,25 @@ pub fn expand(template: &str, ctx: &Context) -> Expanded {
     if ask {
         t = t[1..].trim_start();
     }
+    let mut flags = String::new();
+    let mut rest = t;
+    while let Some((_, placeholder)) = rest.split_once('%') {
+        let Some(ch) = placeholder.chars().next() else { break; };
+        rest = &placeholder[ch.len_utf8()..];
+        if ch == '|' {
+            rest = rest.split_once('|').map_or("", |(_, after)| after);
+        } else if matches!(ch, 'Q' | 'Y' | 'y' | 'a' | 'Z') {
+            flags.push(ch);
+        }
+    }
     let mut st = State {
         ctx,
-        no_quotes: t.contains("%Q"),
-        keep_empty: t.contains("%Y"),
-        skip_empty_list: t.contains("%y"),
+        no_quotes: flags.contains('Q'),
+        keep_empty: flags.contains('Y'),
+        skip_empty_list: flags.contains('y'),
+        include_target_list: flags.contains('a'),
+        archive_paths: flags.contains('Z'),
+        unquote_env: false,
         left_right: false,
         list_file: None,
     };
@@ -88,6 +105,9 @@ struct State<'a> {
     no_quotes: bool,
     keep_empty: bool,
     skip_empty_list: bool,
+    include_target_list: bool,
+    archive_paths: bool,
+    unquote_env: bool,
     left_right: bool,
     list_file: Option<PathBuf>,
 }
@@ -102,11 +122,6 @@ enum Piece {
 }
 
 impl State<'_> {
-    fn panels(&self) -> (&PanelInfo, &PanelInfo) {
-        let c = self.ctx;
-        if self.left_right && !c.source_is_left { (&c.target, &c.source) } else { (&c.source, &c.target) }
-    }
-
     /// Expands one whitespace-separated word, quoting it when a single
     /// value with spaces went into it (unless it has quotes of its own).
     fn word(&mut self, w: &str) -> String {
@@ -133,8 +148,8 @@ impl State<'_> {
             }
             i += 1 + used;
         }
-        if single && !self.no_quotes && !w.contains('"') && out.contains(' ') {
-            format!("\"{out}\"")
+        if single && !self.no_quotes && !w.contains('"') {
+            quote_if_needed(out)
         } else {
             out
         }
@@ -143,15 +158,20 @@ impl State<'_> {
     /// Expands the placeholder after a `%`; returns it and the number of
     /// characters it used.
     fn placeholder(&mut self, s: &[char]) -> (Piece, usize) {
-        let (src, trg) = self.panels();
-        let (src, trg) = (src.clone(), trg.clone());
+        let ctx = self.ctx;
+        let (src, trg) = if self.left_right && !ctx.source_is_left {
+            (&ctx.target, &ctx.source)
+        } else {
+            (&ctx.source, &ctx.target)
+        };
         let next = s.get(1).copied();
         match s[0] {
             '%' => (Piece::Text("%".into()), 1),
             '|' => match s[1..].iter().position(|&c| c == '|') {
                 Some(end) => {
                     let name: String = s[1..1 + end].iter().collect();
-                    (Piece::Text(std::env::var(&name).unwrap_or_default()), end + 2)
+                    let value = std::env::var(&name).unwrap_or_default();
+                    (Piece::Text(if self.unquote_env { value.replace('"', "") } else { value }), end + 2)
                 }
                 None => (Piece::Text("%|".into()), 1),
             },
@@ -163,56 +183,74 @@ impl State<'_> {
                 self.left_right = false;
                 (Piece::Text(String::new()), 1)
             }
-            'Q' | 'q' | 'Y' | 'y' | 'Z' | 'z' => (Piece::Text(String::new()), 1),
+            'q' => {
+                self.unquote_env = !self.unquote_env;
+                (Piece::Text(String::new()), 1)
+            }
+            'Q' | 'Y' | 'y' | 'Z' | 'z' => (Piece::Text(String::new()), 1),
             // %P%S / %T%R: every selected name with its path.
             'P' | 'p' if matches!(next, Some('%')) && matches!(s.get(2), Some('S' | 's')) => {
-                let (names, used) = self.names(&src, &s[3..]);
-                (Piece::Multi(join_quoted(names.iter().map(|n| format!("{}{n}", src.dir)))), 3 + used)
+                let (names, used) = self.names(src, &s[3..]);
+                (Piece::Multi(self.format_names(src, names, s[2] == 's', Some(s[0] == 'p'))), 3 + used)
             }
             'T' | 't' if matches!(next, Some('%')) && matches!(s.get(2), Some('R' | 'r')) => {
-                let (names, used) = self.names(&trg, &s[3..]);
-                (Piece::Multi(join_quoted(names.iter().map(|n| format!("{}{n}", trg.dir)))), 3 + used)
+                let (names, used) = self.names(trg, &s[3..]);
+                (Piece::Multi(self.format_names(trg, names, s[2] == 'r', Some(s[0] == 't'))), 3 + used)
             }
-            'P' | 'p' => single(src.dir.clone(), &s[1..], 1),
-            'T' | 't' => single(trg.dir.clone(), &s[1..], 1),
-            'N' | 'n' | 'v' => single(src.cursor.clone().unwrap_or_default(), &s[1..], 1),
+            'P' | 'p' => single(self.directory(src, s[0] == 'p'), &s[1..], 1),
+            'T' | 't' => single(self.directory(trg, s[0] == 't'), &s[1..], 1),
+            'N' | 'v' => field_single(src.cursor.clone().unwrap_or_default(), &s[1..], 1),
+            'n' => field_single(self.short_name(src, src.cursor.as_deref().unwrap_or("")), &s[1..], 1),
             'V' => single(format!("{}{}", src.dir, src.cursor.clone().unwrap_or_default()), &s[1..], 1),
-            'M' | 'm' => single(trg.cursor.clone().unwrap_or_default(), &s[1..], 1),
-            'O' | 'o' => single(crate::format::split_ext(src.cursor.as_deref().unwrap_or(""), false).0.to_string(), &s[1..], 1),
-            'E' | 'e' => {
-                let name = src.cursor.clone().unwrap_or_default();
-                let ext = crate::format::split_ext(&name, false).1.trim_start_matches('.').to_string();
-                single(ext, &s[1..], 1)
+            'M' => field_single(trg.cursor.clone().unwrap_or_default(), &s[1..], 1),
+            'm' => field_single(self.short_name(trg, trg.cursor.as_deref().unwrap_or("")), &s[1..], 1),
+            'O' | 'o' | 'E' | 'e' => {
+                let current = src.cursor.as_deref().unwrap_or("");
+                let name = if s[0].is_ascii_lowercase() { self.short_name(src, current) } else { current.to_owned() };
+                let (stem, extension) = crate::format::split_ext(&name, false);
+                single(if matches!(s[0], 'O' | 'o') { stem.into() } else { extension.into() }, &s[1..], 1)
             }
             'S' | 's' => {
-                let (names, used) = self.names(&src, &s[1..]);
-                (Piece::Multi(join_quoted(names.into_iter())), 1 + used)
+                let (names, used) = self.names(src, &s[1..]);
+                (Piece::Multi(self.format_names(src, names, s[0] == 's', None)), 1 + used)
             }
             'R' | 'r' => {
-                let (names, used) = self.names(&trg, &s[1..]);
-                (Piece::Multi(join_quoted(names.into_iter())), 1 + used)
+                let (names, used) = self.names(trg, &s[1..]);
+                (Piece::Multi(self.format_names(trg, names, s[0] == 'r', None)), 1 + used)
             }
             'C' | 'c' if next.is_some_and(|d| d.is_ascii_digit() && d != '0') => {
                 let n = next.unwrap().to_digit(10).unwrap() as usize;
-                (Piece::Single(self.compare_file(&src, &trg, n)), 2)
+                let path = self.compare_file(src, trg, n);
+                (Piece::Single(if s[0] == 'c' { short_path(&path) } else { path }), 2)
             }
             'B' | 'b' => {
-                let (target, mut used) = if next == Some('T') { (true, 2) } else { (false, 1) };
+                let mut used = if matches!(next, Some('T' | '+' | '-')) { 2 } else { 1 };
                 let level = s.get(used).and_then(|c| c.to_digit(10)).map(|d| {
                     used += 1;
                     d as usize
                 });
-                let dir = if target { &trg.dir } else { &src.dir };
-                let parts: Vec<&str> = dir.trim_end_matches('\\').split('\\').filter(|p| !p.is_empty()).collect();
-                let part = parts.len().checked_sub(1 + level.unwrap_or(0)).and_then(|i| parts.get(i)).copied().unwrap_or("");
-                single(part.to_string(), &s[used..], used)
+                let current = src.cursor.as_ref().map(|name| full_name(&src.dir, name));
+                let path = current.as_deref().and_then(|value| Path::new(value).parent()).map(|p| p.to_string_lossy().into_owned());
+                let dir = match next { Some('T') => &trg.dir, Some('-') => &src.dir, _ => path.as_ref().unwrap_or(&src.dir) };
+                let parts: Vec<&str> = dir.trim_end_matches(['\\', '/']).split(['\\', '/']).filter(|p| !p.is_empty()).collect();
+                let part = if next == Some('+') {
+                    let part = parts.get(level.unwrap_or(0)).copied().unwrap_or("");
+                    if level == Some(0) { part.trim_end_matches(':') } else { part }
+                } else {
+                    parts.len().checked_sub(1 + level.unwrap_or(0)).and_then(|i| parts.get(i)).copied().unwrap_or("")
+                };
+                single(part.into(), &s[used..], used)
             }
             'U' | 'W' if matches!(next, Some('L' | 'F')) => {
                 let kind = if s[0] == 'U' { ListKind::Utf8 } else { ListKind::Utf16 };
-                (self.list(&src, next == Some('L'), kind), 2)
+                (self.list(src, trg, next == Some('L'), false, kind), 2)
             }
-            'L' | 'l' | 'D' => (self.list(&src, true, ListKind::Ansi), 1),
-            'F' | 'f' | 'd' => (self.list(&src, false, ListKind::Ansi), 1),
+            ch @ ('L' | 'l' | 'D' | 'F' | 'f' | 'd') => {
+                let with_path = matches!(ch, 'L' | 'l' | 'D');
+                let short = !matches!(ch, 'L' | 'F');
+                let kind = if matches!(ch, 'D' | 'd') { ListKind::Oem } else { ListKind::Ansi };
+                (self.list(src, trg, with_path, short, kind), 1)
+            }
             'A' | 'a' => {
                 // Alias parameters (%A, %A1, %A2-4): not used here.
                 let used = 1 + s[1..].iter().take_while(|c| c.is_ascii_digit() || matches!(c, '-' | '+')).count();
@@ -220,6 +258,40 @@ impl State<'_> {
             }
             other => (Piece::Text(format!("%{other}")), 1),
         }
+    }
+
+    fn directory(&self, panel: &PanelInfo, short: bool) -> String {
+        match &panel.archive {
+            Some(path) if self.archive_paths => path.clone(),
+            Some(_) => String::new(),
+            None if short && !panel.dir.is_empty() && !panel.dir.contains("://") => {
+                let short = short_path(&panel.dir);
+                if panel.dir.ends_with('\\') && !short.ends_with('\\') { format!("{short}\\") } else { short }
+            }
+            None => panel.dir.clone(),
+        }
+    }
+
+    fn short_name(&self, panel: &PanelInfo, name: &str) -> String {
+        if name.is_empty() { return String::new(); }
+        let short = short_path(&full_name(&panel.dir, name));
+        Path::new(&short).file_name().map_or_else(|| name.into(), |name| name.to_string_lossy().into_owned())
+    }
+
+    fn format_names(&self, panel: &PanelInfo, names: Vec<String>, short: bool, path: Option<bool>) -> String {
+        let directory = path.map(|short| self.directory(panel, short));
+        names.into_iter().map(|name| {
+            let value = if directory.is_some() && (Path::new(&name).is_absolute() || name.contains("://")) {
+                if short { short_path(&name) } else { name }
+            } else {
+                let name = if short { self.short_name(panel, &name) } else { name };
+                match &directory {
+                    Some(dir) => full_name(dir, &name),
+                    None => name,
+                }
+            };
+            quote_if_needed(value)
+        }).collect::<Vec<_>>().join(" ")
     }
 
     /// Selected names for %S/%R with an optional count suffix:
@@ -249,10 +321,10 @@ impl State<'_> {
                 let idx = |k: usize| if *sign == '+' { k.checked_sub(1) } else { len.checked_sub(k) };
                 let (from, to) = match (idx(a), b.and_then(idx)) {
                     (Some(x), Some(y)) => (x.min(y), x.max(y)),
-                    (Some(x), None) => if *sign == '+' { (x, len.saturating_sub(1)) } else { (x, len.saturating_sub(1)) },
+                    (Some(x), None) => (x, len.saturating_sub(1)),
                     _ => return (Vec::new(), used),
                 };
-                (all.into_iter().skip(from).take(to + 1 - from).collect(), used)
+                (all.into_iter().skip(from).take(to.saturating_add(1).saturating_sub(from)).collect(), used)
             }
             _ => (all, 0),
         }
@@ -261,7 +333,12 @@ impl State<'_> {
     /// %C1/%C2 like "Compare by content": the first and second file.
     fn compare_file(&self, src: &PanelInfo, trg: &PanelInfo, n: usize) -> String {
         let sel = src.targets(false);
-        let path = |dir: &str, name: &str| format!("{dir}{name}");
+        let path = full_name;
+        if !self.ctx.source_is_left && sel.len() < 2 && n <= 2 {
+            let pair = if n == 1 { (trg, trg.selected.first().or(trg.cursor.as_ref())) }
+                else { (src, sel.first()) };
+            return pair.1.map(|name| path(&pair.0.dir, name)).unwrap_or_default();
+        }
         match n {
             1 => sel.first().map(|f| path(&src.dir, f)).unwrap_or_default(),
             2 => match sel.get(1) {
@@ -273,30 +350,79 @@ impl State<'_> {
     }
 
     /// Writes the list file for %L/%F (one per command) and returns its name.
-    fn list(&mut self, p: &PanelInfo, with_path: bool, kind: ListKind) -> Piece {
-        let names = p.targets(self.keep_empty);
-        if names.is_empty() && self.skip_empty_list {
+    fn list(&mut self, p: &PanelInfo, target: &PanelInfo, with_path: bool, short: bool, kind: ListKind) -> Piece {
+        let keep_empty = self.keep_empty && !self.skip_empty_list;
+        let names = p.targets(keep_empty);
+        let target_names = if self.include_target_list { target.selected.clone() } else { Vec::new() };
+        if names.is_empty() && target_names.is_empty() && self.skip_empty_list {
             return Piece::Text(String::new());
         }
         if let Some(f) = &self.list_file {
             return Piece::Single(f.to_string_lossy().into_owned());
         }
-        let text: String = names.iter().map(|n| if with_path { format!("{}{n}\r\n", p.dir) } else { format!("{n}\r\n") }).collect();
+        let text: String = names.iter().map(|name| (p, name)).chain(target_names.iter().map(|name| (target, name)))
+            .map(|(panel, name)| {
+                let value = if with_path {
+                    let path = full_name(&panel.dir, name);
+                    if short { short_path(&path) } else { path }
+                } else if short { self.short_name(panel, name) } else { name.clone() };
+                format!("{value}\r\n")
+            }).collect();
         let bytes = match kind {
-            ListKind::Ansi => encoding_rs::WINDOWS_1252.encode(&text).0.into_owned(),
+            ListKind::Ansi | ListKind::Oem => legacy_encode(&text, kind == ListKind::Oem),
             ListKind::Utf8 => [&[0xEF, 0xBB, 0xBF][..], text.as_bytes()].concat(),
             ListKind::Utf16 => [0xFF, 0xFE].into_iter().chain(text.encode_utf16().flat_map(u16::to_le_bytes)).collect(),
         };
-        let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
-        let path = std::env::temp_dir().join(format!("CMD{:X}.tmp", (stamp as u64) & 0xFFFF_FFFF ^ std::process::id() as u64));
-        if std::fs::write(&path, bytes).is_err() {
-            return Piece::Text(String::new());
-        }
+        let Ok(path) = (|| -> std::io::Result<PathBuf> {
+            let (mut output, temp) = crate::archive::temp_output(&std::env::temp_dir())?;
+            output.write_all(&bytes)?;
+            drop(output);
+            temp.keep().map_err(|e| e.error)
+        })() else { return Piece::Text(String::new()); };
         self.list_file = Some(path.clone());
         Piece::Single(path.to_string_lossy().into_owned())
     }
 }
 
+fn full_name(dir: &str, name: &str) -> String {
+    if Path::new(name).is_absolute() || name.contains("://") { name.into() } else { format!("{dir}{name}") }
+}
+
+fn short_path(path: &str) -> String {
+    use windows::Win32::Storage::FileSystem::GetShortPathNameW;
+    let wide = crate::win::wide(path);
+    let ptr = windows_core::PCWSTR(wide.as_ptr());
+    let size = unsafe { GetShortPathNameW(ptr, None) };
+    if size == 0 { return path.to_owned(); }
+    let mut buffer = vec![0; size as usize];
+    let n = unsafe { GetShortPathNameW(ptr, Some(&mut buffer)) };
+    if n == 0 || n >= size { path.into() } else { String::from_utf16_lossy(&buffer[..n as usize]) }
+}
+
+pub(crate) fn legacy_encode(text: &str, oem: bool) -> Vec<u8> {
+    use windows::Win32::Globalization::{CP_ACP, CP_OEMCP, WideCharToMultiByte};
+    let input: Vec<_> = text.encode_utf16().collect();
+    let cp = if oem { CP_OEMCP } else { CP_ACP };
+    let size = unsafe { WideCharToMultiByte(cp, 0, &input, None, windows_core::PCSTR::null(), None) };
+    let mut bytes = vec![0; size.max(0) as usize];
+    if size > 0 {
+        let n = unsafe { WideCharToMultiByte(cp, 0, &input, Some(&mut bytes), windows_core::PCSTR::null(), None) };
+        bytes.truncate(n.max(0) as usize);
+    }
+    bytes
+}
+
+fn field_single(value: String, rest: &[char], len: usize) -> (Piece, usize) {
+    if rest.starts_with(&[':', '~', '-', '0', ',']) {
+        let split = crate::format::split_ext(&value, false);
+        if rest.get(5) == Some(&'-') {
+            let field: Vec<char> = [':', '~', '0', ','].into_iter().chain(rest[6..].iter().copied()).collect();
+            return single(split.1.into(), &field, len + 2);
+        }
+        return single(split.0.into(), rest, len);
+    }
+    single(value, rest, len)
+}
 /// A single value (`len` placeholder characters long), with an optional
 /// `:~start,length` substring after it in `rest`.
 fn single(value: String, rest: &[char], len: usize) -> (Piece, usize) {
@@ -330,9 +456,26 @@ fn single(value: String, rest: &[char], len: usize) -> (Piece, usize) {
 }
 
 
-/// Names separated by spaces, each quoted if it contains one.
-fn join_quoted(names: impl Iterator<Item = String>) -> String {
-    names.map(|n| if n.contains(' ') { format!("\"{n}\"") } else { n }).collect::<Vec<_>>().join(" ")
+fn quote_if_needed(value: String) -> String {
+    if !value.contains([' ', '\t', '"']) {
+        return value;
+    }
+    let mut quoted = String::with_capacity(value.len() + 2);
+    quoted.push('"');
+    let mut backslashes = 0;
+    for ch in value.chars() {
+        if ch == '\\' {
+            backslashes += 1;
+            continue;
+        }
+        let copies = if ch == '"' { 2 * backslashes + 1 } else { backslashes };
+        quoted.extend(std::iter::repeat_n('\\', copies));
+        quoted.push(ch);
+        backslashes = 0;
+    }
+    quoted.extend(std::iter::repeat_n('\\', 2 * backslashes));
+    quoted.push('"');
+    quoted
 }
 
 /// TC's `:~start,length`: negative numbers count from the end.
@@ -343,7 +486,7 @@ fn substring(s: &str, start: i64, len: Option<i64>) -> String {
     let to = match len {
         None => n,
         Some(l) if l < 0 => (n + l).max(from),
-        Some(l) => (from + l).min(n),
+        Some(l) => from.saturating_add(l).min(n),
     };
     chars[from as usize..to as usize].iter().collect()
 }
@@ -358,8 +501,9 @@ mod tests {
                 dir: r"C:\My Files\".into(),
                 cursor: Some("read me.txt".into()),
                 selected: vec!["a.txt".into(), "b c.txt".into(), "d.txt".into()],
+                archive: None,
             },
-            target: PanelInfo { dir: r"D:\Backup\".into(), cursor: Some("old.txt".into()), selected: vec![] },
+            target: PanelInfo { dir: r"D:\Backup\".into(), cursor: Some("old.txt".into()), selected: vec![], archive: None },
             source_is_left: false,
         }
     }
@@ -374,7 +518,7 @@ mod tests {
         assert_eq!(x("%Q%P%N"), r"C:\My Files\read me.txt");
         assert_eq!(x(r#""%P%N""#), r#""C:\My Files\read me.txt""#);
         assert_eq!(x("%T%M"), r"D:\Backup\old.txt");
-        assert_eq!(x("/L=%P /R=%T"), r#""/L=C:\My Files\" /R=D:\Backup\"#);
+        assert_eq!(x("/L=%P /R=%T"), r#""/L=C:\My Files\\" /R=D:\Backup\"#);
         assert_eq!(x("%O.%E 100%%"), r#""read me.txt" 100%"#);
         assert_eq!(x("%N:~0,4 %N:~-3"), "read txt");
         assert_eq!(x("%P:~0,-1"), r#""C:\My Files""#);
@@ -389,6 +533,7 @@ mod tests {
         assert_eq!(x("%S+3"), "d.txt");
         assert_eq!(x("%S-1"), "d.txt");
         assert_eq!(x("%S+2-3"), r#""b c.txt" d.txt"#);
+        assert_eq!(x("%S+100- %S-100-"), "");
         // Nothing selected in the target: the file under its cursor.
         assert_eq!(x("%R"), "old.txt");
         assert_eq!(x("%Y%R"), "");
@@ -396,9 +541,31 @@ mod tests {
     }
 
     #[test]
+    fn windows_arguments_preserve_unicode_spaces_and_trailing_directory_separators() {
+        use windows::Win32::Foundation::{HLOCAL, LocalFree};
+        use windows::Win32::UI::Shell::CommandLineToArgvW;
+        use windows_core::PCWSTR;
+
+        let mut context = ctx();
+        context.source.dir = r"C:\Каталог с пробелами\".into();
+        let expanded = expand("%%Q /L=%P /R=%T %P%S", &context);
+        let wide = crate::win::wide(&format!("program.exe {}", expanded.args));
+        let mut count = 0;
+        let arguments = unsafe { CommandLineToArgvW(PCWSTR(wide.as_ptr()), &mut count) };
+        assert!(!arguments.is_null());
+        let parsed = unsafe { std::slice::from_raw_parts(arguments, count as usize) }.iter()
+            .map(|&item| unsafe { item.to_string().unwrap() }).collect::<Vec<_>>();
+        unsafe { LocalFree(Some(HLOCAL(arguments.cast()))) };
+        assert_eq!(&parsed[1..], [
+            "%Q", r"/L=C:\Каталог с пробелами\", r"/R=D:\Backup\",
+            r"C:\Каталог с пробелами\a.txt", r"C:\Каталог с пробелами\b c.txt", r"C:\Каталог с пробелами\d.txt",
+        ]);
+    }
+
+    #[test]
     fn left_right_and_prompt() {
         // The right panel is the source here; %X makes %P the left one.
-        assert_eq!(x("%X%P %T %x%P"), r#"D:\Backup\ "C:\My Files\" "C:\My Files\""#);
+        assert_eq!(x("%X%P %T %x%P"), r#"D:\Backup\ "C:\My Files\\" "C:\My Files\\""#);
         let e = expand("? -v %N", &ctx());
         assert!(e.ask);
         assert_eq!(e.args, r#"-v "read me.txt""#);

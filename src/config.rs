@@ -51,6 +51,13 @@ pub enum ViewMode {
     Full,
     Brief,
     Thumbs,
+    Custom(usize),
+}
+
+impl ViewMode {
+    pub(crate) fn detailed(self) -> bool {
+        matches!(self, Self::Full | Self::Custom(_))
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -68,16 +75,36 @@ impl PanelConfig {
     }
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct HotlistEntry {
     pub name: String,
-    /// Target directory; empty for a separator line.
+    /// Source path or an explicit command.
     pub path: String,
+    pub target: String,
+}
+
+impl HotlistEntry {
+    pub fn path(name: impl Into<String>, path: impl Into<String>) -> Self {
+        Self { name: name.into(), path: path.into(), target: String::new() }
+    }
+
+    pub fn separator(&self) -> bool {
+        self.path.is_empty() && self.name == "-"
+    }
+
+    pub fn submenu(&self) -> Option<&str> {
+        self.name.strip_prefix('-').filter(|name| self.path.is_empty() && !matches!(*name, "" | "-"))
+    }
+
+    pub fn closes_submenu(&self) -> bool {
+        self.path.is_empty() && self.name == "--"
+    }
 }
 
 #[derive(Clone, Debug)]
 pub struct Config {
     pub file: PathBuf,
+    pub(crate) site_file: Option<PathBuf>,
     pub theme: ThemeMode,
     pub quick_search: QuickSearchMode,
     /// Quick search hides non-matching names (TC's QuickSearchAutoFilter, Ctrl+S).
@@ -91,9 +118,15 @@ pub struct Config {
     pub quick_search_allow_no_match: bool,
     pub show_hidden: bool,
     pub show_system: bool,
+    pub ignore_enabled: bool,
+    pub ignore_text: String,
     pub dir_brackets: bool,
     pub use_recycle_bin: bool,
     pub confirm_delete: bool,
+    pub verify_copy: bool,
+    pub operation_log: crate::operation_log::Settings,
+    pub lister_code_page: Option<u32>,
+    pub(crate) shortcuts: Vec<crate::shortcuts::Shortcut>,
     pub space_calculates_dirs: bool,
     pub num_plus_selects_dirs: bool,
     /// Total Commander's mouse mode: the right button selects files and
@@ -102,6 +135,9 @@ pub struct Config {
     /// How long the right button must be held for the context menu (ms).
     pub popup_delay_ms: u32,
     pub editor: String,
+    pub viewer: String,
+    pub view_selected: bool,
+    pub(crate) associations: Vec<crate::associations::Rule>,
     pub terminal: String,
     pub font_family: String,
     pub font_size: f32,
@@ -113,6 +149,7 @@ pub struct Config {
     pub show_status: bool,
     /// Widths of the Ext, Size, Date and Attr columns; Name takes the rest.
     pub columns: [f32; 4],
+    pub(crate) column_sets: Vec<crate::custom_columns::Set>,
     /// Left panel share of the width (0..1).
     pub divider: f32,
     /// Separate folder trees: 0 none, 1 one for the active panel, 2 one per panel.
@@ -145,6 +182,7 @@ impl Default for Config {
         let home = std::env::var("USERPROFILE").unwrap_or_else(|_| "C:\\".into());
         Config {
             file: default_config_path(),
+            site_file: None,
             theme: ThemeMode::System,
             quick_search: QuickSearchMode::CtrlAlt,
             filter_while_searching: false,
@@ -153,14 +191,23 @@ impl Default for Config {
             quick_search_allow_no_match: false,
             show_hidden: false,
             show_system: false,
+            ignore_enabled: false,
+            ignore_text: String::new(),
             dir_brackets: true,
             use_recycle_bin: true,
             confirm_delete: true,
+            verify_copy: false,
+            operation_log: crate::operation_log::Settings::default(),
+            lister_code_page: None,
+            shortcuts: Vec::new(),
             space_calculates_dirs: true,
             num_plus_selects_dirs: true,
             right_button_select: true,
             popup_delay_ms: 500,
             editor: "notepad.exe".into(),
+            viewer: String::new(),
+            view_selected: false,
+            associations: Vec::new(),
             terminal: "cmd.exe".into(),
             font_family: crate::fonts::DEFAULT_UI_FONT.into(),
             font_size: 12.0,
@@ -171,6 +218,7 @@ impl Default for Config {
             show_fkeys: true,
             show_status: true,
             columns: [100.0, 82.0, 108.0, 40.0],
+            column_sets: Vec::new(),
             divider: 0.5,
             separate_tree: 0,
             tree_width: 160.0,
@@ -224,6 +272,27 @@ fn sort_from_ini(v: &str) -> SortSpec {
 }
 
 impl Config {
+    pub(crate) fn use_site_file(&mut self, file: PathBuf) -> std::io::Result<()> {
+        let current = crate::vfs::resolve_input_path(&std::env::current_dir()?, &self.file.to_string_lossy());
+        if file.to_string_lossy().eq_ignore_ascii_case(&current.to_string_lossy())
+            || file.canonicalize().ok().zip(current.canonicalize().ok()).is_some_and(|(a, b)| a == b)
+        {
+            return Err(std::io::Error::other("The FTP settings file must differ from the main settings file"));
+        }
+        let ini = match Ini::load_tc(&file) {
+            Ok(ini) => ini,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ini::default(),
+            Err(error) => return Err(error),
+        };
+        self.sites = if ini.section("Site1").is_some() || ini.get_bool("MCommander", "ManagedSites", false) {
+            crate::remote::sites::from_ini(&ini)
+        } else {
+            crate::remote::sites::import_tc(&ini)
+        };
+        self.site_file = Some(file);
+        Ok(())
+    }
+
     /// Loads the configuration from `file`, importing Total Commander
     /// settings when the file does not exist yet.
     pub fn load(file: PathBuf) -> Config {
@@ -235,7 +304,7 @@ impl Config {
         }
         let mut c = Config { file, ..Config::default() };
         if let Some(tc) = find_tc_ini() {
-            if let Ok(ini) = Ini::load_tc(&tc) {
+            if let Ok((ini, _)) = Ini::load_tc_profile(&tc) {
                 c.import_tc(&ini);
                 c.imported_from = Some(tc.to_string_lossy().into_owned());
             }
@@ -255,6 +324,7 @@ impl Config {
             "dark" => ThemeMode::Dark,
             _ => ThemeMode::System,
         };
+        let column_sets = crate::custom_columns::read(ini);
         let panel = |sec: &str, def: &PanelConfig| -> PanelConfig {
             let mut tabs = Vec::new();
             for i in 0..64 {
@@ -275,18 +345,21 @@ impl Config {
                 view: match ini.get_or(sec, "view", "full") {
                     "brief" => ViewMode::Brief,
                     "thumbs" => ViewMode::Thumbs,
-                    _ => ViewMode::Full,
+                    mode => mode.strip_prefix("custom:").and_then(|index| index.parse::<usize>().ok())
+                        .filter(|&index| index < column_sets.len()).map_or(ViewMode::Full, ViewMode::Custom),
                 },
             }
         };
         let list = |sec: &str| -> Vec<String> {
-            ini.section(sec).map(|s| s.entries.iter().map(|(_, v)| v.clone()).collect()).unwrap_or_default()
+            ini.section(sec).map(|s| s.entries.iter().filter(|(k, _)| k.bytes().all(|b| b.is_ascii_digit()))
+                .map(|(_, v)| v.clone()).collect()).unwrap_or_default()
         };
         let mut hotlist = Vec::new();
         if let Some(sec) = ini.section("Hotlist") {
             for i in 1..1000 {
                 let (Some(n), Some(p)) = (sec.get(&format!("name{i}")), sec.get(&format!("path{i}"))) else { break };
-                hotlist.push(HotlistEntry { name: n.to_string(), path: p.to_string() });
+                let target = sec.get(&format!("target{i}")).unwrap_or("").to_string();
+                hotlist.push(HotlistEntry { name: n.to_string(), path: p.to_string(), target });
             }
         }
         let columns = ini
@@ -318,6 +391,8 @@ impl Config {
             show_hidden: b("ShowHidden", d.show_hidden),
             // Older MCommander versions used ShowHidden for both attributes.
             show_system: b("ShowSystem", b("ShowHidden", d.show_system)),
+            ignore_enabled: b("IgnoreEnabled", false),
+            ignore_text: list("Ignored").join("\n"),
             dir_brackets: b("DirBrackets", d.dir_brackets),
             filter_while_searching: b("FilterWhileSearching", d.filter_while_searching),
             quick_search_beginning: b("QuickSearchMatchBeginning", d.quick_search_beginning),
@@ -325,11 +400,19 @@ impl Config {
             quick_search_allow_no_match: b("QuickSearchAllowNoMatch", d.quick_search_allow_no_match),
             use_recycle_bin: b("UseRecycleBin", d.use_recycle_bin),
             confirm_delete: b("ConfirmDelete", d.confirm_delete),
+            verify_copy: b("VerifyCopy", d.verify_copy),
+            operation_log: crate::operation_log::Settings::read(ini),
+            lister_code_page: ini.get_i64("Configuration", "ListerCodePage").and_then(|v| u32::try_from(v).ok()),
+            shortcuts: crate::shortcuts::read(ini),
             space_calculates_dirs: b("SpaceCalculatesDirs", d.space_calculates_dirs),
             num_plus_selects_dirs: b("NumPlusSelectsDirs", d.num_plus_selects_dirs),
             right_button_select: b("RightButtonSelect", d.right_button_select),
             popup_delay_ms: ini.get_i64("Configuration", "PopupDelay").map_or(d.popup_delay_ms, |v| v.clamp(100, 3000) as u32),
+            site_file: None,
             editor: s("Editor", &d.editor),
+            viewer: s("Viewer", &d.viewer),
+            view_selected: b("ViewSelected", false),
+            associations: crate::associations::read(ini),
             terminal: s("Terminal", &d.terminal),
             font_family: ini.get("Configuration", "FontFamily").filter(|name| !name.is_empty()).unwrap_or(&d.font_family).to_string(),
             font_size: ini
@@ -360,6 +443,7 @@ impl Config {
             maximized: ini.get_bool("Layout", "maximized", false),
             left: panel("Left", &d.left),
             right: panel("Right", &d.right),
+            column_sets,
             active_right: ini.get_bool("Layout", "activeright", false),
             hotlist,
             cmd_history: list("CmdHistory"),
@@ -394,6 +478,7 @@ impl Config {
             ("QuickSearchAllowNoMatch", self.quick_search_allow_no_match),
             ("UseRecycleBin", self.use_recycle_bin),
             ("ConfirmDelete", self.confirm_delete),
+            ("VerifyCopy", self.verify_copy),
             ("SpaceCalculatesDirs", self.space_calculates_dirs),
             ("NumPlusSelectsDirs", self.num_plus_selects_dirs),
             ("RightButtonSelect", self.right_button_select),
@@ -411,6 +496,9 @@ impl Config {
         ini.set(c, "PopupDelay", self.popup_delay_ms);
         ini.set(c, "Editor", &self.editor);
         ini.set(c, "Terminal", &self.terminal);
+        if let Some(cp) = self.lister_code_page {
+            ini.set(c, "ListerCodePage", cp);
+        }
         ini.set(c, "FontFamily", &self.font_family);
         ini.set(c, "FontSize", self.font_size);
         if let Some(src) = &self.imported_from {
@@ -436,14 +524,16 @@ impl Config {
             ini.set(sec, "activetab", p.active_tab);
             ini.set(sec, "sort", sort_to_ini(p.sort));
             ini.set(sec, "view", match p.view {
-                ViewMode::Brief => "brief",
-                ViewMode::Thumbs => "thumbs",
-                ViewMode::Full => "full",
+                ViewMode::Brief => "brief".into(),
+                ViewMode::Thumbs => "thumbs".into(),
+                ViewMode::Full => "full".into(),
+                ViewMode::Custom(index) => format!("custom:{index}"),
             });
         }
         for (i, h) in self.hotlist.iter().enumerate() {
             ini.set("Hotlist", &format!("name{}", i + 1), &h.name);
             ini.set("Hotlist", &format!("path{}", i + 1), &h.path);
+            ini.set("Hotlist", &format!("target{}", i + 1), &h.target);
         }
         for (sec, list) in [
             ("CmdHistory", &self.cmd_history),
@@ -455,15 +545,72 @@ impl Config {
                 ini.set(sec, &i.to_string(), v);
             }
         }
+        ini.set("Configuration", "IgnoreEnabled", self.ignore_enabled as u8);
+        for (i, line) in self.ignore_text.lines().enumerate() {
+            ini.set("Ignored", &i.to_string(), line);
+        }
         for (i, preset) in self.search_presets.iter().enumerate() {
             preset.write(&mut ini, i);
         }
-        crate::remote::sites::to_ini(&mut ini, &self.sites);
+        if self.site_file.is_none() {
+            crate::remote::sites::to_ini(&mut ini, &self.sites);
+        }
+        ini.set("Configuration", "Viewer", &self.viewer);
+        ini.set("Configuration", "ViewSelected", self.view_selected as u8);
+        crate::associations::write(&mut ini, &self.associations);
+        crate::shortcuts::write(&mut ini, &self.shortcuts);
+        self.operation_log.write(&mut ini);
+        crate::custom_columns::write(&mut ini, &self.column_sets);
         ini
     }
 
     pub fn save(&self) -> std::io::Result<()> {
-        self.to_ini().save(&self.file)
+        if let Some(path) = &self.site_file {
+            let mut profile = match Ini::load_tc(path) {
+                Ok(ini) => ini,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ini::default(),
+                Err(error) => return Err(error),
+            };
+            profile.sections.retain(|section| !site_section(&section.name.to_ascii_lowercase()));
+            profile.set("MCommander", "ManagedSites", 1);
+            crate::remote::sites::to_ini(&mut profile, &self.sites);
+            profile.save_utf16(path)?;
+        }
+        let mut next = self.to_ini();
+        let existing = match Ini::load(&self.file) {
+            Ok(existing) => existing,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return next.save(&self.file),
+            Err(error) => return Err(error),
+        };
+        for section in existing.sections {
+            let name = section.name.to_ascii_lowercase();
+            if self.site_file.is_some() && site_section(&name) {
+                next.sections.push(section);
+                continue;
+            }
+            let numbered = |value: &str, prefix: &str| value.strip_prefix(prefix).is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()));
+            for (key, value) in section.entries {
+                let lower = key.to_ascii_lowercase();
+                let indexed = match name.as_str() {
+                    "left" | "right" => numbered(&lower, "tab") || numbered(&lower, "locked"),
+                    "hotlist" => numbered(&lower, "name") || numbered(&lower, "path") || numbered(&lower, "target"),
+                    "cmdhistory" | "selecthistory" | "searchhistory" | "ftphistory" | "ignored" => numbered(&lower, ""),
+                    "shortcuts" => crate::shortcuts::owns_key(&lower),
+                    _ if numbered(&name, "association") && next.section(&section.name).is_some() => numbered(&lower, "verb") || numbered(&lower, "command"),
+                    _ if numbered(&name, "columnset") && next.section(&section.name).is_some() =>
+                        ["field", "title", "width", "right"].iter().any(|prefix| numbered(&lower, prefix)),
+                    _ => ["site", "findpreset", "association", "columnset"].iter().any(|prefix| numbered(&name, prefix))
+                        && next.section(&section.name).is_none(),
+                };
+                let optional = matches!((name.as_str(), lower.as_str()),
+                    ("layout", "window") | ("configuration", "importedfrom" | "listercodepage"))
+                    || (numbered(&name, "findpreset") && matches!(lower.as_str(), "text" | "depth" | "start"));
+                if !indexed && !optional && next.get(&section.name, &key).is_none() {
+                    next.set(&section.name, &key, value);
+                }
+            }
+        }
+        next.save(&self.file)
     }
 
     /// Repairs only queries that match the old decoding of the original import.
@@ -495,8 +642,14 @@ impl Config {
     }
 
     /// Imports the parts of a `wincmd.ini` that map onto MCommander settings.
-    pub fn import_tc(&mut self, ini: &Ini) {
+    pub fn import_tc(&mut self, ini: &Ini) -> Vec<String> {
         let cfg = "Configuration";
+        if ini.section("Shortcuts").is_some() {
+            self.shortcuts = crate::shortcuts::read(ini);
+        }
+        if let Some(enabled) = ini.get_i64(cfg, "VerifyCopy") {
+            self.verify_copy = enabled != 0;
+        }
         if let Some(v) = ini.get_i64(cfg, "AltSearch") {
             self.quick_search = QuickSearchMode::from_i64(v);
         }
@@ -579,12 +732,11 @@ impl Config {
             let mut list = Vec::new();
             for i in 1..1000 {
                 let Some(name) = menu.get(&format!("menu{i}")) else { break };
-                let cmd = menu.get(&format!("cmd{i}")).unwrap_or("");
-                if name == "-" {
-                    list.push(HotlistEntry { name: "-".into(), path: String::new() });
-                } else if let Some(path) = cmd.strip_prefix("cd ").or_else(|| cmd.strip_prefix("CD ")) {
-                    list.push(HotlistEntry { name: name.to_string(), path: path.trim().to_string() });
-                }
+                let command = menu.get(&format!("cmd{i}")).unwrap_or("").trim();
+                let path = command.get(..3).filter(|head| head.eq_ignore_ascii_case("cd "))
+                    .map_or(command, |_| command[3..].trim());
+                let target = menu.get(&format!("path{i}")).unwrap_or("").trim().to_owned();
+                list.push(HotlistEntry { name: name.to_string(), path: path.to_owned(), target });
             }
             if !list.is_empty() {
                 self.hotlist = list;
@@ -599,6 +751,13 @@ impl Config {
                 self.search_history = list;
             }
         }
+        let (presets, skipped) = crate::search::import_presets(ini);
+        for incoming in presets {
+            if !self.search_presets.iter().any(|preset| preset.name.eq_ignore_ascii_case(&incoming.name)) {
+                self.search_presets.push(incoming);
+            }
+        }
+        skipped
     }
 
     pub fn push_history(list: &mut Vec<String>, value: &str) {
@@ -609,11 +768,60 @@ impl Config {
         list.insert(0, value.to_string());
         list.truncate(MAX_HISTORY);
     }
+
+    pub(crate) fn file_program(&self, name: &str, viewer: bool) -> &str {
+        let fallback = if viewer { &self.viewer } else { &self.editor };
+        crate::associations::choose(&self.associations, name, viewer, fallback)
+    }
+}
+
+fn site_section(name: &str) -> bool {
+    name.strip_prefix("site").is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn alternate_ftp_profile_keeps_main_connections_and_total_commander_settings() {
+        let dir = tempfile::tempdir().unwrap();
+        let main = dir.path().join("mcommander.ini");
+        let ftp = dir.path().join("other-ftp.ini");
+        std::fs::write(&main, "[Site1]\nname=Main\nhost=localhost\n").unwrap();
+        std::fs::write(&ftp, "[connections]\n1=From TC\n[From TC]\nhost=example.test\nusername=test\n").unwrap();
+        let mut cfg = Config::load(main.clone());
+        cfg.use_site_file(ftp.clone()).unwrap();
+        assert_eq!(cfg.sites[0].name, "From TC");
+        cfg.sites[0].name = "Edited".into();
+        cfg.save().unwrap();
+        assert_eq!(Config::load(main.clone()).sites[0].name, "Main");
+        let saved = Ini::load_tc(&ftp).unwrap();
+        assert_eq!(saved.get("From TC", "host"), Some("example.test"));
+        let mut reloaded = Config::load(main);
+        reloaded.use_site_file(ftp).unwrap();
+        assert_eq!(reloaded.sites[0].name, "Edited");
+    }
+
+    #[test]
+    fn save_preserves_extension_keys_and_does_not_restore_removed_records() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("config.ini");
+        std::fs::write(&file, "[Configuration]\nUnknown=Русский\nVerifyCopy=1\nListerCodePage=1251\n[Extension]\nEnabled=1\n[Hotlist]\nname1=old\npath1=C:\\old\n[Site1]\nname=removed\nhost=localhost\n").unwrap();
+        let mut cfg = Config::load(file.clone());
+        assert!(cfg.verify_copy);
+        assert_eq!(cfg.lister_code_page, Some(1251));
+        cfg.hotlist.clear();
+        cfg.sites.clear();
+        cfg.lister_code_page = None;
+        cfg.save().unwrap();
+        let ini = Ini::load(&file).unwrap();
+        assert_eq!(ini.get("Configuration", "Unknown"), Some("Русский"));
+        assert_eq!(ini.get("Extension", "Enabled"), Some("1"));
+        assert_eq!(ini.get("Configuration", "ListerCodePage"), None);
+        assert_eq!(ini.get("Hotlist", "name1"), None);
+        assert!(ini.section("Site1").is_none());
+    }
 
     const TC_INI: &str = r"[Configuration]
 AltSearch=2
@@ -664,7 +872,7 @@ path=c:\Users\me\Downloads\
         assert_eq!(c.left.sort, SortSpec { column: SortColumn::Date, reverse: true });
         assert_eq!(c.right.tabs[0], r"c:\Users\me\Downloads\");
         assert_eq!(c.hotlist.len(), 3);
-        assert_eq!(c.hotlist[0], HotlistEntry { name: "Downloads".into(), path: r"c:\Users\me\Downloads".into() });
+        assert_eq!(c.hotlist[0], HotlistEntry::path("Downloads", r"c:\Users\me\Downloads"));
         assert_eq!(c.hotlist[1].path, "");
         assert_eq!(c.cmd_history, vec!["code .".to_string(), "cmd".to_string()]);
         // TC's default mouse mode: the right button selects.
@@ -748,7 +956,7 @@ PopupDelay=800
         c.left.locked_tabs.insert(1, "Проекты".into());
         c.left.sort = SortSpec { column: SortColumn::Size, reverse: true };
         c.right.view = ViewMode::Brief;
-        c.hotlist.push(HotlistEntry { name: "Src".into(), path: "d:\\src".into() });
+        c.hotlist.push(HotlistEntry::path("Src", "d:\\src"));
         c.cmd_history = vec!["code .".into()];
         c.columns = [90.0, 70.0, 120.0, 44.0];
         c.window = Some([10.0, 20.0, 1100.0, 900.0]);
