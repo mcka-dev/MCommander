@@ -4,7 +4,6 @@
 use super::*;
 use crate::remote::{self, Connection, JobSession, RemoteEntry};
 use std::collections::HashMap;
-use std::io::{Seek, SeekFrom};
 
 /// One file or directory of a planned transfer, in depth-first order
 /// (a directory comes before its contents).
@@ -23,6 +22,96 @@ struct Item {
 
 /// Directories nested deeper than this are not followed (symlink loops).
 const MAX_DEPTH: usize = 40;
+
+struct RemoteStage {
+    dir: String,
+    data: String,
+    backup: String,
+}
+
+impl RemoteStage {
+    fn create(sess: &mut JobSession, parent: &str) -> std::io::Result<Self> {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let stamp = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).unwrap_or_default().as_nanos();
+        let id = NEXT.fetch_add(1, Ordering::Relaxed);
+        let dir = remote::join(parent, &format!("mc-transfer-{:x}-{stamp:x}-{id:x}", std::process::id()));
+        sess.call_once(|fs| fs.mkdir(&dir))?;
+        Ok(Self { data: remote::join(&dir, "incoming"), backup: remote::join(&dir, "original"), dir })
+    }
+
+    fn cleanup(&self, sess: &mut JobSession) {
+        // Never remove the backup here. A nonempty directory is itself a recovery location.
+        let _ = sess.call_once(|fs| fs.remove_file(&self.data));
+        let _ = sess.call_once(|fs| fs.remove_dir(&self.dir));
+    }
+}
+
+fn destination(sess: &mut JobSession, parent: &str, name: &str, source: &str) -> std::io::Result<Option<RemoteEntry>> {
+    let rows = sess.call(|fs| fs.list(parent))?;
+    let mut exact = None;
+    let mut case_rename = false;
+    let folded = name.to_lowercase();
+    for row in rows {
+        if row.name == name {
+            exact = Some(row);
+        } else if row.name.to_lowercase() == folded {
+            if remote::join(parent, &row.name) != source {
+                return Err(std::io::Error::other(format!("Ambiguous destination name: {name}")));
+            }
+            case_rename = true;
+        }
+    }
+    if exact.is_none() && !case_rename {
+        let target = remote::join(parent, name);
+        match sess.call(|fs| fs.properties(&target)) {
+            Ok(_) => return Err(std::io::Error::other(format!("Destination exists but was not listed: {target}"))),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(exact)
+}
+
+/// Do not repeat a rename after a lost reply. Restore the backup only when
+/// the destination is known to be vacant, and report any recovery location.
+fn publish_remote(
+    sess: &mut JobSession, stage: &RemoteStage, source: &str, parent: &str, name: &str, approved: Option<&RemoteEntry>,
+) -> std::io::Result<Option<String>> {
+    let target = remote::join(parent, name);
+    let old = destination(sess, parent, name, source)?;
+    let unchanged = match (old.as_ref(), approved) {
+        (None, _) => true,
+        (Some(old), Some(approved)) => !old.is_dir && old.is_link == approved.is_link
+            && old.size == approved.size && old.modified == approved.modified,
+        _ => false,
+    };
+    if !unchanged {
+        return Err(std::io::Error::other(format!("Destination changed: {target}")));
+    }
+    if old.is_some() && let Err(error) = sess.call_once(|fs| fs.rename(&target, &stage.backup)) {
+        return Err(recover_remote(sess, stage, parent, name, source, error));
+    }
+    if let Err(error) = sess.call_once(|fs| fs.rename(source, &target)) {
+        if old.is_some() {
+            return Err(recover_remote(sess, stage, parent, name, source, error));
+        }
+        return Err(error);
+    }
+    Ok((old.is_some() && sess.call_once(|fs| fs.remove_file(&stage.backup)).is_err())
+        .then(|| format!("Transfer completed. Check for the previous file at {}", stage.backup)))
+}
+
+fn recover_remote(
+    sess: &mut JobSession, stage: &RemoteStage, parent: &str, name: &str, source: &str, error: std::io::Error,
+) -> std::io::Error {
+    let target = remote::join(parent, name);
+    let vacant = matches!(destination(sess, parent, name, source), Ok(None));
+    let has_backup = sess.call(|fs| fs.list(&stage.dir)).is_ok_and(|rows| rows.iter().any(|entry| entry.name == "original"));
+    if vacant && has_backup && sess.call_once(|fs| fs.rename(&stage.backup, &target)).is_ok() {
+        return error;
+    }
+    std::io::Error::other(format!("{error}. Check {source}, {target}, and recovery path {}", stage.backup))
+}
 
 /// Makes a server-supplied name safe as a single Windows path component.
 fn local_name(name: &str) -> String {
@@ -289,8 +378,9 @@ impl Worker {
         drop(progress);
         let result = result.and_then(|file| {
             self.sh.cancel.check()?;
-            clear_readonly(&target);
-            file.persist(&target).map_err(|e| e.error)?;
+            let (handle, temp) = file.into_parts();
+            drop(handle);
+            crate::safe_output::replace(&temp, &target)?;
             Ok(())
         });
         match result {
@@ -381,7 +471,7 @@ impl Worker {
                 }
                 continue;
             }
-            if !self.upload_file(&mut sess, conn, &mut cache, item, &parent, name, existing)? {
+            if !self.upload_file(&mut sess, conn, &mut cache, item, &parent, name)? {
                 failed.insert(item.top);
             }
         }
@@ -399,7 +489,6 @@ impl Worker {
         Ok(())
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn upload_file(
         &mut self,
         sess: &mut JobSession,
@@ -408,8 +497,16 @@ impl Worker {
         item: &Item,
         parent: &str,
         mut name: String,
-        existing: Option<RemoteEntry>,
     ) -> R<bool> {
+        let existing = match destination(sess, parent, &name, "") {
+            Ok(entry) => entry,
+            Err(error) => {
+                self.error(error.to_string());
+                self.skip_file(item.size);
+                return Ok(false);
+            }
+        };
+        let mut approved = None;
         if let Some(e) = existing {
             let shown = format!("{}{}", conn.url_prefix(), remote::join(parent, &name));
             if e.is_dir {
@@ -418,7 +515,7 @@ impl Worker {
                 return Ok(false);
             }
             match self.ask(&shown, item.size, item.modified, e.size, e.modified) {
-                Choice::Write => {}
+                Choice::Write => approved = Some(e),
                 Choice::Skip => {
                     self.skip_file(item.size);
                     return Ok(false);
@@ -440,16 +537,31 @@ impl Worker {
                 return Ok(false);
             }
         };
-        let mut progress = self.file_progress(base);
-        let result = sess.call(|fs| {
-            file.seek(SeekFrom::Start(0))?;
-            fs.upload(&target, &mut file, &mut progress)
-        });
-        drop(progress);
-        match result {
-            Ok(()) => {
+        let result = (|| -> std::io::Result<Option<String>> {
+            let stage = RemoteStage::create(sess, parent)?;
+            let sent = {
+                let mut progress = self.file_progress(base);
+                sess.call_once(|fs| fs.upload(&stage.data, &mut file, &mut progress))
+            };
+            let result = sent.and_then(|()| {
+                if self.cancelled() {
+                    return Err(std::io::ErrorKind::Interrupted.into());
+                }
                 if let Some(t) = item.modified {
-                    let _ = sess.call(|fs| fs.set_modified(&target, t));
+                    let _ = sess.call_once(|fs| fs.set_modified(&stage.data, t));
+                }
+                if self.cancelled() {
+                    return Err(std::io::ErrorKind::Interrupted.into());
+                }
+                publish_remote(sess, &stage, &stage.data, parent, &name, approved.as_ref())
+            });
+            stage.cleanup(sess);
+            result
+        })();
+        match result {
+            Ok(warning) => {
+                if let Some(warning) = warning {
+                    self.error(warning);
                 }
                 let entry = RemoteEntry { name: name.clone(), is_dir: false, is_link: false, size: item.size, modified: item.modified, mode: None };
                 Self::listing(sess, cache, parent).insert(name, entry);
@@ -457,9 +569,8 @@ impl Worker {
                 Ok(true)
             }
             Err(e) => {
-                // Don't leave a truncated file on the server.
-                let _ = sess.call(|fs| fs.remove_file(&target));
-                if self.cancelled() {
+                cache.remove(parent);
+                if self.cancelled() && e.kind() == std::io::ErrorKind::Interrupted {
                     return Err(CANCELLED.into());
                 }
                 self.error(format!("{target}: {e}"));
@@ -495,42 +606,61 @@ impl Worker {
                 p.current = path.to_string();
                 p.target = target.clone();
             });
-            let existing = Self::listing(&mut sess, &mut cache, dir).get(&new_name).cloned();
-            // Renaming only the case of a name is not a conflict.
-            let case_only = existing.is_some() && new_name.eq_ignore_ascii_case(&name) && remote::split(path).is_some_and(|(p, _)| p == dir);
-            if let (Some(e), false) = (existing, case_only) {
+            let existing = match destination(&mut sess, dir, &new_name, path) {
+                Ok(entry) => entry,
+                Err(e) => {
+                    self.error(format!("{target}: {e}"));
+                    continue;
+                }
+            };
+            let mut approved = None;
+            let mut new_name = new_name;
+            if let Some(e) = existing {
                 if e.is_dir || is_dir {
                     self.error(format!("{target}: already exists"));
                     continue;
                 }
                 match self.ask(&format!("{}{target}", conn.url_prefix()), size, modified, e.size, e.modified) {
-                    Choice::Write => {
-                        if let Err(err) = sess.call(|fs| fs.remove_file(&target)) {
-                            self.error(format!("{target}: {err}"));
-                            continue;
-                        }
-                    }
+                    Choice::Write => approved = Some(e),
                     Choice::Skip => {
                         self.update(|p| p.files_done += 1);
                         continue;
                     }
                     Choice::Rename => {
                         let names = Self::listing(&mut sess, &mut cache, dir);
-                        let unique = unique_remote_name(&new_name, |n| names.contains_key(n));
-                        if let Err(err) = sess.call(|fs| fs.rename(path, &remote::join(dir, &unique))) {
-                            self.error(format!("{path}: {err}"));
-                        }
-                        self.update(|p| p.files_done += 1);
-                        continue;
+                        new_name = unique_remote_name(&new_name, |n| names.contains_key(n));
                     }
                     Choice::Cancel => return Err(CANCELLED.into()),
                 }
             }
-            match sess.call(|fs| fs.rename(path, &target)) {
-                Ok(()) => self.update(|p| {
-                    p.files_done += 1;
-                    p.done_sources.push(name);
-                }),
+            if self.cancelled() {
+                return Err(CANCELLED.into());
+            }
+            let result = if let Some(approved) = &approved {
+                RemoteStage::create(&mut sess, dir).and_then(|stage| {
+                    let result = publish_remote(&mut sess, &stage, path, dir, &new_name, Some(approved));
+                    stage.cleanup(&mut sess);
+                    result
+                })
+            } else {
+                destination(&mut sess, dir, &new_name, path).and_then(|existing| {
+                    if existing.is_some() {
+                        return Err(std::io::ErrorKind::AlreadyExists.into());
+                    }
+                    sess.call_once(|fs| fs.rename(path, &remote::join(dir, &new_name))).map(|()| None)
+                })
+            };
+            cache.remove(dir);
+            match result {
+                Ok(warning) => {
+                    if let Some(warning) = warning {
+                        self.error(warning);
+                    }
+                    self.update(|p| {
+                        p.files_done += 1;
+                        p.done_sources.push(name);
+                    });
+                }
                 Err(e) => self.error(format!("{path}: {e}")),
             }
         }
@@ -587,7 +717,7 @@ impl Worker {
                 continue;
             }
             let staged = Item { src: tmp.to_string_lossy().into_owned(), rel: item.rel.clone(), is_dir: false, is_link: false, size: item.size, modified: item.modified, top: item.top };
-            let ok = self.upload_file(&mut dst, dest, &mut cache, &staged, &parent, name, existing);
+            let ok = self.upload_file(&mut dst, dest, &mut cache, &staged, &parent, name);
             let _ = std::fs::remove_file(&tmp);
             if !ok? {
                 failed.insert(item.top);
@@ -694,7 +824,7 @@ mod tests {
     }
 
     fn stalled_ftp(stall: FtpStall) -> (u16, std::sync::mpsc::Receiver<()>, std::thread::JoinHandle<()>) {
-        use std::io::{BufRead, BufReader};
+        use std::io::{BufRead, BufReader, Write};
         use std::net::TcpListener;
         use std::time::Duration;
 
@@ -862,6 +992,145 @@ mod tests {
 
     fn remote_src(conn: &Arc<Connection>, path: &str, is_dir: bool) -> Source {
         Source::Remote { conn: conn.clone(), path: path.into(), is_dir, is_link: false, size: 0, modified: None }
+    }
+
+    fn fault_server(root: &Path, state: &Path, fault: servers::SftpFault) -> (Arc<Connection>, servers::SftpServer) {
+        let server = servers::sftp_with_fault(root, "u", "p", 0, fault);
+        let trust = trust_in(state);
+        trust.store.save_host_key("127.0.0.1", server.port, &server.host_key.to_openssh().unwrap()).unwrap();
+        let mut params = ConnParams::new(Protocol::Sftp, "127.0.0.1");
+        params.port = server.port;
+        params.user = "u".into();
+        params.password = Some(Secret("p".into()));
+        let conn = Connection::new(params.clone(), "fault server".into(), trust.clone(), remote::connect(&params, &trust).unwrap());
+        (conn, server)
+    }
+
+    #[test]
+    fn failed_remote_upload_keeps_destination_and_move_source() {
+        for fault in [servers::SftpFault::RefuseUpload, servers::SftpFault::PartialUpload] {
+            let root = fixture();
+            let local = tempfile::tempdir().unwrap();
+            let state = tempfile::tempdir().unwrap();
+            let (conn, _) = fault_server(root.path(), state.path(), fault);
+            let source = local.path().join("hello.txt");
+            std::fs::write(&source, b"new contents").unwrap();
+            let result = run(OpRequest {
+                kind: OpKind::Move,
+                sources: vec![Source::Fs(source.clone())],
+                dest: Some(Dest::Remote { conn, dir: "/".into() }),
+                mask: "*.*".into(),
+            });
+            assert!(!result.errors.is_empty());
+            assert!(result.done_sources.is_empty());
+            assert_eq!(std::fs::read(source).unwrap(), b"new contents");
+            assert_eq!(std::fs::read(root.path().join("hello.txt")).unwrap(), b"hello world");
+            assert_eq!(std::fs::read_dir(root.path()).unwrap().count(), 2);
+        }
+    }
+
+    #[test]
+    fn cancelled_remote_upload_keeps_destination_and_cleans_partial_data() {
+        use std::time::Duration;
+        let root = fixture();
+        let local = tempfile::tempdir().unwrap();
+        let state = tempfile::tempdir().unwrap();
+        let (conn, _) = fault_server(root.path(), state.path(), servers::SftpFault::SlowUpload);
+        let source = local.path().join("hello.txt");
+        std::fs::write(&source, vec![7; 8 * 1024 * 1024]).unwrap();
+        let job = Job::start(1, OpRequest {
+            kind: OpKind::Move,
+            sources: vec![Source::Fs(source.clone())],
+            dest: Some(Dest::Remote { conn, dir: "/".into() }),
+            mask: "*.*".into(),
+        }, egui::Context::default(), None);
+        let start = Instant::now();
+        loop {
+            let progress = job.progress();
+            if progress.conflict.is_some() {
+                job.decide(Decision::OverwriteAll);
+            }
+            if progress.cur_done > 0 && !progress.finished {
+                job.cancel();
+                break;
+            }
+            assert!(!progress.finished && start.elapsed() < Duration::from_secs(12), "{:?}", progress.errors);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let start = Instant::now();
+        loop {
+            let progress = job.progress();
+            if progress.finished {
+                assert!(progress.cancelled && progress.errors.is_empty(), "{:?}", progress.errors);
+                break;
+            }
+            assert!(start.elapsed() < Duration::from_secs(12));
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(source.exists());
+        assert_eq!(std::fs::read(root.path().join("hello.txt")).unwrap(), b"hello world");
+        assert_eq!(std::fs::read_dir(root.path()).unwrap().count(), 2);
+    }
+
+    #[test]
+    fn remote_move_restores_backup_on_failure_and_preserves_it_after_ambiguous_reply() {
+        for fault in [servers::SftpFault::RefuseCommit, servers::SftpFault::CommitWithoutSuccessReply] {
+            let root = fixture();
+            let state = tempfile::tempdir().unwrap();
+            let (conn, server) = fault_server(root.path(), state.path(), fault);
+            let source = root.path().join("sub dir").join("hello.txt");
+            let target = root.path().join("hello.txt");
+            std::fs::write(&source, b"new contents").unwrap();
+            let result = run(OpRequest {
+                kind: OpKind::Move,
+                sources: vec![remote_src(&conn, "/sub dir/hello.txt", false)],
+                dest: Some(Dest::Remote { conn: conn.clone(), dir: "/".into() }),
+                mask: "*.*".into(),
+            });
+            assert!(!result.errors.is_empty());
+            assert!(result.done_sources.is_empty());
+            assert_eq!(server.commit_attempts.load(Ordering::Relaxed), 1);
+            if fault == servers::SftpFault::RefuseCommit {
+                assert_eq!(std::fs::read(&source).unwrap(), b"new contents");
+                assert_eq!(std::fs::read(&target).unwrap(), b"hello world");
+                assert_eq!(std::fs::read_dir(root.path()).unwrap().count(), 2);
+            } else {
+                assert!(!source.exists());
+                assert_eq!(std::fs::read(&target).unwrap(), b"new contents");
+                let recovery = std::fs::read_dir(root.path()).unwrap().map(Result::unwrap)
+                    .find(|e| e.file_name().to_string_lossy().starts_with("mc-transfer-")).unwrap();
+                assert_eq!(std::fs::read(recovery.path().join("original")).unwrap(), b"hello world");
+                assert!(result.errors.iter().any(|e| e.contains(recovery.file_name().to_str().unwrap())));
+            }
+        }
+    }
+
+    #[test]
+    fn ftp_and_ftps_publish_replacements_and_remove_staging_files() {
+        let local = tempfile::tempdir().unwrap();
+        let source = local.path().join("hello.txt");
+        std::fs::write(&source, b"new contents").unwrap();
+        for protocol in [Protocol::Ftp, Protocol::Ftps] {
+            let root = fixture();
+            let state = tempfile::tempdir().unwrap();
+            let tls = (protocol == Protocol::Ftps).then(|| servers::self_signed(state.path()));
+            let mut params = ConnParams::new(protocol, "127.0.0.1");
+            params.port = servers::ftp(root.path(), tls.as_ref());
+            let mut trust = trust_in(state.path());
+            if let Some(tls) = tls {
+                trust.accepted.push(remote::trust::cert_fingerprint(&tls.der));
+                params.user = "test".into();
+                params.password = Some(Secret("test".into()));
+            }
+            let conn = Connection::new(params.clone(), "ftp".into(), trust.clone(), remote::connect(&params, &trust).unwrap());
+            let result = run(OpRequest {
+                kind: OpKind::Copy, sources: vec![Source::Fs(source.clone())],
+                dest: Some(Dest::Remote { conn, dir: "/".into() }), mask: "*.*".into(),
+            });
+            assert!(result.errors.is_empty(), "{protocol:?}: {:?}", result.errors);
+            assert_eq!(std::fs::read(root.path().join("hello.txt")).unwrap(), b"new contents");
+            assert_eq!(std::fs::read_dir(root.path()).unwrap().count(), 2);
+        }
     }
 
     /// Upload, download, move on the server, copy between servers and

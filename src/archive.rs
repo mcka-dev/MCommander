@@ -344,9 +344,8 @@ pub fn for_each_entry(
         }
         Format::Rar => {
             // unrar extracts to files: go through a temporary file per entry.
-            let tmp_dir = std::env::temp_dir().join("MCommander").join(format!("rar-{}", std::process::id()));
-            std::fs::create_dir_all(&tmp_dir)?;
-            let tmp = tmp_dir.join("entry.bin");
+            let tmp_dir = tempfile::Builder::new().prefix("mc-rar-").tempdir()?;
+            let tmp = tmp_dir.path().join("entry.bin");
             let mut archive = unrar::Archive::new(&index.path).open_for_processing().map_err(other)?;
             let result = (|| -> io::Result<()> {
                 while let Some(header) = archive.read_header().map_err(other)? {
@@ -371,7 +370,6 @@ pub fn for_each_entry(
                 }
                 Ok(())
             })();
-            let _ = std::fs::remove_dir_all(&tmp_dir);
             result?;
         }
     }
@@ -380,19 +378,24 @@ pub fn for_each_entry(
 
 /// Extracts one file of an archive to `target`.
 pub fn extract_one(index: &ArchiveIndex, inner: &str, target: &Path) -> io::Result<()> {
-    let mut found = false;
+    let mut completed = None;
     for_each_entry(
         index,
         &|p| p == inner,
-        &mut |_, data| {
-            let mut out = File::create(target)?;
-            io::copy(data, &mut out)?;
-            found = true;
+        &mut |item, data| {
+            let parent = target.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
+            let (mut out, temp) = temp_output(parent)?;
+            if io::copy(data, &mut out)? != item.size {
+                return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "Incomplete archive entry"));
+            }
+            out.sync_all()?;
+            completed = Some(temp);
             Ok(false)
         },
         &AtomicBool::new(false),
     )?;
-    if found { Ok(()) } else { Err(io::Error::new(io::ErrorKind::NotFound, format!("{inner} not found in archive"))) }
+    let temp = completed.ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, format!("{inner} not found in archive")))?;
+    crate::safe_output::replace(&temp, target)
 }
 
 /// Reads every file of the archive, verifying checksums. Returns the file count.

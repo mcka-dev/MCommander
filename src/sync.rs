@@ -5,6 +5,7 @@ use crate::mask::MaskSet;
 use crate::theme::Palette;
 use egui::{RichText, Ui};
 use std::collections::BTreeMap;
+use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, channel};
 use std::time::SystemTime;
@@ -30,6 +31,8 @@ pub enum Action {
 #[derive(Clone, Debug)]
 pub struct Item {
     pub rel: String,
+    left_rel: Option<String>,
+    right_rel: Option<String>,
     pub left: Option<(u64, Option<SystemTime>)>,
     pub right: Option<(u64, Option<SystemTime>)>,
     pub state: State,
@@ -46,36 +49,66 @@ fn default_action(s: State) -> Action {
 
 type FileMap = BTreeMap<String, (String, u64, Option<SystemTime>)>;
 
-fn collect(root: &Path, subdirs: bool, mask: &MaskSet) -> FileMap {
+fn check_name(names: &mut BTreeMap<String, String>, root: &Path, key: &str, path: &str) -> Result<(), String> {
+    if let Some(other) = names.insert(key.to_owned(), path.to_owned()) {
+        return Err(format!("Ambiguous names in {}: {other} and {path}", root.display()));
+    }
+    Ok(())
+}
+
+fn collect(root: &Path, subdirs: bool, mask: &MaskSet) -> Result<(FileMap, BTreeMap<String, String>), String> {
     let mut out = BTreeMap::new();
+    let mut names = BTreeMap::new();
+    let mut dirs = BTreeMap::new();
     let mut stack = vec![PathBuf::new()];
     while let Some(rel) = stack.pop() {
-        let Ok(rd) = std::fs::read_dir(root.join(&rel)) else { continue };
-        for e in rd.flatten() {
-            let Ok(m) = e.metadata() else { continue };
-            let name = e.file_name().to_string_lossy().into_owned();
-            let r = rel.join(&name);
-            if m.is_dir() {
-                if subdirs && !m.file_type().is_symlink() {
-                    stack.push(r);
+        let dir = root.join(&rel);
+        let explain = |e: io::Error| format!("{}: {e}", dir.display());
+        let rd = std::fs::read_dir(&dir).map_err(explain)?;
+        for e in rd {
+            let e = e.map_err(explain)?;
+            let m = e.metadata().map_err(|error| format!("{}: {error}", e.path().display()))?;
+            let name = e.file_name();
+            let name = name.to_str().ok_or_else(|| format!("Unsupported file name: {}", e.path().display()))?;
+            let path = rel.join(name).into_os_string().into_string().unwrap();
+            let key = path.to_lowercase();
+            check_name(&mut names, root, &key, &path)?;
+            if crate::safe_output::is_reparse(&m) {
+                if (m.is_dir() && subdirs) || (!m.is_dir() && mask.matches(name, false)) {
+                    return Err(format!("Cannot compare a link or reparse point: {}", e.path().display()));
                 }
-            } else if mask.matches(&name, false) {
-                let s = r.to_string_lossy().into_owned();
-                out.insert(s.to_lowercase(), (s, m.len(), m.modified().ok()));
+                continue;
+            }
+            if m.is_dir() {
+                if subdirs {
+                    stack.push(PathBuf::from(&path));
+                    dirs.insert(key, path);
+                }
+            } else if mask.matches(name, false) {
+                let modified = m.modified().map_err(|error| format!("{}: {error}", e.path().display()))?;
+                out.insert(key, (path, m.len(), Some(modified)));
             }
         }
     }
-    out
+    Ok((out, dirs))
 }
 
 /// Compares two directory trees (case-insensitive paths, 2 s time tolerance).
-pub fn compare(left: &Path, right: &Path, subdirs: bool, mask: &MaskSet, ignore_date: bool) -> Vec<Item> {
-    let l = collect(left, subdirs, mask);
-    let r = collect(right, subdirs, mask);
+pub fn compare(left: &Path, right: &Path, subdirs: bool, mask: &MaskSet, ignore_date: bool) -> Result<Vec<Item>, String> {
+    let (l, ld) = collect(left, subdirs, mask)?;
+    let (r, rd) = collect(right, subdirs, mask)?;
+    for (key, path) in &ld {
+        if r.contains_key(key) || rd.get(key).is_some_and(|other| other != path) {
+            return Err(format!("Conflicting directory in the comparison: {path}"));
+        }
+    }
+    if let Some((_, path)) = rd.iter().find(|(key, _)| l.contains_key(*key)) {
+        return Err(format!("Conflicting directory in the comparison: {path}"));
+    }
     let mut keys: Vec<&String> = l.keys().chain(r.keys()).collect();
     keys.sort();
     keys.dedup();
-    keys.into_iter()
+    Ok(keys.into_iter()
         .map(|k| {
             let a = l.get(k);
             let b = r.get(k);
@@ -101,13 +134,15 @@ pub fn compare(left: &Path, right: &Path, subdirs: bool, mask: &MaskSet, ignore_
             let rel = a.or(b).map(|(s, _, _)| s.clone()).unwrap_or_default();
             Item {
                 rel,
+                left_rel: a.map(|(path, _, _)| path.clone()),
+                right_rel: b.map(|(path, _, _)| path.clone()),
                 left: a.map(|(_, s, t)| (*s, *t)),
                 right: b.map(|(_, s, t)| (*s, *t)),
                 state,
                 action: default_action(state),
             }
         })
-        .collect()
+        .collect())
 }
 
 pub enum SyncResult {
@@ -124,7 +159,7 @@ pub struct SyncTool {
     ignore_date: bool,
     show: [bool; 4],
     items: Vec<Item>,
-    running: Option<Receiver<Vec<Item>>>,
+    running: Option<Receiver<Result<Vec<Item>, String>>>,
     status: String,
 }
 
@@ -145,6 +180,8 @@ impl SyncTool {
 
     fn start(&mut self, ctx: &egui::Context) {
         let (l, r) = (PathBuf::from(self.left.trim()), PathBuf::from(self.right.trim()));
+        self.items.clear();
+        self.running = None;
         if !l.is_dir() || !r.is_dir() {
             self.status = "Both directories must exist.".into();
             return;
@@ -156,7 +193,6 @@ impl SyncTool {
             ctx.request_repaint();
         });
         self.running = Some(rx);
-        self.items.clear();
         self.status = "Comparing...".into();
     }
 
@@ -173,37 +209,51 @@ impl SyncTool {
         (0..self.items.len()).filter(|&i| self.visible(&self.items[i])).collect()
     }
 
-    fn transfers<'a>(&'a self, rows: &'a [usize]) -> impl Iterator<Item = (&'a str, Action)> {
+    fn transfers<'a>(&'a self, rows: &'a [usize]) -> impl Iterator<Item = &'a Item> {
         rows.iter().filter_map(|&i| {
             let item = &self.items[i];
-            (item.action != Action::None).then_some((item.rel.as_str(), item.action))
+            (item.action != Action::None).then_some(item)
         })
     }
 
     fn pairs(&self, rows: &[usize]) -> Vec<(PathBuf, PathBuf)> {
         let (left, right) = (Path::new(self.left.trim()), Path::new(self.right.trim()));
-        self.transfers(rows).map(|(rel, action)| {
-            let (from, to) = if action == Action::ToRight { (left, right) } else { (right, left) };
-            (from.join(rel), to.join(rel))
+        self.transfers(rows).map(|item| {
+            let l = left.join(item.left_rel.as_deref().unwrap_or(&item.rel));
+            let r = right.join(item.right_rel.as_deref().unwrap_or(&item.rel));
+            if item.action == Action::ToRight { (l, r) } else { (r, l) }
         }).collect()
     }
 
     pub fn ui(&mut self, ui: &mut Ui, pal: &Palette) -> SyncResult {
         if let Some(rx) = &self.running {
-            if let Ok(items) = rx.try_recv() {
-                let count = |s: State| items.iter().filter(|i| i.state == s).count();
-                self.status = format!(
-                    "{} files: {} equal, {} newer left, {} newer right, {} different, {} left only, {} right only",
-                    items.len(),
-                    count(State::Equal),
-                    count(State::LeftNewer),
-                    count(State::RightNewer),
-                    count(State::Differ),
-                    count(State::LeftOnly),
-                    count(State::RightOnly)
-                );
-                self.items = items;
-                self.running = None;
+            match rx.try_recv() {
+                Ok(Ok(items)) => {
+                    let count = |s: State| items.iter().filter(|i| i.state == s).count();
+                    self.status = format!(
+                        "{} files: {} equal, {} newer left, {} newer right, {} different, {} left only, {} right only",
+                        items.len(),
+                        count(State::Equal),
+                        count(State::LeftNewer),
+                        count(State::RightNewer),
+                        count(State::Differ),
+                        count(State::LeftOnly),
+                        count(State::RightOnly)
+                    );
+                    self.items = items;
+                    self.running = None;
+                }
+                Ok(Err(error)) => {
+                    self.status = format!("Comparison stopped. {error}");
+                    self.items.clear();
+                    self.running = None;
+                }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    self.status = "Comparison stopped before producing a result.".into();
+                    self.items.clear();
+                    self.running = None;
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
             }
         }
         let mut changed = false;
@@ -303,8 +353,8 @@ impl SyncTool {
             }));
         });
         let (mut to_right, mut to_left) = (0usize, 0usize);
-        for (_, action) in self.transfers(&rows) {
-            if action == Action::ToRight { to_right += 1 } else { to_left += 1 }
+        for item in self.transfers(&rows) {
+            if item.action == Action::ToRight { to_right += 1 } else { to_left += 1 }
         }
         let mut result = SyncResult::Open;
         ui.add_space(8.0);
@@ -354,7 +404,7 @@ mod tests {
         touch(&l.join("changed"), b"new", 10);
         touch(&r.join("changed"), b"old", 2000);
         let mut tool = SyncTool::new(&l, &r);
-        tool.items = compare(&l, &r, true, &MaskSet::parse("*.*"), false);
+        tool.items = compare(&l, &r, true, &MaskSet::parse("*.*"), false).unwrap();
         tool.show = [false, false, true, false];
         let pairs = tool.pairs(&tool.visible_rows());
         assert_eq!(pairs, [(l.join("new"), r.join("new"))]);
@@ -380,7 +430,7 @@ mod tests {
         touch(&r.join("only_right.txt"), b"r", 10);
         touch(&l.join("size.txt"), b"aa", 1000);
         touch(&r.join("size.txt"), b"a", 1000);
-        let items = compare(&l, &r, true, &MaskSet::parse("*.*"), false);
+        let items = compare(&l, &r, true, &MaskSet::parse("*.*"), false).unwrap();
         let state = |name: &str| items.iter().find(|i| i.rel.to_lowercase().ends_with(name)).unwrap().state;
         assert_eq!(state("same.txt"), State::Equal);
         assert_eq!(state("newer.txt"), State::LeftNewer);
@@ -388,7 +438,53 @@ mod tests {
         assert_eq!(state("only_right.txt"), State::RightOnly);
         assert_eq!(state("size.txt"), State::Differ);
         assert_eq!(items.iter().find(|i| i.state == State::LeftNewer).unwrap().action, Action::ToRight);
-        let flat = compare(&l, &r, false, &MaskSet::parse("*.*"), false);
+        let flat = compare(&l, &r, false, &MaskSet::parse("*.*"), false).unwrap();
         assert!(flat.iter().all(|i| !i.rel.contains('\\')));
+        let mut tool = SyncTool::new(&l, &r);
+        tool.items = items;
+        assert!(tool.pairs(&tool.visible_rows()).contains(&(l.join("newer.txt"), r.join("NEWER.txt"))));
+    }
+
+    #[test]
+    fn unavailable_root_and_redirected_subtree_stop_comparison() {
+        let dir = tempfile::tempdir().unwrap();
+        let left = dir.path().join("left");
+        let right = dir.path().join("right");
+        touch(&left.join("linked").join("important"), b"original", 10);
+        let mask = MaskSet::parse("*.*");
+        assert!(compare(&left, &right, true, &mask, false).unwrap_err().contains("right"));
+        let mut tool = SyncTool::new(&left, &right);
+        std::fs::create_dir(&right).unwrap();
+        tool.items = compare(&left, &right, true, &mask, false).unwrap();
+        assert!(!tool.pairs(&tool.visible_rows()).is_empty());
+        std::fs::remove_dir(&right).unwrap();
+        tool.start(&egui::Context::default());
+        assert!(tool.pairs(&tool.visible_rows()).is_empty());
+        std::fs::create_dir(&right).unwrap();
+        let junction = right.join("linked");
+        let result = std::process::Command::new("cmd.exe").args(["/C", "mklink", "/J"])
+            .arg(&junction).arg(left.join("linked")).output().unwrap();
+        assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
+        assert!(compare(&left, &right, true, &mask, false).unwrap_err().contains("reparse point"));
+    }
+
+    #[test]
+    fn directory_case_conflict_stops_comparison_before_generating_pairs() {
+        let dir = tempfile::tempdir().unwrap();
+        let left = dir.path().join("left");
+        let right = dir.path().join("right");
+        touch(&left.join("Sub").join("leaf"), b"left", 10);
+        touch(&right.join("sub").join("leaf"), b"right", 10);
+        assert!(compare(&left, &right, true, &MaskSet::parse("*.*"), false)
+            .unwrap_err().contains("Conflicting directory"));
+    }
+
+    #[test]
+    fn case_sensitive_listing_cannot_silently_discard_one_of_two_names() {
+        let mut names = BTreeMap::new();
+        let root = Path::new(r"C:\test");
+        check_name(&mut names, root, &"A.txt".to_lowercase(), "A.txt").unwrap();
+        let error = check_name(&mut names, root, &"a.txt".to_lowercase(), "a.txt").unwrap_err();
+        assert!(error.contains("A.txt and a.txt"));
     }
 }

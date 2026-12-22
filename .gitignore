@@ -3,6 +3,7 @@
 *.pdb
 
 # Private, local-only material (not for the public repository)
+/docs/totalcmd-help/
 /inspiration/
 /AGENTS.md
 

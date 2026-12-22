@@ -149,6 +149,47 @@ pub(crate) fn hash_file(algorithm: Algorithm, path: &Path, cancel: Option<&Atomi
     }
 }
 
+pub(crate) fn output_path(dir: &Path, files: &[PathBuf], algorithm: Algorithm) -> PathBuf {
+    let base = if let [file] = files { file.file_name() } else { dir.file_name() };
+    let mut name = base.unwrap_or(std::ffi::OsStr::new("checksums")).to_os_string();
+    name.push(".");
+    name.push(algorithm.extension());
+    dir.join(name)
+}
+
+pub(crate) fn create_manifest(
+    dir: &Path, files: &[PathBuf], out: &Path, algorithm: Algorithm, replace: bool, cancel: &AtomicBool,
+) -> io::Result<usize> {
+    use std::io::Write;
+    let (mut file, temp) = crate::archive::temp_output(dir)?;
+    let out_canonical = out.canonicalize().ok();
+    let mut count = 0;
+    for path in files {
+        if path == out || (out_canonical.is_some() && path.canonicalize().ok() == out_canonical) {
+            continue;
+        }
+        let relative = path.strip_prefix(dir).map_err(|_| io::Error::other(format!("Outside the checksum folder: {}", path.display())))?;
+        let hash = hash_file(algorithm, path, Some(cancel))
+            .map_err(|e| if e.kind() == io::ErrorKind::Interrupted { e } else { io::Error::other(format!("{}: {e}", path.display())) })?;
+        writeln!(file, "{}\r", algorithm.manifest_line(&relative.to_string_lossy(), &hash))?;
+        count += 1;
+    }
+    if count == 0 {
+        return Err(io::Error::other("No checksums were calculated"));
+    }
+    file.sync_all()?;
+    drop(file);
+    if cancel.load(Ordering::Relaxed) {
+        return Err(io::ErrorKind::Interrupted.into());
+    }
+    if replace {
+        crate::safe_output::replace(&temp, out)?;
+    } else {
+        temp.persist_noclobber(out).map_err(|e| e.error)?;
+    }
+    Ok(count)
+}
+
 fn read_chunks(path: &Path, cancel: Option<&AtomicBool>, mut update: impl FnMut(&[u8])) -> io::Result<()> {
     let mut file = File::open(path)?;
     if !file.metadata()?.is_file() {
@@ -165,6 +206,32 @@ fn read_chunks(path: &Path, cancel: Option<&AtomicBool>, mut update: impl FnMut(
         }
         update(&buf[..n]);
     }
+}
+
+#[cfg(test)]
+#[test]
+fn manifest_replacement_requires_complete_input_and_explicit_consent() {
+    use std::os::windows::fs::OpenOptionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let input = dir.path().join("input");
+    let missing = dir.path().join("missing");
+    let target = dir.path().join("manifest.sfv");
+    fs::write(&input, b"input").unwrap();
+    fs::write(&target, b"original").unwrap();
+    let cancel = AtomicBool::new(false);
+    let inputs = [input.clone(), target.clone()];
+    let locked = fs::OpenOptions::new().read(true).share_mode(3).open(&target).unwrap();
+    assert!(create_manifest(dir.path(), &inputs, &target, Algorithm::Crc32, true, &cancel).is_err());
+    drop(locked);
+    assert!(create_manifest(dir.path(), &[input, missing], &target, Algorithm::Crc32, true, &cancel).is_err());
+    assert!(create_manifest(dir.path(), &inputs, &target, Algorithm::Crc32, false, &cancel).is_err());
+    cancel.store(true, Ordering::Relaxed);
+    assert_eq!(create_manifest(dir.path(), &inputs, &target, Algorithm::Crc32, true, &cancel).unwrap_err().kind(), io::ErrorKind::Interrupted);
+    assert_eq!(fs::read(&target).unwrap(), b"original");
+    assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 2);
+    cancel.store(false, Ordering::Relaxed);
+    assert_eq!(create_manifest(dir.path(), &inputs, &target, Algorithm::Crc32, true, &cancel).unwrap(), 1);
+    assert!(fs::read_to_string(&target).unwrap().starts_with("input "));
 }
 
 fn parse_line(algorithm: Algorithm, line: &str) -> Option<(&str, &str)> {

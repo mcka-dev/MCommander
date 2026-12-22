@@ -11,7 +11,6 @@ use crate::archive::{self, AddItem, ArchiveIndex};
 use crate::mask::apply_rename_mask;
 use crate::win::file_operation::{Action, CopyItem};
 use std::collections::HashSet;
-use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
@@ -651,9 +650,8 @@ impl Worker {
             p.cur_done = 0;
             p.cur_total = size;
         });
-        // A read-only target would make CopyFileEx fail with access denied.
-        clear_readonly(target);
-        let result = copy_file_with_progress(src, target, self.sh.cancel.flag(), |done| {
+        let destination_missing = matches!(target.symlink_metadata(), Err(e) if e.kind() == std::io::ErrorKind::NotFound);
+        let result = copy_staged(src, target, self.sh.cancel.flag(), |done| {
             self.update(|p| {
                 p.cur_done = done;
                 p.bytes_done = base + done;
@@ -661,7 +659,14 @@ impl Worker {
         });
         // On a cross-volume move the Shell must own both steps if copying was
         // denied. Never infer permission to delete from a Shell copy result.
-        let ok = if !move_source {
+        let ok = if result.is_err() && !destination_missing {
+            // A direct Shell retry could truncate an existing destination.
+            self.item_done(result.map_err(|e| if self.cancelled() || e.kind() == std::io::ErrorKind::Interrupted {
+                CANCELLED.into()
+            } else {
+                format!("{}: {e}", target.display())
+            }))?
+        } else if !move_source {
             self.copy_result(result, src, target)?
         } else if result.is_err() {
             self.item_done(self.retry_denied(result, Action::Move(src, target)))?
@@ -702,7 +707,6 @@ impl Worker {
             }
             match self.resolve(&target, meta.len(), meta.modified().ok()) {
                 Resolution::Write => {
-                    clear_readonly(&target);
                     if target.is_dir() {
                         self.error(format!("{}: a directory with this name exists", target.display()));
                         return Ok(false);
@@ -720,7 +724,11 @@ impl Worker {
             p.current = src.to_string_lossy().into_owned();
             p.target = target.to_string_lossy().into_owned();
         });
-        let result = std::fs::rename(src, &target);
+        let result = if meta.is_dir() || case_rename {
+            std::fs::rename(src, &target)
+        } else {
+            crate::safe_output::replace(src, &target)
+        };
         // WSL UNC can report ERROR_GEN_FAILURE for a cross-device rename.
         // Confirm the Linux mounts before falling back to copy-and-delete.
         let error = result.as_ref().err().and_then(std::io::Error::raw_os_error);
@@ -800,7 +808,7 @@ impl Worker {
                     return Ok(true);
                 };
                 match self.resolve(&target, it.size, it.modified) {
-                    Resolution::Write => clear_readonly(&target),
+                    Resolution::Write => {}
                     Resolution::Skip => {
                         complete = false;
                         self.skip_file(it.size);
@@ -818,40 +826,34 @@ impl Worker {
                     p.cur_done = 0;
                     p.cur_total = it.size;
                 });
-                let mut direct = false;
                 let res = (|| -> std::io::Result<Option<tempfile::TempPath>> {
-                    // A solid archive cannot be rewound. Stage only entries denied at
-                    // the destination and finish decoding before requesting elevation.
-                    let (mut out, tmp) = batch.open(&target)?;
-                    direct = tmp.is_none();
-                    let mut done = 0u64;
-                    loop {
-                        let n = data.read(&mut buf)?;
-                        if n == 0 {
-                            break;
-                        }
-                        out.write_all(&buf[..n])?;
-                        done += n as u64;
+                    let (mut out, tmp, local) = batch.open(&target)?;
+                    extraction::write_entry(data, &mut out, &mut buf, it.size, |done, n| {
                         self.update(|p| {
                             p.cur_done = done;
                             p.bytes_done += n as u64;
                         });
-                        if self.cancelled() {
-                            return Err(std::io::Error::new(std::io::ErrorKind::Interrupted, "cancelled"));
-                        }
-                    }
+                        !self.cancelled()
+                    })?;
                     if let Some(t) = it.modified {
                         let _ = out.set_modified(t);
                     }
-                    Ok(tmp)
+                    out.sync_all()?;
+                    drop(out);
+                    if self.cancelled() {
+                        return Err(std::io::ErrorKind::Interrupted.into());
+                    }
+                    if local {
+                        crate::safe_output::replace(&tmp, &target)?;
+                        Ok(None)
+                    } else {
+                        Ok(Some(tmp))
+                    }
                 })();
                 match res {
                     Ok(None) => self.update(|p| p.files_done += 1),
                     Ok(Some(temp)) => batch.files.push((temp, target)),
                     Err(_) if self.cancelled() => {
-                        if direct {
-                            let _ = std::fs::remove_file(&target);
-                        }
                         cancelled = true;
                         return Ok(false);
                     }
@@ -1321,6 +1323,26 @@ fn auto_rename_inner(name: &str, existing: &HashSet<&str>) -> String {
     (1..).map(|i| format!("{stem}({i}){ext}")).find(|n| !existing.contains(n.as_str())).unwrap()
 }
 
+fn copy_staged(src: &Path, dst: &Path, cancel: &AtomicBool, progress: impl FnMut(u64)) -> std::io::Result<()> {
+    prepare_copy(dst, cancel, |temp| copy_file_with_progress(src, temp, cancel, progress))
+}
+
+fn prepare_copy(dst: &Path, cancel: &AtomicBool, copy: impl FnOnce(&Path) -> std::io::Result<()>) -> std::io::Result<()> {
+    let parent = dst.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
+    let stage = tempfile::Builder::new().prefix("mc-copy-").tempdir_in(parent)?;
+    let temp = stage.path().join("file");
+    let result = copy(&temp).and_then(|()| {
+        if cancel.load(Ordering::Relaxed) {
+            return Err(std::io::ErrorKind::Interrupted.into());
+        }
+        crate::safe_output::replace(&temp, dst)
+    });
+    if result.is_err() {
+        clear_readonly(&temp);
+    }
+    result
+}
+
 /// CopyFileExW with a progress callback and cancellation.
 fn copy_file_with_progress(src: &Path, dst: &Path, cancel: &AtomicBool, mut progress: impl FnMut(u64)) -> std::io::Result<()> {
     use windows::Win32::Foundation::HANDLE;
@@ -1366,7 +1388,80 @@ fn copy_file_with_progress(src: &Path, dst: &Path, cancel: &AtomicBool, mut prog
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::Write;
     use std::time::Duration;
+
+    #[test]
+    fn interrupted_copy_keeps_readonly_destination_and_source() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("source");
+        let dst = dir.path().join("target");
+        let data = vec![42; 4 * 1024 * 1024];
+        std::fs::write(&src, &data).unwrap();
+        std::fs::write(&dst, b"original").unwrap();
+        let mut permissions = dst.metadata().unwrap().permissions();
+        permissions.set_readonly(true);
+        std::fs::set_permissions(&dst, permissions).unwrap();
+        let cancel = AtomicBool::new(false);
+        let result = copy_staged(&src, &dst, &cancel, |bytes| {
+            if bytes > 0 {
+                cancel.store(true, Ordering::Relaxed);
+            }
+        });
+        assert!(cancel.load(Ordering::Relaxed));
+        assert!(result.is_err());
+        assert_eq!(std::fs::read(&dst).unwrap(), b"original");
+        assert!(dst.metadata().unwrap().permissions().readonly());
+        assert_eq!(std::fs::read(&src).unwrap(), data);
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 2);
+        let full = prepare_copy(&dst, &AtomicBool::new(false), |temp| {
+            std::fs::write(temp, b"partial")?;
+            Err(std::io::ErrorKind::StorageFull.into())
+        });
+        assert_eq!(full.unwrap_err().kind(), std::io::ErrorKind::StorageFull);
+        assert_eq!(std::fs::read(&dst).unwrap(), b"original");
+        assert!(dst.metadata().unwrap().permissions().readonly());
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 2);
+
+        use std::os::windows::fs::OpenOptionsExt;
+        let locked = std::fs::OpenOptions::new().read(true).share_mode(3).open(&dst).unwrap();
+        cancel.store(false, Ordering::Relaxed);
+        assert!(copy_staged(&src, &dst, &cancel, |_| {}).is_err());
+        drop(locked);
+        assert_eq!(std::fs::read(&dst).unwrap(), b"original");
+        assert!(dst.metadata().unwrap().permissions().readonly());
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 2);
+        copy_staged(&src, &dst, &cancel, |_| {}).unwrap();
+        assert_eq!(std::fs::read(&dst).unwrap(), data);
+    }
+
+    #[test]
+    fn corrupt_zip_move_preserves_existing_file_and_archive() {
+        use zip::write::SimpleFileOptions;
+        let dir = tempfile::tempdir().unwrap();
+        let zip = dir.path().join("bad.zip");
+        let mut writer = zip::ZipWriter::new(std::fs::File::create(&zip).unwrap());
+        writer.start_file("file.txt", SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored)).unwrap();
+        writer.write_all(b"archive test payload").unwrap();
+        drop(writer.finish().unwrap());
+        let mut bytes = std::fs::read(&zip).unwrap();
+        let offset = bytes.windows(b"archive test payload".len()).position(|w| w == b"archive test payload").unwrap();
+        bytes[offset] ^= 1;
+        std::fs::write(&zip, &bytes).unwrap();
+        let dst = dir.path().join("file.txt");
+        std::fs::write(&dst, b"original").unwrap();
+        let progress = run(OpRequest {
+            kind: OpKind::Move,
+            sources: vec![Source::Archive { archive: zip.clone(), inner: "file.txt".into(), is_dir: false }],
+            dest: Some(Dest::Dir(dir.path().into())),
+            mask: "*.*".into(),
+        });
+        assert!(!progress.errors.is_empty(), "CRC error was not reported");
+        assert!(progress.done_sources.is_empty());
+        assert_eq!(std::fs::read(dst).unwrap(), b"original");
+        assert_eq!(std::fs::read(zip).unwrap(), bytes);
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 2);
+    }
 
     fn run(req: OpRequest) -> Progress {
         run_with_conflict(req, Decision::OverwriteAll)

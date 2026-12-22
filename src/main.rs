@@ -3,6 +3,7 @@
 
 mod app;
 mod archive;
+mod attributes;
 mod bar_ui;
 mod buttonbar;
 mod checksum;
@@ -24,6 +25,7 @@ mod remote_permissions;
 mod remote_properties;
 mod remote_ui;
 mod rename;
+mod safe_output;
 mod search;
 mod septree;
 mod sync;

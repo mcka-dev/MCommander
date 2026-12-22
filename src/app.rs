@@ -177,7 +177,6 @@ pub enum BgMsg {
     DriveInfo { letter: char, label: Option<String>, space: Option<(u64, u64)> },
     Occupied { cancel: Arc<AtomicBool>, space: vfs::OccupiedSpace },
     Message { title: String, text: String, error: bool },
-    Refresh,
     /// A background directory listing finished (slow drives, servers).
     Listed { tab_id: u64, generation: u64, loc: Location, resolved: Option<Location>, listing: crate::panel::Listing, focus: Option<String>, target: ListingTarget, opts: ListOptions },
     /// Mapped resources found while Windows is still discovering the network.
@@ -1331,7 +1330,6 @@ impl App {
                 BgMsg::Message { title, text, error } => {
                     self.dialog = Some(Dialog::Message { title, text, error });
                 }
-                BgMsg::Refresh => self.refresh_all(),
                 BgMsg::Listed { tab_id, generation, loc, resolved, listing, focus, target, opts } => self.finish_listing((tab_id, generation), loc, (listing, resolved), focus, target, opts),
                 BgMsg::NetworkSeed { tab_id, generation, entries } => {
                     let opts = self.list_opts();
@@ -3443,54 +3441,11 @@ impl App {
     fn checksum(&mut self) {
         let side = self.active;
         let Some(dir) = self.atab().loc.fs_path().map(Path::to_path_buf) else { return };
-        let files: Vec<PathBuf> = self.sources(side).into_iter().filter_map(|s| if let Source::Fs(p) = s { Some(p) } else { None }).filter(|p| p.is_file()).collect();
+        let files: Vec<PathBuf> = self.sources(side).into_iter().filter_map(|s| if let Source::Fs(p) = s { Some(p) } else { None })
+            .filter(|p| !p.metadata().is_ok_and(|meta| meta.is_dir())).collect();
         if !files.is_empty() {
             self.dialog = Some(Dialog::CreateChecksums { dir, files, algorithm: Algorithm::Sha256 });
         }
-    }
-
-    pub(crate) fn create_checksums(&mut self, dir: PathBuf, files: Vec<PathBuf>, algorithm: Algorithm) {
-        let tx = self.bg_tx.clone();
-        let ctx = self.ctx_clone();
-        let label = algorithm.label();
-        self.toast(format!("Calculating {label}..."));
-        std::thread::spawn(move || {
-            let base = if files.len() == 1 { files[0].file_name() } else { dir.file_name() };
-            let mut manifest_name = base.map_or_else(|| "checksums".into(), std::ffi::OsStr::to_os_string);
-            manifest_name.push(".");
-            manifest_name.push(algorithm.extension());
-            let out = dir.join(manifest_name);
-            let mut lines = Vec::new();
-            let mut errors = Vec::new();
-            for f in files.iter().filter(|f| **f != out) {
-                let Ok(relative) = f.strip_prefix(&dir) else {
-                    errors.push(format!("{}: File is outside the checksum folder", f.display()));
-                    continue;
-                };
-                match crate::checksum::hash_file(algorithm, f, None) {
-                    Ok(hash) => lines.push(algorithm.manifest_line(&relative.to_string_lossy(), &hash)),
-                    Err(e) => errors.push(format!("{}: {e}", f.display())),
-                }
-            }
-            let mut text = lines.join("\n");
-            if lines.is_empty() {
-                errors.push("No checksums were calculated".into());
-            } else {
-                match std::fs::write(&out, lines.join("\r\n") + "\r\n") {
-                    Ok(()) => text.push_str(&format!("\n\nWritten to {}", out.display())),
-                    Err(e) => errors.push(format!("{}: {e}", out.display())),
-                }
-            }
-            if !errors.is_empty() {
-                if !text.is_empty() {
-                    text.push_str("\n\n");
-                }
-                text.push_str(&format!("Errors:\n{}", errors.join("\n")));
-            }
-            let _ = tx.send(BgMsg::Message { title: format!("Checksum ({label})"), text, error: !errors.is_empty() });
-            let _ = tx.send(BgMsg::Refresh);
-            ctx.request_repaint();
-        });
     }
 
     fn verify_checksums(&mut self) {

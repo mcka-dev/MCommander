@@ -535,6 +535,19 @@ impl JobSession {
             r => r,
         }
     }
+
+    /// A mutation with an unknown outcome must be inspected before retrying.
+    pub fn call_once<T>(&mut self, f: impl FnOnce(&mut dyn RemoteFs) -> io::Result<T>) -> io::Result<T> {
+        self.check_cancel()?;
+        if self.fs.is_none() {
+            self.fs = Some(self.reconnect()?);
+        }
+        let result = f(self.fs.as_mut().unwrap().as_mut());
+        if result.as_ref().is_err_and(is_disconnect) {
+            self.fs = None;
+        }
+        result
+    }
 }
 
 impl Drop for JobSession {

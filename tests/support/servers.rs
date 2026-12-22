@@ -75,6 +75,7 @@ pub fn ftp_on(root: &Path, tls: Option<&TlsFiles>, port: u16) -> u16 {
 pub struct SftpServer {
     pub port: u16,
     pub host_key: PublicKey,
+    pub commit_attempts: Arc<std::sync::atomic::AtomicUsize>,
 }
 
 /// Starts an SFTP server for `user` / `password` serving `root`.
@@ -83,6 +84,20 @@ pub fn sftp(root: &Path, user: &str, password: &str) -> SftpServer {
 }
 
 pub fn sftp_on(root: &Path, user: &str, password: &str, port: u16) -> SftpServer {
+    sftp_with_fault(root, user, password, port, SftpFault::None)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum SftpFault {
+    None,
+    RefuseUpload,
+    PartialUpload,
+    SlowUpload,
+    RefuseCommit,
+    CommitWithoutSuccessReply,
+}
+
+pub fn sftp_with_fault(root: &Path, user: &str, password: &str, port: u16, fault: SftpFault) -> SftpServer {
     let key = PrivateKey::new(KeypairData::Ed25519(Ed25519Keypair::from_seed(&[42u8; 32])), "test").unwrap();
     let host_key = key.public_key().clone();
     let config = Arc::new(russh::server::Config {
@@ -94,16 +109,19 @@ pub fn sftp_on(root: &Path, user: &str, password: &str, port: u16) -> SftpServer
     let listener = std::net::TcpListener::bind(("127.0.0.1", port)).unwrap();
     let port = listener.local_addr().unwrap().port();
     listener.set_nonblocking(true).unwrap();
+    let commit_attempts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let mut server = SshServer {
         root: root.to_path_buf(), user: user.into(), password: password.into(),
         modes: Arc::new(Mutex::new(HashMap::new())),
+        fault,
+        commit_attempts: commit_attempts.clone(),
     };
     runtime().spawn(async move {
         let listener = tokio::net::TcpListener::from_std(listener).unwrap();
         let _ = server.run_on_socket(config, &listener).await;
     });
     wait_for(port);
-    SftpServer { port, host_key }
+    SftpServer { port, host_key, commit_attempts }
 }
 
 #[derive(Clone)]
@@ -112,6 +130,8 @@ struct SshServer {
     user: String,
     password: String,
     modes: Arc<Mutex<HashMap<PathBuf, u32>>>,
+    fault: SftpFault,
+    commit_attempts: Arc<std::sync::atomic::AtomicUsize>,
 }
 
 impl russh::server::Server for SshServer {
@@ -165,6 +185,7 @@ impl russh::server::Handler for SshSession {
                 session.channel_success(channel_id)?;
                 russh_sftp::server::run(channel.into_stream(), SftpDir {
                     root: self.server.root.clone(), handles: HashMap::new(), modes: self.server.modes.clone(), next: 1,
+                    fault: self.server.fault, commit_attempts: self.server.commit_attempts.clone(),
                 }).await;
             }
             _ => session.channel_failure(channel_id)?,
@@ -184,6 +205,8 @@ struct SftpDir {
     handles: HashMap<String, Open>,
     modes: Arc<Mutex<HashMap<PathBuf, u32>>>,
     next: u64,
+    fault: SftpFault,
+    commit_attempts: Arc<std::sync::atomic::AtomicUsize>,
 }
 
 fn status(id: u32) -> Status {
@@ -271,6 +294,9 @@ impl russh_sftp::server::Handler for SftpDir {
     }
 
     async fn open(&mut self, id: u32, filename: String, pflags: OpenFlags, _attrs: FileAttributes) -> Result<Handle, Self::Error> {
+        if self.fault == SftpFault::RefuseUpload && filename.ends_with("/incoming") {
+            return Err(StatusCode::PermissionDenied);
+        }
         let f = std::fs::OpenOptions::new()
             .read(pflags.contains(OpenFlags::READ))
             .write(pflags.contains(OpenFlags::WRITE))
@@ -296,6 +322,13 @@ impl russh_sftp::server::Handler for SftpDir {
     async fn write(&mut self, id: u32, handle: String, offset: u64, data: Vec<u8>) -> Result<Status, Self::Error> {
         let Some(Open::File(f)) = self.handles.get_mut(&handle) else { return Err(StatusCode::Failure) };
         f.seek(SeekFrom::Start(offset)).map_err(code)?;
+        if self.fault == SftpFault::PartialUpload {
+            f.write_all(&data[..data.len().min(2)]).map_err(code)?;
+            return Err(StatusCode::Failure);
+        }
+        if self.fault == SftpFault::SlowUpload {
+            tokio::time::sleep(Duration::from_millis(40)).await;
+        }
         f.write_all(&data).map_err(code)?;
         Ok(status(id))
     }
@@ -349,11 +382,21 @@ impl russh_sftp::server::Handler for SftpDir {
     }
 
     async fn rename(&mut self, id: u32, oldpath: String, newpath: String) -> Result<Status, Self::Error> {
+        let commit = oldpath == "/sub dir/hello.txt" && newpath == "/hello.txt";
+        if commit {
+            self.commit_attempts.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+        if commit && self.fault == SftpFault::RefuseCommit {
+            return Err(StatusCode::Failure);
+        }
         let to = self.real(&newpath);
         if to.exists() {
             return Err(StatusCode::Failure);
         }
         std::fs::rename(self.real(&oldpath), to).map_err(code)?;
+        if commit && self.fault == SftpFault::CommitWithoutSuccessReply {
+            return Err(StatusCode::ConnectionLost);
+        }
         Ok(status(id))
     }
 }

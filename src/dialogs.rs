@@ -1,6 +1,7 @@
 //! Modal dialogs, including job progress and the overwrite prompt.
 
 use crate::app::App;
+use crate::attributes::BITS as ATTR_BITS;
 use crate::checksum::Algorithm;
 use crate::config::{Config, HotlistEntry, QuickSearchMode, ThemeMode};
 use crate::{fonts, format};
@@ -35,6 +36,7 @@ pub enum ConfirmAction {
     SaveSite(Box<crate::remote::sites::Site>),
     /// Upload an edited temporary copy back to its server directory.
     Upload(PathBuf, std::sync::Arc<crate::remote::Connection>, String),
+    ReplaceChecksum { dir: PathBuf, files: Vec<PathBuf>, out: PathBuf, algorithm: Algorithm },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -65,6 +67,42 @@ pub(crate) struct ChecksumDialog {
     only_errors: bool,
 }
 
+pub(crate) struct FileChange {
+    title: &'static str,
+    result: Receiver<(String, bool)>,
+    cancel: Arc<AtomicBool>,
+}
+
+impl FileChange {
+    fn start(ctx: &Context, title: &'static str, work: impl FnOnce(&AtomicBool) -> (String, bool) + Send + 'static) -> Dialog {
+        let (tx, result) = mpsc::channel();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let flag = cancel.clone();
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            let _ = tx.send(work(&flag));
+            ctx.request_repaint();
+        });
+        Dialog::FileChange(Self { title, result, cancel })
+    }
+
+    fn checksums(ctx: &Context, dir: PathBuf, files: Vec<PathBuf>, out: PathBuf, algorithm: Algorithm, replace: bool) -> Dialog {
+        Self::start(ctx, "Create checksum files", move |cancel| {
+            match crate::checksum::create_manifest(&dir, &files, &out, algorithm, replace, cancel) {
+                Ok(count) => (format!("Wrote {count} checksum(s) to {}", out.display()), false),
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => ("Cancelled. No checksum file was replaced.".into(), false),
+                Err(e) => (format!("{}: {e}", out.display()), true),
+            }
+        })
+    }
+}
+
+impl Drop for FileChange {
+    fn drop(&mut self) {
+        self.cancel.store(true, Ordering::Relaxed);
+    }
+}
+
 impl Drop for ChecksumDialog {
     fn drop(&mut self) {
         self.cancel.store(true, Ordering::Relaxed);
@@ -84,6 +122,7 @@ pub enum Dialog {
     },
     CreateChecksums { dir: PathBuf, files: Vec<PathBuf>, algorithm: Algorithm },
     ChecksumVerification(ChecksumDialog),
+    FileChange(FileChange),
     Confirm { title: String, text: String, action: ConfirmAction },
     Input { kind: InputKind, prompt: String, text: String, history: Vec<String>, init: bool },
     Transfer { mv: bool, sources: Vec<Source>, label: String, target: String, src_dir: Option<PathBuf>, init: bool },
@@ -114,13 +153,6 @@ pub enum Dialog {
     /// Edit "?" parameters before a button's program starts.
     RunParams(Box<crate::bar_ui::PendingRun>),
 }
-
-const ATTR_BITS: [(u32, &str); 4] = [
-    (format::ATTR_READONLY, "Read only"),
-    (format::ATTR_ARCHIVE, "Archive"),
-    (format::ATTR_HIDDEN, "Hidden"),
-    (format::ATTR_SYSTEM, "System"),
-];
 
 impl Dialog {
     pub fn input(kind: InputKind, prompt: &str, text: String, history: Vec<String>) -> Dialog {
@@ -486,7 +518,17 @@ pub fn draw(app: &mut App, ctx: &Context) {
             });
             match (choice, esc) {
                 (Some(0), false) => {
-                    app.create_checksums(std::mem::take(dir), std::mem::take(files), *algorithm);
+                    let out = crate::checksum::output_path(dir, files, *algorithm);
+                    let (dir, files, algorithm) = (std::mem::take(dir), std::mem::take(files), *algorithm);
+                    app.dialog = Some(match out.symlink_metadata() {
+                        Ok(_) => Dialog::Confirm {
+                            title: "Replace checksum file".into(),
+                            text: format!("Replace the existing checksum file at {}?", out.display()),
+                            action: ConfirmAction::ReplaceChecksum { dir, files, out, algorithm },
+                        },
+                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => FileChange::checksums(ctx, dir, files, out, algorithm, false),
+                        Err(e) => Dialog::Message { title: "Create checksum files".into(), text: format!("{}: {e}", out.display()), error: true },
+                    });
                     false
                 }
                 (Some(_), _) | (_, true) => false,
@@ -494,8 +536,33 @@ pub fn draw(app: &mut App, ctx: &Context) {
             }
         }
         Dialog::ChecksumVerification(state) => checksum_dialog(ctx, &pal, state),
+        Dialog::FileChange(state) => {
+            match state.result.try_recv() {
+                Ok((text, error)) => {
+                    app.refresh_all();
+                    app.dialog = Some(Dialog::Message { title: state.title.into(), text, error });
+                    return;
+                }
+                Err(TryRecvError::Disconnected) => {
+                    app.refresh_all();
+                    app.error("The operation stopped before returning a result.");
+                    return;
+                }
+                Err(TryRecvError::Empty) => {}
+            }
+            let (r, esc) = modal(ctx, "dlg-file-change", state.title, &pal, 400.0, |ui| {
+                ui.spinner();
+                ui.label(if state.cancel.load(Ordering::Relaxed) { "Cancelling..." } else { "Working..." });
+                buttons(ui, &["Cancel"], None)
+            });
+            if r.is_some() || esc {
+                state.cancel.store(true, Ordering::Relaxed);
+            }
+            true
+        }
         Dialog::Confirm { title, text, action } => {
             let can_recycle = matches!(action, ConfirmAction::Delete(_, true));
+            let default = usize::from(matches!(action, ConfirmAction::ReplaceChecksum { .. }));
             let title = if can_recycle && ctx.input(|i| i.modifiers.shift_only()) { "Permanently delete" } else { title.as_str() };
             let (r, esc) = modal_layout(ctx, "dlg-confirm", title, &pal, 420.0, |ui| {
                 scroll_above_actions(ui, &pal, "confirmation", |ui| {
@@ -504,9 +571,9 @@ pub fn draw(app: &mut App, ctx: &Context) {
                         ui.add(egui::Label::new(RichText::new("Hold Shift when choosing Yes to bypass the recycle bin.").weak()).wrap());
                     }
                 });
-                clicked_button(ui, &["Yes", "No"], Some(0))
+                clicked_button(ui, &["Yes", "No"], Some(default))
                     .map(|(i, response)| (i, i == 0 && can_recycle && shift_on_confirmation(ui, &response)))
-                    .or_else(|| default_enter(ui).then_some((0, false)))
+                    .or_else(|| default_enter(ui).then_some((default, false)))
             });
             match (r, esc) {
                 (Some((0, permanent)), false) => {
@@ -523,6 +590,9 @@ pub fn draw(app: &mut App, ctx: &Context) {
                         }
                         ConfirmAction::Upload(local, conn, dir) => {
                             app.upload_edited(local.clone(), conn.clone(), dir.clone());
+                        }
+                        ConfirmAction::ReplaceChecksum { dir, files, out, algorithm } => {
+                            app.dialog = Some(FileChange::checksums(ctx, std::mem::take(dir), std::mem::take(files), std::mem::take(out), *algorithm, true));
                         }
                     }
                     false
@@ -689,13 +759,21 @@ pub fn draw(app: &mut App, ctx: &Context) {
             });
             match (r, esc) {
                 (Some(0), _) => {
-                    match apply_attributes(st) {
-                        Ok(n) => {
-                            app.refresh_all();
-                            app.toast(format!("Attributes changed on {n} item(s)"));
+                    let time = match st.set_time.then(|| crate::attributes::parse_time(&st.time)).transpose() {
+                        Ok(time) => time,
+                        Err(e) => { app.error(e); return; }
+                    };
+                    let (paths, flags, recursive) = (std::mem::take(&mut st.paths), st.flags, st.recursive);
+                    app.dialog = Some(FileChange::start(ctx, "Change attributes", move |cancel| {
+                        let report = crate::attributes::apply(paths, flags, time, recursive, cancel);
+                        let mut text = if report.cancelled { "Cancelled. ".to_owned() } else { String::new() };
+                        text.push_str(&format!("Changed {} item(s). Skipped {} link(s).", report.changed, report.skipped));
+                        if !report.errors.is_empty() {
+                            text.push_str("\n\n");
+                            text.push_str(&report.errors.join("\n"));
                         }
-                        Err(e) => app.error(e),
-                    }
+                        (text, !report.errors.is_empty())
+                    }));
                     false
                 }
                 (Some(_), _) | (_, true) => false,
@@ -1029,75 +1107,6 @@ fn finish_input(app: &mut App, kind: InputKind, value: String) {
             app.refresh(side);
         }
     }
-}
-
-fn apply_attributes(st: &AttrState) -> Result<usize, String> {
-    use std::os::windows::fs::MetadataExt;
-    let time = if st.set_time {
-        let dt = chrono::NaiveDateTime::parse_from_str(st.time.trim(), "%Y-%m-%d %H:%M:%S")
-            .or_else(|_| chrono::NaiveDateTime::parse_from_str(st.time.trim(), "%Y-%m-%d %H:%M"))
-            .map_err(|_| format!("Invalid date/time: {}", st.time))?;
-        use chrono::TimeZone;
-        Some(std::time::SystemTime::from(chrono::Local.from_local_datetime(&dt).earliest().ok_or("Invalid local time")?))
-    } else {
-        None
-    };
-    let mut all = Vec::new();
-    for p in &st.paths {
-        all.push(p.clone());
-        if st.recursive && p.is_dir() {
-            let mut stack = vec![p.clone()];
-            while let Some(d) = stack.pop() {
-                if let Ok(rd) = std::fs::read_dir(&d) {
-                    for e in rd.flatten() {
-                        let path = e.path();
-                        if path.is_dir() {
-                            stack.push(path.clone());
-                        }
-                        all.push(path);
-                    }
-                }
-            }
-        }
-    }
-    let mut errors = Vec::new();
-    for p in &all {
-        let Ok(meta) = std::fs::metadata(p) else { continue };
-        let mut attrs = meta.file_attributes();
-        for (i, (bit, _)) in ATTR_BITS.iter().enumerate() {
-            match st.flags[i] {
-                Some(true) => attrs |= bit,
-                Some(false) => attrs &= !bit,
-                None => {}
-            }
-        }
-        let w = crate::win::wide_path(p);
-        // Clear read-only first so the time can be written.
-        let res = unsafe {
-            windows::Win32::Storage::FileSystem::SetFileAttributesW(
-                windows::core::PCWSTR(w.as_ptr()),
-                windows::Win32::Storage::FileSystem::FILE_FLAGS_AND_ATTRIBUTES(attrs & !format::ATTR_READONLY),
-            )
-        };
-        if let Err(e) = res {
-            errors.push(format!("{}: {e}", p.display()));
-            continue;
-        }
-        if let (Some(t), false) = (time, meta.is_dir()) {
-            if let Err(e) = std::fs::OpenOptions::new().write(true).open(p).and_then(|f| f.set_modified(t)) {
-                errors.push(format!("{}: {e}", p.display()));
-            }
-        }
-        if attrs & format::ATTR_READONLY != 0 {
-            unsafe {
-                let _ = windows::Win32::Storage::FileSystem::SetFileAttributesW(
-                    windows::core::PCWSTR(w.as_ptr()),
-                    windows::Win32::Storage::FileSystem::FILE_FLAGS_AND_ATTRIBUTES(attrs),
-                );
-            }
-        }
-    }
-    if errors.is_empty() { Ok(all.len()) } else { Err(errors.join("\n")) }
 }
 
 fn hotlist_editor(
