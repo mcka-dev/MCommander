@@ -103,6 +103,49 @@ enum CopyFormat {
     Hex,
 }
 
+#[derive(Clone, Copy)]
+enum Action {
+    Open,
+    SaveAs,
+    Reload,
+    NextFile(isize),
+    Close,
+    Copy(CopyFormat),
+    SelectAll,
+    Find,
+    FindNext { backwards: bool },
+    Mode(Mode),
+    Wrap,
+    Fit,
+    Encoding(Option<u32>),
+    CodePage,
+    Position,
+}
+
+#[derive(Clone, Copy)]
+enum InputKind {
+    CodePage,
+    Position,
+}
+
+struct ViewerInput {
+    kind: InputKind,
+    text: String,
+    error: Option<&'static str>,
+    first: bool,
+}
+
+struct SaveCopy {
+    result: Receiver<io::Result<()>>,
+    cancel: Arc<AtomicBool>,
+}
+
+impl Drop for SaveCopy {
+    fn drop(&mut self) {
+        self.cancel.store(true, Ordering::Relaxed);
+    }
+}
+
 fn push_hex_byte(text: &mut String, byte: u8) {
     const DIGITS: &[u8; 16] = b"0123456789ABCDEF";
     text.push(DIGITS[(byte >> 4) as usize] as char);
@@ -346,6 +389,56 @@ fn matching_bom(bytes: &[u8], code_page: u32) -> usize {
     if bytes.starts_with(bom) { bom.len() } else { 0 }
 }
 
+fn save_file_copy(source: &Mutex<File>, target: &Path, cancel: &AtomicBool) -> io::Result<()> {
+    use std::io::Write;
+
+    let target_stamp = || match target.symlink_metadata() {
+        Ok(meta) if meta.is_file() && !crate::safe_output::is_reparse(&meta) => {
+            Ok(Some((meta.len(), meta.modified()?)))
+        }
+        Ok(_) => Err(io::Error::other("Choose a regular file as the destination.")),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error),
+    };
+    let expected = target_stamp()?;
+    let original = source.lock().unwrap().metadata()?;
+    let modified = original.modified()?;
+    let parent = target.parent().unwrap_or(Path::new("."));
+    let (mut output, temporary) = crate::archive::temp_output(parent)?;
+    let mut buffer = vec![0; 256 * 1024];
+    let mut offset = 0;
+    while offset < original.len() {
+        if cancel.load(Ordering::Relaxed) {
+            return Err(io::ErrorKind::Interrupted.into());
+        }
+        let count = (original.len() - offset).min(buffer.len() as u64) as usize;
+        {
+            let mut file = source.lock().unwrap();
+            file.seek(SeekFrom::Start(offset))?;
+            file.read_exact(&mut buffer[..count])?;
+        }
+        output.write_all(&buffer[..count])?;
+        offset += count as u64;
+    }
+    output.sync_all()?;
+    drop(output);
+    let current = source.lock().unwrap().metadata()?;
+    if current.len() != original.len() || current.modified()? != modified {
+        return Err(io::Error::other("The file changed while saving the copy."));
+    }
+    if target_stamp()? != expected {
+        return Err(io::Error::other("The destination changed while saving the copy."));
+    }
+    if cancel.load(Ordering::Relaxed) {
+        return Err(io::ErrorKind::Interrupted.into());
+    }
+    if expected.is_some() {
+        crate::safe_output::replace(&temporary, target)
+    } else {
+        crate::safe_output::move_new(&temporary, target)
+    }
+}
+
 fn caption_colors(pal: &Palette, system_theme: Option<egui::Theme>) -> Option<(Color32, Color32)> {
     let system_dark = system_theme.map(|theme| theme == egui::Theme::Dark);
     (system_dark != Some(pal.dark)).then_some((pal.face, pal.text))
@@ -381,7 +474,12 @@ impl ViewerWindow {
     }
 
     pub fn replace_file(&mut self, path: PathBuf, file: ViewerFile) {
-        self.state.lock().unwrap().load(path, file);
+        let mut viewer = self.state.lock().unwrap();
+        viewer.provider_sequence = None;
+        if viewer.sequence.as_ref().is_some_and(|paths| !paths.contains(&path)) {
+            viewer.sequence = None;
+        }
+        viewer.load(path, file);
     }
 
     pub(crate) fn set_file_sequence(&mut self, paths: Vec<PathBuf>) {
@@ -444,12 +542,12 @@ pub struct Viewer {
     page_offset: u64,
     auto_code_page: u32,
     auto_encoding: &'static str,
-    percent_text: String,
     last_rows: usize,
     lines: Vec<String>,
     encoding: String,
     code_page: Option<u32>,
-    code_page_input: String,
+    input: Option<ViewerInput>,
+    saving: Option<SaveCopy>,
     encoding_changed: bool,
     top_source: Option<(usize, usize)>,
     wrap: bool,
@@ -494,12 +592,12 @@ impl Viewer {
             page_offset: 0,
             auto_code_page: 65001,
             auto_encoding: "UTF-8",
-            percent_text: String::new(),
             last_rows: 1,
             lines: Vec::new(),
             encoding: String::new(),
             code_page: None,
-            code_page_input: String::new(),
+            input: None,
+            saving: None,
             encoding_changed: false,
             top_source: None,
             wrap: true,
@@ -640,13 +738,15 @@ impl Viewer {
             return;
         }
         self.file_search = None;
-        self.top_source = if self.mode == Mode::Text { self.visual.get(self.top).map(|&(line, from, _)| (line, from)) } else { None };
+        let position = (self.mode == Mode::Text).then(|| self.visual.get(self.top)).flatten()
+            .map(|&(line, byte, _)| (line, byte));
         self.code_page = cp;
         self.encoding_changed = true;
         self.sel = None;
         self.found = None;
         self.mode = Mode::Text;
         if self.paged { self.load_page(self.text_page); } else { self.decode_text(); }
+        self.top_source = position;
     }
 
     fn next_file(&mut self, ctx: &egui::Context, delta: isize) {
@@ -659,7 +759,7 @@ impl Viewer {
         if let Some(paths) = &self.sequence {
             let next = paths.iter().position(|path| *path == self.path)
                 .and_then(|index| index.checked_add_signed(delta)).and_then(|index| paths.get(index)).cloned();
-            if let Some(path) = next { self.open_next(ctx, path); }
+            if let Some(path) = next { self.open_path(ctx, path, false); }
             return;
         }
         let Some(dir) = self.path.parent() else { return };
@@ -670,7 +770,7 @@ impl Viewer {
             let j = i as isize + delta;
             if j >= 0 && (j as usize) < files.len() {
                 let path = files.swap_remove(j as usize);
-                self.open_next(ctx, path);
+                self.open_path(ctx, path, false);
             }
         }
     }
@@ -710,9 +810,16 @@ impl Viewer {
         }
     }
 
-    fn open_next(&mut self, ctx: &egui::Context, path: PathBuf) {
+    fn open_path(&mut self, ctx: &egui::Context, path: PathBuf, reset_sequence: bool) {
         match ViewerFile::open(&path) {
-            Ok(file) => self.load(path, file),
+            Ok(file) => {
+                if reset_sequence {
+                    self.sequence = None;
+                    self.provider_sequence = None;
+                }
+                self.load(path, file);
+                ctx.request_repaint_of(ViewportId::ROOT);
+            }
             Err(error) => {
                 self.open_error = Some((path, error));
                 ctx.request_repaint_of(ViewportId::ROOT);
@@ -1101,6 +1208,154 @@ impl Viewer {
         });
     }
 
+    fn pick_file(&mut self, ctx: &egui::Context, save: bool) {
+        if save && (self.saving.is_some() || self.provider_loading()) {
+            return;
+        }
+        let path = match crate::win::file_dialog::pick(&self.path, save) {
+            Ok(Some(path)) => path,
+            Ok(None) => return,
+            Err(error) => {
+                self.message = error.to_string();
+                return;
+            }
+        };
+        if save {
+            let source = self.file.clone();
+            let displayed = self.path.clone();
+            let cancel = Arc::new(AtomicBool::new(false));
+            let flag = cancel.clone();
+            let ctx = ctx.clone();
+            let id = self.id;
+            let (send, result) = mpsc::channel();
+            self.saving = Some(SaveCopy { result, cancel });
+            self.message = "Saving copy…".into();
+            std::thread::spawn(move || {
+                let result = if displayed.canonicalize().ok().zip(path.canonicalize().ok()).is_some_and(|(a, b)| a == b) {
+                    Err(io::Error::other("Choose a different destination for the copy."))
+                } else {
+                    save_file_copy(&source, &path, &flag)
+                };
+                let _ = send.send(result);
+                ctx.request_repaint_of(id);
+            });
+        } else {
+            self.open_path(ctx, path, true);
+        }
+    }
+
+    fn poll_save(&mut self) {
+        let Some(save) = &self.saving else { return };
+        let result = match save.result.try_recv() {
+            Ok(result) => result,
+            Err(mpsc::TryRecvError::Empty) => return,
+            Err(mpsc::TryRecvError::Disconnected) => Err(io::Error::other("The save operation stopped.")),
+        };
+        self.saving = None;
+        self.message = match result {
+            Ok(()) => "Copy saved.".into(),
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => "Save cancelled.".into(),
+            Err(error) => format!("Could not save copy ({error})"),
+        };
+    }
+
+    fn provider_loading(&self) -> bool {
+        self.provider_sequence.as_ref().is_some_and(|sequence| sequence.load.is_some())
+    }
+
+    fn action(&mut self, ctx: &egui::Context, action: Action) {
+        match action {
+            Action::Open => self.pick_file(ctx, false),
+            Action::SaveAs => self.pick_file(ctx, true),
+            Action::Reload => {
+                if let Some(sequence) = &self.provider_sequence {
+                    self.load_provider(ctx, sequence.index);
+                } else {
+                    self.open_path(ctx, self.path.clone(), false);
+                }
+            }
+            Action::NextFile(delta) => self.next_file(ctx, delta),
+            Action::Close => self.close(ctx),
+            Action::Copy(format) => self.copy_selection(ctx, format),
+            Action::SelectAll => match self.mode {
+                Mode::Hex => self.hex_sel = Some((0, self.size)),
+                Mode::Text => {
+                    if let Some(last) = self.lines.last() {
+                        self.sel = Some((TextPosition { line: 0, byte: 0 }, TextPosition { line: self.lines.len() - 1, byte: last.len() }));
+                    }
+                }
+                Mode::Image => {}
+            },
+            Action::Find => {
+                self.find_open = true;
+                self.find_focus = true;
+            }
+            Action::FindNext { backwards } => self.search_next(backwards, Some(ctx)),
+            Action::Mode(mode) => self.mode = mode,
+            Action::Wrap => {
+                self.wrap = !self.wrap;
+                self.visual_cols = 0;
+            }
+            Action::Fit => self.fit = !self.fit,
+            Action::Encoding(code) => {
+                self.set_code_page(code);
+                self.mode = Mode::Text;
+                self.message.clear();
+                ctx.request_repaint_of(ViewportId::ROOT);
+            }
+            Action::CodePage | Action::Position => {
+                let (kind, text) = if matches!(action, Action::CodePage) {
+                    (InputKind::CodePage, self.code_page.map_or_else(String::new, |code| code.to_string()))
+                } else {
+                    (InputKind::Position, String::new())
+                };
+                self.input = Some(ViewerInput { kind, text, error: None, first: true });
+                ctx.request_repaint();
+            }
+        }
+    }
+
+    fn input_dialog(&mut self, ctx: &egui::Context) {
+        let Some(mut input) = self.input.take() else { return };
+        let (title, label) = match input.kind {
+            InputKind::CodePage => ("Other encoding", "Windows code page (for example 866)"),
+            InputKind::Position => ("Go to position", "Percent (0–100)"),
+        };
+        let width = (ctx.content_rect().width() - 48.0).clamp(0.0, 360.0);
+        let (choice, escape) = crate::dialogs::modal(ctx, "lister-input", title, &self.pal, width, |ui| {
+            ui.label(label);
+            let id = ui.make_persistent_id("lister-input-value");
+            let first = std::mem::take(&mut input.first);
+            crate::dialogs::focus_select_modal(ui, id, first, 0, input.text.chars().count());
+            let enter = ui.memory(|mem| mem.has_focus(id)) && crate::dialogs::enter(ui)
+                && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::Enter));
+            if ui.add(crate::text_edit::field(&mut input.text, f32::INFINITY).id(id)).changed() {
+                input.error = None;
+            }
+            if let Some(error) = input.error {
+                ui.colored_label(self.pal.error, error);
+            }
+            crate::dialogs::buttons(ui, &["OK", "Cancel"], Some(0)).or_else(|| enter.then_some(0))
+        });
+        if escape || choice == Some(1) {
+            return;
+        }
+        if choice == Some(0) {
+            input.error = match input.kind {
+                InputKind::CodePage => {
+                    if let Some(code) = input.text.trim().parse::<u32>().ok().filter(|&code| code_page_supported(code)) {
+                        self.action(ctx, Action::Encoding(Some(code)));
+                        return;
+                    }
+                    Some("Enter an installed Windows code page.")
+                }
+                InputKind::Position if self.goto_percent(&input.text) => return,
+                InputKind::Position => Some("Enter a position from 0 to 100 percent."),
+            };
+        }
+        self.input = Some(input);
+    }
+
     fn close(&mut self, ctx: &egui::Context) {
         self.closed = true;
         // The main window drops the viewport on its next frame.
@@ -1112,7 +1367,7 @@ impl Viewer {
         let pal = &self.pal.clone();
         {
             let ctx = ui.ctx().clone();
-            let copy = if self.find_focus || ctx.text_edit_focused() || egui::Popup::is_any_open(&ctx) {
+            let copy = if self.input.is_some() || self.find_focus || ctx.text_edit_focused() || egui::Popup::is_any_open(&ctx) {
                 None
             } else {
                 ctx.input(|i| {
@@ -1131,7 +1386,14 @@ impl Viewer {
             }
             self.poll_text_search();
             self.poll_provider();
+            self.poll_save();
             self.handle_keys(&ctx);
+            if self.closed {
+                return;
+            }
+            egui::Panel::top("lister-menu")
+                .frame(egui::Frame::new().fill(pal.bar).inner_margin(egui::Margin::symmetric(4, 2)))
+                .show(ui, |ui| self.main_menu(ui));
             if self.closed {
                 return;
             }
@@ -1155,14 +1417,16 @@ impl Viewer {
                     Mode::Image => self.draw_image(ui, rect, pal),
                 }
             });
-            if let Some(format) = copy {
-                self.copy_selection(&ctx, format);
+            if self.input.is_some() {
+                self.input_dialog(&ctx);
+            } else if let Some(format) = copy {
+                self.action(&ctx, Action::Copy(format));
             }
         }
     }
 
     fn handle_keys(&mut self, ctx: &egui::Context) {
-        if self.find_focus || egui::Popup::is_any_open(ctx) {
+        if self.input.is_some() || self.find_focus || egui::Popup::is_any_open(ctx) {
             return;
         }
         let typing = ctx.text_edit_focused();
@@ -1174,47 +1438,111 @@ impl Viewer {
             } else if self.find_open {
                 self.find_open = false;
             } else {
-                self.close(ctx);
+                self.action(ctx, Action::Close);
             }
+            return;
         }
         if typing {
             return;
         }
-        if pressed(Key::Num1) {
-            self.mode = Mode::Text;
-        }
-        if pressed(Key::Num3) {
-            self.mode = Mode::Hex;
-        }
-        if pressed(Key::Num4) && is_image(&self.path) {
-            self.mode = Mode::Image;
-        }
-        if pressed(Key::W) && !mods.ctrl {
-            self.wrap = !self.wrap;
-            self.visual_cols = 0;
-        }
-        if pressed(Key::N) && !mods.ctrl {
-            self.next_file(ctx, 1);
-        }
-        if pressed(Key::P) && !mods.ctrl {
-            self.next_file(ctx, -1);
-        }
-        if (pressed(Key::F7) && !mods.shift) || (mods.ctrl && pressed(Key::F)) {
-            self.find_open = true;
-            self.find_focus = true;
-        }
-        if pressed(Key::F3) || pressed(Key::F5) || (mods.shift && pressed(Key::F7)) {
-            self.search_next(mods.shift && !pressed(Key::F7) || mods.ctrl, Some(ctx));
-        }
-        if mods.ctrl && pressed(Key::A) {
-            if self.mode == Mode::Hex {
-                self.hex_sel = Some((0, self.size));
-            } else if let Some(last) = self.lines.last() {
-                self.sel = Some((TextPosition { line: 0, byte: 0 }, TextPosition { line: self.lines.len() - 1, byte: last.len() }));
-            }
-        }
-        if pressed(Key::F) && !mods.ctrl && self.mode == Mode::Image {
-            self.fit = !self.fit;
+        let plain = !mods.any();
+        let ctrl = mods.ctrl && !mods.alt && !mods.shift;
+        let action = if plain && pressed(Key::F2) {
+            Action::Reload
+        } else if plain && pressed(Key::Q) {
+            Action::Close
+        } else if ctrl && pressed(Key::O) {
+            Action::Open
+        } else if plain && pressed(Key::Num1) {
+            Action::Mode(Mode::Text)
+        } else if plain && pressed(Key::Num3) {
+            Action::Mode(Mode::Hex)
+        } else if plain && pressed(Key::Num4) && is_image(&self.path) {
+            Action::Mode(Mode::Image)
+        } else if plain && pressed(Key::W) {
+            Action::Wrap
+        } else if plain && pressed(Key::N) || mods.alt && !mods.ctrl && pressed(Key::ArrowRight) {
+            Action::NextFile(1)
+        } else if plain && pressed(Key::P) || mods.alt && !mods.ctrl && pressed(Key::ArrowLeft) {
+            Action::NextFile(-1)
+        } else if plain && pressed(Key::F7) || ctrl && pressed(Key::F) {
+            Action::Find
+        } else if pressed(Key::F3) || pressed(Key::F5) || mods.shift && pressed(Key::F7) {
+            Action::FindNext { backwards: mods.shift && !pressed(Key::F7) || mods.ctrl }
+        } else if ctrl && pressed(Key::A) {
+            Action::SelectAll
+        } else if plain && pressed(Key::F) && self.mode == Mode::Image {
+            Action::Fit
+        } else {
+            return;
+        };
+        self.action(ctx, action);
+    }
+
+    fn main_menu(&mut self, ui: &mut egui::Ui) {
+        let layout = crate::menu::Layout::new(ui.ctx());
+        let item = |ui: &mut egui::Ui, label: &str, detail: &str, enabled, checked, action| {
+            let row = crate::menu::Row { label, detail, enabled, checked };
+            layout.row_button(ui, row).clicked().then(|| {
+                ui.close();
+                action
+            })
+        };
+        let command = |ui: &mut egui::Ui, label: &str, detail: &str, enabled, action| {
+            item(ui, label, detail, enabled, false, action)
+        };
+        let action = egui::MenuBar::new().ui(ui, |ui| {
+            let mut action = None;
+            ui.menu_button("File", |ui| {
+                action = command(ui, "Open…", "Ctrl+O", true, Action::Open)
+                    .or(command(ui, "Save as…", "", self.saving.is_none() && !self.provider_loading(), Action::SaveAs))
+                    .or(command(ui, "Reload file", "F2", true, Action::Reload));
+                ui.separator();
+                action = action
+                    .or(command(ui, "Previous file", "P", true, Action::NextFile(-1)))
+                    .or(command(ui, "Next file", "N", true, Action::NextFile(1)));
+                ui.separator();
+                action = action.or(command(ui, "Close", "Esc", true, Action::Close));
+            });
+            ui.menu_button("Edit", |ui| {
+                let selected = match self.mode {
+                    Mode::Text => self.selected_text_range().is_some(),
+                    Mode::Hex => self.selected_hex_range().is_some(),
+                    Mode::Image => false,
+                };
+                let select = if self.paged && self.mode == Mode::Text { "Select page" } else { "Select all" };
+                action = command(ui, "Copy as text", "Ctrl+C", selected, Action::Copy(CopyFormat::Text))
+                    .or(command(ui, "Copy as hexadecimal", "Ctrl+Shift+C", selected, Action::Copy(CopyFormat::Hex)))
+                    .or(command(ui, select, "Ctrl+A", self.mode != Mode::Image, Action::SelectAll));
+                ui.separator();
+                let has_query = !self.find.is_empty();
+                action = action.or(command(ui, "Find…", "F7", true, Action::Find))
+                    .or(command(ui, "Find next", "F3", has_query, Action::FindNext { backwards: false }))
+                    .or(command(ui, "Find previous", "Shift+F3", has_query, Action::FindNext { backwards: true }));
+            });
+            ui.menu_button("Options", |ui| {
+                for (mode, label, key) in [(Mode::Text, "Text", "1"), (Mode::Hex, "Hex", "3"), (Mode::Image, "Image", "4")] {
+                    let enabled = mode != Mode::Image || is_image(&self.path);
+                    action = action.or(item(ui, label, key, enabled, self.mode == mode, Action::Mode(mode)));
+                }
+                ui.separator();
+                action = action.or(item(ui, "Wrap text", "W", self.mode == Mode::Text, self.wrap, Action::Wrap))
+                    .or(item(ui, "Fit image to window", "F", self.mode == Mode::Image, self.fit, Action::Fit))
+                    .or(command(ui, "Go to position…", "", self.mode != Mode::Image, Action::Position));
+            });
+            ui.menu_button("Encoding", |ui| {
+                for &(code, name) in CODE_PAGES {
+                    action = action.or(item(ui, name, "", true, self.code_page == code, Action::Encoding(code)));
+                }
+                ui.separator();
+                let other = self.code_page.filter(|code| CODE_PAGES.iter().all(|&(choice, _)| choice != Some(*code)));
+                let label = other.map_or_else(|| "Other (enter code page…)".into(), |code| format!("Other ({code})…"));
+                action = action.or(item(ui, &label, "", true, other.is_some(), Action::CodePage));
+            });
+            action
+        }).inner;
+        if let Some(action) = action {
+            self.action(ui.ctx(), action);
         }
     }
 
@@ -1227,43 +1555,20 @@ impl Viewer {
             }
             ui.separator();
             if ui.selectable_label(self.wrap, "W Wrap").clicked() {
-                self.wrap = !self.wrap;
-                self.visual_cols = 0;
+                self.action(ui.ctx(), Action::Wrap);
             }
             if ui.button("F7 Find").clicked() {
-                self.find_open = true;
-                self.find_focus = true;
+                self.action(ui.ctx(), Action::Find);
             }
-            ui.menu_button("Encoding", |ui| {
-                for &(code, name) in CODE_PAGES {
-                    if ui.selectable_label(self.code_page == code, name).clicked() {
-                        self.set_code_page(code);
-                        ui.close();
-                    }
-                }
-                ui.horizontal(|ui| {
-                    ui.add(crate::text_edit::field(&mut self.code_page_input, 80.0));
-                    if ui.button("Set code page").clicked() {
-                        match self.code_page_input.trim().parse::<u32>() {
-                            Ok(cp) if code_page_supported(cp) => {
-                                self.set_code_page(Some(cp));
-                                self.message.clear();
-                                ui.close();
-                            }
-                            _ => self.message = "Enter an installed Windows code page.".into(),
-                        }
-                    }
-                });
-            });
             ui.separator();
             if ui.button("P Prev file").clicked() {
-                self.next_file(ui.ctx(), -1);
+                self.action(ui.ctx(), Action::NextFile(-1));
             }
             if ui.button("N Next file").clicked() {
-                self.next_file(ui.ctx(), 1);
+                self.action(ui.ctx(), Action::NextFile(1));
             }
             if self.mode == Mode::Image && ui.selectable_label(self.fit, "F Fit").clicked() {
-                self.fit = !self.fit;
+                self.action(ui.ctx(), Action::Fit);
             }
         });
     }
@@ -1286,19 +1591,9 @@ impl Viewer {
                     Mode::Text if self.paged => (self.page_offset as f64 + self.head.len() as f64 * visible) / size as f64,
                     _ => visible,
                 } * 100.0;
-                ui.menu_button(format!("{percent:.1}%"), |ui| {
-                    ui.label("Go to position (%)");
-                    ui.add(crate::text_edit::field(&mut self.percent_text, 96.0));
-                    if ui.button("Go").clicked() || crate::dialogs::default_enter(ui) {
-                        let text = std::mem::take(&mut self.percent_text);
-                        if self.goto_percent(&text) {
-                            ui.close();
-                        } else {
-                            self.percent_text = text;
-                            self.message = "Enter a position from 0 to 100 percent.".into();
-                        }
-                    }
-                });
+                if ui.button(format!("{percent:.1}%")).clicked() {
+                    self.action(ui.ctx(), Action::Position);
+                }
             }
             if self.paged && self.mode == Mode::Text {
                 let pages = self.size.div_ceil(TEXT_PAGE_BYTES);
@@ -1312,6 +1607,9 @@ impl Viewer {
             }
             if !self.message.is_empty() {
                 ui.label(egui::RichText::new(&self.message).color(Color32::from_rgb(0xD0, 0x40, 0x30)));
+            }
+            if let Some(save) = &self.saving && ui.button("Cancel save").clicked() {
+                save.cancel.store(true, Ordering::Relaxed);
             }
         });
     }
@@ -1738,6 +2036,131 @@ mod tests {
 
     fn key_press(key: Key, modifiers: Modifiers) -> Vec<Event> {
         [true, false].into_iter().map(|pressed| Event::Key { key, physical_key: Some(key), pressed, repeat: false, modifiers }).collect()
+    }
+
+    fn click_label(
+        viewer: &mut Viewer,
+        draw: &impl Fn(&mut Viewer, Vec<Event>) -> egui::FullOutput,
+        label: &str,
+    ) -> egui::FullOutput {
+        let frame = draw(viewer, vec![]);
+        let point = frame.shapes.iter().find_map(|shape| match &shape.shape {
+            egui::Shape::Text(text) if text.galley.text() == label => Some(text.pos + text.galley.size() * 0.5),
+            _ => None,
+        }).unwrap_or_else(|| panic!("Missing control {label}"));
+        draw(viewer, vec![Event::PointerMoved(point), mouse_button(point, true)]);
+        draw(viewer, vec![mouse_button(point, false)])
+    }
+
+    #[test]
+    fn lister_other_encoding_keeps_mouse_focus_validates_and_applies_with_enter() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("oem.txt");
+        std::fs::write(&path, [0x8f, 0xe0, 0xa8, 0xa2, 0xa5, 0xe2]).unwrap();
+        let ctx = egui::Context::default();
+        let file = ViewerFile::open(&path).unwrap();
+        let mut viewer = Viewer::new(ViewportId::ROOT, path, file, Palette::light());
+        viewer.set_code_page(Some(1251));
+        viewer.encoding_changed = false;
+        let screen = Rect::from_min_size(egui::Pos2::ZERO, vec2(760.0, 450.0));
+        let draw = |viewer: &mut Viewer, events| frame(viewer, &ctx, screen, 1.0, events);
+
+        click_label(&mut viewer, &draw, "Encoding");
+        click_label(&mut viewer, &draw, "Other (enter code page…)");
+        assert!(viewer.input.is_some());
+        click_label(&mut viewer, &draw, "1251");
+        assert!(viewer.input.is_some(), "clicking the editor must keep the dialog open");
+        let ctrl = Modifiers { ctrl: true, command: true, ..Modifiers::NONE };
+        let mut events = vec![Event::ModifiersChanged(ctrl)];
+        events.extend(key_press(Key::A, ctrl));
+        events.extend([Event::ModifiersChanged(Modifiers::NONE), Event::Text("999999".into())]);
+        draw(&mut viewer, events);
+        draw(&mut viewer, key_press(Key::Enter, Modifiers::NONE));
+        assert!(viewer.input.as_ref().unwrap().error.is_some());
+        assert_eq!(viewer.input.as_ref().unwrap().text, "999999");
+        assert_eq!(viewer.code_page, Some(1251));
+
+        click_label(&mut viewer, &draw, "999999");
+        let mut events = vec![Event::ModifiersChanged(ctrl)];
+        events.extend(key_press(Key::A, ctrl));
+        events.extend([Event::ModifiersChanged(Modifiers::NONE), Event::Text("866".into())]);
+        draw(&mut viewer, events);
+        draw(&mut viewer, key_press(Key::Enter, Modifiers::NONE));
+        assert!(viewer.input.is_none());
+        assert_eq!(viewer.code_page, Some(866));
+        assert!(viewer.encoding_changed);
+        assert_eq!(viewer.lines, ["Привет"]);
+
+        click_label(&mut viewer, &draw, "Encoding");
+        click_label(&mut viewer, &draw, "Other (866)…");
+        draw(&mut viewer, key_press(Key::Escape, Modifiers::NONE));
+        assert!(viewer.input.is_none());
+        assert!(!viewer.closed);
+        assert_eq!(viewer.code_page, Some(866));
+    }
+
+    #[test]
+    fn lister_main_menu_reloads_and_uses_the_same_selection_and_view_actions() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("preview.txt");
+        std::fs::write(&path, "original").unwrap();
+        let ctx = egui::Context::default();
+        let file = ViewerFile::open(&path).unwrap();
+        let mut viewer = Viewer::new(ViewportId::ROOT, path.clone(), file, Palette::dark());
+        let screen = Rect::from_min_size(egui::Pos2::ZERO, vec2(760.0, 450.0));
+        let draw = |viewer: &mut Viewer, events| frame(viewer, &ctx, screen, 1.0, events);
+
+        std::fs::write(&path, "новый текст").unwrap();
+        click_label(&mut viewer, &draw, "File");
+        let popup = draw(&mut viewer, vec![]);
+        let text_bounds = |label: &str| popup.shapes.iter().find_map(|shape| match &shape.shape {
+            egui::Shape::Text(text) if text.galley.text() == label => Some(Rect::from_min_size(text.pos, text.galley.size())),
+            _ => None,
+        }).unwrap();
+        let open = text_bounds("Open…");
+        let save = text_bounds("Save as…");
+        let popup_layer = ctx.layer_id_at(open.center()).unwrap();
+        let border = ctx.memory(|memory| memory.area_rect(popup_layer.id)).unwrap();
+        let standard_inset = crate::menu::INSET + crate::menu::Layout::new(&ctx).column;
+        assert!(open.left() - border.left() >= standard_inset - 1.0);
+        assert!((open.left() - save.left()).abs() <= 1.0);
+        assert!((text_bounds("Ctrl+O").right() - text_bounds("F2").right()).abs() <= 1.0);
+        click_label(&mut viewer, &draw, "Reload file");
+        assert_eq!(viewer.lines, ["новый текст"]);
+        click_label(&mut viewer, &draw, "Edit");
+        click_label(&mut viewer, &draw, "Select all");
+        assert_eq!(viewer.selected_text().as_deref(), Some("новый текст"));
+        click_label(&mut viewer, &draw, "Edit");
+        let copied = click_label(&mut viewer, &draw, "Copy as text");
+        assert!(copied.platform_output.commands.iter().any(|command| {
+            matches!(command, egui::OutputCommand::CopyText(text) if text == "новый текст")
+        }));
+        click_label(&mut viewer, &draw, "Options");
+        click_label(&mut viewer, &draw, "Hex");
+        assert_eq!(viewer.mode, Mode::Hex);
+        click_label(&mut viewer, &draw, "Edit");
+        click_label(&mut viewer, &draw, "Find…");
+        assert!(viewer.find_open);
+    }
+
+    #[test]
+    fn lister_save_copy_uses_original_bytes_and_cancellation_preserves_the_destination() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("копия с пробелами.txt");
+        let source = dir.path().join("source.txt");
+        let bytes = b"raw \x8f\xff\r\n".repeat(75_000);
+        std::fs::write(&source, &bytes).unwrap();
+        let file = Mutex::new(File::open(&source).unwrap());
+        file.lock().unwrap().seek(SeekFrom::Start(123)).unwrap();
+        let cancel = AtomicBool::new(true);
+        std::fs::write(&target, b"existing").unwrap();
+        assert_eq!(save_file_copy(&file, &target, &cancel).unwrap_err().kind(), io::ErrorKind::Interrupted);
+        assert_eq!(std::fs::read(&target).unwrap(), b"existing");
+        cancel.store(false, Ordering::Relaxed);
+        save_file_copy(&file, &target, &cancel).unwrap();
+        assert_eq!(std::fs::read(&target).unwrap(), bytes);
+        assert_eq!(std::fs::read(&source).unwrap(), bytes);
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 2);
     }
 
     #[test]

@@ -59,19 +59,22 @@ impl Layout {
     }
 
     pub fn button(&self, ui: &mut Ui, enabled: bool, label: &str, detail: &str) -> Response {
-        let width = self.width(ui.ctx(), std::iter::once((label, detail)));
-        let sense = if enabled { Sense::click() } else { Sense::hover() };
+        self.row_button(ui, Row { label, detail, enabled, checked: false })
+    }
+
+    pub fn row_button(&self, ui: &mut Ui, row: Row<'_>) -> Response {
+        let width = self.width(ui.ctx(), std::iter::once((row.label, row.detail)));
+        let sense = if row.enabled { Sense::click() } else { Sense::hover() };
         let (rect, response) = ui.allocate_at_least(vec2(width, self.height()), sense);
-        response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::MenuItem, enabled, label));
-        let row = Row { label, detail, enabled, checked: false };
+        response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::MenuItem, row.enabled, row.label));
         if ui.input(|i| i.pointer.delta() != egui::Vec2::ZERO) {
-            if enabled && response.hovered() {
+            if row.enabled && response.hovered() {
                 response.request_focus();
             } else if response.has_focus() {
                 response.surrender_focus();
             }
         }
-        if enabled && response.has_focus() {
+        if row.enabled && response.has_focus() {
             ui.painter().add(self.highlight(rect));
         }
         self.paint(ui, rect, &row);
