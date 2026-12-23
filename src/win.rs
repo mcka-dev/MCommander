@@ -34,12 +34,12 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetKeyState, VK_ADD, VK_APPS, VK_BROWSER_BACK, VK_BROWSER_FORWARD, VK_CONTROL, VK_DELETE, VK_DIVIDE, VK_F10, VK_MENU, VK_MULTIPLY, VK_SHIFT, VK_SUBTRACT,
 };
 use windows::Win32::UI::Shell::{
-    DROPFILES, DefSubclassProc, DragQueryFileW, HDROP, SEE_MASK_FLAG_NO_UI, SEE_MASK_NOASYNC, SEE_MASK_NOCLOSEPROCESS,
+    DROPFILES, DefSubclassProc, DragQueryFileW, HDROP, IContextMenu, SEE_MASK_FLAG_NO_UI, SEE_MASK_NOASYNC, SEE_MASK_NOCLOSEPROCESS,
     SHDefExtractIconW, SHELLEXECUTEINFOW, SHFILEINFOW, SHGFI_ICON, SHGFI_LARGEICON, SHGFI_SMALLICON, SHGFI_TYPENAME, SHGFI_USEFILEATTRIBUTES,
     SHGetFileInfoW, SHGFI_FLAGS, SHOP_FILEPATH, SHObjectProperties, SetWindowSubclass, ShellExecuteExW, ShellExecuteW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    DestroyIcon, FAPPCOMMAND_MASK, GetIconInfo, HICON, ICONINFO, SW_SHOWNORMAL, TPM_BOTTOMALIGN, TPM_TOPALIGN, TRACK_POPUP_MENU_FLAGS,
+    DestroyIcon, FAPPCOMMAND_MASK, GetIconInfo, HICON, HMENU, ICONINFO, SW_SHOWNORMAL, TPM_BOTTOMALIGN, TPM_TOPALIGN, TRACK_POPUP_MENU_FLAGS,
     WM_APPCOMMAND, WM_CHAR, WM_DRAWITEM, WM_INITMENUPOPUP, WM_KEYDOWN, WM_KEYUP, WM_KILLFOCUS, WM_LBUTTONDOWN, WM_MBUTTONDOWN,
     WM_MEASUREITEM, WM_MENUCHAR, WM_RBUTTONDOWN, WM_SYSCHAR, WM_SYSCOMMAND, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_XBUTTONDOWN,
 };
@@ -1064,29 +1064,60 @@ pub fn find_on_path(name: &str, cwd: Option<&Path>) -> Option<PathBuf> {
 // ---------------------------------------------------------------------------
 // Explorer context menu (right click / Shift+F10)
 
+const NEW_MENU_FIRST: u32 = 0x4000;
+const SHELL_MENU_LAST: u32 = 0x7fff;
+
+struct ActiveMenu {
+    item: IContextMenu,
+    new: Option<(IContextMenu, HMENU)>,
+}
+
+enum MenuSupplement<'a> {
+    None,
+    FileActions(&'a [&'a str]),
+    Directory(Option<&'a IContextMenu>),
+}
+
 thread_local! {
-    static ACTIVE_MENU: std::cell::RefCell<Option<windows::Win32::UI::Shell::IContextMenu>> =
-        const { std::cell::RefCell::new(None) };
+    static ACTIVE_MENU: std::cell::RefCell<Option<ActiveMenu>> = const { std::cell::RefCell::new(None) };
+}
+
+fn is_new_menu_command(id: u32) -> bool {
+    (NEW_MENU_FIRST..=SHELL_MENU_LAST).contains(&id)
 }
 
 fn forward_menu_msg(msg: u32, wparam: WPARAM, lparam: LPARAM) -> Option<LRESULT> {
+    use windows::Win32::UI::Controls::{DRAWITEMSTRUCT, MEASUREITEMSTRUCT};
     use windows::Win32::UI::Shell::{IContextMenu2, IContextMenu3};
     use windows::core::Interface;
-    ACTIVE_MENU.with(|m| {
+    let cm = ACTIVE_MENU.with(|m| {
         let m = m.borrow();
-        let cm = m.as_ref()?;
-        if let Ok(cm3) = cm.cast::<IContextMenu3>() {
-            let mut res = LRESULT(0);
-            if unsafe { cm3.HandleMenuMsg2(msg, wparam, lparam, Some(&mut res)) }.is_ok() {
-                return Some(res);
-            }
-        } else if let Ok(cm2) = cm.cast::<IContextMenu2>() {
-            if unsafe { cm2.HandleMenuMsg(msg, wparam, lparam) }.is_ok() {
-                return Some(LRESULT(0));
+        let active = m.as_ref()?;
+        if let Some((new, submenu)) = &active.new {
+            let for_new = match msg {
+                WM_INITMENUPOPUP => wparam.0 == submenu.0 as usize,
+                WM_MENUCHAR => lparam.0 == submenu.0 as isize,
+                WM_DRAWITEM if wparam.0 == 0 && lparam.0 != 0 => {
+                    is_new_menu_command(unsafe { (*(lparam.0 as *const DRAWITEMSTRUCT)).itemID })
+                }
+                WM_MEASUREITEM if wparam.0 == 0 && lparam.0 != 0 => {
+                    is_new_menu_command(unsafe { (*(lparam.0 as *const MEASUREITEMSTRUCT)).itemID })
+                }
+                _ => false,
+            };
+            if for_new {
+                return Some(new.clone());
             }
         }
-        None
-    })
+        Some(active.item.clone())
+    })?;
+    if let Ok(cm3) = cm.cast::<IContextMenu3>() {
+        let mut res = LRESULT(0);
+        unsafe { cm3.HandleMenuMsg2(msg, wparam, lparam, Some(&mut res)) }.ok().map(|()| res)
+    } else {
+        let cm2 = cm.cast::<IContextMenu2>().ok()?;
+        unsafe { cm2.HandleMenuMsg(msg, wparam, lparam) }.ok().map(|()| LRESULT(0))
+    }
 }
 
 pub enum MenuOutcome {
@@ -1178,22 +1209,32 @@ pub(crate) fn shell_context_menu_with_actions(hwnd: HWND, paths: &[PathBuf], cli
     }
     with_shell_items(paths, |folder, children| unsafe {
         let cm: IContextMenu = folder.GetUIObjectOf(hwnd, children, None)?;
-        track_shell_menu(hwnd, &cm, client_pt, shell_menu_flags(extended) | CMF_CANRENAME, TPM_TOPALIGN, open_in_panel, labels)
+        track_shell_menu(hwnd, &cm, client_pt, shell_menu_flags(extended) | CMF_CANRENAME, TPM_TOPALIGN, open_in_panel, MenuSupplement::FileActions(labels))
     })
 }
 
-/// Shows Explorer's menu for the empty area of a folder (View, Paste,
-/// New > Folder / Text Document / ..., Properties and what other programs add).
-pub fn shell_background_menu(hwnd: HWND, dir: &Path, client_pt: Option<(i32, i32)>, extended: bool) -> Result<MenuOutcome, String> {
-    use windows::Win32::UI::Shell::CMF_CANRENAME;
-    let (cm, _site) = folder_background_menu(hwnd, dir)?;
-    unsafe { track_shell_menu(hwnd, &cm, client_pt, shell_menu_flags(extended) | CMF_CANRENAME, TPM_TOPALIGN, false, &[]) }.map_err(|e| e.message())
+/// Shows the Shell item menu for a directory or drive root, with the directory's New submenu.
+pub fn shell_directory_menu(hwnd: HWND, dir: &Path, client_pt: Option<(i32, i32)>, extended: bool) -> Result<MenuOutcome, String> {
+    let flags = shell_menu_flags(extended);
+    if let Ok(Some(outcome)) = with_shell_items(&[dir.to_owned()], |folder, children| unsafe {
+        let Ok(item) = folder.GetUIObjectOf::<IContextMenu>(hwnd, children, None) else {
+            return Ok(None);
+        };
+        let new = folder_view_menu(hwnd, dir, true).ok();
+        let supplement = MenuSupplement::Directory(new.as_ref().map(|(menu, _)| menu));
+        Ok(Some(track_shell_menu(hwnd, &item, client_pt, flags, TPM_TOPALIGN, false, supplement)))
+    }) {
+        return outcome.map_err(|e| e.message());
+    }
+    let (background, _site) = folder_view_menu(hwnd, dir, false)?;
+    unsafe { track_shell_menu(hwnd, &background, client_pt, flags, TPM_TOPALIGN, false, MenuSupplement::None) }
+        .map_err(|e| e.message())
 }
 
 /// Shows the Windows Recycle Bin menu above the Delete button.
 pub fn shell_recycle_bin_menu(hwnd: HWND, client_pt: (i32, i32), extended: bool) -> Result<(), String> {
     let cm = recycle_bin_menu(hwnd).map_err(|e| e.message())?;
-    unsafe { track_shell_menu(hwnd, &cm, Some(client_pt), shell_menu_flags(extended), TPM_BOTTOMALIGN, false, &[]) }.map(|_| ()).map_err(|e| e.message())
+    unsafe { track_shell_menu(hwnd, &cm, Some(client_pt), shell_menu_flags(extended), TPM_BOTTOMALIGN, false, MenuSupplement::None) }.map(|_| ()).map_err(|e| e.message())
 }
 
 fn recycle_bin_menu(hwnd: HWND) -> windows::core::Result<windows::Win32::UI::Shell::IContextMenu> {
@@ -1209,17 +1250,24 @@ fn recycle_bin_menu(hwnd: HWND) -> windows::core::Result<windows::Win32::UI::She
     }
 }
 
-/// The background context menu of `dir`, from the folder's own view object.
-fn folder_background_menu(hwnd: HWND, dir: &Path) -> Result<(windows::Win32::UI::Shell::IContextMenu, Option<menu_site::MenuSiteRegistration>), String> {
+fn folder_view_menu(hwnd: HWND, dir: &Path, new_only: bool) -> Result<(IContextMenu, Option<menu_site::MenuSiteRegistration>), String> {
+    use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance, IDataObject};
     use windows::Win32::UI::Shell::Common::ITEMIDLIST;
-    use windows::Win32::UI::Shell::{IContextMenu, ILFree, IShellFolder, SHBindToObject, SHCreateShellItemArrayFromIDLists, SHParseDisplayName};
+    use windows::Win32::UI::Shell::{CLSID_NewMenu, ILFree, IShellExtInit, IShellFolder, SHBindToObject, SHCreateShellItemArrayFromIDLists, SHParseDisplayName};
+    use windows::core::Interface;
     unsafe {
         let w = wide_path(dir);
         let mut pidl: *mut ITEMIDLIST = std::ptr::null_mut();
         SHParseDisplayName(pcwstr(&w), None, &mut pidl, 0, None).map_err(|e| format!("{}: {}", dir.display(), e.message()))?;
         let result = (|| -> windows::core::Result<_> {
             let folder: IShellFolder = SHBindToObject(None, pidl, None)?;
-            let menu: IContextMenu = folder.CreateViewObject(hwnd)?;
+            let menu: IContextMenu = if new_only {
+                let new: IContextMenu = CoCreateInstance(&CLSID_NewMenu, None, CLSCTX_INPROC_SERVER)?;
+                new.cast::<IShellExtInit>()?.Initialize(Some(pidl), None::<&IDataObject>, None)?;
+                new
+            } else {
+                folder.CreateViewObject(hwnd)?
+            };
             let site = SHCreateShellItemArrayFromIDLists(&[pidl.cast_const()]).ok()
                 .and_then(|items| menu_site::MenuSiteRegistration::attach(&menu, hwnd, folder, items));
             Ok((menu, site))
@@ -1227,6 +1275,47 @@ fn folder_background_menu(hwnd: HWND, dir: &Path) -> Result<(windows::Win32::UI:
         ILFree(Some(pidl));
         result.map_err(|e| e.message())
     }
+}
+
+fn shell_menu_verb(menu: &IContextMenu, offset: usize) -> Option<String> {
+    use windows::Win32::UI::Shell::GCS_VERBW;
+    use windows::core::PSTR;
+    let mut verb = [0u16; 64];
+    unsafe { menu.GetCommandString(offset, GCS_VERBW, None, PSTR(verb.as_mut_ptr().cast()), verb.len() as u32) }.ok()?;
+    Some(String::from_utf16_lossy(&verb).trim_end_matches('\0').to_ascii_lowercase())
+}
+
+fn populate_directory_menu(menu: HMENU, item: &IContextMenu, new: Option<&IContextMenu>, flags: u32) -> windows::core::Result<Option<HMENU>> {
+    use windows::Win32::UI::WindowsAndMessaging::{GetMenuItemCount, GetMenuItemID, GetSubMenu, MF_BYPOSITION, RemoveMenu};
+    let item_last = if new.is_some() { NEW_MENU_FIRST - 1 } else { SHELL_MENU_LAST };
+    unsafe { item.QueryContextMenu(menu, 0, 1, item_last, flags) }.ok()?;
+    let mut count = unsafe { GetMenuItemCount(Some(menu)) }.max(0);
+    let mut position = count;
+    for index in (0..count).rev() {
+        let id = unsafe { GetMenuItemID(menu, index) };
+        if !(1..=item_last).contains(&id) {
+            continue;
+        }
+        match shell_menu_verb(item, (id - 1) as usize).as_deref() {
+            // A click in the empty area must not offer to delete the open directory.
+            Some("delete" | "rename") => {
+                unsafe { RemoveMenu(menu, index as u32, MF_BYPOSITION) }?;
+                count -= 1;
+                position -= 1;
+            }
+            Some("properties") => position = index,
+            _ => {}
+        }
+    }
+    let Some(new) = new else { return Ok(None) };
+    // The New extension owns only the submenu and reserves its own command IDs.
+    if unsafe { new.QueryContextMenu(menu, position as u32, NEW_MENU_FIRST, SHELL_MENU_LAST, flags) }.is_err() {
+        return Ok(None);
+    }
+    let end = unsafe { GetMenuItemCount(Some(menu)) };
+    Ok((position..position + (end - count).max(0))
+        .map(|index| unsafe { GetSubMenu(menu, index) })
+        .find(|submenu| !submenu.is_invalid()))
 }
 
 fn shell_menu_flags(extended: bool) -> u32 {
@@ -1238,23 +1327,27 @@ fn shell_menu_flags(extended: bool) -> u32 {
 /// runs the chosen command.
 unsafe fn track_shell_menu(
     hwnd: HWND, cm: &windows::Win32::UI::Shell::IContextMenu, client_pt: Option<(i32, i32)>, flags: u32, alignment: TRACK_POPUP_MENU_FLAGS,
-    open_in_panel: bool, labels: &[&str],
+    open_in_panel: bool, supplement: MenuSupplement<'_>,
 ) -> windows::core::Result<MenuOutcome> {
     use windows::Win32::Graphics::Gdi::ClientToScreen;
     use windows::Win32::UI::Shell::{
         CMIC_MASK_PTINVOKE, CMINVOKECOMMANDINFO, CMINVOKECOMMANDINFOEX,
-        GCS_VERBW,
     };
     use windows::Win32::UI::WindowsAndMessaging::{
         AppendMenuW, CreatePopupMenu, GetCursorPos, MF_SEPARATOR, MF_STRING, SetForegroundWindow, TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenuEx,
     };
-    use windows::core::{Owned, PCSTR, PSTR};
+    use windows::core::{Owned, PCSTR};
     const CMIC_MASK_UNICODE: u32 = 0x4000;
     const FILE_ACTION: usize = 0x8000;
     unsafe {
         let menu = Owned::new(CreatePopupMenu()?);
-        cm.QueryContextMenu(*menu, 0, 1, 0x7FFF, flags).ok()?;
-        if !labels.is_empty() {
+        let new = if let MenuSupplement::Directory(new) = supplement {
+            populate_directory_menu(*menu, cm, new, flags)?.zip(new).map(|(submenu, menu)| (menu, submenu))
+        } else {
+            cm.QueryContextMenu(*menu, 0, 1, SHELL_MENU_LAST, flags).ok()?;
+            None
+        };
+        if let MenuSupplement::FileActions(labels) = supplement && !labels.is_empty() {
             AppendMenuW(*menu, MF_SEPARATOR, 0, PCWSTR::null())?;
             for (index, label) in labels.iter().enumerate() {
                 let label = wide(label);
@@ -1271,23 +1364,26 @@ unsafe fn track_shell_menu(
         }
         // Submenus such as "New" fill themselves through the menu messages
         // the window procedure forwards while this menu is open.
-        ACTIVE_MENU.with(|m| *m.borrow_mut() = Some(cm.clone()));
+        ACTIVE_MENU.with(|m| *m.borrow_mut() = Some(ActiveMenu {
+            item: cm.clone(),
+            new: new.map(|(menu, submenu)| (menu.clone(), submenu)),
+        }));
         let _ = SetForegroundWindow(hwnd);
         let cmd = TrackPopupMenuEx(*menu, (TPM_RETURNCMD | TPM_RIGHTBUTTON | alignment).0, pt.x, pt.y, hwnd, None).0;
         ACTIVE_MENU.with(|m| *m.borrow_mut() = None);
         let outcome = if cmd >= FILE_ACTION as i32 {
             MenuOutcome::FileAction(cmd as usize - FILE_ACTION)
         } else if cmd > 0 {
-            let id = (cmd - 1) as usize;
-            let mut verb = [0u16; 64];
-            let verb = if cm.GetCommandString(id, GCS_VERBW, None, PSTR(verb.as_mut_ptr().cast()), verb.len() as u32).is_ok() {
-                String::from_utf16_lossy(&verb).trim_end_matches('\0').to_ascii_lowercase()
+            let cmd = cmd as u32;
+            let (provider, id) = if let Some((new, _)) = new.filter(|_| is_new_menu_command(cmd)) {
+                (new, (cmd - NEW_MENU_FIRST) as usize)
             } else {
-                String::new()
+                (cm, (cmd - 1) as usize)
             };
-            if open_in_panel && matches!(verb.as_str(), "open" | "explore") {
+            let verb = shell_menu_verb(provider, id);
+            if open_in_panel && matches!(verb.as_deref(), Some("open" | "explore")) {
                 MenuOutcome::OpenInPanel
-            } else if verb == "rename" {
+            } else if verb.as_deref() == Some("rename") {
                 MenuOutcome::Rename
             } else {
                 let info = CMINVOKECOMMANDINFOEX {
@@ -1300,7 +1396,7 @@ unsafe fn track_shell_menu(
                     ptInvoke: pt,
                     ..Default::default()
                 };
-                cm.InvokeCommand(&info as *const CMINVOKECOMMANDINFOEX as *const CMINVOKECOMMANDINFO)?;
+                provider.InvokeCommand(&info as *const CMINVOKECOMMANDINFOEX as *const CMINVOKECOMMANDINFO)?;
                 MenuOutcome::Invoked
             }
         } else {
@@ -1499,7 +1595,7 @@ mod tests {
             CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok().unwrap();
             let hwnd = CreateWindowExW(Default::default(), w!("STATIC"), w!("Shell menu test"), WS_OVERLAPPEDWINDOW,
                 0, 0, 180, 90, None, None, None, None).unwrap();
-            let (cm, site) = folder_background_menu(hwnd, dir.path()).unwrap();
+            let (cm, site) = folder_view_menu(hwnd, dir.path(), false).unwrap();
             {
                 let provider: IServiceProvider = cm.cast::<IObjectWithSite>().unwrap().GetSite().unwrap();
                 let view: IFolderView = provider.QueryService(&IFolderView::IID).unwrap();
@@ -1518,7 +1614,7 @@ mod tests {
             // Some installations hide this command or use a localized title.
             let observed = (0..GetMenuItemCount(Some(*menu))).find(|&i| label(*menu, i as u32) == "Give access to").map(|i| {
                 let sub = GetSubMenu(*menu, i);
-                ACTIVE_MENU.with(|active| *active.borrow_mut() = Some(cm.clone()));
+                ACTIVE_MENU.with(|active| *active.borrow_mut() = Some(ActiveMenu { item: cm.clone(), new: None }));
                 let handled = forward_menu_msg(WM_INITMENUPOPUP, WPARAM(sub.0 as usize), LPARAM(i as isize));
                 ACTIVE_MENU.with(|active| *active.borrow_mut() = None);
                 let children: Vec<_> = (0..GetMenuItemCount(Some(sub))).map(|j| label(sub, j as u32)).collect();
@@ -1537,6 +1633,88 @@ mod tests {
     }
 
     #[test]
+    fn directory_context_menu_combines_object_commands_with_new_inside_directory() {
+        use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoUninitialize};
+        use windows::Win32::UI::Shell::CMINVOKECOMMANDINFO;
+        use windows::Win32::UI::WindowsAndMessaging::{CreatePopupMenu, GetMenuItemCount, GetMenuItemID, GetSubMenu};
+        use windows::core::{Owned, PCSTR};
+
+        let parent = tempfile::tempdir().unwrap();
+        let dir = parent.path().join("Folder with spaces");
+        std::fs::create_dir(&dir).unwrap();
+        unsafe {
+            CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok().unwrap();
+            let hwnd = HWND::default();
+            with_shell_items(std::slice::from_ref(&dir), |folder, children| {
+                let item: IContextMenu = folder.GetUIObjectOf(hwnd, children, None)?;
+                let (new, _site) = folder_view_menu(hwnd, &dir, true).expect("New Shell extension");
+                let menu = Owned::new(CreatePopupMenu()?);
+                let sub = populate_directory_menu(*menu, &item, Some(&new), shell_menu_flags(false))?
+                    .expect("New submenu alongside the item commands");
+                let rows = 0..GetMenuItemCount(Some(*menu));
+                let item_verbs: Vec<_> = rows.clone().filter_map(|i| {
+                    let id = GetMenuItemID(*menu, i);
+                    (1..NEW_MENU_FIRST).contains(&id).then(|| shell_menu_verb(&item, (id - 1) as usize)).flatten()
+                }).collect();
+                assert!(item_verbs.iter().any(|verb| verb == "copy"), "{item_verbs:?}");
+                assert!(item_verbs.iter().any(|verb| verb == "properties"), "{item_verbs:?}");
+                assert!(item_verbs.iter().all(|verb| verb != "delete" && verb != "rename"), "{item_verbs:?}");
+
+                let position = rows.into_iter().find(|&i| GetSubMenu(*menu, i) == sub).unwrap();
+                ACTIVE_MENU.with(|active| *active.borrow_mut() = Some(ActiveMenu {
+                    item: item.clone(),
+                    new: Some((new.clone(), sub)),
+                }));
+                let handled = forward_menu_msg(WM_INITMENUPOPUP, WPARAM(sub.0 as usize), LPARAM(position as isize));
+                ACTIVE_MENU.with(|active| *active.borrow_mut() = None);
+                assert!(handled.is_some());
+                let id = (0..GetMenuItemCount(Some(sub))).map(|i| GetMenuItemID(sub, i)).find(|&id| {
+                    is_new_menu_command(id) && shell_menu_verb(&new, (id - NEW_MENU_FIRST) as usize).as_deref() == Some("newfolder")
+                }).expect("New > Folder command with its own ID");
+                new.InvokeCommand(&CMINVOKECOMMANDINFO {
+                    cbSize: std::mem::size_of::<CMINVOKECOMMANDINFO>() as u32,
+                    lpVerb: PCSTR((id - NEW_MENU_FIRST) as usize as *const u8),
+                    nShow: SW_SHOWNORMAL.0,
+                    ..Default::default()
+                })
+            }).unwrap();
+            CoUninitialize();
+        }
+        let created: Vec<_> = std::fs::read_dir(&dir).unwrap().map(|entry| entry.unwrap().path()).collect();
+        assert!(created.len() == 1 && created[0].is_dir(), "{created:?}");
+        assert_eq!(std::fs::read_dir(parent.path()).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn drive_root_context_menu_uses_the_volume_shell_item() {
+        use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoUninitialize};
+        use windows::Win32::UI::WindowsAndMessaging::{CreatePopupMenu, GetMenuItemCount, GetMenuItemID, GetSubMenu};
+        use windows::core::Owned;
+
+        let system_drive = std::env::var("SystemDrive").unwrap();
+        let root = PathBuf::from(format!("{system_drive}\\"));
+        unsafe {
+            CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok().unwrap();
+            with_shell_items(&[root.clone()], |parent, children| {
+                let hwnd = HWND::default();
+                let item: IContextMenu = parent.GetUIObjectOf(hwnd, children, None)?;
+                let (new, _site) = folder_view_menu(hwnd, &root, true).unwrap();
+                let menu = Owned::new(CreatePopupMenu()?);
+                let submenu = populate_directory_menu(*menu, &item, Some(&new), shell_menu_flags(false))?.unwrap();
+                let rows = 0..GetMenuItemCount(Some(*menu));
+                assert!(rows.clone().any(|i| GetSubMenu(*menu, i) == submenu));
+                assert!(rows.into_iter().any(|i| {
+                    let id = GetMenuItemID(*menu, i);
+                    (1..NEW_MENU_FIRST).contains(&id)
+                        && shell_menu_verb(&item, (id - 1) as usize).as_deref() == Some("properties")
+                }));
+                Ok(())
+            }).unwrap();
+            CoUninitialize();
+        }
+    }
+
+    #[test]
     fn folder_background_menu_creates_new_items() {
         use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx};
         use windows::Win32::UI::Shell::{CMF_EXPLORE, CMF_NORMAL, CMINVOKECOMMANDINFO, GCS_VERBW, IContextMenu3};
@@ -1546,7 +1724,7 @@ mod tests {
         unsafe {
             let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
         }
-        let (cm, _site) = folder_background_menu(HWND::default(), dir.path()).unwrap();
+        let (cm, _site) = folder_view_menu(HWND::default(), dir.path(), false).unwrap();
         unsafe {
             let menu = CreatePopupMenu().unwrap();
             cm.QueryContextMenu(menu, 0, 1, 0x7FFF, CMF_NORMAL | CMF_EXPLORE).ok().unwrap();

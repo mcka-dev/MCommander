@@ -484,6 +484,18 @@ fn paint_drive_icon(icons: &mut crate::icons::IconCache, painter: &egui::Painter
     }
 }
 
+fn drive_context_menu(ui: &Ui, response: &egui::Response, side: Side, letter: char) -> Option<Cmd> {
+    if !response.secondary_clicked() {
+        return None;
+    }
+    Some(Cmd::FolderContextMenu {
+        side,
+        dir: format!("{letter}:\\").into(),
+        at: response.interact_pointer_pos()?,
+        extended: secondary_shift(ui, false),
+    })
+}
+
 fn drive_bar(app: &mut App, ui: &mut Ui, rect: Rect, side: Side) {
     let pal = app.pal.clone();
     ui.painter().rect_filled(rect, 0.0, pal.bar);
@@ -507,6 +519,7 @@ fn drive_bar(app: &mut App, ui: &mut Ui, rect: Rect, side: Side) {
         if resp.clicked() {
             app.pending.push(Cmd::GotoDrive(side, d.letter));
         }
+        app.pending.extend(drive_context_menu(ui, &resp, side, d.letter));
         if drop_hover(app, ui, r) {
             let path = app.panels[side.index()].drive_dirs.get(&d.letter).cloned()
                 .unwrap_or_else(|| std::path::PathBuf::from(format!("{}:\\", d.letter)));
@@ -579,6 +592,9 @@ fn info_line(app: &mut App, ui: &mut Ui, rect: Rect, side: Side) {
     dropdown_chevron(ui, pos2(combo.right() - 9.0, combo.center().y), pal.text_dim);
     if resp.clicked() {
         app.pending.push(Cmd::DriveMenu(side));
+    }
+    if let Some(letter) = letter {
+        app.pending.extend(drive_context_menu(ui, &resp, side, letter));
     }
     if drop_hover(app, ui, combo) && writable_drop_location(&loc) {
         app.drop_target = Some(DropTarget::Folder(loc.clone()));
@@ -2514,7 +2530,13 @@ pub fn draw_popup(app: &mut App, ctx: &egui::Context) {
                     let left = r.left() + crate::menu::INSET;
                     let icon_r = Rect::from_min_size(pos2(left, r.center().y - DRIVE_ICON_SIZE * 0.5), vec2(DRIVE_ICON_SIZE, DRIVE_ICON_SIZE));
                     match item.cmd {
-                        Some(Cmd::GotoDrive(_, letter)) => paint_drive_icon(&mut app.icons, ui.painter(), letter, icon_r, color),
+                        Some(Cmd::GotoDrive(side, letter)) => {
+                            paint_drive_icon(&mut app.icons, ui.painter(), letter, icon_r, color);
+                            if let Some(cmd) = drive_context_menu(ui, &resp, side, letter) {
+                                chosen = Some(cmd);
+                                close = true;
+                            }
+                        }
                         Some(Cmd::BrowseNetwork(_) | Cmd::GotoRemoteDrive(_, _)) => paint_icons::paint(ui.painter(), icon_r, Icon::Network, color),
                         _ => {}
                     }
@@ -4333,6 +4355,62 @@ mod tests {
             assert_eq!(run.args, format!(r#"{fixed_args}--input "folder file.txt""#));
             assert_eq!(run.dir.as_deref(), Some(start.as_path()));
         }
+    }
+
+    #[test]
+    fn drive_context_menus_target_roots_without_switching_drives() {
+        use egui::{Event, Modifiers, PointerButton};
+
+        let dir = tempfile::tempdir().unwrap();
+        let (mut app, ctx) = test_app(dir.path(), ViewMode::Brief);
+        app.drives = [('C', crate::win::DriveKind::Fixed), ('Z', crate::win::DriveKind::Network)]
+            .into_iter().map(|(letter, kind)| crate::win::DriveInfo { letter, kind }).collect();
+        let side = Side::Left;
+        let current = Location::fs(r"C:\current");
+        app.tab_mut(side).loc = current.clone();
+        app.panels[side.index()].drive_dirs.insert('Z', r"Z:\previous".into());
+
+        let render = |app: &mut App, events| {
+            let mut frame = ctx.run_ui(egui::RawInput { events, ..Default::default() }, |ui| {
+                drive_bar(app, ui, Rect::from_min_size(pos2(0.0, 0.0), vec2(400.0, 28.0)), side);
+                info_line(app, ui, Rect::from_min_size(pos2(0.0, 30.0), vec2(400.0, 28.0)), side);
+                draw_popup(app, ui.ctx());
+            });
+            frame.textures_delta.clear();
+            frame
+        };
+        let right_click = |app: &mut App, at, modifiers| {
+            for pressed in [true, false] {
+                render(app, vec![Event::PointerMoved(at), Event::PointerButton {
+                    pos: at, button: PointerButton::Secondary, pressed, modifiers,
+                }]);
+            }
+        };
+        render(&mut app, vec![]);
+        for (id, root, modifiers) in [
+            (egui::Id::unique(("drivecombo", side.index())), r"C:\", Modifiers::NONE),
+            (egui::Id::unique(("drive", side.index(), 'Z')), r"Z:\", Modifiers::SHIFT),
+        ] {
+            let at = ctx.read_response(id).unwrap().rect.center();
+            right_click(&mut app, at, modifiers);
+            assert_eq!(std::mem::take(&mut app.pending), [Cmd::FolderContextMenu {
+                side, dir: root.into(), at, extended: modifiers.shift,
+            }]);
+            assert_eq!(app.active, Side::Right);
+            assert_eq!(app.tab(side).loc, current);
+        }
+
+        app.exec(&ctx, Cmd::DriveMenu(side));
+        render(&mut app, vec![]);
+        let frame = render(&mut app, vec![]);
+        let drive_label = &app.popup.as_ref().unwrap().items[1].label;
+        let at = dialog_label(&frame, drive_label);
+        right_click(&mut app, at, Modifiers::NONE);
+        assert_eq!(std::mem::take(&mut app.pending), [Cmd::FolderContextMenu {
+            side, dir: r"Z:\".into(), at, extended: false,
+        }]);
+        assert!(app.popup.is_none());
+        assert_eq!(app.tab(side).loc, current);
     }
 
     #[test]

@@ -5109,7 +5109,7 @@ impl App {
         let tab = self.tab(side);
         let before = (tab.loc.fs_path() == Some(dir)).then(|| tab.entries.iter().map(|e| e.name.clone()).collect());
         let client = ((at.x * self.ppp) as i32, (at.y * self.ppp) as i32);
-        match win::shell_background_menu(hwnd, dir, Some(client), extended) {
+        match win::shell_directory_menu(hwnd, dir, Some(client), extended) {
             Ok(win::MenuOutcome::Invoked) => {
                 self.refresh_all();
                 if let Some(before) = before {
@@ -5193,8 +5193,7 @@ impl App {
                 return;
             }
             if paths.is_empty() {
-                // Nothing selected, or a click beside the files: the folder's
-                // own menu, as on the empty area in Explorer (New, Properties...).
+                // The parent row and the empty area both target the current directory.
                 let Some(dir) = tab.loc.fs_path().map(Path::to_path_buf) else { return };
                 self.open_folder_context_menu(side, &dir, point, extended);
                 return;

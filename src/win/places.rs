@@ -215,7 +215,7 @@ fn item_menu(hwnd: HWND, ids: &[&ShellId]) -> windows::core::Result<IContextMenu
 
 pub fn context_menu(hwnd: HWND, ids: &[&ShellId], point: (i32, i32), extended: bool, open_in_panel: bool) -> Result<Option<super::MenuOutcome>, String> {
     let Ok(menu) = item_menu(hwnd, ids) else { return Ok(None) };
-    unsafe { super::track_shell_menu(hwnd, &menu, Some(point), super::shell_menu_flags(extended), TPM_TOPALIGN, open_in_panel, &[]) }
+    unsafe { super::track_shell_menu(hwnd, &menu, Some(point), super::shell_menu_flags(extended), TPM_TOPALIGN, open_in_panel, super::MenuSupplement::None) }
         .map(Some).map_err(|e| e.message())
 }
 
