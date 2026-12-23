@@ -24,6 +24,7 @@ const FILE_ICON_W: f32 = 16.0;
 const FILE_ICON_INSET: f32 = 3.0;
 const FILE_NAME_PAD: f32 = 4.0;
 const FILE_NAME_INSET: f32 = FILE_ICON_INSET + FILE_ICON_W + FILE_NAME_PAD;
+const DRAG_DISTANCE: f32 = 6.0;
 const DRIVE_ICON_SIZE: f32 = 16.0;
 const DRIVE_MENU_ICON_COLUMN: f32 = DRIVE_ICON_SIZE + 6.0;
 /// Gap between a separate tree and what is beside it (drag to resize).
@@ -265,7 +266,7 @@ fn fkey_bar(app: &mut App, ui: &mut Ui) {
     for (i, (label, cmd)) in keys.into_iter().enumerate() {
         let r = Rect::from_min_size(pos2(full.left() + i as f32 * w, full.top()), vec2(w, full.height()));
         let resp = ui.allocate_rect(r, Sense::click());
-        if ui.rect_contains_pointer(r) && matches!(cmd, Cmd::View | Cmd::Edit | Cmd::Delete | Cmd::DeleteNow) {
+        if matches!(cmd, Cmd::View | Cmd::Edit | Cmd::Delete | Cmd::DeleteNow) && drop_hover(app, ui, r) {
             app.drop_target = Some(DropTarget::Key(cmd.clone()));
         }
         if resp.hovered() {
@@ -657,7 +658,7 @@ fn tab_bar(app: &mut App, ui: &mut Ui, rect: Rect, side: Side) {
         let w = (galley.size().x + 16.0).max(40.0).min(max_width);
         let r = Rect::from_min_size(pos2(x, rect.top() + 2.0), vec2(w, rect.height() - 2.0));
         let resp = ui.interact(r, egui::Id::unique(("tab", side.index(), i)), Sense::click());
-        if ui.rect_contains_pointer(r) {
+        if drop_hover(app, ui, r) {
             app.drop_target = Some(DropTarget::Folder(tab.loc.clone()));
         }
         let fill = if i == panel_active { pal.tab_active } else if resp.hovered() { pal.hover } else { pal.tab_inactive };
@@ -757,13 +758,13 @@ fn path_text(app: &mut App, ui: &mut Ui, rect: Rect, text_rect: Rect, side: Side
     let mut x = text_rect.left();
     let suffix_index = parts.len() - 1;
     let mut edit_mask = false;
-    let dropping = drop_hover(app, ui, text_rect);
+    let drop_at = drop_position(app, ui).filter(|at| text_rect.contains(*at));
     let current = app.tab(side).loc.clone();
     let mut drop_location = current.clone();
     for (index, (shown, jump)) in parts.into_iter().enumerate() {
         let galley = painter.layout_no_wrap(shown, fnt.clone(), pal.header_text);
         let w = galley.size().x;
-        if dropping && ui.input(|input| input.pointer.latest_pos()).is_some_and(|p| p.x >= x && p.x < x + w)
+        if drop_at.is_some_and(|p| p.x >= x && p.x < x + w)
             && let Some(part) = jump.as_ref()
         {
             let path = normalize_dir(std::path::Path::new(part));
@@ -780,7 +781,7 @@ fn path_text(app: &mut App, ui: &mut Ui, rect: Rect, text_rect: Rect, side: Side
         painter.galley(pos2(x, rect.center().y - galley.size().y / 2.0), galley, pal.header_text);
         x += w;
     }
-    if dropping && writable_drop_location(&drop_location) {
+    if drop_at.is_some() && writable_drop_location(&drop_location) {
         app.drop_target = Some(DropTarget::Folder(drop_location));
     }
     if let Some(at) = secondary_pos
@@ -1386,16 +1387,6 @@ fn file_list(app: &mut App, ui: &mut Ui, body: Rect, side: Side) {
     let top = app.tab(side).top;
     let n = app.tab(side).entries.len();
     let hit_at = |p| index_at(p, top).filter(|&i| i < n);
-    if (app.drag.is_some() || ui.input(|input| !input.raw.dropped_files.is_empty()))
-        && let Some(index) = ui.input(|input| input.pointer.latest_pos()).and_then(hit_at)
-    {
-        let tab = app.tab(side);
-        let entry = &tab.entries[index];
-        let same = app.drag.as_ref().is_some_and(|drag| drag.side == side && drag.names.contains(&entry.name));
-        if !same && let Some(target) = entry_drop_location(&tab.loc, entry) {
-            app.drop_target = Some(DropTarget::Folder(target));
-        }
-    }
     if let Some((pos, mods)) = primary_press
         && let Some(i) = hit_at(pos)
     {
@@ -1441,15 +1432,33 @@ fn file_list(app: &mut App, ui: &mut Ui, body: Rect, side: Side) {
                         vec![e.name.clone()]
                     };
                     if right_drag { app.right_sel = None; }
-                    app.drag = Some(DragState { side, names, start: p, active: false,
+                    app.drag = Some(DragState { side, names, start: origin, active: p.distance(origin) > DRAG_DISTANCE,
                         button: if right_drag { secondary } else { primary }, paths: Vec::new() });
+                    ui.ctx().request_repaint();
                 }
             }
         }
     }
 
+    let drop_row = drop_position(app, ui).and_then(hit_at).filter(|&index| {
+        let tab = app.tab(side);
+        let entry = &tab.entries[index];
+        if app.drag.as_ref().is_some_and(|drag| drag.side == side && drag.names.contains(&entry.name)) {
+            return false;
+        }
+        if let Some(target) = entry_drop_location(&tab.loc, entry) {
+            app.drop_target = Some(DropTarget::Folder(target));
+            return true;
+        }
+        if entry.is_parent {
+            // A navigation-only parent must not fall through to the current directory.
+            app.drop_target = Some(DropTarget::Unavailable);
+        }
+        false
+    });
     // Rows.
     let painter = ui.painter().with_clip_rect(list_rect);
+    let outline_drop = |rect: Rect| painter.rect_stroke(rect.shrink(1.0), 0.0, Stroke::new(1.0, pal.accent), StrokeKind::Inside);
     // While its separate tree has the keyboard, the list shows no cursor.
     let active_panel = app.active == side && app.focus == MainFocus::Panel;
     let renaming = app.rename.as_ref().filter(|r| r.side == side).map(|r| r.index);
@@ -1480,6 +1489,9 @@ fn file_list(app: &mut App, ui: &mut Ui, body: Rect, side: Side) {
                 app.cursor_rects[side.index()] = Some(r.intersect(list_rect));
             }
             let name = draw_thumb_cell(app, ui, &painter, r, &e, &loc, is_current, renaming == Some(i));
+            if drop_row == Some(i) {
+                outline_drop(r);
+            }
             if is_current {
                 active_name = name;
             }
@@ -1500,8 +1512,9 @@ fn file_list(app: &mut App, ui: &mut Ui, body: Rect, side: Side) {
         if is_current {
             painter.rect_filled(row_rect.shrink2(vec2(1.0, 0.0)), 0.0, pal.cursor_fill);
             painter.rect_stroke(row_rect.shrink2(vec2(1.0, 0.0)), 0.0, Stroke::new(1.0, pal.cursor_border), StrokeKind::Inside);
-        } else if app.drag.as_ref().is_some_and(|d| d.active) && e.is_dir && !e.is_parent && ui.rect_contains_pointer(row_rect) {
-            painter.rect_stroke(row_rect.shrink(1.0), 0.0, Stroke::new(1.0, pal.accent), StrokeKind::Inside);
+        }
+        if drop_row == Some(i) {
+            outline_drop(row_rect);
         }
         let color = entry_text_color(app, &e, &pal);
         let name_left = row_rect.left() - offset as f32;
@@ -2140,13 +2153,33 @@ fn quick_view(app: &mut App, ui: &mut Ui, rect: Rect) {
 pub(crate) enum DropTarget {
     Key(Cmd),
     Folder(Location),
+    Unavailable,
+}
+
+fn drag_release(input: &egui::InputState, button: egui::PointerButton) -> Option<(Pos2, egui::Modifiers)> {
+    if !input.pointer.button_released(button) {
+        return None;
+    }
+    input.events.iter().rev().find_map(|event| match *event {
+        egui::Event::PointerButton { pos, button: released, pressed: false, modifiers } if released == button => Some((pos, modifiers)),
+        _ => None,
+    })
+}
+
+fn drop_position(app: &App, ui: &Ui) -> Option<Pos2> {
+    ui.input(|input| {
+        if let Some(drag) = &app.drag {
+            drag_release(input, drag.button).map(|(pos, _)| pos).or_else(|| input.pointer.latest_pos())
+        } else if !input.raw.dropped_files.is_empty() || !input.raw.hovered_files.is_empty() {
+            input.pointer.latest_pos()
+        } else {
+            None
+        }
+    })
 }
 
 fn drop_hover(app: &App, ui: &Ui, rect: Rect) -> bool {
-    ui.input(|input| {
-        (app.drag.is_some() || !input.raw.dropped_files.is_empty() || !input.raw.hovered_files.is_empty())
-            && input.pointer.latest_pos().is_some_and(|p| rect.contains(p))
-    })
+    drop_position(app, ui).is_some_and(|p| rect.contains(p))
 }
 
 fn writable_drop_location(location: &Location) -> bool {
@@ -2158,6 +2191,9 @@ fn writable_drop_location(location: &Location) -> bool {
 }
 
 fn finish_drop(app: &mut App, drag: &DragState, target: DropTarget, point: Pos2, modifiers: egui::Modifiers) {
+    if matches!(target, DropTarget::Unavailable) {
+        return;
+    }
     let sources = app.drag_sources(drag);
     app.active = drag.side;
     if drag.button == egui::PointerButton::Secondary && let DropTarget::Folder(location) = &target {
@@ -2176,7 +2212,7 @@ fn finish_drop(app: &mut App, drag: &DragState, target: DropTarget, point: Pos2,
 
 fn entry_drop_location(loc: &Location, entry: &FileEntry) -> Option<Location> {
     if entry.is_parent {
-        return loc.parent().map(|(parent, _)| parent);
+        return loc.parent().map(|(parent, _)| parent).filter(writable_drop_location);
     }
     if let Some(directory) = loc.entry_dir(entry) {
         return Some(directory);
@@ -2188,19 +2224,23 @@ fn entry_drop_location(loc: &Location, entry: &FileEntry) -> Option<Location> {
 
 fn draw_drag_overlay(app: &mut App, ui: &mut Ui) {
     let Some(drag) = &mut app.drag else { return };
-    let pointer = ui.input(|i| i.pointer.latest_pos());
-    let released = ui.input(|i| i.pointer.button_released(drag.button));
+    let (release, pointer, modifiers) = ui.input(|input| {
+        let release = drag_release(input, drag.button);
+        let (pointer, modifiers) = release.map_or((input.pointer.latest_pos(), input.modifiers), |(pos, mods)| (Some(pos), mods));
+        (release, pointer, modifiers)
+    });
     if let Some(p) = pointer {
-        if !drag.active && p.distance(drag.start) > 6.0 {
+        if !drag.active && p.distance(drag.start) > DRAG_DISTANCE {
             drag.active = true;
         }
-        if drag.active {
+        if drag.active && matches!(app.drop_target, Some(DropTarget::Unavailable)) {
+            ui.ctx().set_cursor_icon(CursorIcon::NotAllowed);
+        } else if drag.active {
             let text = match (drag.paths.first(), drag.names.len()) {
                 (Some(path), _) => path.file_name().map_or_else(|| path.display().to_string(), |n| n.to_string_lossy().into_owned()),
                 (None, 1) => drag.names[0].clone(),
                 (None, n) => format!("{n} items"),
             };
-            let modifiers = ui.input(|i| i.modifiers);
             let verb = if modifiers.ctrl && modifiers.shift { "Create shortcut" }
                 else if modifiers.shift || modifiers.alt { "Move" } else { "Copy" };
             let label = format!("{verb} {text}");
@@ -2214,7 +2254,7 @@ fn draw_drag_overlay(app: &mut App, ui: &mut Ui) {
     // Leaving the window hands the drag over to Windows (Explorer, browsers...).
     let active = app.drag.as_ref().is_some_and(|d| d.active);
     // (Not during scripted tests: their pointer is not the real cursor.)
-    if let (true, false, Some(hwnd), true) = (active, released, app.hwnd,
+    if let (true, None, Some(hwnd), true) = (active, release, app.hwnd,
         app.steps.is_empty() && app.drag.as_ref().is_some_and(|drag| drag.button == egui::PointerButton::Primary)) {
         if crate::win::cursor_outside(hwnd) {
             let drag = app.drag.take().unwrap();
@@ -2231,12 +2271,9 @@ fn draw_drag_overlay(app: &mut App, ui: &mut Ui) {
             return;
         }
     }
-    if !released {
-        return;
-    }
+    let Some((p, modifiers)) = release else { return };
     let drag = app.drag.take().unwrap();
-    let Some(p) = pointer.filter(|_| drag.active) else { return };
-    let modifiers = ui.input(|i| i.modifiers);
+    if !drag.active { return; }
     if app.bar_areas.iter().any(|r| r.contains(p)) {
         // On a button bar: start the button's program with the files.
         let files = app.dragged_paths(&drag);
@@ -2828,6 +2865,84 @@ mod tests {
         app.drop_at_target(vec![crate::ops::Source::Fs(file.clone())], DropTarget::Key(Cmd::View), egui::Modifiers::NONE);
         assert_eq!(app.viewers.len(), 1);
         assert!(file.is_file());
+
+        let parent = FileEntry::parent_entry(None, crate::format::ATTR_DIRECTORY);
+        let share = Location::fs(r"\\server\share\");
+        assert_eq!(entry_drop_location(&share.child_dir("sub dir"), &parent), Some(share.clone()));
+        assert!(entry_drop_location(&share, &parent).is_none());
+        let nested = |archive| Location::Archive { archive, inner: "one/two".into() };
+        assert_eq!(entry_drop_location(&nested(archive.clone()), &parent), Some(Location::Archive { archive, inner: "one".into() }));
+        assert!(entry_drop_location(&nested(root.path().join("read-only.rar")), &parent).is_none());
+    }
+
+    #[test]
+    fn dropping_on_the_parent_row_applies_the_action_to_all_dragged_entries() {
+        use egui::{Event, Modifiers};
+
+        for (view, side, modifiers) in [
+            (ViewMode::Full, Side::Left, Modifiers::NONE),
+            (ViewMode::Brief, Side::Right, Modifiers::SHIFT),
+            (ViewMode::Full, Side::Left, Modifiers::ALT),
+            (ViewMode::Thumbs, Side::Left, Modifiers::CTRL | Modifiers::SHIFT),
+        ] {
+            let root = tempfile::tempdir().unwrap();
+            let source = root.path().join("Исходная папка").join("inner");
+            let other = root.path().join("Другая панель").join("inner");
+            std::fs::create_dir_all(source.join("folder")).unwrap();
+            std::fs::create_dir_all(&other).unwrap();
+            std::fs::write(source.join("folder").join("nested.txt"), b"nested").unwrap();
+            std::fs::write(source.join("report.txt"), b"report").unwrap();
+            std::fs::write(source.join("unmarked.txt"), b"unmarked").unwrap();
+            let dest = if side == Side::Left { source.parent() } else { other.parent() }.unwrap();
+            if modifiers.ctrl {
+                std::fs::write(dest.join("folder(1).lnk"), b"existing link").unwrap();
+            }
+
+            let (mut app, ctx) = test_app(&source, view);
+            app.go(Side::Right, Location::fs(&other), None);
+            app.tab_mut(Side::Right).view = view;
+            let tab = app.tab_mut(Side::Left);
+            for name in ["folder", "report.txt"] {
+                tab.toggle(tab.index_of(name).unwrap());
+            }
+            let frame = draw_frame(&mut app, &ctx, vec![]);
+            let start = filename_pos(&app, &frame, Side::Left, "report.txt");
+            let target = filename_pos(&app, &frame, side, "[..]");
+            draw_frame(&mut app, &ctx, pointer_button(start, true, Modifiers::NONE));
+            let frame = draw_frame(&mut app, &ctx, vec![Event::PointerMoved(target)]);
+            assert!(app.drag.as_ref().is_some_and(|drag| drag.active), "One movement to [..] should start the drag in {view:?}");
+            assert!(frame.shapes.iter().any(|shape| matches!(&shape.shape, egui::Shape::Rect(rect)
+                if rect.stroke.color == app.pal.accent && rect.rect.contains(target))), "Expected a drop outline in {view:?}");
+
+            let mut release = pointer_button(target, false, modifiers);
+            release.push(Event::ModifiersChanged(Modifiers::NONE));
+            release.push(Event::PointerMoved(app.list_rects[side.index()].center()));
+            draw_frame(&mut app, &ctx, release);
+            assert!(app.drag.is_none());
+            assert_eq!(app.tab(Side::Left).loc.fs_path(), Some(source.as_path()));
+            assert_eq!(app.tab(Side::Right).loc.fs_path(), Some(other.as_path()));
+            assert!(!dest.join("unmarked.txt").exists());
+            if modifiers.ctrl {
+                assert!(app.dialog.is_none());
+                for name in ["folder(2).lnk", "report.txt(1).lnk"] {
+                    assert!(std::fs::read(dest.join(name)).unwrap().starts_with(&[0x4c, 0, 0, 0]));
+                }
+                assert_eq!(std::fs::read(dest.join("folder(1).lnk")).unwrap(), b"existing link");
+                assert!(source.join("report.txt").is_file());
+                assert!(!dest.join("report.txt").exists());
+            } else {
+                let moving = modifiers.shift || modifiers.alt;
+                assert!(matches!(&app.dialog, Some(crate::dialogs::Dialog::Transfer { mv, target, sources, .. })
+                    if *mv == moving && target == &format!("{}*.*", Location::fs(dest).display()) && sources.len() == 2));
+                assert!(!dest.join("report.txt").exists());
+                draw_frame(&mut app, &ctx, dialog_key(Key::Enter));
+                wait_for_job(&app.jobs[0], |progress| progress.finished);
+                assert_eq!(std::fs::read(dest.join("report.txt")).unwrap(), b"report");
+                assert_eq!(std::fs::read(dest.join("folder").join("nested.txt")).unwrap(), b"nested");
+                assert_eq!(source.join("report.txt").is_file(), !moving);
+                assert_eq!(source.join("folder").is_dir(), !moving);
+            }
+        }
     }
 
     #[test]

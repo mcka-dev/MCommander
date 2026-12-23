@@ -4772,6 +4772,7 @@ impl App {
         use crate::ui::DropTarget;
         if sources.is_empty() { return; }
         match target {
+            DropTarget::Unavailable => {}
             DropTarget::Key(Cmd::Delete | Cmd::DeleteNow) => {
                 let count = sources.len();
                 self.confirm_delete(sources, format!("{count} dropped item(s)"), modifiers.shift);
