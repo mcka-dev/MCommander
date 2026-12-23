@@ -230,7 +230,7 @@ fn accel_title(title: &str, menu_index: usize, font: &FontId, color: Color32, sh
 fn fkey_bar(app: &mut App, ui: &mut Ui) {
     let pal = app.pal.clone();
     let m = ui.input(|i| i.modifiers);
-    let keys: [(&str, Cmd); 7] = if m.shift && !m.alt {
+    let mut keys: [(&str, Cmd); 7] = if m.shift && !m.alt {
         [
             ("F3 View", Cmd::View),
             ("Shift+F4 New file", Cmd::EditNew),
@@ -261,15 +261,28 @@ fn fkey_bar(app: &mut App, ui: &mut Ui) {
             ("Alt+F4 Exit", Cmd::Exit),
         ]
     };
+    let drop_at = drop_position(app, ui);
+    if drop_at.is_some() {
+        keys[0] = ("F3 View", Cmd::View);
+        keys[1] = ("F4 Edit", Cmd::Edit);
+    }
     let full = ui.max_rect();
     let w = full.width() / keys.len() as f32;
     for (i, (label, cmd)) in keys.into_iter().enumerate() {
         let r = Rect::from_min_size(pos2(full.left() + i as f32 * w, full.top()), vec2(w, full.height()));
         let resp = ui.allocate_rect(r, Sense::click());
-        if matches!(cmd, Cmd::View | Cmd::Edit | Cmd::Delete | Cmd::DeleteNow) && drop_hover(app, ui, r) {
+        let file_action = matches!(cmd, Cmd::View | Cmd::Edit);
+        let dropping = matches!(cmd, Cmd::View | Cmd::Edit | Cmd::Delete | Cmd::DeleteNow)
+            && drop_at.is_some_and(|p| r.contains(p));
+        let unavailable = dropping && file_action && app.drag.as_ref().is_some_and(|drag| drag.file.is_none());
+        if unavailable {
+            app.drop_target = Some(DropTarget::Unavailable);
+        } else if dropping {
             app.drop_target = Some(DropTarget::Key(cmd.clone()));
         }
-        if resp.hovered() {
+        if dropping && !unavailable {
+            ui.painter().rect(r.shrink(1.0), 2.0, pal.hover, Stroke::new(1.0, pal.accent), StrokeKind::Inside);
+        } else if resp.hovered() {
             ui.painter().rect_filled(r.shrink(1.0), 2.0, pal.hover);
         }
         if i > 0 {
@@ -1431,8 +1444,15 @@ fn file_list(app: &mut App, ui: &mut Ui, body: Rect, side: Side) {
                     } else {
                         vec![e.name.clone()]
                     };
+                    let file = if !e.is_dir {
+                        Some(i)
+                    } else if e.selected {
+                        tab.entries.iter().position(|entry| entry.selected && !entry.is_dir && !entry.is_parent)
+                    } else {
+                        None
+                    }.and_then(|index| app.source_at(side, index));
                     if right_drag { app.right_sel = None; }
-                    app.drag = Some(DragState { side, names, start: origin, active: p.distance(origin) > DRAG_DISTANCE,
+                    app.drag = Some(DragState { side, names, file, start: origin, active: p.distance(origin) > DRAG_DISTANCE,
                         button: if right_drag { secondary } else { primary }, paths: Vec::new() });
                     ui.ctx().request_repaint();
                 }
@@ -2194,8 +2214,17 @@ fn finish_drop(app: &mut App, drag: &DragState, target: DropTarget, point: Pos2,
     if matches!(target, DropTarget::Unavailable) {
         return;
     }
-    let sources = app.drag_sources(drag);
     app.active = drag.side;
+    if let DropTarget::Key(key @ (Cmd::View | Cmd::Edit)) = target {
+        let sources = if key == Cmd::View && app.cfg.view_selected && drag.names.len() > 1 {
+            app.sources(drag.side)
+        } else {
+            Vec::new()
+        };
+        app.drop_on_file_action(key, drag.file.clone(), sources);
+        return;
+    }
+    let sources = app.drag_sources(drag);
     if drag.button == egui::PointerButton::Secondary && let DropTarget::Folder(location) = &target {
         let action = |name, modifiers| crate::app::PopupItem::new(name, "", Cmd::DropFolder {
             sources: sources.clone(), location: location.clone(), modifiers,
@@ -2236,19 +2265,22 @@ fn draw_drag_overlay(app: &mut App, ui: &mut Ui) {
         if drag.active && matches!(app.drop_target, Some(DropTarget::Unavailable)) {
             ui.ctx().set_cursor_icon(CursorIcon::NotAllowed);
         } else if drag.active {
-            let text = match (drag.paths.first(), drag.names.len()) {
-                (Some(path), _) => path.file_name().map_or_else(|| path.display().to_string(), |n| n.to_string_lossy().into_owned()),
-                (None, 1) => drag.names[0].clone(),
-                (None, n) => format!("{n} items"),
+            let label = match (&app.drop_target, &drag.file) {
+                (Some(DropTarget::Key(Cmd::View)), _) if app.cfg.view_selected && drag.names.len() > 1 => "View selected files".into(),
+                (Some(DropTarget::Key(Cmd::View)), Some(file)) => format!("View {}", file.name()),
+                (Some(DropTarget::Key(Cmd::Edit)), Some(file)) => format!("Edit {}", file.name()),
+                _ => {
+                    let text = match (drag.paths.first(), drag.names.as_slice()) {
+                        (Some(path), _) => path.file_name().map_or_else(|| path.display().to_string(), |n| n.to_string_lossy().into_owned()),
+                        (None, [name]) => name.clone(),
+                        (None, names) => format!("{} items", names.len()),
+                    };
+                    let verb = if modifiers.ctrl && modifiers.shift { "Create shortcut" }
+                        else if modifiers.shift || modifiers.alt { "Move" } else { "Copy" };
+                    format!("{verb} {text}")
+                }
             };
-            let verb = if modifiers.ctrl && modifiers.shift { "Create shortcut" }
-                else if modifiers.shift || modifiers.alt { "Move" } else { "Copy" };
-            let label = format!("{verb} {text}");
-            let painter = ui.ctx().layer_painter(egui::LayerId::new(egui::Order::Tooltip, egui::Id::unique("dragtip")));
-            let galley = painter.layout_no_wrap(label, FontId::proportional(app.cfg.font_size), app.pal.text);
-            let r = Rect::from_min_size(p + vec2(14.0, 10.0), galley.size() + vec2(10.0, 6.0));
-            painter.rect(r, 3.0, app.pal.bar, Stroke::new(1.0, app.pal.border), StrokeKind::Inside);
-            painter.galley(r.min + vec2(5.0, 3.0), galley, app.pal.text);
+            draw_drag_hint(app, ui, p, label);
         }
     }
     // Leaving the window hands the drag over to Windows (Explorer, browsers...).
@@ -2297,6 +2329,27 @@ fn draw_drag_overlay(app: &mut App, ui: &mut Ui) {
     if ts == drag.side && drag.paths.is_empty() { return; }
     let dest_loc = tab.loc.clone();
     finish_drop(app, &drag, DropTarget::Folder(dest_loc), p, modifiers);
+}
+
+fn draw_drag_hint(app: &App, ui: &Ui, at: Pos2, label: String) {
+    let ctx = ui.ctx();
+    let bounds = ctx.content_rect().shrink(4.0);
+    let painter = ctx.layer_painter(egui::LayerId::new(egui::Order::Tooltip, egui::Id::unique("dragtip")));
+    let padding = vec2(5.0, 3.0);
+    let galley = painter.layout(label, font(app), app.pal.text, (bounds.width() - 2.0 * padding.x).max(1.0));
+    let size = galley.size() + 2.0 * padding;
+    let offset = vec2(14.0, 10.0);
+    let mut pos = at + offset;
+    if pos.x + size.x > bounds.right() {
+        pos.x = at.x - offset.x - size.x;
+    }
+    if pos.y + size.y > bounds.bottom() {
+        pos.y = at.y - offset.y - size.y;
+    }
+    let last = (bounds.max - size).max(bounds.min);
+    let rect = Rect::from_min_size(pos.clamp(bounds.min, last), size);
+    painter.rect(rect, 3.0, app.pal.bar, Stroke::new(1.0, app.pal.border), StrokeKind::Inside);
+    painter.galley(rect.min + padding, galley, app.pal.text);
 }
 
 fn handle_external_drop(app: &mut App, ui: &mut Ui) {
@@ -2946,6 +2999,87 @@ mod tests {
     }
 
     #[test]
+    fn dropping_on_f3_views_the_dragged_file_and_keeps_the_hint_inside_the_window() {
+        use egui::{Event, Modifiers, RawInput};
+
+        let root = tempfile::tempdir().unwrap();
+        let name = format!("z{}.txt", "Ш".repeat(96));
+        std::fs::write(root.path().join(&name), b"dragged").unwrap();
+        std::fs::write(root.path().join("a.txt"), b"other").unwrap();
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(640.0, 420.0));
+        let render = |app: &mut App, ctx: &egui::Context, events| {
+            render_frame(app, ctx, RawInput { screen_rect: Some(screen), events, ..Default::default() })
+        };
+        for selected in [false, true] {
+            let (mut app, ctx) = test_app(root.path(), ViewMode::Full);
+            ctx.set_embed_viewports(false);
+            app.cfg.view_selected = selected;
+            let tab = app.tab_mut(Side::Right);
+            let index = tab.index_of(&name).unwrap();
+            tab.toggle(tab.index_of("a.txt").unwrap());
+            tab.toggle(index);
+            let frame = render(&mut app, &ctx, vec![]);
+            let list = app.list_rects[Side::Right.index()];
+            let start = pos2(list.left() + 40.0, list.top() + (index as f32 + 0.5) * file_row_height(&app));
+            let button = dialog_label(&frame, "F3 View");
+            render(&mut app, &ctx, pointer_button(start, true, Modifiers::NONE));
+            render(&mut app, &ctx, vec![Event::PointerMoved(button)]);
+            let frame = render(&mut app, &ctx, vec![]);
+            let label = if selected { "View selected files".into() } else { format!("View {name}") };
+            let (hint, clip) = painted_text(&frame, screen).find(|(text, _)| text.galley.text() == label).unwrap();
+            let hint_rect = Rect::from_min_size(hint.pos, hint.galley.size());
+            assert!(!hint.galley.elided && screen.contains_rect(hint_rect) && clip.contains_rect(hint_rect));
+            assert!(hint_rect.bottom() < button.y);
+            if !selected {
+                assert!(hint.galley.rows.len() > 1, "The full long name should wrap");
+            }
+
+            let frame = render(&mut app, &ctx, pointer_button(button, false, Modifiers::NONE));
+            assert_eq!(app.viewers.len(), 1);
+            assert!(app.dialog.is_none());
+            let title = frame.viewport_output[&app.viewers[0].viewport_id()].builder.title.as_deref().unwrap();
+            let expected = if selected { "a.txt" } else { name.as_str() };
+            assert!(title.ends_with(&format!("{expected}]")), "Unexpected viewer title {title:?}");
+            assert_eq!(app.tab(Side::Right).targets().len(), 2);
+        }
+    }
+
+    #[test]
+    fn dropping_on_f4_launches_the_configured_editor_for_the_dragged_file() {
+        use egui::{Event, Modifiers};
+
+        let root = tempfile::tempdir().unwrap();
+        let name = "z Отчет с пробелами.txt";
+        let input = root.path().join(name);
+        let probe = root.path().join("editor-probe.bin");
+        std::fs::write(&input, b"dragged file").unwrap();
+        std::fs::write(root.path().join("a.txt"), b"other marked file").unwrap();
+        let (mut app, ctx) = test_app(root.path(), ViewMode::Full);
+        app.cfg.editor = "cmd.exe /d /c copy /b /y %1 editor-probe.bin".into();
+        let tab = app.tab_mut(Side::Left);
+        for file in ["a.txt", name] {
+            tab.toggle(tab.index_of(file).unwrap());
+        }
+        let frame = draw_frame(&mut app, &ctx, vec![]);
+        let start = filename_pos(&app, &frame, Side::Left, name);
+        let button = dialog_label(&frame, "F4 Edit");
+        draw_frame(&mut app, &ctx, pointer_button(start, true, Modifiers::NONE));
+        draw_frame(&mut app, &ctx, vec![Event::PointerMoved(button)]);
+        let frame = draw_frame(&mut app, &ctx, vec![Event::ModifiersChanged(Modifiers::SHIFT)]);
+        assert!(popup_label_visible(&frame, "F4 Edit"));
+        assert!(popup_label_visible(&frame, &format!("Edit {name}")));
+        draw_frame(&mut app, &ctx, pointer_button(button, false, Modifiers::SHIFT));
+        assert!(app.viewers.is_empty() && app.dialog.is_none());
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        while !std::fs::read(&probe).is_ok_and(|bytes| bytes == b"dragged file") {
+            assert!(std::time::Instant::now() < deadline, "Unexpected editor input: {:?}", std::fs::read(&probe));
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert_eq!(std::fs::read(input).unwrap(), b"dragged file");
+        assert_eq!(app.tab(Side::Left).targets().len(), 2);
+    }
+
+    #[test]
     fn custom_column_renders_wdx_values_from_a_background_reader() {
         let files = tempfile::tempdir().unwrap();
         let modules = tempfile::tempdir().unwrap();
@@ -3009,7 +3143,7 @@ mod tests {
         std::fs::create_dir(&target).unwrap();
         std::fs::write(&source, "original").unwrap();
         let (mut app, ctx) = test_app(dir.path(), ViewMode::Full);
-        let drag = DragState { side: Side::Left, names: vec!["report.txt".into()],
+        let drag = DragState { side: Side::Left, names: vec!["report.txt".into()], file: None,
             start: Pos2::ZERO, active: true, button: egui::PointerButton::Secondary, paths: vec![] };
         finish_drop(&mut app, &drag, DropTarget::Folder(Location::fs(target.clone())), Pos2::ZERO, egui::Modifiers::NONE);
         assert!(app.dialog.is_none() && source.is_file());

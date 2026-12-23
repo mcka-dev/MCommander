@@ -71,6 +71,7 @@ pub struct PathEdit {
 pub struct DragState {
     pub side: Side,
     pub names: Vec<String>,
+    pub file: Option<Source>,
     pub start: Pos2,
     pub active: bool,
     pub button: egui::PointerButton,
@@ -3227,11 +3228,8 @@ impl App {
             Edit => {
                 let c = self.atab().cursor;
                 if self.atab().cursor_entry().is_none_or(|entry| entry.is_dir) { return; }
-                match self.source_at(side, c) {
-                    Some(Source::Archive { archive, inner, .. }) => self.edit_archive_entry(archive, inner, false),
-                    Some(source @ Source::Remote { .. }) => self.fetch_source(source, "edit"),
-                    Some(Source::Fs(path)) => self.launch_file_program(&path, false),
-                    None => {}
+                if let Some(source) = self.source_at(side, c) {
+                    self.edit_source(source);
                 }
             }
             EditNew => {
@@ -4275,21 +4273,29 @@ impl App {
 
     fn view_selected(&mut self) {
         let tab = self.atab();
-        let selected: Vec<_> = tab.entries.iter().enumerate().filter(|(_, entry)| entry.selected && !entry.is_dir && !entry.is_parent)
+        let files: Vec<_> = tab.entries.iter().enumerate().filter(|(_, entry)| entry.selected && !entry.is_dir && !entry.is_parent)
             .filter_map(|(index, _)| self.source_at(self.active, index)).collect();
-        if selected.iter().any(|source| !matches!(source, Source::Fs(_))) {
+        if files.is_empty() {
+            self.view_current();
+        } else {
+            self.view_sources(files);
+        }
+    }
+
+    fn view_sources(&mut self, files: Vec<Source>) {
+        if files.iter().any(|source| !matches!(source, Source::Fs(_))) {
             let id = self.next_viewer;
             self.next_viewer += 1;
-            match crate::viewer::ViewerWindow::open_provider_sequence(&self.ctx_clone(), id, selected, &self.pal, self.cfg.lister_code_page) {
+            match crate::viewer::ViewerWindow::open_provider_sequence(&self.ctx_clone(), id, files, &self.pal, self.cfg.lister_code_page) {
                 Ok(window) => self.viewers.push(window),
                 Err(error) => self.error(error.to_string()),
             }
             return;
         }
-        let sequence: Vec<_> = selected.into_iter().filter_map(|source| match source {
+        let sequence: Vec<_> = files.into_iter().filter_map(|source| match source {
             Source::Fs(path) => Some(path), _ => None,
         }).collect();
-        let Some(first) = sequence.first().cloned() else { self.view_current(); return; };
+        let Some(first) = sequence.first().cloned() else { return };
         let count = self.viewers.len();
         self.open_viewer(first);
         if self.viewers.len() > count {
@@ -4328,12 +4334,28 @@ impl App {
             }
             return;
         }
-        if matches!(self.source_at(side, c), Some(Source::Remote { .. })) {
-            self.fetch_then(side, c, "view");
-            return;
+        if let Some(source) = self.source_at(side, c) {
+            self.view_source(source);
         }
-        if let Some(p) = self.materialize(side, c) {
-            self.open_viewer(p);
+    }
+
+    fn view_source(&mut self, source: Source) {
+        match source {
+            Source::Fs(path) => self.open_viewer(path),
+            Source::Archive { archive, inner, .. } => {
+                if let Some(path) = self.extract_for_open(&archive, &inner) {
+                    self.open_viewer(path);
+                }
+            }
+            Source::Remote { .. } => self.fetch_source(source, "view"),
+        }
+    }
+
+    fn edit_source(&mut self, source: Source) {
+        match source {
+            Source::Fs(path) => self.launch_file_program(&path, false),
+            Source::Archive { archive, inner, .. } => self.edit_archive_entry(archive, inner, false),
+            Source::Remote { .. } => self.fetch_source(source, "edit"),
         }
     }
 
@@ -4768,6 +4790,26 @@ impl App {
         });
     }
 
+    pub(crate) fn drop_on_file_action(&mut self, key: Cmd, first: Option<Source>, sources: Vec<Source>) {
+        let mut files = sources.into_iter().filter(|source| match source {
+            Source::Fs(path) => path.is_file(),
+            Source::Archive { is_dir, .. } | Source::Remote { is_dir, .. } => !is_dir,
+        });
+        if key == Cmd::View && self.cfg.view_selected {
+            let mut selected: Vec<_> = files.collect();
+            if selected.is_empty() {
+                selected.extend(first);
+            }
+            self.view_sources(selected);
+        } else if let Some(source) = first.or_else(|| files.next()) {
+            if key == Cmd::Edit {
+                self.edit_source(source);
+            } else {
+                self.view_source(source);
+            }
+        }
+    }
+
     pub(crate) fn drop_at_target(&mut self, sources: Vec<Source>, target: crate::ui::DropTarget, modifiers: Modifiers) {
         use crate::ui::DropTarget;
         if sources.is_empty() { return; }
@@ -4777,23 +4819,7 @@ impl App {
                 let count = sources.len();
                 self.confirm_delete(sources, format!("{count} dropped item(s)"), modifiers.shift);
             }
-            DropTarget::Key(key) => {
-                let edit = key == Cmd::Edit;
-                let Some(source) = sources.into_iter().find(|source| match source {
-                    Source::Fs(path) => path.is_file(),
-                    Source::Archive { is_dir, .. } | Source::Remote { is_dir, .. } => !is_dir,
-                }) else { return; };
-                match source {
-                    Source::Fs(path) => {
-                        if edit { self.launch_file_program(&path, false); } else { self.open_viewer(path); }
-                    }
-                    Source::Archive { archive, inner, .. } => {
-                        if edit { self.edit_archive_entry(archive, inner, false); }
-                        else if let Some(path) = self.extract_for_open(&archive, &inner) { self.open_viewer(path); }
-                    }
-                    Source::Remote { .. } => self.fetch_source(source, if edit { "edit" } else { "view" }),
-                }
-            }
+            DropTarget::Key(key) => self.drop_on_file_action(key, None, sources),
             DropTarget::Folder(loc) => {
                 let moving = modifiers.shift || modifiers.alt;
                 if modifiers.ctrl && modifiers.shift {
