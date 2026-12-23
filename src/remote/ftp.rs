@@ -2,7 +2,7 @@
 //! against the Windows root store; a certificate the user accepted before is
 //! pinned by its SHA-256 fingerprint.
 
-use super::{Cancellation, CertInfo, ConnParams, ConnectError, Progress, Protocol, RemoteEntry, RemoteFs, RemoteKind, RemoteProperties, TIMEOUT, Trust};
+use super::{Cancellation, CertInfo, ConnParams, ConnectError, Progress, Protocol, RemoteEntry, RemoteFs, RemoteKind, RemoteProperties, Trust};
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
 use rustls::{DigitallySignedStruct, SignatureScheme};
@@ -18,6 +18,7 @@ type FtpResult<T> = Result<T, FtpError>;
 
 pub struct FtpFs {
     ftp: Option<AsyncRustlsFtpStream>,
+    timeout: std::time::Duration,
     mlsd: bool,
     mfmt: bool,
     home: String,
@@ -26,8 +27,8 @@ pub struct FtpFs {
 }
 
 /// Bounds each wait independently so a large transfer can continue while data is flowing.
-async fn ftp_wait<T>(operation: impl Future<Output = FtpResult<T>>) -> FtpResult<T> {
-    tokio::time::timeout(TIMEOUT, operation).await
+async fn ftp_wait<T>(timeout: std::time::Duration, operation: impl Future<Output = FtpResult<T>>) -> FtpResult<T> {
+    tokio::time::timeout(timeout, operation).await
         .map_err(|error| FtpError::ConnectionError(error.into()))?
 }
 
@@ -50,25 +51,26 @@ impl FtpFs {
             Some(cert) => ConnectError::Certificate(cert),
             None => ConnectError::Other(format!("{}:{}: {}", p.host, p.port, describe(&e))),
         };
+        let timeout = p.timeout();
         let login = async {
-            let addrs: Vec<_> = ftp_wait(async {
+            let addrs: Vec<_> = ftp_wait(timeout, async {
                 tokio::net::lookup_host((p.host.as_str(), p.port)).await.map_err(FtpError::ConnectionError)
             }).await?.collect();
             let addr = addrs.iter().find(|addr| addr.is_ipv4()).or(addrs.first()).copied()
                 .ok_or_else(|| FtpError::ConnectionError(io::Error::other("No address found")))?;
             let mut ftp = if p.protocol == Protocol::FtpsImplicit {
-                ftp_wait(AsyncRustlsFtpStream::connect_secure_implicit(addr, connector(p, trust, &seen), &p.host)).await?
+                ftp_wait(timeout, AsyncRustlsFtpStream::connect_secure_implicit(addr, connector(p, trust, &seen), &p.host)).await?
             } else {
-                ftp_wait(AsyncRustlsFtpStream::connect(addr)).await?
+                ftp_wait(timeout, AsyncRustlsFtpStream::connect(addr)).await?
             };
             if p.protocol == Protocol::Ftps {
-                ftp = ftp_wait(ftp.into_secure(connector(p, trust, &seen), &p.host)).await?;
+                ftp = ftp_wait(timeout, ftp.into_secure(connector(p, trust, &seen), &p.host)).await?;
             }
             if p.protocol == Protocol::FtpsImplicit {
                 // Some implicit FTPS servers enable data protection automatically.
-                ftp_wait(ftp.custom_command("PBSZ 0", &[Status::CommandOk])).await
+                ftp_wait(timeout, ftp.custom_command("PBSZ 0", &[Status::CommandOk])).await
                     .map(|_| ()).or_else(ignore_unsupported)?;
-                ftp_wait(ftp.custom_command("PROT P", &[Status::CommandOk])).await
+                ftp_wait(timeout, ftp.custom_command("PROT P", &[Status::CommandOk])).await
                     .map(|_| ()).or_else(ignore_unsupported)?;
             }
             if p.passive {
@@ -76,9 +78,9 @@ impl FtpFs {
                 ftp.set_mode(if addr.is_ipv6() { Mode::ExtendedPassive } else { Mode::Passive });
                 ftp.set_passive_nat_workaround(true);
             } else {
-                ftp = ftp.active_mode(TIMEOUT);
+                ftp = ftp.active_mode(timeout);
             }
-            let login = ftp_wait(ftp.login(p.login_user(), p.login_password())).await;
+            let login = ftp_wait(timeout, ftp.login(p.login_user(), p.login_password())).await;
             Ok((ftp, login))
         };
         let (mut ftp, login) = super::runtime().block_on(cancellable(cancel.as_deref(), login)).map_err(fail)?;
@@ -88,13 +90,13 @@ impl FtpFs {
             Err(e) => return Err(fail(e)),
         }
         let init = async {
-            ftp_wait(ftp.transfer_type(FileType::Binary)).await?;
-            let feat = ftp_wait(ftp.feat()).await.or_else(ignore_unsupported)?;
+            ftp_wait(timeout, ftp.transfer_type(FileType::Binary)).await?;
+            let feat = ftp_wait(timeout, ftp.feat()).await.or_else(ignore_unsupported)?;
             let has = |k: &str| feat.keys().any(|f| f.eq_ignore_ascii_case(k));
             if has("UTF8") {
-                ftp_wait(ftp.opts("UTF8", Some("ON"))).await.or_else(ignore_unsupported)?;
+                ftp_wait(timeout, ftp.opts("UTF8", Some("ON"))).await.or_else(ignore_unsupported)?;
             }
-            let home = ftp_wait(ftp.pwd()).await.or_else(ignore_unsupported)?;
+            let home = ftp_wait(timeout, ftp.pwd()).await.or_else(ignore_unsupported)?;
             let dos = home.contains(':') || home.contains('\\');
             let home = if dos { from_dos(&home) } else { home };
             let mut home = super::normalize(&home, "/");
@@ -102,13 +104,13 @@ impl FtpFs {
                 let remote_dir = if dos { from_dos(&p.remote_dir) } else { p.remote_dir.clone() };
                 let dir = super::normalize(&remote_dir, &home);
                 let native = if dos { to_dos(&dir) } else { dir.clone() };
-                ftp_wait(ftp.cwd(&native)).await?;
+                ftp_wait(timeout, ftp.cwd(&native)).await?;
                 home = dir;
             }
             Ok((home, dos, has("MLSD") || has("MLST"), has("MFMT")))
         };
         let (home, dos, mlsd, mfmt) = super::runtime().block_on(cancellable(cancel.as_deref(), init)).map_err(fail)?;
-        Ok(FtpFs { ftp: Some(ftp), mlsd, mfmt, home, dos, cancel })
+        Ok(FtpFs { ftp: Some(ftp), timeout, mlsd, mfmt, home, dos, cancel })
     }
 
     /// Server path for an internal `/a/b` path.
@@ -129,7 +131,8 @@ impl FtpFs {
     }
 
     fn command<T>(&mut self, operation: impl AsyncFnOnce(&mut AsyncRustlsFtpStream) -> FtpResult<T>) -> FtpResult<T> {
-        self.run(async |ftp| ftp_wait(operation(ftp)).await)
+        let timeout = self.timeout;
+        self.run(async |ftp| ftp_wait(timeout, operation(ftp)).await)
     }
 
     fn list_lines(&mut self, dir: &str) -> io::Result<Vec<RemoteEntry>> {
@@ -264,16 +267,17 @@ impl RemoteFs for FtpFs {
 
     fn download_from(&mut self, path: &str, offset: u64, out: &mut dyn Write, progress: Progress) -> io::Result<()> {
         let path = self.native(path);
+        let timeout = self.timeout;
         self.run(async |ftp| {
             if offset != 0 {
                 let offset = usize::try_from(offset).map_err(|error| FtpError::ConnectionError(io::Error::other(error)))?;
-                ftp_wait(ftp.resume_transfer(offset)).await?;
+                ftp_wait(timeout, ftp.resume_transfer(offset)).await?;
             }
-            let mut stream = ftp_wait(ftp.retr_as_stream(path)).await?;
+            let mut stream = ftp_wait(timeout, ftp.retr_as_stream(path)).await?;
             let mut buf = vec![0; 256 * 1024];
             let mut done = 0;
             loop {
-                let n = ftp_wait(async { stream.read(&mut buf).await.map_err(FtpError::ConnectionError) }).await?;
+                let n = ftp_wait(timeout, async { stream.read(&mut buf).await.map_err(FtpError::ConnectionError) }).await?;
                 if n == 0 {
                     break;
                 }
@@ -283,14 +287,20 @@ impl RemoteFs for FtpFs {
                     return Err(FtpError::ConnectionError(super::cancellation::interrupted()));
                 }
             }
-            ftp_wait(stream.finish()).await
+            ftp_wait(timeout, stream.finish()).await
         }).map_err(io_err)
     }
 
     fn upload(&mut self, path: &str, input: &mut dyn Read, progress: Progress) -> io::Result<()> {
+        self.append_upload(path, 0, input, progress)
+    }
+
+    fn append_upload(&mut self, path: &str, offset: u64, input: &mut dyn Read, progress: Progress) -> io::Result<()> {
         let path = self.native(path);
+        let timeout = self.timeout;
         self.run(async |ftp| {
-            let mut stream = ftp_wait(ftp.put_with_stream(path)).await?;
+            let mut stream = if offset == 0 { ftp_wait(timeout, ftp.put_with_stream(path)).await? }
+                else { ftp_wait(timeout, ftp.append_with_stream(path)).await? };
             let mut buf = vec![0; 256 * 1024];
             let mut done = 0;
             loop {
@@ -300,13 +310,13 @@ impl RemoteFs for FtpFs {
                     Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
                     Err(error) => return Err(FtpError::ConnectionError(error)),
                 };
-                ftp_wait(async { stream.write_all(&buf[..n]).await.map_err(FtpError::ConnectionError) }).await?;
+                ftp_wait(timeout, async { stream.write_all(&buf[..n]).await.map_err(FtpError::ConnectionError) }).await?;
                 done += n as u64;
                 if !progress(done) {
                     return Err(FtpError::ConnectionError(super::cancellation::interrupted()));
                 }
             }
-            ftp_wait(stream.finish()).await
+            ftp_wait(timeout, stream.finish()).await
         }).map_err(io_err)
     }
 

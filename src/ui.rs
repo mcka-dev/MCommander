@@ -9,6 +9,8 @@ use crate::panel::{FileFilter, Side};
 use crate::vfs::{FileEntry, Location, SortColumn, normalize_dir};
 use egui::{Align2, Color32, CursorIcon, FontId, Key, Pos2, Rect, RichText, Sense, Stroke, StrokeKind, Ui, pos2, vec2};
 
+mod drop_folders;
+
 const DRIVEBAR_H: f32 = 25.0;
 const INFO_H: f32 = 23.0;
 const TABS_H: f32 = 21.0;
@@ -126,6 +128,7 @@ pub fn draw(app: &mut App, ui: &mut Ui) {
         draw_half(app, ui, left, Side::Left);
         draw_half(app, ui, right, Side::Right);
         middle_bar(app, ui, mid, full);
+        drop_folders::draw(app, ui);
         draw_drag_overlay(app, ui);
         handle_external_drop(app, ui);
         if let Some(t) = &app.toast {
@@ -798,6 +801,8 @@ fn path_text(app: &mut App, ui: &mut Ui, rect: Rect, text_rect: Rect, side: Side
         {
             let path = normalize_dir(std::path::Path::new(part));
             drop_location = current.wsl_alias_at(&path).cloned().unwrap_or_else(|| Location::fs(path));
+            let anchor = Rect::from_min_max(pos2(x, rect.top()), pos2(x + w, rect.bottom())).intersect(text_rect);
+            drop_folders::arm(ui, &drop_location, anchor);
         }
         if pointer.is_some_and(|p| p.x >= x && p.x < x + w) {
             if index == suffix_index {
@@ -1077,9 +1082,10 @@ fn column_header(app: &mut App, ui: &mut Ui, rect: Rect, side: Side, list_width:
     ui.painter().hline(rect.x_range(), rect.bottom() - 0.5, Stroke::new(1.0, pal.border));
 }
 
-fn entry_text_color(app: &App, entry: &FileEntry, pal: &crate::theme::Palette) -> Color32 {
+fn entry_text_color(app: &mut App, ui: &Ui, loc: &Location, entry: &FileEntry, pal: &crate::theme::Palette) -> Color32 {
     if entry.selected { return pal.marked; }
-    if let Some(color) = crate::file_colors::color(&app.cfg.file_colors, entry, pal.dark) { return color; }
+    if let Some(color) = crate::file_colors::color(&app.cfg.file_colors, pal.dark, |filter|
+        app.rule_cache.matches(filter, entry, || loc.child_path(entry), ui.ctx())) { return color; }
     if entry.is_hidden() { pal.text_dim } else { pal.text }
 }
 
@@ -1153,7 +1159,8 @@ fn draw_icon(app: &mut App, ui: &Ui, r: Rect, e: &FileEntry, full: Option<std::p
         paint_drive_icon(&mut app.icons, ui.painter(), letter, r, app.pal.text);
         return;
     }
-    let custom = (!e.is_dir).then(|| crate::associations::icon(&app.cfg.associations, e)).flatten()
+    let custom = (!e.is_dir).then(|| crate::associations::icon(&app.cfg.associations, e, |filter|
+        app.rule_cache.matches(filter, e, || full.clone(), ui.ctx()))).flatten()
         .and_then(|path| app.icons.for_resource(std::path::Path::new(path), 0, 16));
     match custom.or_else(|| app.icons.for_entry(e, full)) {
         Some(tex) => {
@@ -1552,7 +1559,7 @@ fn file_list(app: &mut App, ui: &mut Ui, body: Rect, side: Side) {
         if drop_row == Some(i) {
             outline_drop(row_rect);
         }
-        let color = entry_text_color(app, &e, &pal);
+        let color = entry_text_color(app, ui, &loc, &e, &pal);
         let name_left = row_rect.left() - offset as f32;
         let icon_r = Rect::from_min_size(pos2(name_left + FILE_ICON_INSET, row_rect.center().y - FILE_ICON_W / 2.0), vec2(FILE_ICON_W, FILE_ICON_W));
         if icon_r.intersects(list_rect) {
@@ -1928,7 +1935,7 @@ fn draw_thumb_cell(app: &mut App, ui: &Ui, painter: &egui::Painter, r: Rect, e: 
     if renaming {
         return None;
     }
-    let color = entry_text_color(app, e, &pal);
+    let color = entry_text_color(app, ui, loc, e, &pal);
     let galley = painter.layout_no_wrap(entry_name(e, app.cfg.dir_brackets), font(app), color);
     let width = galley.size().x;
     let x = if width <= name_rect.width() { name_rect.center().x - width / 2.0 } else { name_rect.left() };
@@ -2312,13 +2319,13 @@ fn draw_drag_overlay(app: &mut App, ui: &mut Ui) {
     let active = app.drag.as_ref().is_some_and(|d| d.active);
     // (Not during scripted tests: their pointer is not the real cursor.)
     if let (true, None, Some(hwnd), true) = (active, release, app.hwnd,
-        app.steps.is_empty() && app.drag.as_ref().is_some_and(|drag| drag.button == egui::PointerButton::Primary)) {
+        app.steps.is_empty()) {
         if crate::win::cursor_outside(hwnd) {
             let drag = app.drag.take().unwrap();
             let paths = app.dragged_paths(&drag);
             if !paths.is_empty() {
-                let result = crate::win::drag_files_out(hwnd, &paths);
-                app.release_pointer = Some(egui::PointerButton::Primary);
+                let result = crate::win::drag_files_out(hwnd, &paths, drag.button == egui::PointerButton::Secondary);
+                app.release_pointer = Some(drag.button);
                 match result {
                     Ok(0) => {}
                     Ok(_) => app.refresh_all(),
@@ -2882,6 +2889,26 @@ mod tests {
         };
         assert_eq!(run.args, r#"/first="Мои файлы.txt" /last=four /range=two three /tail=three four /rest="Мои файлы.txt" two three four"#);
         draw_frame(&mut app, &ctx, vec![]);
+    }
+
+    #[test]
+    fn numbered_sort_parameters_keep_secondary_columns_and_restore_direction() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::write(root.path().join("a.log"), b"larger").unwrap();
+        std::fs::write(root.path().join("z.log"), b"x").unwrap();
+        let (mut app, ctx) = test_app(root.path(), ViewMode::Full);
+        app.active = Side::Left;
+        for command in ["cm_RightByExt 1", "cm_RightBySize 5", "cm_RightNegOrder 8", "cm_RightByName 1", "cm_RightNegOrder 9"] {
+            app.exec(&ctx, crate::buttonbar::parameterized(command).unwrap());
+        }
+        let tab = app.tab(Side::Right);
+        assert_eq!(tab.sort.column, SortColumn::Ext);
+        assert_eq!(tab.secondary.len(), 1);
+        assert!(tab.index_of("z.log") < tab.index_of("a.log"));
+        assert_eq!(app.active, Side::Left);
+        app.exec(&ctx, crate::buttonbar::parameterized("6303 4").unwrap());
+        let tab = app.tab(Side::Right);
+        assert!(tab.index_of("a.log") < tab.index_of("z.log"));
     }
 
     #[test]
@@ -4107,6 +4134,35 @@ mod tests {
         app.run_button(&ctx, crate::buttonbar::BarButton::command(r#"ZIPFROMLIST "нельзя.zip" "missing.txt""#), Vec::new());
         assert_eq!(app.jobs.len(), jobs);
         assert!(!dir.path().join("нельзя.zip").exists());
+    }
+
+    #[test]
+    fn archive_commands_set_move_target_compression_and_unpack_options() {
+        use crate::dialogs::Dialog;
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("sample.txt"), b"keep").unwrap();
+        let (mut app, ctx) = test_app(dir.path(), ViewMode::Brief);
+        let sample = app.atab().index_of("sample.txt").unwrap();
+        app.atab_mut().set_cursor(sample);
+        let key = commands::map_key(Key::F5, egui::Modifiers::ALT | egui::Modifiers::SHIFT,
+            commands::KeyCtx { editing: false, brief: true }).unwrap();
+        assert_eq!(key, Cmd::MovePack);
+        for (name, moving) in [("cm_CopyToArchive", false), ("2955", false), ("cm_MoveToArchive", true), ("2956", true)] {
+            app.dialog = None;
+            app.exec(&ctx, commands::tc_command(name).unwrap().cmd.clone());
+            assert!(matches!(app.dialog, Some(Dialog::Pack { move_files, .. }) if move_files == moving));
+        }
+        app.dialog = None;
+        app.exec(&ctx, crate::buttonbar::parameterized(r#"cm_PackFiles /T="архив 1.zip" /E="7z" /M /Z3"#).unwrap());
+        let Some(Dialog::Pack { target, move_files, settings, .. }) = &app.dialog else { panic!() };
+        assert_eq!(target, "архив 1.7z");
+        assert!(*move_files);
+        assert_eq!(settings.level, 3);
+        app.dialog = None;
+        app.exec(&ctx, crate::buttonbar::parameterized(r#"509 /S /D0 /T=".""#).unwrap());
+        assert!(matches!(&app.dialog, Some(Dialog::Unpack { target, separate: true, paths: false, .. }) if target.is_empty()));
+        assert!(app.jobs.is_empty());
+        assert_eq!(std::fs::read(dir.path().join("sample.txt")).unwrap(), b"keep");
     }
 
     #[test]

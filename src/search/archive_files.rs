@@ -24,7 +24,7 @@ impl Hit {
         path.join(&self.member)
     }
 
-    pub(crate) fn read(&self, cancel: &AtomicBool) -> io::Result<crate::viewer::ViewerFile> {
+    pub(crate) fn stage(&self, cancel: &AtomicBool) -> io::Result<Option<tempfile::NamedTempFile>> {
         let mut staged: Option<tempfile::NamedTempFile> = None;
         for name in &self.containers {
             let physical = staged.as_ref().map_or(self.archive.as_path(), |file| file.path());
@@ -36,6 +36,11 @@ impl Hit {
             }, cancel)?;
             staged = Some(next.ok_or(io::ErrorKind::NotFound)?);
         }
+        Ok(staged)
+    }
+
+    pub(crate) fn read(&self, cancel: &AtomicBool) -> io::Result<crate::viewer::ViewerFile> {
+        let staged = self.stage(cancel)?;
         let physical = staged.as_ref().map_or(self.archive.as_path(), |file| file.path());
         let index = crate::archive::ArchiveIndex::open(physical)?;
         let member = self.member.to_string_lossy();

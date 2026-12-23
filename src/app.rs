@@ -179,6 +179,7 @@ pub enum BgMsg {
     DriveInfo { letter: char, label: Option<String>, space: Option<(u64, u64)> },
     Occupied { cancel: Arc<AtomicBool>, space: vfs::OccupiedSpace },
     ArchivesTested { text: String, passed: u64, errors: usize },
+    NestedPanel(Side, bool, PathBuf, std::io::Result<Option<tempfile::NamedTempFile>>),
     NestedViewReady(PathBuf, std::io::Result<crate::viewer::ViewerFile>),
     /// A background directory listing finished (slow drives, servers).
     Listed { tab_id: u64, generation: u64, loc: Location, resolved: Option<Location>, listing: crate::panel::Listing, focus: Option<String>, target: ListingTarget, opts: ListOptions },
@@ -240,7 +241,9 @@ pub struct App {
     pub panels: [Panel; 2],
     pub active: Side,
     pub zips: ArchiveCache,
+    nested_panels: Vec<(std::fs::File, tempfile::TempPath)>,
     pub icons: IconCache,
+    pub(crate) rule_cache: crate::file_colors::ContentCache,
     pub thumbs: crate::thumbs::ThumbCache,
     pub(crate) content_cache: crate::plugins::content::Cache,
     pub cmdline: String,
@@ -383,7 +386,9 @@ impl App {
             panels,
             active: if cfg.active_right { Side::Right } else { Side::Left },
             zips: ArchiveCache::default(),
+            nested_panels: Vec::new(),
             icons: IconCache::new(ctx.clone()),
+            rule_cache: Default::default(),
             thumbs: crate::thumbs::ThumbCache::new(ctx.clone()),
             content_cache: Default::default(),
             cmdline: String::new(),
@@ -1475,6 +1480,28 @@ impl App {
                     self.refresh(side);
                 }
                 BgMsg::RemoteEditPrepared { conn, dir, result } => self.finish_remote_edit(conn, dir, result),
+                BgMsg::NestedPanel(side, new_tab, member, result) => {
+                    use std::os::windows::fs::OpenOptionsExt;
+                    let staged = result.and_then(|file| {
+                        let path = file.ok_or(std::io::ErrorKind::NotFound)?.into_temp_path();
+                        // Prevent edits to a detached copy from appearing to modify the original.
+                        let lock = std::fs::OpenOptions::new().read(true).share_mode(1).open(&path)?;
+                        Ok((lock, path))
+                    });
+                    match staged {
+                        Ok((lock, path)) => {
+                            let archive = path.to_path_buf();
+                            self.nested_panels.push((lock, path));
+                            let inner = member.to_string_lossy().into_owned();
+                            if let Some((dir, name)) = (Location::Archive { archive, inner }).parent() {
+                                if new_tab { self.open_new_tab(side, dir, Some(&name), true, None); }
+                                else { self.go(side, dir, Some(&name)); }
+                                self.toast("Nested archive opened read-only.");
+                            }
+                        }
+                        Err(error) => self.error(error.to_string()),
+                    }
+                }
                 BgMsg::NestedViewReady(path, result) => match result {
                     Ok(file) => self.show_viewer_file(path, file, None),
                     Err(error) => self.error(format!("{}: {error}", path.display())),
@@ -3013,8 +3040,57 @@ impl App {
                 };
                 self.atab_mut().follow_cursor = true;
             }
+            SortParameter(command, parameter) => {
+                let numbered = matches!(*command, SortColumnNumber(_));
+                if !numbered && matches!(parameter, 8 | 9) {
+                    let tab = self.atab_mut();
+                    if parameter == 8 {
+                        tab.stored_sort = Some((tab.sort, tab.secondary.clone()));
+                    } else if let Some((sort, secondary)) = tab.stored_sort.clone() {
+                        tab.sort = sort;
+                        tab.secondary = secondary;
+                        tab.resort();
+                    }
+                } else if *command == ReverseSort {
+                    let tab = self.atab_mut();
+                    tab.sort.reverse = match parameter { 0 => !tab.sort.reverse, 1 => true, -1 | 2 => false, _ => return };
+                    tab.resort();
+                } else if parameter == 0 {
+                    self.exec(ctx, *command);
+                } else {
+                    let col = match *command {
+                        SortColumnNumber(index) => match self.atab().view {
+                            ViewMode::Custom(set) => self.cfg.column_sets.get(set).and_then(|set| set.sort_column(index)),
+                            _ => [SortColumn::Name, SortColumn::Ext, SortColumn::Size, SortColumn::Date, SortColumn::Attr].get(index).copied(),
+                        },
+                        SortBy(col) => Some(col),
+                        _ => None,
+                    };
+                    let Some(column) = col else { return };
+                    let tab = self.atab_mut();
+                    let secondary = parameter & if numbered { 12 } else { 4 } != 0;
+                    let previous = tab.secondary.iter().position(|key| key.column == column);
+                    let old = if secondary { previous.map(|i| tab.secondary[i]) } else { (tab.sort.column == column).then_some(tab.sort) };
+                    let descending = matches!(column, SortColumn::Size | SortColumn::Date | SortColumn::Created);
+                    let reverse = match parameter & 3 {
+                        1 => descending, 2 => !descending, _ => old.is_some_and(|key| !key.reverse),
+                    };
+                    let key = SortSpec { column, reverse };
+                    if !secondary {
+                        tab.secondary.clear();
+                        tab.sort = key;
+                    } else if column != tab.sort.column {
+                        if let Some(index) = previous {
+                            if numbered && parameter & 8 != 0 { tab.secondary.remove(index); }
+                            else { tab.secondary[index] = key; }
+                        } else { tab.secondary.push(key); }
+                    }
+                    tab.resort();
+                }
+            }
             SortBy(col) => {
                 let tab = self.atab_mut();
+                tab.secondary.clear();
                 tab.sort = if tab.sort.column == col { SortSpec { column: col, reverse: !tab.sort.reverse } } else { SortSpec { column: col, reverse: false } };
                 if col == SortColumn::Unsorted {
                     self.refresh(side);
@@ -3273,7 +3349,14 @@ impl App {
                     }
                 }
             }
-            Pack => self.pack_dialog(),
+            Pack => self.pack_dialog(false),
+            MovePack => self.pack_dialog(true),
+            ArchiveOptions { unpack, moving, args } => {
+                if unpack { self.unpack_dialog(); } else { self.pack_dialog(moving); }
+                if let Some(dialog) = &mut self.dialog && !dialog.apply_archive_options(&args) {
+                    self.error("Unsupported archive options. Check the command parameters.");
+                }
+            }
             UnlockArchive => self.unlock_archive_dialog(),
             Unpack => self.unpack_dialog(),
             TestArchive => self.test_archives(),
@@ -3510,11 +3593,8 @@ impl App {
                 self.exec(ctx, ColumnSet(next));
             }
             SortColumnNumber(index) => {
-                let column = match self.atab().view {
-                    ViewMode::Custom(set) => self.cfg.column_sets.get(set).and_then(|set| set.sort_column(index)),
-                    _ => [SortColumn::Name, SortColumn::Ext, SortColumn::Size, SortColumn::Date, SortColumn::Attr].get(index).copied(),
-                };
-                if let Some(column) = column { self.exec(ctx, SortBy(column)); }
+                let parameter = ctx.input(|i| if i.modifiers.shift { 8 } else if i.modifiers.ctrl { 4 } else { 3 });
+                self.exec(ctx, SortParameter(Box::new(SortColumnNumber(index)), parameter));
             }
             ToggleTheme => {
                 self.cfg.theme = if self.dark { ThemeMode::Light } else { ThemeMode::Dark };
@@ -3860,9 +3940,10 @@ impl App {
                 let all_local = sources.iter().all(|source| matches!(source, Source::Fs(_)));
                 let all_remote = sources.iter().all(|source| matches!(source, Source::Remote { .. }));
                 let ignored = !self.ignored.is_empty() && ((matches!(dest, Dest::Dir(_)) && (all_local || all_remote))
-                    || matches!(dest, Dest::Remote { .. }) && all_local);
+                    || matches!(dest, Dest::Remote { .. }) && (all_local || all_remote)
+                    || matches!(dest, Dest::Archive { .. }) && all_local);
                 let kind = if !extra.filter.trim().is_empty() || extra.keep_relative || ignored {
-                    if let Err(error) = crate::search::EntryFilter::parse(&extra.filter, &self.cfg.search_presets) {
+                    if let Err(error) = crate::search::EntryFilter::for_transfer(&extra.filter, &self.cfg.search_presets) {
                         self.error(error);
                         return;
                     }
@@ -4056,7 +4137,7 @@ impl App {
         }
     }
 
-    fn pack_dialog(&mut self) {
+    fn pack_dialog(&mut self, moving: bool) {
         let side = self.active;
         let sources: Vec<Source> = self.sources(side).into_iter().filter(|s| matches!(s, Source::Fs(_))).collect();
         let Some(Source::Fs(first)) = sources.first() else { return };
@@ -4074,7 +4155,7 @@ impl App {
             sources,
             target: base.join(name).to_string_lossy().into_owned(),
             src_dir,
-            move_files: false,
+            move_files: moving,
             settings: crate::archive::PackSettings::default(),
             init: true,
         });
@@ -4119,24 +4200,18 @@ impl App {
             Some(p) => p.to_path_buf(),
             None => tab.loc.host_dir().unwrap_or_default(),
         };
-        self.dialog = Some(Dialog::Unpack { archives, target: vfs::Location::fs(target).display(), separate: false, init: true });
+        self.dialog = Some(Dialog::Unpack { archives, target: vfs::Location::fs(target).display(),
+            mask: "*.*".into(), paths: true, overwrite: false, separate: false, code_page: None, init: true });
     }
 
-    pub fn start_unpack(&mut self, archives: Vec<PathBuf>, target: &str, separate: bool) {
-        let base = PathBuf::from(vfs::expand_env(target.trim()));
-        for a in archives {
-            let dest = if separate {
-                base.join(a.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| "archive".into()))
-            } else {
-                base.clone()
-            };
-            self.start_job(OpRequest {
-                kind: OpKind::Copy,
-                sources: vec![Source::Archive { archive: a, inner: String::new(), is_dir: true }],
-                dest: Some(Dest::Dir(dest)),
-                mask: "*.*".into(),
-            });
-        }
+    pub fn start_unpack(&mut self, archives: Vec<PathBuf>, target: &str, mask: String, separate: bool, paths: bool, overwrite: bool, code_page: Option<u32>) {
+        let target = vfs::expand_env(target.trim());
+        self.start_job(OpRequest {
+            kind: OpKind::Unpack { separate, paths, overwrite, code_page },
+            sources: archives.into_iter().map(Source::Fs).collect(),
+            dest: (!target.is_empty()).then(|| Dest::Dir(PathBuf::from(target))),
+            mask,
+        });
     }
 
     fn test_archives(&mut self) {
@@ -4279,7 +4354,7 @@ impl App {
         let name = path.file_name().unwrap_or_default().to_string_lossy();
         let command = self.cfg.file_program_for_path(&name, Some(path), viewer).trim();
         if command.is_empty() || command.eq_ignore_ascii_case("none") {
-            if viewer { self.open_viewer(path.to_owned()); }
+            if viewer && (!command.is_empty() || !win::try_preview(path)) { self.open_viewer(path.to_owned()); }
         } else if let Err(error) = crate::associations::launch(command, path) {
             self.error(format!("Could not launch the configured program: {error}"));
         }
@@ -5383,6 +5458,17 @@ impl eframe::App for App {
                         }
                         ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
                         s.hide(&ctx);
+                    }
+                    A::GoToNested(hit, new_tab) => {
+                        let tx = self.bg_tx.clone();
+                        let side = self.active;
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+                        let ctx = ctx.clone();
+                        std::thread::spawn(move || {
+                            let result = hit.stage(&AtomicBool::new(false));
+                            let _ = tx.send(BgMsg::NestedPanel(side, new_tab, hit.member, result));
+                            ctx.request_repaint();
+                        });
                     }
                     A::ViewNested(hit) => {
                         let tx = self.bg_tx.clone();

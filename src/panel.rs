@@ -270,6 +270,8 @@ pub struct Tab {
     /// First visible row (full view) or first visible column * rows (brief view).
     pub top: usize,
     pub sort: SortSpec,
+    pub secondary: Vec<SortSpec>,
+    pub stored_sort: Option<(SortSpec, Vec<SortSpec>)>,
     pub view: ViewMode,
     pub filter: FileFilter,
     /// Quick search filter (Ctrl+S): only matching names are shown.
@@ -312,6 +314,8 @@ impl Tab {
             cursor: 0,
             top: 0,
             sort,
+            secondary: Vec::new(),
+            stored_sort: None,
             view,
             filter: FileFilter::All,
             search_text: String::new(),
@@ -338,6 +342,8 @@ impl Tab {
     /// Duplicate the filtered tab without another network request or shared selection.
     pub fn duplicate(&self) -> Tab {
         let mut copy = Tab::new(self.loc.clone(), self.sort, self.view);
+        copy.secondary.clone_from(&self.secondary);
+        copy.stored_sort.clone_from(&self.stored_sort);
         copy.entries = self.entries.clone();
         copy.search_hidden = self.search_hidden.clone();
         for entry in copy.entries.iter_mut().chain(copy.search_hidden.iter_mut().map(|(_, e)| e)) {
@@ -388,7 +394,7 @@ impl Tab {
             let filter = MaskSet::parse(self.filter.mask());
             entries.retain(|e| e.is_parent || e.is_dir || filter.matches(&e.name, false));
         }
-        vfs::sort_entries(&mut entries, self.sort);
+        vfs::sort_with_secondary(&mut entries, self.sort, &self.secondary);
         self.entries = entries;
         self.partition_search();
     }
@@ -618,7 +624,7 @@ impl Tab {
     pub fn resort(&mut self) {
         let cursor_key = self.cursor_entry().map(key_of);
         self.restore_search_rows();
-        vfs::sort_entries(&mut self.entries, self.sort);
+        vfs::sort_with_secondary(&mut self.entries, self.sort, &self.secondary);
         self.partition_search();
         self.cursor = cursor_key.and_then(|key| self.index_of_key(&key)).unwrap_or(0);
         self.follow_cursor = true;

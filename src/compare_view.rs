@@ -26,6 +26,7 @@ struct Row {
 enum Encoding { Utf8(bool), Utf16(bool), Windows }
 
 struct Document {
+    page: Option<large::TextPage>,
     path: PathBuf,
     original: Vec<u8>,
     encoding: Option<Encoding>,
@@ -37,13 +38,17 @@ struct Document {
 impl Document {
     fn open(path: PathBuf) -> io::Result<Self> {
         let original = read_bounded(&path)?;
+        Self::from_bytes(path, original, None)
+    }
+
+    fn from_bytes(path: PathBuf, original: Vec<u8>, page: Option<large::TextPage>) -> io::Result<Self> {
         let (encoding, text) = decode(&original);
         let pairs = text.match_indices("\r\n").count();
         let cr = text.match_indices('\r').count().saturating_sub(pairs);
         let lf = text.match_indices('\n').count().saturating_sub(pairs);
         let newline = if pairs > 0 && pairs >= cr.max(lf) { "\r\n" } else if cr > lf { "\r" } else { "\n" };
         let text = text.replace("\r\n", "\n").replace('\r', "\n");
-        Ok(Self { path, original, encoding, newline, baseline: text.clone(), text })
+        Ok(Self { page, path, original, encoding, newline, baseline: text.clone(), text })
     }
 
     fn changed(&self) -> bool { self.text != self.baseline }
@@ -68,6 +73,12 @@ impl Document {
                 bytes.into_owned()
             }
         };
+        if let Some(page) = &mut self.page {
+            page.replace(&self.path, &self.original, &new_bytes)?;
+            self.baseline.clone_from(&self.text);
+            self.original = new_bytes;
+            return Ok(());
+        }
         let dir = self.path.parent().unwrap_or(Path::new("."));
         let (mut file, temp) = crate::archive::temp_output(dir)?;
         file.write_all(&new_bytes)?;
@@ -132,7 +143,10 @@ struct Comparison {
 impl Comparison {
     fn open(paths: [PathBuf; 2]) -> io::Result<Self> {
         let [left, right] = paths;
-        let files = [Document::open(left)?, Document::open(right)?];
+        Self::from_files([Document::open(left)?, Document::open(right)?])
+    }
+
+    fn from_files(files: [Document; 2]) -> io::Result<Self> {
         let binary = files.iter().any(|file| file.encoding.is_none());
         let mut comparison = Self {
             files, binary, hunks: Vec::new(), rows: Vec::new(), offsets: [Vec::new(), Vec::new()],
@@ -323,6 +337,7 @@ pub(crate) struct CompareView {
     status: String,
     confirm: Option<bool>,
     read_only: bool,
+    text_page: Option<u64>,
 }
 
 enum Loaded {
@@ -334,7 +349,7 @@ impl CompareView {
     pub fn new(ctx: &egui::Context, paths: [PathBuf; 2]) -> Self {
         let mut view = Self {
             paths: paths.each_ref().map(|path| path.to_string_lossy().into_owned()),
-            current: None, loading: None, status: String::new(), confirm: None, read_only: false,
+            current: None, loading: None, status: String::new(), confirm: None, read_only: false, text_page: None,
         };
         view.compare(ctx);
         view
@@ -347,13 +362,15 @@ impl CompareView {
 
     fn compare(&mut self, ctx: &egui::Context) {
         let paths = self.paths.each_ref().map(|path| PathBuf::from(path.trim().trim_matches('"')));
+        let page = self.text_page;
         let (sender, receiver) = mpsc::channel();
         let ctx = ctx.clone();
         self.loading = Some(receiver);
         self.status = "Comparing files…".into();
         std::thread::spawn(move || {
             let oversized = paths.iter().any(|path| path.metadata().is_ok_and(|info| info.len() > READ_LIMIT));
-            let result = if oversized { large::View::open(paths).map(Loaded::Large) }
+            let result = if let Some(page) = page { large::text_comparison(paths, page).map(Loaded::Standard) }
+                else if oversized { large::View::open(paths).map(Loaded::Large) }
                 else { Comparison::open(paths).map(Loaded::Standard) }.map_err(|error| error.to_string());
             let _ = sender.send(result);
             ctx.request_repaint();
@@ -421,7 +438,29 @@ impl CompareView {
             }
         });
         if ui.add_enabled(self.loading.is_none(), egui::Button::new("Compare")).clicked() {
+            self.text_page = None;
             if self.dirty() { self.confirm = Some(false); } else { self.compare(ui.ctx()); }
+        }
+        if self.loading.is_none() && !self.dirty() {
+            let switch = match self.current.as_ref() {
+                Some(Loaded::Large(view)) => ui.button("Compare text at this offset").clicked().then(|| Some(view.text_index())),
+                Some(Loaded::Standard(view)) if view.files[0].page.is_some() => {
+                    let page = view.files[0].page.as_ref().unwrap().index;
+                    ui.horizontal(|ui| {
+                        ui.label(format!("Text page {}", page + 1));
+                        if ui.add_enabled(page > 0, egui::Button::new("Previous page")).clicked() { Some(Some(page - 1)) }
+                        else if ui.add_enabled(view.files.iter().any(|d| d.page.as_ref().is_some_and(|p| p.has_next())),
+                            egui::Button::new("Next page")).clicked() { Some(Some(page + 1)) }
+                        else if ui.button("Hex").clicked() { Some(None) }
+                        else { None }
+                    }).inner
+                }
+                _ => None,
+            };
+            if let Some(page) = switch {
+                self.text_page = page;
+                self.compare(ui.ctx());
+            }
         }
         if !self.status.is_empty() { ui.label(&self.status); }
         if let Some(comp) = self.current.as_mut().filter(|_| self.loading.is_none()) {
@@ -453,7 +492,7 @@ impl Comparison {
                     .range(0..=50).suffix(" context lines")).changed();
                 if only || context { self.rebuild(); self.jump(0); }
             }
-            ui.label(if enabled { format!("{} of {} differences", self.current + 1, self.hunks.len()) } else { "Files are identical".into() });
+            ui.label(if enabled { format!("{} of {} differences", self.current + 1, self.hunks.len()) } else if self.files[0].page.is_some() { "Pages are identical".into() } else { "Files are identical".into() });
         });
         if !self.binary {
             ui.horizontal_wrapped(|ui| {

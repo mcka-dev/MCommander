@@ -20,7 +20,7 @@ impl Rule {
 
     fn bind(&mut self, presets: &[Preset]) {
         self.filter = (!self.spec.trim().is_empty()).then(|| EntryFilter::parse(&self.spec, presets).ok())
-            .flatten().filter(|filter| !filter.reads_contents()).map(Arc::new);
+            .flatten().map(Arc::new);
     }
 }
 
@@ -28,10 +28,61 @@ pub(crate) fn refresh(rules: &mut [Rule], presets: &[Preset]) {
     for rule in rules { rule.bind(presets); }
 }
 
-pub(crate) fn color(rules: &[Rule], entry: &FileEntry, dark: bool) -> Option<Color32> {
-    rules.iter().find(|rule| rule.filter.as_ref().is_some_and(|filter| {
-        filter.matches(entry, None, &AtomicBool::new(false)).unwrap_or(false)
-    })).map(|rule| rule.colors[usize::from(dark)])
+pub(crate) fn color(rules: &[Rule], dark: bool, mut matches: impl FnMut(&Arc<EntryFilter>) -> bool) -> Option<Color32> {
+    rules.iter().find(|rule| rule.filter.as_ref().is_some_and(&mut matches)).map(|rule| rule.colors[usize::from(dark)])
+}
+
+type Job = (Arc<EntryFilter>, std::path::PathBuf, Arc<std::sync::OnceLock<bool>>, egui::Context);
+
+#[derive(Default)]
+pub(crate) struct ContentCache {
+    worker: Option<std::sync::mpsc::SyncSender<Job>>,
+    results: std::collections::HashMap<std::path::PathBuf, Vec<Cached>>,
+}
+
+struct Cached {
+    filter: Arc<EntryFilter>,
+    modified: Option<std::time::SystemTime>,
+    size: u64,
+    result: Arc<std::sync::OnceLock<bool>>,
+}
+
+impl ContentCache {
+    pub fn matches(&mut self, filter: &Arc<EntryFilter>, entry: &FileEntry, path: impl FnOnce() -> Option<std::path::PathBuf>,
+        ctx: &egui::Context) -> bool {
+        if entry.is_parent || !filter.matches_values(&entry.name, entry.is_dir, entry.size, entry.attrs, entry.modified) {
+            return false;
+        }
+        if !filter.reads_contents() { return true; }
+        if entry.is_dir || entry.attrs & 0x400 != 0 { return false; }
+        let Some(path) = path() else { return false };
+        if let Some(hit) = self.results.get(&path).and_then(|list| list.iter().find(|v|
+            Arc::ptr_eq(&v.filter, filter) && v.size == entry.size && v.modified == entry.modified))
+        {
+            return hit.result.get().copied().unwrap_or(false);
+        }
+        let worker = self.worker.get_or_insert_with(|| {
+            let (send, receive) = std::sync::mpsc::sync_channel::<Job>(64);
+            std::thread::spawn(move || {
+                while let Ok((filter, path, result, ctx)) = receive.recv() {
+                    if Arc::strong_count(&result) == 1 { continue; }
+                    let matched = std::fs::File::open(path)
+                        .and_then(|mut file| filter.matches_reader(&mut file, &AtomicBool::new(false))).unwrap_or(false);
+                    let _ = result.set(matched);
+                    ctx.request_repaint();
+                }
+            });
+            send
+        });
+        let result = Arc::new(std::sync::OnceLock::new());
+        if worker.try_send((filter.clone(), path.clone(), result.clone(), ctx.clone())).is_ok() {
+            if self.results.len() >= 4096 { self.results.clear(); }
+            let list = self.results.entry(path).or_default();
+            list.retain(|v| !Arc::ptr_eq(&v.filter, filter) && Arc::strong_count(&v.filter) > 1);
+            list.push(Cached { filter: filter.clone(), modified: entry.modified, size: entry.size, result });
+        }
+        false
+    }
 }
 
 fn from_colorref(value: &str) -> Option<Color32> {
@@ -118,7 +169,7 @@ pub(crate) fn draw(ui: &mut Ui, rules: &mut Vec<Rule>, presets: &[Preset]) {
                 if ui.button("Remove").clicked() { action = Some((i, false)); }
             });
             if !rule.spec.is_empty() && rule.filter.is_none() {
-                ui.label("Use a mask or a saved search based on names or file properties.");
+                ui.label("Use a mask or a valid saved search.");
             }
         });
     }
@@ -133,6 +184,39 @@ pub(crate) fn draw(ui: &mut Ui, rules: &mut Vec<Rule>, presets: &[Preset]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn saved_content_colors_and_icons_refresh_after_a_size_change() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("файл.txt");
+        let presets = [Preset { name: "text".into(), start: None, criteria: crate::search::Criteria {
+            pattern: "*.txt".into(), use_text: true, text: "hello".into(), ..Default::default()
+        }}];
+        let rules = [Rule::new(">text".into(), [Color32::RED;2], &presets)];
+        let mut icons = [crate::associations::Rule::default()];
+        icons[0].mask = ">text".into();
+        icons[0].icon = "hello.ico".into();
+        crate::associations::refresh_presets(&mut icons, &presets);
+        let mut entry = FileEntry::parent_entry(None, 0);
+        entry.name = "файл.txt".into();
+        entry.is_parent = false;
+        entry.is_dir = false;
+        let mut cache = ContentCache::default();
+        let ctx = egui::Context::default();
+        for (text, expected) in [("hello", true), ("other text", false)] {
+            std::fs::write(&path, text).unwrap();
+            entry.size = text.len() as u64;
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+            loop {
+                let mut check = |filter: &Arc<EntryFilter>| cache.matches(filter, &entry, || Some(path.clone()), &ctx);
+                let result = (color(&rules, false, &mut check), crate::associations::icon(&icons, &entry, check));
+                if cache.results[&path].len() == 2 && cache.results[&path].iter().all(|v| v.result.get().is_some())
+                    && result == (expected.then_some(Color32::RED), expected.then_some("hello.ico")) { break; }
+                assert!(std::time::Instant::now() < deadline);
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+        }
+    }
 
     #[test]
     fn imported_color_rule_uses_saved_search_and_retains_independent_theme_colors() {
@@ -150,6 +234,7 @@ mod tests {
         entry.is_parent = false;
         entry.is_dir = false;
         entry.name = "report.log".into();
+        let color = |rules: &[Rule], entry: &FileEntry, dark| super::color(rules, dark, |f| f.matches(entry, None, &AtomicBool::new(false)).unwrap());
         entry.size = 1024;
         assert_eq!(color(&rules, &entry, false), Some(Color32::RED));
         assert_eq!(color(&rules, &entry, true), Some(Color32::GREEN));

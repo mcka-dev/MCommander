@@ -295,6 +295,10 @@ fn encoding_name(bytes: &[u8]) -> &'static str {
 }
 
 fn read_text_page(file: &mut File, size: u64, index: u64, code_page: u32) -> io::Result<(u64, Vec<u8>)> {
+    read_aligned_page(file, size, index, code_page, TEXT_PAGE_BYTES)
+}
+
+pub(crate) fn read_aligned_page(file: &mut File, size: u64, index: u64, code_page: u32, width: u64) -> io::Result<(u64, Vec<u8>)> {
     let align = |file: &mut File, offset: u64| -> io::Result<u64> {
         if offset == 0 || offset >= size { return Ok(offset.min(size)); }
         let unit = if matches!(code_page, 1200 | 1201) { 2 } else { 1 };
@@ -318,8 +322,8 @@ fn read_text_page(file: &mut File, size: u64, index: u64, code_page: u32) -> io:
         }
         Ok(offset)
     };
-    let start = align(file, index.saturating_mul(TEXT_PAGE_BYTES))?;
-    let end = align(file, index.saturating_add(1).saturating_mul(TEXT_PAGE_BYTES))?;
+    let start = align(file, index.saturating_mul(width))?;
+    let end = align(file, index.saturating_add(1).saturating_mul(width))?;
     file.seek(SeekFrom::Start(start))?;
     let bytes = read_prefix(file, end.saturating_sub(start))?;
     Ok((start, bytes))
@@ -328,6 +332,18 @@ fn read_text_page(file: &mut File, size: u64, index: u64, code_page: u32) -> io:
 fn search_text_pages(file: &Mutex<File>, size: u64, page: u64, cp: u32, at: usize, backwards: bool,
     regex: &regex::Regex, cancel: &AtomicBool) -> io::Result<PageMatch> {
     let total = size.div_ceil(TEXT_PAGE_BYTES);
+    if total == 0 { return Ok(None); }
+    // A selection may end several pages past the start of the displayed window.
+    let (mut page, mut at) = (page, at);
+    while page + 1 < total && at != 0 {
+        if cancel.load(Ordering::Relaxed) { return Err(io::ErrorKind::Interrupted.into()); }
+        let (offset, bytes) = read_text_page(&mut file.lock().unwrap(), size, page, cp)?;
+        let bom = if offset == 0 { matching_bom(&bytes, cp) } else { 0 };
+        let len = decode_forced(&bytes[bom..], cp).replace("\r\n", "\n").len();
+        if at <= len { break; }
+        at -= len;
+        page += 1;
+    }
     for step in 0..=total {
         if cancel.load(Ordering::Relaxed) {
             return Err(io::ErrorKind::Interrupted.into());
@@ -335,8 +351,28 @@ fn search_text_pages(file: &Mutex<File>, size: u64, page: u64, cp: u32, at: usiz
         let index = if backwards { (page + total - step) % total } else { (page + step) % total };
         let (offset, bytes) = read_text_page(&mut file.lock().unwrap(), size, index, cp)?;
         let bom = if offset == 0 { matching_bom(&bytes, cp) } else { 0 };
-        let text = decode_forced(&bytes[bom..], cp).replace("\r\n", "\n").replace('\r', "\n");
-        let hits = regex.find_iter(&text).filter(|m| !m.is_empty() && if step == 0 {
+        let mut text = decode_forced(&bytes[bom..], cp).replace("\r\n", "\n").replace('\r', "\n");
+        // Each page owns match starts, with real context on both sides for anchors.
+        let prefix = if index > 0 {
+            let (_, prior) = read_text_page(&mut file.lock().unwrap(), size, index - 1, cp)?;
+            let ch = decode_forced(&prior, cp).chars().next_back().unwrap_or('\n');
+            text.insert(0, ch);
+            ch.len_utf8()
+        } else { 0 };
+        let limit = text.len();
+        if index + 1 < total {
+            let (_, next) = read_text_page(&mut file.lock().unwrap(), size, index + 1, cp)?;
+            text.push_str(&decode_forced(&next, cp).replace("\r\n", "\n").replace('\r', "\n"));
+        }
+        let at = at + prefix;
+        let mut cursor = prefix;
+        let hits = std::iter::from_fn(|| {
+            if cursor >= limit { return None; }
+            let hit = regex.find_at(&text, cursor)?;
+            if hit.start() >= limit { return None; }
+            cursor = if hit.is_empty() { text.ceil_char_boundary(hit.start() + 1) } else { hit.end() };
+            Some(hit)
+        }).filter(|m| !m.is_empty() && if step == 0 {
             (m.start() < at) == backwards
         } else if step == total {
             (m.start() >= at) == backwards
@@ -344,7 +380,7 @@ fn search_text_pages(file: &Mutex<File>, size: u64, page: u64, cp: u32, at: usiz
             true
         });
         if let Some(hit) = if backwards { hits.last() } else { hits.into_iter().next() } {
-            return Ok(Some((index, hit.range())));
+            return Ok(Some((index, hit.start() - prefix..hit.end() - prefix)));
         }
     }
     Ok(None)
@@ -362,7 +398,7 @@ fn code_page_supported(cp: u32) -> bool {
         || unsafe { windows::Win32::Globalization::IsValidCodePage(cp) }.as_bool()
 }
 
-fn decode_forced(bytes: &[u8], code_page: u32) -> Cow<'_, str> {
+pub(crate) fn decode_forced(bytes: &[u8], code_page: u32) -> Cow<'_, str> {
     use windows::Win32::Globalization::{MULTI_BYTE_TO_WIDE_CHAR_FLAGS, MultiByteToWideChar};
     match code_page {
         65001 => String::from_utf8_lossy(bytes),
@@ -711,6 +747,49 @@ impl Viewer {
         }
     }
 
+    fn last_text_page(&self) -> u64 {
+        let end = self.page_offset + self.head.len() as u64;
+        if end == self.size { end.saturating_sub(1) / TEXT_PAGE_BYTES }
+        else { (end / TEXT_PAGE_BYTES).saturating_sub(1) }
+    }
+
+    fn extend_page(&mut self, before: bool) -> bool {
+        if self.head.len() as u64 >= TEXT_CAP {
+            self.message = "Selection window limit reached.".into();
+            return false;
+        }
+        let index = if before { self.text_page.saturating_sub(1) } else { self.last_text_page() + 1 };
+        let cp = self.code_page.unwrap_or(self.auto_code_page);
+        let page = read_text_page(&mut self.file.lock().unwrap(), self.size, index, cp);
+        let (offset, mut bytes) = match page {
+            Err(e) => { self.message = e.to_string(); return false; }
+            Ok(data) => data,
+        };
+        if bytes.is_empty() { return false; }
+        if before {
+            let bom = if offset == 0 { matching_bom(&bytes, cp) } else { 0 };
+            let prefix = decode_forced(&bytes[bom..], cp).replace("\r\n", "\n").replace('\r', "\n");
+            let lines = prefix.matches('\n').count();
+            let tail = prefix.rsplit('\n').next().unwrap().len();
+            let shift = |mut p: TextPosition| {
+                if p.line == 0 { p.byte += tail; }
+                p.line += lines;
+                p
+            };
+            self.sel = self.sel.map(|(a,b)| (shift(a), shift(b)));
+            self.top_source = Some((lines, tail));
+            self.page_offset = offset;
+            self.text_page = index;
+            bytes.extend_from_slice(&self.head);
+            self.head = bytes;
+        } else {
+            self.head.extend_from_slice(&bytes);
+        }
+        self.found = None;
+        self.decode_text();
+        true
+    }
+
     fn goto_percent(&mut self, text: &str) -> bool {
         let Ok(value) = text.trim().replace(',', ".").parse::<f64>() else { return false; };
         if !(0.0..=100.0).contains(&value) { return false; }
@@ -981,6 +1060,8 @@ impl Viewer {
                     self.load_page(page);
                 }
                 if !self.message.is_empty() && self.text_page != page { return; }
+                let len = self.lines.iter().map(|line| line.len() + 1).sum::<usize>().saturating_sub(1);
+                if hit.end > len && !self.extend_page(false) { return; }
                 let position = |mut at: usize| {
                     for (line, text) in self.lines.iter().enumerate() {
                         if at <= text.len() {
@@ -1662,13 +1743,24 @@ impl Viewer {
                 (wheel > 0 || input.key_pressed(Key::PageUp),
                     wheel < 0 || input.key_pressed(Key::PageDown) || input.key_pressed(Key::Space))
             });
-            if up && self.top == 0 && self.text_page > 0 {
-                self.load_page(self.text_page - 1);
-                self.rewrap(cols);
-                self.top = self.visual.len().saturating_sub(rows);
-            } else if down && self.top >= self.visual.len().saturating_sub(rows) && self.text_page + 1 < self.size.div_ceil(TEXT_PAGE_BYTES) {
-                self.load_page(self.text_page + 1);
-                self.rewrap(cols);
+            let (selecting, edge) = ui.input(|input| {
+                let drag = input.pointer.primary_down() && self.sel.is_some();
+                (drag || input.modifiers.shift, input.pointer.interact_pos().filter(|_| drag))
+            });
+            let before = (up || edge.is_some_and(|p| p.y < inner.top())) && self.top == 0 && self.text_page > 0;
+            let after = (down || edge.is_some_and(|p| p.y > inner.bottom()))
+                && self.top >= self.visual.len().saturating_sub(rows) && self.page_offset + (self.head.len() as u64) < self.size;
+            if before || after {
+                if selecting {
+                    if self.extend_page(before) {
+                        self.rewrap(cols);
+                        if before { self.top = self.top.saturating_sub(rows); }
+                    }
+                } else {
+                    self.load_page(if before { self.text_page - 1 } else { self.last_text_page() + 1 });
+                    self.rewrap(cols);
+                    if before { self.top = self.visual.len().saturating_sub(rows); }
+                }
             }
         }
         let total = self.visual.len();
@@ -1717,7 +1809,7 @@ impl Viewer {
                 .find(|(s, word)| (*s..*s + word.len()).contains(&current.byte))
                 .map(|(byte, word)| (TextPosition { byte, ..current }, TextPosition { byte: byte + word.len(), ..current }));
         } else if pressed || dragged {
-            let anchor = if pressed {
+            let anchor = if pressed && !ui.input(|i| i.modifiers.shift) {
                 let origin = ui.input(|i| i.pointer.press_origin()).unwrap_or(pointer);
                 if origin == pointer { current } else { self.text_position_at(ui, origin, inner, font, lh, false).unwrap_or(current) }
             } else {
@@ -2571,6 +2663,38 @@ mod tests {
         assert_eq!(decode_forced(b"\x04\x1f", 1201), "П");
         assert_eq!(decode_forced("П".as_bytes(), 65001), "П");
     }
+    #[test]
+    fn lister_regex_and_bidirectional_selection_span_text_pages() {
+        use std::io::Write;
+        let mut file = tempfile::NamedTempFile::new().unwrap();
+        file.write_all(&vec![b'a'; TEXT_PAGE_BYTES as usize - 3]).unwrap();
+        file.write_all("abcЖ\r\nend".as_bytes()).unwrap();
+        file.as_file().set_len(TEXT_CAP + 8).unwrap();
+        let path = file.path().to_owned();
+        let mut viewer = Viewer::new(ViewportId::ROOT, path.clone(), ViewerFile::open(&path).unwrap(), Palette::light());
+        viewer.set_code_page(Some(65001));
+        let re = regex::Regex::new(r"abc.\nend").unwrap();
+        let start = TEXT_PAGE_BYTES as usize - 3;
+        for back in [false, true] {
+            let found = search_text_pages(&viewer.file, viewer.size, 0, 65001, if back { start+1 } else { 0 }, back,
+                &re, &AtomicBool::new(false)).unwrap();
+            assert_eq!(found, Some((0, start..start+9)));
+        }
+        let re = regex::Regex::new(r"end|\x00{3}").unwrap();
+        let next = search_text_pages(&viewer.file, viewer.size, 0, 65001, start + 9, false, &re, &AtomicBool::new(false)).unwrap();
+        assert_eq!(next, Some((1, 6..9)));
+        let a = TextPosition { line: 0, byte: start };
+        let b = TextPosition { line: 1, byte: 3 };
+        assert!(viewer.extend_page(false));
+        viewer.sel = Some((a,b));
+        assert_eq!(viewer.selected_text().unwrap(), "abcЖ\r\nend");
+        viewer.load_page(1);
+        viewer.sel = Some((b,b));
+        assert!(viewer.extend_page(true));
+        viewer.sel.as_mut().unwrap().1 = a;
+        assert_eq!(viewer.selected_source_bytes().unwrap(), "abcЖ\r\nend".as_bytes());
+    }
+
     #[test]
     fn lister_searches_later_text_pages_at_offsets_beyond_two_gibibytes() {
         use std::{io::Write, os::windows::io::AsRawHandle, time::{Duration, Instant}};

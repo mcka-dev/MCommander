@@ -243,6 +243,35 @@ pub(crate) fn create_shortcut(target: &Path, shortcut: &Path) -> std::io::Result
     crate::safe_output::move_new(&file, shortcut)
 }
 
+// Only explicit preview verbs are eligible. Never fall through to "open" on executable files.
+fn preview_verb(path: &Path, mut registered: impl FnMut(&str, &str) -> bool) -> Option<&'static str> {
+    let ext = path.extension()?.to_str()?;
+    if ext.is_empty() || ext.contains([':', '/', '\\']) { return None; }
+    let extension = format!(".{ext}");
+    ["QuickView", "Preview"].into_iter().find(|verb| registered(&extension, verb))
+}
+
+pub(crate) fn try_preview(path: &Path) -> bool {
+    use windows::Win32::UI::Shell::{AssocQueryStringW, ASSOCF_NONE, ASSOCSTR_COMMAND};
+    let verb = preview_verb(path, |ext, verb| {
+        let mut length = 0;
+        unsafe {
+            AssocQueryStringW(ASSOCF_NONE, ASSOCSTR_COMMAND, pcwstr(&wide(ext)), pcwstr(&wide(verb)), None, &mut length).is_ok()
+                && length > 1
+        }
+    });
+    verb.is_some_and(|verb| shell_execute(verb, &path.to_string_lossy(), "", path.parent()).is_ok())
+}
+
+#[test]
+fn preview_requires_an_explicit_shell_handler() {
+    let path = Path::new("Два слова.txt");
+    assert_eq!(preview_verb(path, |ext, verb| ext == ".txt" && verb == "Preview"), Some("Preview"));
+    assert_eq!(preview_verb(path, |_, _| true), Some("QuickView"));
+    assert_eq!(preview_verb(path, |_, verb| verb == "open"), None);
+    assert!(!try_preview(Path::new("missing.mc-unknown-77461")));
+}
+
 pub fn shell_execute(verb: &str, file: &str, params: &str, dir: Option<&Path>) -> Result<(), String> {
     let verb_w = wide(verb);
     let file_w = wide(file);
@@ -1193,16 +1222,44 @@ pub fn cursor_outside(hwnd: HWND) -> bool {
     pt.x < r.left || pt.x >= r.right || pt.y < r.top || pt.y >= r.bottom
 }
 
+#[windows_core::implement(windows::Win32::System::Ole::IDropSource)]
+struct RightDrag;
+
+impl windows::Win32::System::Ole::IDropSource_Impl for RightDrag_Impl {
+    fn QueryContinueDrag(&self, escape: windows_core::BOOL, keys: windows::Win32::System::SystemServices::MODIFIERKEYS_FLAGS) -> windows_core::HRESULT {
+        use windows::Win32::{Foundation::{DRAGDROP_S_CANCEL, DRAGDROP_S_DROP, S_OK}, System::SystemServices::{MK_LBUTTON, MK_RBUTTON}};
+        if escape.as_bool() || keys.contains(MK_LBUTTON) { DRAGDROP_S_CANCEL }
+        else if keys.contains(MK_RBUTTON) { S_OK }
+        else { DRAGDROP_S_DROP }
+    }
+
+    fn GiveFeedback(&self, _: windows::Win32::System::Ole::DROPEFFECT) -> windows_core::HRESULT {
+        windows::Win32::Foundation::DRAGDROP_S_USEDEFAULTCURSORS
+    }
+}
+
+#[test]
+fn right_drag_requires_right_release_and_honors_cancel() {
+    use windows::Win32::{Foundation::{DRAGDROP_S_CANCEL, DRAGDROP_S_DROP, S_OK}, System::{Ole::IDropSource, SystemServices::{MK_SHIFT, MK_RBUTTON}}};
+    let source: IDropSource = RightDrag.into();
+    unsafe {
+        assert_eq!(source.QueryContinueDrag(false, MK_RBUTTON | MK_SHIFT), S_OK);
+        assert_eq!(source.QueryContinueDrag(false, MK_SHIFT), DRAGDROP_S_DROP);
+        assert_eq!(source.QueryContinueDrag(true, MK_RBUTTON), DRAGDROP_S_CANCEL);
+    }
+}
+
 /// Drags files out of the window with OLE (to Explorer, browsers, editors).
 /// Blocks until the drop; returns the effect the target chose (1 copy, 2 move, 4 link, 0 none).
-pub fn drag_files_out(hwnd: HWND, paths: &[PathBuf]) -> Result<u32, String> {
+pub fn drag_files_out(hwnd: HWND, paths: &[PathBuf], right: bool) -> Result<u32, String> {
     use windows::Win32::System::Com::IDataObject;
     use windows::Win32::System::Ole::{DROPEFFECT, IDropSource};
     use windows::Win32::UI::Shell::SHDoDragDrop;
     with_shell_items(paths, |folder, children| unsafe {
         let data: IDataObject = folder.GetUIObjectOf(hwnd, children, None)?;
         // Copy | move | link: the drop target picks, as with Explorer.
-        let effect = SHDoDragDrop(Some(hwnd), &data, None::<&IDropSource>, DROPEFFECT(1 | 2 | 4))?;
+        let source: Option<IDropSource> = right.then(|| RightDrag.into());
+        let effect = SHDoDragDrop(Some(hwnd), &data, source.as_ref(), DROPEFFECT(1 | 2 | 4))?;
         Ok(effect.0)
     })
 }

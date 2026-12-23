@@ -1,6 +1,7 @@
 //! Configuration and compatibility checks for native Total Commander modules.
 
 pub(crate) mod content;
+mod filesystem;
 
 use crate::ini::Ini;
 use std::io::{self, Read, Seek, SeekFrom};
@@ -192,6 +193,7 @@ pub(crate) struct Editor {
     pub pending: Vec<Plugin>,
     path: String,
     status: String,
+    browser: Option<filesystem::Browser>,
 }
 
 impl Editor {
@@ -203,10 +205,11 @@ impl Editor {
                 .to_string_lossy()
                 .into_owned(),
             status: String::new(),
+            browser: None,
         }
     }
 
-    pub fn draw(&mut self, ui: &mut egui::Ui) -> Option<usize> {
+    pub fn draw(&mut self, ui: &mut egui::Ui, ignore: &std::sync::Arc<crate::ignore_list::IgnoreList>) -> Option<usize> {
         ui.horizontal(|ui| {
             ui.add(crate::text_edit::field(&mut self.path, 410.0).hint_text("Full path to plugin"));
             if ui.button("Add").clicked() {
@@ -265,6 +268,10 @@ impl Editor {
                                     Err(error) => error.to_string(),
                                 };
                             }
+                            if plugin.kind == Kind::FileSystem && plugin.enabled
+                                && ui.add_enabled(self.browser.is_none(), egui::Button::new("Browse")).clicked() {
+                                self.browser = Some(filesystem::Browser::open(plugin.clone(), "\\".into(), ignore.clone(), ui.ctx().clone()));
+                            }
                             if ui.button("Remove").clicked() {
                                 remove = Some(i);
                             }
@@ -274,6 +281,10 @@ impl Editor {
             });
         if let Some(i) = remove {
             self.pending.remove(i);
+        }
+        if let Some(browser) = &mut self.browser {
+            browser.draw(ui, ignore);
+            if ui.button("Close listing").clicked() { self.browser = None; }
         }
         if !self.status.is_empty() {
             ui.label(&self.status);

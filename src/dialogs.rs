@@ -15,7 +15,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 
 /// Archive formats offered by the pack dialog.
-const PACK_FORMATS: [&str; 6] = [".zip", ".7z", ".tar", ".tar.gz", ".tar.xz", ".tar.bz2"];
+const PACK_FORMATS: [&str; 7] = [".zip", ".7z", ".tar", ".tar.gz", ".tar.xz", ".tar.bz2", ".tar.zst"];
 
 /// The archive extension at the end of `name` (".tar.gz" before ".gz"), or "".
 fn archive_suffix(name: &str) -> &str {
@@ -164,7 +164,7 @@ pub enum Dialog {
         cancel: Arc<AtomicBool>,
         result: Option<Receiver<std::io::Result<()>>>,
     },
-    Unpack { archives: Vec<PathBuf>, target: String, separate: bool, init: bool },
+    Unpack { archives: Vec<PathBuf>, target: String, mask: String, paths: bool, overwrite: bool, separate: bool, code_page: Option<u32>, init: bool },
     Attributes(AttrState),
     RemotePermissions(Box<crate::remote_permissions::RemotePermissions>),
     RemoteProperties(Box<crate::remote_properties::RemotePropertiesDialog>),
@@ -196,6 +196,50 @@ pub enum Dialog {
 }
 
 impl Dialog {
+    pub(crate) fn apply_archive_options(&mut self, mut args: &str) -> bool {
+        while !args.is_empty() {
+            let Some(flag) = args.strip_prefix('/').and_then(|s| s.chars().next()).filter(char::is_ascii) else { return false };
+            args = &args[2..];
+            let flag = flag.to_ascii_uppercase();
+            let value = if let Some(tail) = args.strip_prefix("=\"") {
+                let Some((value, rest)) = tail.split_once('"') else { return false };
+                args = rest;
+                value
+            } else {
+                let (value, rest) = args.split_once(char::is_whitespace).unwrap_or((args, ""));
+                args = rest;
+                value.trim_start_matches('=')
+            };
+            args = args.trim_start();
+            let on = matches!(value, "" | "1");
+            match (&mut *self, flag) {
+                (Self::Pack { move_files, .. }, 'M') if on || value == "0" => *move_files = on,
+                (Self::Pack { settings, .. }, 'Z') => {
+                    let Ok(level @ 0..=9) = value.parse() else { return false };
+                    settings.level = level;
+                }
+                (Self::Pack { target, src_dir, .. }, 'T') => {
+                    let Some(name) = std::path::Path::new(target).file_name().map(|n| n.to_owned()) else { return false };
+                    let path = match value {
+                        "" | "." => src_dir.join(name),
+                        dir if dir.ends_with("\\.") => std::path::Path::new(&dir[..dir.len()-1]).join(name),
+                        path => std::path::PathBuf::from(path),
+                    };
+                    *target = path.to_string_lossy().into_owned();
+                }
+                (Self::Pack { target, .. }, 'E') => {
+                    if !matches!(value.to_ascii_lowercase().as_str(), "zip" | "7z" | "tar" | "tar.gz" | "tar.xz" | "tar.bz2" | "tar.zst") { return false; }
+                    *target = std::path::Path::new(target).with_extension(value).to_string_lossy().into_owned();
+                }
+                (Self::Unpack { target, .. }, 'T') => *target = if value == "." { String::new() } else { value.into() },
+                (Self::Unpack { paths, .. }, 'D') if on || value == "0" => *paths = on,
+                (Self::Unpack { separate, .. }, 'S') if on || value == "0" => *separate = on,
+                _ => return false,
+            }
+        }
+        true
+    }
+
     pub(crate) fn check_ignored_delete(ctx: &Context, sources: Vec<Source>, ignored: Arc<crate::ignore_list::IgnoreList>) -> Self {
         let (send, result) = mpsc::channel();
         let cancel = Arc::new(crate::remote::Cancellation::default());
@@ -809,7 +853,8 @@ pub fn draw(app: &mut App, ctx: &Context) {
                 ui.label(RichText::new("Wildcards rename on the fly: *.bak, new_*.*, h?.txt").weak().small());
                 if sources.iter().all(|s| matches!(s, Source::Fs(_))) {
                     ui.checkbox(verify, "Verify after copying");
-                    egui::CollapsingHeader::new("Filter options").show(ui, |ui| {
+                }
+                egui::CollapsingHeader::new("Filter options").show(ui, |ui| {
                         let label = ui.label("Only files of this type");
                         ui.add(crate::text_edit::field(&mut extra.filter, f32::INFINITY).hint_text("*.*"))
                             .labelled_by(label.id);
@@ -819,8 +864,7 @@ pub fn draw(app: &mut App, ctx: &Context) {
                         if extra.branch_base.is_some() {
                             ui.checkbox(&mut extra.keep_relative, "Keep relative paths");
                         }
-                    });
-                }
+                });
                 if ui.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::F2)) {
                     return Some(2);
                 }
@@ -850,7 +894,7 @@ pub fn draw(app: &mut App, ctx: &Context) {
                 focus_select_modal(ui, id, first, start, end);
                 ui.add(crate::text_edit::field(target, f32::INFINITY).id(id));
                 // Format choice rewrites the extension (like TC's packer radio buttons).
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
                     ui.label("Packer:");
                     let current = archive_suffix(target).to_ascii_lowercase();
                     for ext in PACK_FORMATS {
@@ -865,11 +909,34 @@ pub fn draw(app: &mut App, ctx: &Context) {
                 if format != Format::Tar(crate::archive::Compression::None) {
                     ui.horizontal(|ui| {
                         ui.label("Compression level");
-                        ui.add(egui::DragValue::new(&mut settings.level).range(0..=9));
+                        if format == Format::Tar(crate::archive::Compression::Zstd) {
+                            let mut compress = settings.level != 0;
+                            if ui.checkbox(&mut compress, "Fast compression").changed() { settings.level = if compress { 1 } else { 0 }; }
+                        } else {
+                            ui.add(egui::DragValue::new(&mut settings.level).range(0..=9));
+                        }
                     });
                 }
                 if format == Format::SevenZ && settings.level > 0 {
+                    use crate::archive::Method;
                     ui.horizontal(|ui| {
+                        for (method, name) in [(Method::Lzma2, "LZMA2"), (Method::Lzma, "LZMA"), (Method::Ppmd, "PPMd"), (Method::Bzip2, "BZip2")] {
+                            ui.selectable_value(&mut settings.method, method, name);
+                        }
+                    });
+                    ui.horizontal(|ui| {
+                        ui.label("Solid block size");
+                        egui::ComboBox::from_id_salt("pack-solid")
+                            .selected_text(settings.solid_mib.map_or("Off".into(), |size| format!("{size} MiB")))
+                            .show_ui(ui, |ui| {
+                                ui.selectable_value(&mut settings.solid_mib, None, "Off");
+                                for size in [1, 4, 16, 64, 256, 1024, 4096] {
+                                    ui.selectable_value(&mut settings.solid_mib, Some(size), format!("{size} MiB"));
+                                }
+                            });
+                    });
+                    ui.horizontal_wrapped(|ui| {
+                        if !matches!(settings.method, Method::Lzma | Method::Lzma2) { return; }
                         ui.label("Dictionary");
                         egui::ComboBox::from_id_salt("pack-dictionary")
                             .selected_text(settings.dictionary_mib.map_or("Automatic".into(), |size| format!("{size} MiB")))
@@ -879,6 +946,16 @@ pub fn draw(app: &mut App, ctx: &Context) {
                                     ui.selectable_value(&mut settings.dictionary_mib, Some(size), format!("{size} MiB"));
                                 }
                             });
+                        ui.label("Word size");
+                        egui::ComboBox::from_id_salt("pack-word")
+                            .selected_text(settings.word_size.map_or("Automatic".into(), |n| n.to_string()))
+                            .show_ui(ui, |ui| {
+                                ui.selectable_value(&mut settings.word_size, None, "Automatic");
+                                for n in [8, 16, 32, 64, 128, 256, 273] {
+                                    ui.selectable_value(&mut settings.word_size, Some(n), n.to_string());
+                                }
+                            });
+                        if settings.method != Method::Lzma2 { return; }
                         ui.label("Threads");
                         ui.add(egui::DragValue::new(&mut settings.threads).range(1..=8));
                     });
@@ -912,6 +989,7 @@ pub fn draw(app: &mut App, ctx: &Context) {
                 if settings.encryption == Encryption::None {
                     settings.password = Default::default();
                 }
+                ui.checkbox(&mut settings.newest_date, "Set archive date to newest file date");
                 ui.checkbox(move_files, "Move to archive (delete originals)");
                 ui.label(RichText::new("Existing ZIP archives are updated; 7z and TAR archives are created new.").weak().small());
                 buttons(ui, &["OK", "Cancel"], Some(0))
@@ -997,7 +1075,7 @@ pub fn draw(app: &mut App, ctx: &Context) {
                 true
             }
         }
-        Dialog::Unpack { archives, target, separate, init } => {
+        Dialog::Unpack { archives, target, mask, paths, overwrite, separate, code_page, init } => {
             let first = std::mem::take(init);
             let what = if archives.len() == 1 {
                 archives[0].file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()
@@ -1009,13 +1087,27 @@ pub fn draw(app: &mut App, ctx: &Context) {
                 let id = egui::Id::unique("dlg-unpack-target");
                 focus_select_modal(ui, id, first, 0, target.chars().count());
                 ui.add(crate::text_edit::field(target, f32::INFINITY).id(id));
+                ui.label("Files to unpack");
+                ui.add(crate::text_edit::field(mask, f32::INFINITY).id(egui::Id::unique("dlg-unpack-mask")));
+                if archives.iter().any(|a| crate::archive::format_of(&a.to_string_lossy()).unwrap_or(crate::archive::Format::Zip) == crate::archive::Format::Zip) {
+                    const PAGES: &[(Option<u32>, &str)] = &[(None, "Automatic"), (Some(65001), "UTF-8"),
+                        (Some(866), "DOS Cyrillic (866)"), (Some(1251), "Windows Cyrillic (1251)"),
+                        (Some(437), "DOS (437)"), (Some(850), "DOS Western (850)"), (Some(1252), "Windows Western (1252)")];
+                    egui::ComboBox::from_label("Encoding of ZIP names")
+                        .selected_text(PAGES.iter().find(|(cp, _)| cp == code_page).map_or("Automatic", |pair| pair.1))
+                        .show_ui(ui, |ui| {
+                            for (cp, name) in PAGES { ui.selectable_value(code_page, *cp, *name); }
+                        });
+                }
+                ui.checkbox(paths, "Unpack path names if stored with files");
+                ui.checkbox(overwrite, "Overwrite existing files");
                 ui.checkbox(separate, "Unpack each archive to a separate subdirectory (name of the archive)");
                 buttons(ui, &["OK", "Cancel"], Some(0))
             });
             match (r, esc) {
                 (Some(0), _) => {
                     let (a, t, s) = (std::mem::take(archives), target.clone(), *separate);
-                    app.start_unpack(a, &t, s);
+                    app.start_unpack(a, &t, std::mem::take(mask), s, *paths, *overwrite, *code_page);
                     false
                 }
                 (Some(_), _) | (_, true) => false,
@@ -1134,7 +1226,7 @@ pub fn draw(app: &mut App, ctx: &Context) {
             }
         }
         Dialog::Plugins(editor) => {
-            let (r, esc) = modal(ctx, "dlg-plugins", "Plugins", &pal, 590.0, |ui| editor.draw(ui));
+            let (r, esc) = modal(ctx, "dlg-plugins", "Plugins", &pal, 590.0, |ui| editor.draw(ui, &app.ignored));
             match (r, esc) {
                 (Some(0), false) => {
                     app.cfg.plugins = std::mem::take(&mut editor.pending);
@@ -1517,7 +1609,7 @@ fn create_archive_dirs(archive: &std::path::Path, inner: &str, names: &[String],
     let stamp = crate::archive_edit::Stamp::read(archive)?;
     let index = crate::archive::ArchiveIndex::open(archive)?;
     let tar = match index.format {
-        crate::archive::Format::Tar(compression) if compression != crate::archive::Compression::Zstd => Some(compression),
+        crate::archive::Format::Tar(compression) => Some(compression),
         _ => None,
     };
     if !index.format.writable() && tar.is_none() {
@@ -1983,7 +2075,7 @@ fn draw_job(app: &mut App, ctx: &Context) {
             let main = ui.horizontal_wrapped(|ui| button_choices(ui, &labels, 96.0, default)).inner
                 .map(|(i, _)| Action::Decide(choices[i].1.clone()));
             let mut action = main;
-            if c.allow_resume && ui.button("Resume download").clicked() {
+            if c.allow_resume && ui.button("Resume transfer").clicked() {
                 action = Some(Action::Decide(Decision::Resume));
             }
             if let Some(paths) = &c.local_files {

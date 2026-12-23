@@ -111,10 +111,9 @@ pub(crate) fn open_command<'a>(rules: &'a [Rule], name: &str, path: Option<&Path
         && rule.matches_path(name, path)).map(|rule| rule.open.trim())
 }
 
-pub(crate) fn icon<'a>(rules: &'a [Rule], entry: &FileEntry) -> Option<&'a str> {
+pub(crate) fn icon<'a>(rules: &'a [Rule], entry: &FileEntry, mut matches: impl FnMut(&Arc<EntryFilter>) -> bool) -> Option<&'a str> {
     rules.iter().find(|rule| !rule.icon.trim().is_empty() && match rule.saved.as_ref() {
-        Some(filter) if !filter.reads_contents() => filter.matches(entry, None, &AtomicBool::new(false)).unwrap_or(false),
-        Some(_) => false,
+        Some(filter) => matches(filter),
         None => rule.matches(&entry.name),
     }).map(|rule| rule.icon.trim())
 }
@@ -241,7 +240,7 @@ mod tests {
         entry.name = "note.txt".into();
         entry.is_parent = false;
         entry.is_dir = false;
-        assert_eq!(icon(&rules, &entry), Some("note.ico"));
+        assert_eq!(icon(&rules, &entry, |_| false), Some("note.ico"));
         let paths = [r"C:\One A.txt".into(), r"C:\Two.md".into()];
         let common = menu(&rules, &paths);
         assert_eq!(common[0].title, "For both");

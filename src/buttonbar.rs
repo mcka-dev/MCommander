@@ -225,6 +225,23 @@ pub(crate) fn parameterized(input: &str) -> Option<Cmd> {
     let value = raw.strip_prefix('"').and_then(|initial| initial.strip_suffix('"'))
         .filter(|inside| !inside.contains('"')).unwrap_or(raw);
     if value.is_empty() { return None; }
+    if raw.starts_with('/') && let Some(entry) = commands::tc_command(name)
+        && matches!(entry.cmd, Cmd::Pack | Cmd::MovePack | Cmd::Unpack)
+    {
+        return Some(Cmd::ArchiveOptions { unpack: entry.cmd == Cmd::Unpack, moving: entry.cmd == Cmd::MovePack, args: raw.into() });
+    }
+    if let Ok(parameter) = value.parse::<i32>()
+        && let Some(entry) = commands::tc_command(name)
+    {
+        let (panel, cmd) = match &entry.cmd {
+            Cmd::PanelCommand(side, inner) => (Some(*side), inner.as_ref()),
+            other => (None, other),
+        };
+        if matches!(cmd, Cmd::SortBy(_) | Cmd::ReverseSort | Cmd::SortColumnNumber(_)) {
+            let action = Cmd::SortParameter(Box::new(cmd.clone()), parameter);
+            return Some(if let Some(p) = panel { Cmd::PanelCommand(p, Box::new(action)) } else { action });
+        }
+    }
     let upper = name.to_ascii_uppercase();
     if let Some(suffix) = upper.strip_prefix("OPENCUSTOMVIEW") {
         let panels = match suffix { "" | "S" => 'S', "L" => 'L', "R" => 'R', "T" => 'T', "B" => 'B', _ => return None };
@@ -350,7 +367,7 @@ pub fn cmd_icon(cmd: &Cmd) -> Option<Icon> {
         InvertSelection => Icon::Invert,
         HistoryBack => Icon::Back,
         HistoryForward => Icon::Forward,
-        Pack => Icon::Pack,
+        Pack | MovePack => Icon::Pack,
         Unpack | TestArchive => Icon::Unpack,
         Search => Icon::Search,
         MultiRename => Icon::MultiRename,

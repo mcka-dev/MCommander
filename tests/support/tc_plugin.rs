@@ -1,6 +1,6 @@
 #![allow(non_snake_case)]
 
-// Only the interface checker calls the first eleven exports.
+// Exports used only by the interface checker.
 macro_rules! marker_exports {
     ($($name:ident),+ $(,)?) => {$(
         #[unsafe(no_mangle)]
@@ -13,13 +13,43 @@ marker_exports!(
     ReadHeaderExW,
     ProcessFileW,
     CloseArchive,
-    FsInitW,
-    FsFindFirstW,
-    FsFindNextW,
-    FsFindClose,
     ListLoadW,
     ListCloseWindow,
 );
+
+#[unsafe(no_mangle)]
+pub extern "system" fn FsInitW(_: i32, _: *const (), _: *const (), _: *const ()) -> i32 { 0 }
+
+#[repr(C)]
+pub struct FindData {
+    attrs: u32,
+    times_and_sizes: [u32; 10],
+    name: [u16; 260],
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn FsFindFirstW(_: *mut u16, data: *mut FindData) -> *mut usize {
+    let pos = Box::into_raw(Box::new(0));
+    unsafe { FsFindNextW(pos, data); }
+    pos
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn FsFindNextW(pos: *mut usize, data: *mut FindData) -> i32 {
+    let i = unsafe { *pos };
+    let Some(name) = ["данные.txt", "file.tmp", "secret.txt", "cache"].get(i) else { return 0 };
+    let row = unsafe { &mut *data };
+    row.attrs = if i == 3 { 16 } else { 0 };
+    for (field, ch) in row.name.iter_mut().zip(name.encode_utf16().chain([0])) { *field = ch; }
+    unsafe { *pos += 1; }
+    1
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn FsFindClose(pos: *mut usize) -> i32 {
+    unsafe { drop(Box::from_raw(pos)); }
+    0
+}
 
 #[unsafe(no_mangle)]
 pub unsafe extern "system" fn ContentGetSupportedField(

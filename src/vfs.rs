@@ -529,7 +529,12 @@ impl Default for SortSpec {
 
 /// Sorts like TC: `..` first, directories before files, directories by name
 /// unless sorting by date/size.
+#[cfg(test)]
 pub fn sort_entries(entries: &mut [FileEntry], spec: SortSpec) {
+    sort_with_secondary(entries, spec, &[]);
+}
+
+pub fn sort_with_secondary(entries: &mut [FileEntry], spec: SortSpec, secondary: &[SortSpec]) {
     use std::cmp::Ordering;
     if spec.column == SortColumn::Unsorted {
         return;
@@ -542,18 +547,21 @@ pub fn sort_entries(entries: &mut [FileEntry], spec: SortSpec) {
         if a.is_dir != b.is_dir {
             return if a.is_dir { Ordering::Less } else { Ordering::Greater };
         }
-        let ord = match spec.column {
-            SortColumn::Name => by_name(a, b),
-            SortColumn::Ext if a.is_dir => by_name(a, b),
-            SortColumn::Ext => format::natural_cmp(a.ext(), b.ext()).then_with(|| by_name(a, b)),
-            SortColumn::Size if a.is_dir && a.dir_size.is_none() && b.dir_size.is_none() => by_name(a, b),
-            SortColumn::Size => b.effective_size().cmp(&a.effective_size()).then_with(|| by_name(a, b)),
-            SortColumn::Date => b.modified.cmp(&a.modified).then_with(|| by_name(a, b)),
-            SortColumn::Created => b.created.cmp(&a.created).then_with(|| by_name(a, b)),
-            SortColumn::Attr => a.attr_text().cmp(&b.attr_text())
-                .then_with(|| by_name(a, b)),
-            SortColumn::Unsorted => Ordering::Equal,
-        };
+        for key in std::iter::once(&spec).chain(secondary) {
+            let ord = match key.column {
+                SortColumn::Name => by_name(a, b),
+                SortColumn::Ext if a.is_dir => by_name(a, b),
+                SortColumn::Ext => format::natural_cmp(a.ext(), b.ext()),
+                SortColumn::Size if a.is_dir && a.dir_size.is_none() && b.dir_size.is_none() => by_name(a, b),
+                SortColumn::Size => b.effective_size().cmp(&a.effective_size()),
+                SortColumn::Date => b.modified.cmp(&a.modified),
+                SortColumn::Created => b.created.cmp(&a.created),
+                SortColumn::Attr => a.attr_text().cmp(&b.attr_text()),
+                SortColumn::Unsorted => Ordering::Equal,
+            };
+            if ord != Ordering::Equal { return if key.reverse { ord.reverse() } else { ord }; }
+        }
+        let ord = by_name(a, b);
         if spec.reverse { ord.reverse() } else { ord }
     });
 }

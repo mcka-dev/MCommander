@@ -8,6 +8,118 @@ use std::sync::{Arc, Mutex, mpsc};
 use std::sync::atomic::{AtomicBool, Ordering};
 use windows::Win32::Storage::FileSystem::FILE_SHARE_READ;
 
+const TEXT_WIDTH: u64 = 64 * 1024;
+
+pub(super) struct TextPage {
+    pub index: u64,
+    offset: u64,
+    end: u64,
+    size: u64,
+    bom: usize,
+    file: File,
+}
+
+impl TextPage {
+    pub fn has_next(&self) -> bool { self.end < self.size }
+
+    fn open(path: PathBuf, index: u64) -> io::Result<super::Document> {
+        use super::Encoding;
+        let mut file = locked(&path)?;
+        let size = file.metadata()?.len();
+        let (_, prefix) = crate::viewer::read_aligned_page(&mut file, size, 0, 65001, TEXT_WIDTH)?;
+        let cp = match super::decode(&prefix).0 {
+            Some(Encoding::Utf16(true)) => 1201,
+            Some(Encoding::Utf16(false)) => 1200,
+            Some(Encoding::Utf8(_)) => 65001,
+            Some(Encoding::Windows) => 1252,
+            None => return Err(io::Error::other("Binary file. Use Hex.")),
+        };
+        let (offset, mut bytes) = crate::viewer::read_aligned_page(&mut file, size, index, cp, TEXT_WIDTH)?;
+        let end = offset + bytes.len() as u64;
+        let bom = if index > 0 && matches!(cp, 1200 | 1201) {
+            bytes.splice(..0, prefix[..2].iter().copied());
+            2
+        } else { 0 };
+        let mut doc = super::Document::from_bytes(path, bytes, Some(Self { index, offset, end, size, file, bom }))?;
+        if doc.encoding.is_none() || cp == 65001 && matches!(doc.encoding, Some(Encoding::Windows)) {
+            return Err(io::Error::other("Page cannot be decoded without loss. Use Hex."));
+        }
+        if cp == 1252 { doc.encoding = Some(Encoding::Windows); }
+        Ok(doc)
+    }
+
+    pub fn replace(&mut self, path: &std::path::Path, old: &[u8], new: &[u8]) -> io::Result<()> {
+        use std::io::Write;
+        let meta = path.symlink_metadata()?;
+        if !meta.is_file() || meta.permissions().readonly() || crate::safe_output::is_reparse(&meta)
+            || identity(&self.file)? != identity(&locked(path)?)? {
+            return Err(io::Error::other("File changed or is read-only. Edits are still open."));
+        }
+        let (mut output, temp) = crate::archive::temp_output(path.parent().unwrap())?;
+        self.file.rewind()?;
+        if io::copy(&mut (&mut self.file).take(self.offset), &mut output)? != self.offset {
+            return Err(io::ErrorKind::UnexpectedEof.into());
+        }
+        let mut current = vec![0; old.len() - self.bom];
+        self.file.read_exact(&mut current)?;
+        if current != old[self.bom..] { return Err(io::Error::other("Page has changed.")); }
+        output.write_all(&new[self.bom..])?;
+        let end = output.stream_position()?;
+        io::copy(&mut self.file, &mut output)?;
+        let size = output.stream_position()?;
+        output.sync_all()?;
+        drop(output);
+        let replacement = locked(&temp)?;
+        if identity(&self.file)? != identity(&locked(path)?)? { return Err(io::Error::other("File changed.")); }
+        crate::safe_output::replace(&temp, path)?;
+        self.file = replacement;
+        self.size = size;
+        self.end = end;
+        Ok(())
+    }
+}
+
+fn locked(path: &std::path::Path) -> io::Result<File> {
+    use windows::Win32::Storage::FileSystem::FILE_SHARE_DELETE;
+    OpenOptions::new().read(true).share_mode((FILE_SHARE_READ | FILE_SHARE_DELETE).0).open(path)
+}
+
+fn identity(file: &File) -> io::Result<(u32,u32,u32)> {
+    use std::os::windows::io::AsRawHandle;
+    use windows::Win32::{Foundation::HANDLE, Storage::FileSystem::GetFileInformationByHandle};
+    let mut info = Default::default();
+    unsafe { GetFileInformationByHandle(HANDLE(file.as_raw_handle()), &mut info)?; }
+    Ok((info.dwVolumeSerialNumber, info.nFileIndexHigh, info.nFileIndexLow))
+}
+
+pub(super) fn text_comparison(paths: [PathBuf;2], index: u64) -> io::Result<super::Comparison> {
+    let [a,b] = paths;
+    super::Comparison::from_files([TextPage::open(a,index)?, TextPage::open(b,index)?])
+}
+
+#[test]
+fn text_page_edit_keeps_neighbors_and_rejects_replaced_source() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("source");
+    let other = dir.path().join("other");
+    let mut data = "a".repeat(TEXT_WIDTH as usize - 1);
+    data.push_str("Яhello");
+    data.push_str(&"b".repeat(TEXT_WIDTH as usize * 2));
+    std::fs::write(&path, &data).unwrap();
+    std::fs::write(&other, data.replace("hello","world")).unwrap();
+    let mut comparison = text_comparison([path.clone(),other.clone()], 1).unwrap();
+    assert!(!comparison.hunks.is_empty());
+    let doc = &mut comparison.files[0];
+    doc.text = doc.text.replacen("hello","текст",1);
+    doc.save().unwrap();
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), data.replace("hello","текст"));
+    std::fs::rename(&path, dir.path().join("old")).unwrap();
+    std::fs::write(&path, "changed").unwrap();
+    doc.text.clear();
+    assert!(doc.save().is_err());
+    assert_eq!(std::fs::read(&path).unwrap(), b"changed");
+}
+
 const WIDTH: u64 = 16;
 const PAGE: u64 = 256;
 const SCAN_BLOCK: u64 = 64 * 1024;
@@ -39,9 +151,8 @@ pub(super) struct View {
 
 impl View {
     pub fn open(paths: [PathBuf; 2]) -> io::Result<Self> {
-        let open = |path| OpenOptions::new().read(true).share_mode(FILE_SHARE_READ.0).open(path);
         let [left, right] = paths;
-        let files = [open(left)?, open(right)?];
+        let files = [locked(&left)?, locked(&right)?];
         let lengths = [files[0].metadata()?.len(), files[1].metadata()?.len()];
         let files = Arc::new(Mutex::new(files));
         let mut view = Self {
@@ -51,6 +162,8 @@ impl View {
         view.set_page(0)?;
         Ok(view)
     }
+
+    pub fn text_index(&self) -> u64 { self.selected.unwrap_or(self.page) * WIDTH / TEXT_WIDTH }
 
     fn rows(&self) -> u64 {
         self.lengths[0].max(self.lengths[1]).div_ceil(WIDTH)

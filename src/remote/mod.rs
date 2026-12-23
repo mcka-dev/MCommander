@@ -100,11 +100,16 @@ pub struct ConnParams {
     pub key_file: Option<PathBuf>,
     /// Passive mode for FTP data connections (active mode otherwise).
     pub passive: bool,
+    pub timeout_seconds: u16,
     /// Directory to open after connecting; empty for the login directory.
     pub remote_dir: String,
 }
 
 impl ConnParams {
+    pub fn timeout(&self) -> Duration {
+        Duration::from_secs(u64::from(self.timeout_seconds.clamp(1, 3600)))
+    }
+
     pub fn new(protocol: Protocol, host: &str) -> ConnParams {
         ConnParams {
             protocol,
@@ -114,6 +119,7 @@ impl ConnParams {
             password: None,
             key_file: None,
             passive: true,
+            timeout_seconds: TIMEOUT.as_secs() as u16,
             remote_dir: String::new(),
         }
     }
@@ -292,6 +298,9 @@ pub trait RemoteFs: Send {
         else { Err(io::Error::new(io::ErrorKind::Unsupported, "This protocol cannot resume a download.")) }
     }
     fn upload(&mut self, path: &str, input: &mut dyn Read, progress: Progress) -> io::Result<()>;
+    fn append_upload(&mut self, _path: &str, _offset: u64, _input: &mut dyn Read, _progress: Progress) -> io::Result<()> {
+        Err(io::ErrorKind::Unsupported.into())
+    }
     fn mkdir(&mut self, path: &str) -> io::Result<()>;
     fn remove_file(&mut self, path: &str) -> io::Result<()>;
     fn remove_dir(&mut self, path: &str) -> io::Result<()>;

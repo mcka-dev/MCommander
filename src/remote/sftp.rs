@@ -2,7 +2,7 @@
 //! runtime; every call here blocks the calling worker thread.
 
 use super::trust::{HostKeyCheck, ssh_fingerprint};
-use super::{ConnParams, ConnectError, HostKeyInfo, Progress, RemoteEntry, RemoteFs, RemoteKind, RemoteProperties, TIMEOUT, Trust};
+use super::{ConnParams, ConnectError, HostKeyInfo, Progress, RemoteEntry, RemoteFs, RemoteKind, RemoteProperties, Trust};
 use russh::{ChannelMsg, client};
 use russh::keys::{PrivateKeyWithHashAlg, PublicKey, PublicKeyOrCertificate};
 use russh_sftp::client::SftpSession;
@@ -63,12 +63,12 @@ impl SftpFs {
                 keepalive_interval: Some(std::time::Duration::from_secs(30)),
                 ..Default::default()
             });
-            let stream = tokio::time::timeout(TIMEOUT, tokio::net::TcpStream::connect(addr))
+            let stream = tokio::time::timeout(p.timeout(), tokio::net::TcpStream::connect(addr))
                 .await
                 .map_err(|e| other("", &e))?
                 .map_err(|e| other("", &e))?;
             let _ = stream.set_nodelay(true);
-            let connected = tokio::time::timeout(TIMEOUT, client::connect_stream(config, stream, handler)).await.map_err(|e| other("", &e))?;
+            let connected = tokio::time::timeout(p.timeout(), client::connect_stream(config, stream, handler)).await.map_err(|e| other("", &e))?;
             let mut handle = match connected {
                 Ok(h) => h,
                 Err(e) => {
@@ -85,7 +85,7 @@ impl SftpFs {
             let channel = handle.channel_open_session().await.map_err(|e| other("", &e))?;
             channel.request_subsystem(true, "sftp").await.map_err(|e| other("", &e))?;
             let sftp = SftpSession::new(channel.into_stream()).await.map_err(|e| other("SFTP: ", &e))?;
-            sftp.set_timeout(TIMEOUT.as_secs());
+            sftp.set_timeout(p.timeout().as_secs());
             let home = sftp.canonicalize(".").await.unwrap_or_else(|_| "/".into());
             let mut fs = SftpFs { handle, sftp, home: super::normalize(&home, "/") };
             if !p.remote_dir.is_empty() {
@@ -338,9 +338,21 @@ impl RemoteFs for SftpFs {
     }
 
     fn upload(&mut self, path: &str, input: &mut dyn Read, progress: Progress) -> io::Result<()> {
+        self.append_upload(path, 0, input, progress)
+    }
+
+    fn append_upload(&mut self, path: &str, offset: u64, input: &mut dyn Read, progress: Progress) -> io::Result<()> {
         let sftp = &self.sftp;
         super::runtime().block_on(async {
-            let mut f = sftp.create(path).await.map_err(io_err)?;
+            let mut f = if offset == 0 { sftp.create(path).await.map_err(io_err)? } else {
+                use russh_sftp::protocol::OpenFlags;
+                let mut handle = sftp.open_with_flags(path, OpenFlags::WRITE | OpenFlags::APPEND).await.map_err(io_err)?;
+                if handle.metadata().await.map_err(io_err)?.size != Some(offset) {
+                    return Err(io::Error::other("The partial file changed before resume."));
+                }
+                handle.seek(io::SeekFrom::Start(offset)).await?;
+                handle
+            };
             let mut buf = vec![0u8; 256 * 1024];
             let mut done = 0u64;
             loop {

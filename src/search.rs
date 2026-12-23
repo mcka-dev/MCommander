@@ -30,6 +30,7 @@ pub enum SearchAction {
     Feed(Location, bool, Vec<PathBuf>),
     View(Location, PathBuf),
     ViewNested(ArchiveHit),
+    GoToNested(ArchiveHit, bool),
     PresetsChanged(Vec<Preset>),
 }
 
@@ -88,6 +89,13 @@ impl EntryFilter {
         if spec.trim().starts_with(['>', '<']) {
             Ok((Self::parse(spec, presets)?, Default::default()))
         } else {
+            let include = spec.split('|').next().unwrap_or_default();
+            if let Some((primary, related)) = include.split_once('>')
+                && (primary.trim().is_empty() || primary.contains(['/', '\\']) || related.trim().is_empty()
+                    || related.contains(['/', '\\', '>', ':', ';']) || matches!(related.trim(), "." | ".."))
+            {
+                return Err("Use a related file mask such as *.jpg>*.cr2.".into());
+            }
             let mask = MaskSet::parse("*");
             let dirs = crate::mask::TransferDirectories::parse(spec);
             Ok((Self { query: Query { mask, include_dirs: true, ..Default::default() }, text: None }, dirs))
@@ -739,7 +747,8 @@ impl SearchWindow {
     fn go_to(&self, index: usize, new_tab: bool) -> SearchAction {
         let Some(path) = self.results.get(index) else { return SearchAction::None; };
         let entry = if let Some(hit) = self.archive_hits.get(&index) {
-            let inner = hit.containers.first().cloned().unwrap_or_else(|| hit.member.to_string_lossy().into_owned());
+            if !hit.containers.is_empty() { return SearchAction::GoToNested(hit.clone(), new_tab); }
+            let inner = hit.member.to_string_lossy().into_owned();
             Location::Archive { archive: hit.archive.clone(), inner }
         } else { match &self.location {
             Location::Archive { archive, .. } => Location::Archive { archive: archive.clone(), inner: path.to_string_lossy().into_owned() },

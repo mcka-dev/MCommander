@@ -27,7 +27,8 @@ impl IgnoreList {
     pub fn parse(lines: &str) -> Self {
         let mut list = Self::default();
         for line in lines.lines().map(str::trim).filter(|line| !line.is_empty()) {
-            if let Some((protocol, tail)) = line.split_once(':') && matches!(protocol, "FTP" | "FTPS" | "SFTP" | "*") {
+            if let Some((protocol, tail)) = line.split_once(':')
+                && (protocol == "*" || protocol.len() > 1 && !protocol.contains(['/', '\\', '*', '?'])) {
                 let (endpoint, pattern) = tail.split_once(':').map_or((Endpoint::Any, tail), |(where_, pattern)| {
                     if let Some(name) = where_.strip_prefix('>') {
                         (Endpoint::Connection(name.to_owned()), pattern)
@@ -58,6 +59,10 @@ impl IgnoreList {
         self.names.is_empty() && self.paths.is_empty() && self.remote.is_empty()
     }
 
+    pub(crate) fn hides_plugin(&self, plugin: &str, path: &str, is_dir: bool) -> bool {
+        self.hides_endpoint(plugin, "", plugin, &path.replace('\\', "/"), is_dir, None)
+    }
+
     pub(crate) fn hides_remote(&self, conn: &crate::remote::Connection, path: &str, is_dir: bool) -> bool {
         self.hides_remote_below(conn, path, is_dir, None)
     }
@@ -81,7 +86,8 @@ impl IgnoreList {
                 return true;
             }
             if self.remote.iter().any(|rule| {
-                (rule.protocol == "*" || rule.protocol == protocol || rule.protocol == "FTP" && protocol == "FTPS")
+                (rule.protocol == "*" || rule.protocol.eq_ignore_ascii_case(protocol)
+                    || rule.protocol.eq_ignore_ascii_case("FTP") && protocol == "FTPS")
                     && (!rule.directories || directory)
                     && match &rule.endpoint {
                         Endpoint::Any => true,

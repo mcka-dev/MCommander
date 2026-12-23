@@ -55,6 +55,9 @@ pub fn from_ini(ini: &Ini) -> Vec<Site> {
         p.user = sec.get("user").unwrap_or("").to_string();
         p.remote_dir = sec.get("dir").unwrap_or("").to_string();
         p.passive = sec.get("passive") != Some("0");
+        if let Some(seconds) = sec.get("timeout").and_then(|v| v.parse::<u16>().ok()) {
+            p.timeout_seconds = seconds.clamp(1, 3600);
+        }
         p.key_file = sec.get("keyfile").filter(|k| !k.is_empty()).map(PathBuf::from);
         out.push(Site { name: sec.get("name").unwrap_or(&p.host).to_string(), params: p, save_password: sec.get("savepw") == Some("1") });
     }
@@ -72,6 +75,7 @@ pub fn to_ini(ini: &mut Ini, sites: &[Site]) {
         ini.set(&sec, "user", &p.user);
         ini.set(&sec, "dir", &p.remote_dir);
         ini.set(&sec, "passive", p.passive as i32);
+        ini.set(&sec, "timeout", p.timeout_seconds);
         ini.set(&sec, "keyfile", p.key_file.as_ref().map(|k| k.to_string_lossy().into_owned()).unwrap_or_default());
         ini.set(&sec, "savepw", s.save_password as i32);
     }
@@ -169,6 +173,17 @@ pub fn delete_credential(target: &str) {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn site_timeout_round_trip_and_bounds() {
+        let mut ini = Ini::default();
+        for (seconds, expected) in [(0, 1), (12, 12), (65535, 3600)] {
+            let mut site = Site::new("test", ConnParams::new(Protocol::Sftp, "localhost"));
+            site.params.timeout_seconds = seconds;
+            to_ini(&mut ini, &[site]);
+            assert_eq!(from_ini(&ini)[0].params.timeout().as_secs(), expected);
+        }
+    }
+
     use super::*;
 
     #[test]

@@ -173,7 +173,7 @@ pub fn categories(request: &OpRequest) -> u16 {
                 _ => DELETE,
             }
         }),
-        OpKind::Pack { .. } => ARCHIVES,
+        OpKind::Pack { .. } | OpKind::Unpack { .. } => ARCHIVES,
         _ => TRANSFER,
     };
     if matches!(request.dest, Some(Dest::Remote { .. })) || request.sources.iter().any(|source| matches!(source, Source::Remote { .. })) {

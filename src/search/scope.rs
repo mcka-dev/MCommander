@@ -271,8 +271,11 @@ mod tests {
         assert_eq!(hit.member, Path::new("docs/документ.txt"));
         assert!(hit.read(&cancel).is_ok());
         assert!(matches!(w.view(0), SearchAction::ViewNested(found) if found.display_path() == hit.display_path()));
-        assert!(matches!(w.go_to(0, false), SearchAction::GoTo(Location::Archive { archive, inner }, name, false)
-            if archive == outer && inner == "packed" && name == "inside.tar.gz"));
+        let SearchAction::GoToNested(found, true) = w.go_to(0, true) else { panic!("expected direct nested navigation"); };
+        let file = found.stage(&cancel).unwrap().unwrap();
+        let index = crate::archive::ArchiveIndex::open(file.path()).unwrap();
+        assert!(index.children("docs").iter().any(|e| e.name == "документ.txt"));
+        assert_eq!(found.member, hit.member);
     }
 
     #[test]

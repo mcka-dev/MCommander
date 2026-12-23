@@ -58,6 +58,7 @@ pub enum OpKind {
     FilteredTransfer { moving: bool, verify: bool, rules: Box<TransferRules> },
     Delete { recycle: bool },
     Pack { archive: PathBuf, move_files: bool, settings: archive::PackSettings },
+    Unpack { separate: bool, paths: bool, overwrite: bool, code_page: Option<u32> },
     /// Copy individual files to exact targets, overwriting (directory sync).
     CopyPairs(crate::sync::SyncPlan),
 }
@@ -170,6 +171,7 @@ impl Job {
             OpKind::Move | OpKind::VerifiedTransfer { moving: true } | OpKind::FilteredTransfer { moving: true, .. } => "Moving",
             OpKind::Delete { .. } => "Deleting",
             OpKind::Pack { .. } => "Packing",
+            OpKind::Unpack { .. } => "Unpacking",
             OpKind::CopyPairs(_) => "Synchronizing",
         };
         let shared = Arc::new(Shared {
@@ -203,7 +205,7 @@ impl Job {
             owner: owner.map_or(0, |hwnd| hwnd.0 as isize),
             sh: shared.clone(),
             ctx,
-            overwrite_all: request.kind == OpKind::CopyReplace,
+            overwrite_all: matches!(request.kind, OpKind::CopyReplace | OpKind::Unpack { overwrite: true, .. }),
             verify: matches!(request.kind, OpKind::VerifiedTransfer { .. } | OpKind::FilteredTransfer { verify: true, .. }),
             skip_all: false,
             older_all: false,
@@ -276,6 +278,31 @@ struct DisplacedFile {
 fn file_stamp(meta: &std::fs::Metadata) -> (u64, u64, u64, u32) {
     use std::os::windows::fs::MetadataExt;
     (meta.file_size(), meta.creation_time(), meta.last_write_time(), meta.file_attributes())
+}
+
+struct MoveSource {
+    path: PathBuf,
+    stamp: (u64, u64, u64, u32),
+    directory: bool,
+}
+
+impl MoveSource {
+    fn capture(path: &Path) -> R<Self> {
+        let meta = path.symlink_metadata().map_err(|e| format!("{}: {e}", path.display()))?;
+        if crate::safe_output::is_reparse(&meta) { return Err(format!("Cannot move a link: {}", path.display())); }
+        Ok(Self { path: path.into(), stamp: file_stamp(&meta), directory: meta.is_dir() })
+    }
+
+    fn remove_unchanged(&self) -> R<()> {
+        let path = &self.path;
+        let meta = path.symlink_metadata().map_err(|e| format!("{}: {e}", path.display()))?;
+        if crate::safe_output::is_reparse(&meta) || meta.is_dir() != self.directory ||
+            (!self.directory && file_stamp(&meta) != self.stamp) {
+            return Err(format!("{} changed during transfer and was kept.", path.display()));
+        }
+        if self.directory { std::fs::remove_dir(path) } else { std::fs::remove_file(path) }
+            .map_err(|e| format!("{}: {e}", path.display()))
+    }
 }
 
 enum Publication {
@@ -355,6 +382,7 @@ impl Worker {
             OpKind::FilteredTransfer { moving, rules, .. } => self.run_filtered_transfer(&req, *moving, rules),
             OpKind::Delete { recycle } => self.run_delete(&req.sources, *recycle),
             OpKind::Pack { archive, move_files, settings } => self.run_pack(&req.sources, archive, *move_files, settings),
+            OpKind::Unpack { separate, paths, code_page, .. } => self.unpack(&req, *separate, *paths, *code_page),
             OpKind::CopyPairs(pairs) => self.run_pairs(pairs),
         }};
         let cancelled = self.cancelled() || matches!(&result, Err(e) if e == CANCELLED);
@@ -590,8 +618,17 @@ impl Worker {
         if matches!(req.dest, Some(Dest::Remote { .. })) || req.sources.iter().any(|source| matches!(source, Source::Remote { .. })) {
             return self.run_filtered_remote(req, moving, rules, &filter, &directory_filter);
         }
-        let Some(Dest::Dir(dest)) = &req.dest else {
-            return Err("File filters and relative paths require a file-system destination.".into());
+        let dest = match &req.dest {
+            Some(Dest::Dir(dir)) => dir,
+            Some(Dest::Archive { archive, inner }) if req.sources.iter().all(|s| matches!(s, Source::Fs(_))) => {
+                Self::require_writable(archive)?;
+                let roots = req.sources.iter().filter_map(|s| match s {
+                    Source::Fs(path) => Some(path.clone()), _ => None,
+                }).collect::<Vec<_>>();
+                Self::validate_pack_sources(archive, &roots)?;
+                return self.filtered_zip(req, rules, &filter, &directory_filter, archive, inner, moving);
+            }
+            _ => return Err("Choose a folder for the filtered transfer.".into()),
         };
         if !req.sources.is_empty() && req.sources.iter().all(|source| matches!(source, Source::Archive { .. })) {
             return self.run_filtered_archive(req, dest, moving, rules, &filter, &directory_filter);
@@ -658,6 +695,10 @@ impl Worker {
                     planned.push((source, relative, top, info.len(), info.modified().ok()));
                 }
             }
+        }
+        if let Some(selected) = directory_filter.related_paths(planned.iter().map(|item| item.0.as_path())) {
+            planned.retain(|item| crate::mask::TransferDirectories::selected_path(&selected, &item.0));
+            bytes = planned.iter().map(|item| item.3).sum();
         }
         self.update(|p| {
             p.counting = false;
@@ -732,7 +773,15 @@ impl Worker {
         // Totals for the progress bars.
         let (mut files, mut bytes) = self.count_fs(&fs_sources);
         let mut zip_index = None;
+        let mut zip_stamp = None;
         if let Some(Source::Archive { archive, .. }) = zip_sources.first() {
+            if !fs_sources.is_empty() || zip_sources.iter().any(|s| !matches!(s, Source::Archive { archive: path, .. } if path == archive)) {
+                return Err("Select entries from one archive.".into());
+            }
+            if is_move {
+                Self::require_writable(archive)?;
+                zip_stamp = Some(crate::archive_edit::Stamp::read(archive).map_err(|e| e.to_string())?);
+            }
             let idx = ArchiveIndex::open(archive).map_err(|e| format!("{}: {e}", archive.display()))?;
             let paths: Vec<String> =
                 zip_sources.iter().filter_map(|s| if let Source::Archive { inner, .. } = s { Some(inner.clone()) } else { None }).collect();
@@ -783,7 +832,7 @@ impl Worker {
                             .iter()
                             .filter_map(|s| if let Source::Archive { inner, .. } = s { Some(inner.clone()) } else { None })
                             .collect();
-                        self.delete_from_zip(&idx.path, &removed)?;
+                        self.delete_from_zip(&idx.path, &removed, zip_stamp)?;
                     }
                 }
             }
@@ -1135,6 +1184,61 @@ impl Worker {
 
     // ---- archives --------------------------------------------------------
 
+    fn unpack(&mut self, req: &OpRequest, separate: bool, paths: bool, code_page: Option<u32>) -> R<()> {
+        let masks = crate::mask::MaskSet::parse(&req.mask);
+        let mut destinations = HashSet::new();
+        // Keep the entire batch in one job so overwrite decisions apply in selection order.
+        for source in &req.sources {
+            if self.cancelled() { return Err(CANCELLED.into()); }
+            let Source::Fs(path) = source else { return Err("Select archive files.".into()); };
+            let mut dest = match &req.dest {
+                Some(Dest::Dir(dir)) => dir.clone(),
+                None => path.parent().ok_or("Archive has no parent directory.")?.to_owned(),
+                _ => return Err("Select a destination folder.".into()),
+            };
+            if separate {
+                let stem = path.file_stem().and_then(|s| s.to_str()).ok_or("Invalid archive name.")?;
+                dest = archive::safe_join(&dest, stem).ok_or("Unsafe archive folder name.")?;
+            }
+            let index = ArchiveIndex::for_unpack(path, code_page).map_err(|e| format!("{}: {e}", path.display()))?;
+            let mut files = std::collections::HashMap::new();
+            let mut dirs = std::collections::BTreeSet::new();
+            let mut total = 0u64;
+            for item in &index.items {
+                if self.cancelled() { return Err(CANCELLED.into()); }
+                let (parent, name) = item.path.rsplit_once('/').unwrap_or(("", &item.path));
+                if parent.split('/').any(|part| !masks.allows_directory(part)) { continue; }
+                if item.is_dir {
+                    if paths && masks.allows_directory(name) && matches!(req.mask.trim(), "" | "*" | "*.*") {
+                        dirs.insert(item.path.clone());
+                    }
+                    continue;
+                }
+                if !masks.matches(name, false) { continue; }
+                let rel = if paths { &item.path } else { name };
+                let target = archive::safe_join(&dest, rel).ok_or_else(|| format!("Unsafe archive name: {rel}"))?;
+                if req.sources.iter().any(|s| matches!(s, Source::Fs(p) if same_path(&target, p))) {
+                    return Err("Cannot overwrite a source archive.".into());
+                }
+                if !destinations.insert(target.to_string_lossy().to_lowercase()) {
+                    return Err(format!("Multiple archive members would overwrite {}.", target.display()));
+                }
+                files.insert(item.path.clone(), rel.to_owned());
+                total = total.checked_add(item.size).ok_or("Archive is too large.")?;
+            }
+            self.update(|p| {
+                p.counting = false;
+                p.files_total += files.len() as u64;
+                p.bytes_total = p.bytes_total.saturating_add(total);
+                p.current = path.to_string_lossy().into_owned();
+            });
+            if (!files.is_empty() || !dirs.is_empty()) && self.extract(&index, &[], &dest, "*.*", Some((&files, &dirs)))? {
+                self.update(|p| p.done_sources.push(source.name()));
+            }
+        }
+        Ok(())
+    }
+
     fn run_filtered_archive(&mut self, request: &OpRequest, dest: &Path, moving: bool, rules: &TransferRules,
         filter: &crate::search::EntryFilter, directories: &crate::mask::TransferDirectories) -> R<()> {
         let Some(Source::Archive { archive: path, .. }) = request.sources.first() else { return Ok(()) };
@@ -1175,6 +1279,9 @@ impl Worker {
         }
         if request.sources.iter().any(|source| !matches!(source, Source::Archive { archive, .. } if archive == path)) {
             return Err("Select filtered files from a single archive.".into());
+        }
+        if let Some(selected) = directories.related_paths(files.keys().map(Path::new)) {
+            files.retain(|name, _| crate::mask::TransferDirectories::selected_path(&selected, Path::new(name)));
         }
         if filter.reads_contents() {
             let mut matching = HashSet::new();
@@ -1223,6 +1330,19 @@ impl Worker {
                 _ => None,
             })
             .collect();
+        let mut targets = HashSet::new();
+        for entry in idx.items.iter().filter(|item| !item.is_dir) {
+            let name = if let Some((files, _)) = exact {
+                let Some(target) = files.get(&entry.path) else { continue };
+                target.clone()
+            } else {
+                let Some(sel) = sels.iter().find(|sel| archive::within(&entry.path, &sel.inner)) else { continue };
+                let name = &entry.path[sel.base..];
+                if sel.is_dir { name.to_owned() } else { apply_rename_mask(mask, name) }
+            };
+            let key = archive::normalize_inner(&name).ok_or("Unsafe archive destination.")?.to_lowercase();
+            if !targets.insert(key) { return Err(format!("Multiple archive members would overwrite {name}.")); }
+        }
         let mut batch = extraction::Extraction::default();
         batch.directory(dest).map_err(|e| format!("{}: {e}", dest.display()))?;
         if let Some((_, directories)) = exact {
@@ -1393,6 +1513,71 @@ impl Worker {
         }
     }
 
+    fn filtered_zip(&mut self, request: &OpRequest, rules: &TransferRules, filter: &crate::search::EntryFilter,
+        directories: &crate::mask::TransferDirectories, archive: &Path, inner: &str, moving: bool) -> R<()> {
+        Self::require_writable(archive)?;
+        let expected = Self::pack_target_stamp(archive).map_err(|e| e.to_string())?;
+        let mut add = Vec::new();
+        let mut stamps = std::collections::HashMap::new();
+        for source in &request.sources {
+            let Source::Fs(root) = source else { return Err("Select local files to pack.".into()) };
+            Self::validate_pack_sources(archive, std::slice::from_ref(root))?;
+            let base = rules.relative_to.as_deref().or_else(|| root.parent()).ok_or("Cannot pack a drive root.")?;
+            let mut work = vec![root.clone()];
+            while let Some(path) = work.pop() {
+                if self.cancelled() { return Err(CANCELLED.into()); }
+                let info = path.symlink_metadata().map_err(|e| format!("{}: {e}", path.display()))?;
+                if crate::safe_output::is_reparse(&info) || rules.ignored.hides(&path, info.is_dir()) { continue; }
+                let relative = path.strip_prefix(base).map_err(|_| "Source is outside the branch directory.")?;
+                let file = path.file_name().unwrap_or_default().to_string_lossy();
+                if info.is_dir() {
+                    if directories.excludes(&relative.to_string_lossy()) || !filter.accepts_directory(&file) { continue; }
+                    for child in std::fs::read_dir(&path).map_err(|e| e.to_string())? {
+                        work.push(child.map_err(|e| e.to_string())?.path());
+                    }
+                    if directories.skip_empty || !directories.includes(&relative.to_string_lossy()) { continue; }
+                } else {
+                    let parent = relative.parent().unwrap_or(Path::new(""));
+                    if !directories.includes_file(&parent.to_string_lossy(), &file)
+                        || !filter.matches_path(&path, &info, self.sh.cancel.flag()).map_err(|e| e.to_string())? { continue; }
+                    stamps.insert(path.clone(), file_stamp(&info));
+                }
+                let target = if !info.is_dir() && path == *root {
+                    relative.with_file_name(apply_rename_mask(&request.mask, &file))
+                } else { relative.to_owned() };
+                let name = archive::normalize_inner(&format!("{inner}/{}", target.display())).ok_or("Invalid archive entry.")?;
+                add.push(AddItem { source: path, name });
+            }
+        }
+        if let Some(selected) = directories.related_paths(stamps.keys().map(PathBuf::as_path)) {
+            add.retain(|item| !stamps.contains_key(&item.source)
+                || crate::mask::TransferDirectories::selected_path(&selected, &item.source));
+        }
+        let mut skipped = HashSet::new();
+        let written = self.write_zip_entries(archive, add, &archive::PackSettings::default(), expected, &mut skipped)?;
+        // Never remove a whole source tree after filtering or skipping a conflict.
+        for item in written.iter().rev() {
+            if self.cancelled() { return Err(CANCELLED.into()); }
+            if moving {
+                let path = &item.source;
+                if let Some(stamp) = stamps.get(path) {
+                    let current = path.symlink_metadata().map_err(|e| e.to_string())?;
+                    if crate::safe_output::is_reparse(&current) || file_stamp(&current) != *stamp {
+                        return Err(format!("{} changed during packing and was kept.", path.display()));
+                    }
+                    std::fs::remove_file(path).map_err(|e| format!("{}: {e}", path.display()))?;
+                } else if let Err(e) = std::fs::remove_dir(path) {
+                    if e.kind() == std::io::ErrorKind::DirectoryNotEmpty { continue; }
+                    return Err(format!("{}: {e}", path.display()));
+                }
+            }
+            if request.sources.iter().any(|source| matches!(source, Source::Fs(path) if path == &item.source)) {
+                self.update(|p| p.done_sources.push(item.source.file_name().unwrap_or_default().to_string_lossy().into_owned()));
+            }
+        }
+        Ok(())
+    }
+
     fn add_to_zip(&mut self, archive_path: &Path, inner: &str, sources: &[PathBuf], mask: &str, moving: bool, settings: &archive::PackSettings) -> R<()> {
         Self::require_writable(archive_path)?;
         let expected = Self::pack_target_stamp(archive_path).map_err(|error| error.to_string())?;
@@ -1407,25 +1592,38 @@ impl Worker {
                 item.name = if inner.is_empty() { renamed } else { format!("{inner}/{renamed}") };
             }
         }
+        let manifest = Self::pack_manifest(&add, moving)?;
+        self.write_zip_entries(archive_path, add, settings, expected, &mut skipped)?;
+        self.finish_pack(sources, &manifest, &skipped)
+    }
+
+    fn write_zip_entries(&mut self, archive_path: &Path, mut add: Vec<AddItem>, settings: &archive::PackSettings,
+        expected: Option<crate::archive_edit::Stamp>, skipped: &mut HashSet<PathBuf>) -> R<Vec<AddItem>> {
         if expected.is_some() {
             let idx = ArchiveIndex::open(archive_path).map_err(|e| e.to_string())?;
-            let existing: HashSet<&str> = idx.items.iter().filter(|i| !i.is_dir).map(|i| i.path.as_str()).collect();
+            let members: std::collections::HashMap<_, _> = idx.items.iter().filter(|i| !i.is_dir).map(|i| (i.path.as_str(), i)).collect();
+            let existing = idx.items.iter().map(|i| i.path.as_str()).collect();
             let mut keep = Vec::new();
             for item in add {
-                if existing.contains(item.name.as_str()) {
+                if let Some(old) = members.get(item.name.as_str()) {
                     let meta = std::fs::metadata(&item.source).ok();
                     let size = meta.as_ref().map(|m| m.len()).unwrap_or(0);
                     // Show the conflict against the archive member.
                     let pseudo = archive_path.join(item.name.replace('/', "\\"));
-                    match self.resolve_archive(&pseudo, size, meta.and_then(|m| m.modified().ok())) {
-                        Resolution::Write => keep.push(item),
-                        Resolution::Skip => {
+                    match self.ask(&pseudo.to_string_lossy(), size, meta.and_then(|m| m.modified().ok()), old.size, old.modified) {
+                        Choice::Write => keep.push(item),
+                        Choice::Skip => {
                             self.skip_file(size);
                             // Never recursively delete a source tree containing skipped entries.
                             skipped.extend(item.source.ancestors().map(Path::to_path_buf));
                         }
-                        Resolution::RenameTo(_) => keep.push(AddItem { name: auto_rename_inner(&item.name, &existing), ..item }),
-                        Resolution::Cancel | Resolution::Append | Resolution::Displace(_) => return Err(CANCELLED.into()),
+                        Choice::Rename => keep.push(AddItem { name: auto_rename_inner(&item.name, &existing), ..item }),
+                        Choice::RenameCopied(name) if valid_renamed_component(&name) => {
+                            let name = item.name.rsplit_once('/').map_or_else(|| name.clone(), |(parent, _)| format!("{parent}/{name}"));
+                            if existing.contains(name.as_str()) { return Err(format!("{name} already exists in the archive.")); }
+                            keep.push(AddItem { name, ..item });
+                        }
+                        _ => return Err(CANCELLED.into()),
                     }
                 } else {
                     keep.push(item);
@@ -1441,7 +1639,7 @@ impl Worker {
         if !add.is_empty() {
             self.pack_archive(archive_path, &add, settings, expected)?;
         }
-        self.finish_pack(sources, moving, &skipped)
+        Ok(add)
     }
 
     fn pack_target_stamp(path: &Path) -> std::io::Result<Option<crate::archive_edit::Stamp>> {
@@ -1472,10 +1670,6 @@ impl Worker {
             if self.cancelled() { CANCELLED.to_string() } else { format!("{}: {e}", path.display()) }
         };
         let parent = path.parent().unwrap_or(Path::new("."));
-        let mut names = HashSet::with_capacity(add.len());
-        if add.iter().any(|item| !names.insert(item.name.to_lowercase())) {
-            return Err("Multiple sources would write the same archive entry.".into());
-        }
         // Only a denied destination can trigger elevation. All input and compression
         // stay in this process, even when updating a protected ZIP.
         let ((out, tmp), denied) = match archive::temp_output(parent) {
@@ -1486,6 +1680,8 @@ impl Worker {
             Err(e) => return Err(error(e)),
         };
         archive::write_pack_with(out, path, add, &mut self.archive_progress(), self.sh.cancel.flag(), settings).map_err(error)?;
+        let format = archive::format_of(&path.to_string_lossy()).unwrap_or(archive::Format::Zip);
+        archive::verify_staged(&tmp, format, settings, self.sh.cancel.flag()).map_err(error)?;
         if self.cancelled() {
             return Err(CANCELLED.into());
         }
@@ -1507,61 +1703,20 @@ impl Worker {
         Ok(())
     }
 
-    /// Like [`Worker::resolve`] but for a member that only exists inside an archive.
-    fn resolve_archive(&mut self, pseudo: &Path, size: u64, time: Option<SystemTime>) -> Resolution {
-        if self.overwrite_all {
-            return Resolution::Write;
-        }
-        if self.skip_all {
-            return Resolution::Skip;
-        }
-        if self.rename_all {
-            return Resolution::RenameTo(pseudo.to_path_buf());
-        }
-        *self.sh.decision.lock().unwrap() = None;
-        self.update(|p| {
-            p.conflict = Some(Conflict {
-                target: pseudo.to_string_lossy().into_owned(),
-                src_size: size,
-                src_time: time,
-                dst_size: 0,
-                dst_time: None,
-                local_files: None,
-                allow_append: false,
-                allow_rename_existing: false,
-                allow_resume: false,
-            })
-        });
-        let decision = self.wait_decision();
-        self.update(|p| p.conflict = None);
-        match decision {
-            Decision::Overwrite | Decision::OverwriteOlder => Resolution::Write,
-            Decision::OverwriteAll => {
-                self.overwrite_all = true;
-                Resolution::Write
-            }
-            Decision::Skip => Resolution::Skip,
-            Decision::SkipAll => {
-                self.skip_all = true;
-                Resolution::Skip
-            }
-            Decision::AutoRename => Resolution::RenameTo(pseudo.to_path_buf()),
-            Decision::AutoRenameAll => {
-                self.rename_all = true;
-                Resolution::RenameTo(pseudo.to_path_buf())
-            }
-            Decision::OverwriteOlderOrEqual | Decision::CopyLarger | Decision::CopySmaller | Decision::RenameCopied(_)
-            | Decision::RenameExisting(_) | Decision::AutoRenameExisting | Decision::RenameOlderExisting | Decision::Append | Decision::Resume => Resolution::Skip,
-            Decision::Cancel | Decision::AsAdministrator => Resolution::Cancel,
-        }
-    }
-
-    fn delete_from_zip(&mut self, archive_path: &Path, removed: &HashSet<String>) -> R<()> {
+    fn delete_from_zip(&mut self, archive_path: &Path, removed: &HashSet<String>, expected: Option<crate::archive_edit::Stamp>) -> R<()> {
         Self::require_writable(archive_path)?;
+        let stamp = crate::archive_edit::Stamp::read(archive_path).map_err(|e| e.to_string())?;
+        if expected.is_some_and(|original| original != stamp) {
+            return Err("The archive changed during extraction. The entries were kept.".into());
+        }
         self.update(|p| p.current = archive_path.to_string_lossy().into_owned());
-        let keep = |name: &str| !removed.iter().any(|r| name == r || name.starts_with(&format!("{r}/")));
-        archive::rebuild(archive_path, &keep, &[], &mut |_, _| true, self.sh.cancel.flag())
-            .map_err(|e| format!("{}: {e}", archive_path.display()))
+        let keep = |name: &str| !removed.iter().any(|r| archive::within(name, r));
+        archive::rebuild_checked(archive_path, &keep, &[], &mut |_, _| true, self.sh.cancel.flag(), || {
+            if crate::archive_edit::Stamp::read(archive_path)? != stamp {
+                return Err(std::io::Error::other("The archive changed during deletion."));
+            }
+            Ok(())
+        }).map_err(|e| format!("{}: {e}", archive_path.display()))
     }
 
     fn run_pack(&mut self, sources: &[Source], archive_path: &Path, move_files: bool, settings: &archive::PackSettings) -> R<()> {
@@ -1583,21 +1738,28 @@ impl Worker {
         Self::validate_pack_sources(archive_path, &fs)?;
         self.update(|p| p.target = archive_path.to_string_lossy().into_owned());
         let add = archive::expand_sources(&fs, "").map_err(|e| e.to_string())?;
+        let manifest = Self::pack_manifest(&add, move_files)?;
         self.pack_archive(archive_path, &add, settings, None)?;
-        self.finish_pack(&fs, move_files, &HashSet::new())
+        self.finish_pack(&fs, &manifest, &HashSet::new())
     }
 
-    fn finish_pack(&mut self, sources: &[PathBuf], moving: bool, skipped: &HashSet<PathBuf>) -> R<()> {
+    fn pack_manifest(add: &[AddItem], moving: bool) -> R<Vec<MoveSource>> {
+        if !moving { return Ok(Vec::new()); }
+        add.iter().map(|item| MoveSource::capture(&item.source)).collect()
+    }
+
+    fn finish_pack(&mut self, sources: &[PathBuf], manifest: &[MoveSource], skipped: &HashSet<PathBuf>) -> R<()> {
         if !self.sh.progress.lock().unwrap().errors.is_empty() {
             return Ok(());
         }
+        // A newly created child was never packed. Never remove an entire tree here.
+        for item in manifest.iter().rev() {
+            if self.cancelled() { return Err(CANCELLED.into()); }
+            if sources.iter().any(|root| skipped.contains(root) && item.path.starts_with(root)) { continue; }
+            item.remove_unchanged()?;
+        }
         for src in sources {
-            if self.cancelled() {
-                return Err(CANCELLED.into());
-            }
-            if skipped.contains(src) || (moving && !self.remove_fs(src)?) {
-                continue;
-            }
+            if skipped.contains(src) { continue; }
             if let Some(name) = src.file_name() {
                 self.update(|p| p.done_sources.push(name.to_string_lossy().into_owned()));
             }
@@ -1650,7 +1812,10 @@ impl Worker {
                 p.counting = false;
                 p.files_total = zip.len() as u64;
             });
-            self.delete_from_zip(archive, &zip)?;
+            if sources.iter().any(|s| !matches!(s, Source::Archive { archive: path, inner, .. } if path == archive && !inner.is_empty())) {
+                return Err("Select entries from one archive.".into());
+            }
+            self.delete_from_zip(archive, &zip, None)?;
             let names: Vec<String> = sources.iter().map(Source::name).collect();
             self.update(|p| {
                 p.files_done = p.files_total;
@@ -2198,6 +2363,33 @@ mod tests {
     }
 
     #[test]
+    fn filtered_zip_move_pairs_related_files_in_one_folder_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("photos");
+        let archive = dir.path().join("out.zip");
+        std::fs::create_dir_all(source.join("other")).unwrap();
+        for name in ["IMG_01.JPG", "CRW_01.CR2", "CRW_02.CR2", "other/CRW_01.CR2"] {
+            std::fs::write(source.join(name), name).unwrap();
+        }
+        let result = run(OpRequest {
+            kind: OpKind::FilteredTransfer { moving: true, verify: false, rules: Box::new(TransferRules {
+                spec: r"*.jpg > crw*.cr2 | **\".into(), preset: None, relative_to: None, ignored: Arc::default(),
+            }) },
+            sources: vec![Source::Fs(source.clone())], mask: "*.*".into(),
+            dest: Some(Dest::Archive { archive: archive.clone(), inner: "album".into() }),
+        });
+        assert!(result.errors.is_empty(), "{:?}", result.errors);
+        let mut zip = archive::open_archive(&archive).unwrap();
+        assert_eq!(zip.len(), 2);
+        for name in ["IMG_01.JPG", "CRW_01.CR2"] {
+            let entry = zip.by_name(&format!("album/photos/{name}")).unwrap();
+            assert_eq!(std::io::read_to_string(entry).unwrap(), name);
+            assert!(!source.join(name).exists());
+        }
+        assert!(source.join("other/CRW_01.CR2").exists() && source.join("CRW_02.CR2").exists());
+    }
+
+    #[test]
     fn filtered_zip_move_uses_relative_path_masks_and_removes_only_successful_entries() {
         let dir = tempfile::tempdir().unwrap();
         let zip_path = dir.path().join("archive.zip");
@@ -2356,6 +2548,93 @@ mod tests {
     }
 
     #[test]
+    fn archive_unpack_masks_paths_separate_folders_and_empty_destination() {
+        let root = tempfile::tempdir().unwrap();
+        let data = root.path().join("input");
+        std::fs::write(&data, b"unpacked").unwrap();
+        let items = ["nested/a.txt", "nested/two words.bin", "nested/skip.dat", "other/b.txt"].map(|name|
+            AddItem { source: data.clone(), name: name.into() });
+        let mut sources = Vec::new();
+        for name in ["один.zip", "two.7z", "three.tar.zst"] {
+            let path = root.path().join(name);
+            let (out, temp) = archive::temp_output(root.path()).unwrap();
+            archive::write_pack(out, &path, &items, &mut |_, _| true, &AtomicBool::new(false)).unwrap();
+            temp.persist(&path).unwrap();
+            sources.push(Source::Fs(path));
+        }
+        let result = run(OpRequest { kind: OpKind::Unpack { separate: true, paths: true, overwrite: false, code_page: None },
+            sources: sources.clone(), dest: None, mask: r#"*.txt "two words.bin" | other\"#.into() });
+        assert!(result.errors.is_empty(), "{:?}", result.errors);
+        assert_eq!(result.files_done, 6);
+        for stem in ["один", "two", "three.tar"] {
+            let dir = root.path().join(stem);
+            assert_eq!(std::fs::read(dir.join("nested/a.txt")).unwrap(), b"unpacked");
+            assert_eq!(std::fs::read(dir.join("nested/two words.bin")).unwrap(), b"unpacked");
+            assert!(!dir.join("nested/skip.dat").exists() && !dir.join("other").exists());
+        }
+        let dest = root.path().join("flat");
+        std::fs::create_dir(&dest).unwrap();
+        std::fs::write(dest.join("a.txt"), b"keep").unwrap();
+        let mut req = OpRequest { kind: OpKind::Unpack { separate: false, paths: false, overwrite: false, code_page: None },
+            sources: vec![sources.remove(0)], dest: Some(Dest::Dir(dest.clone())), mask: "*.txt".into() };
+        assert!(run_with_conflict(req.clone(), Decision::Skip).errors.is_empty());
+        assert_eq!(std::fs::read(dest.join("a.txt")).unwrap(), b"keep");
+        assert!(!dest.join("nested").exists());
+        req.kind = OpKind::Unpack { separate: false, paths: false, overwrite: true, code_page: None };
+        assert!(run_with_conflict(req, Decision::Cancel).errors.is_empty());
+        assert_eq!(std::fs::read(dest.join("a.txt")).unwrap(), b"unpacked");
+    }
+
+    #[test]
+    fn archive_move_rejects_read_only_sources_and_ambiguous_destinations_before_extraction() {
+        let root = tempfile::tempdir().unwrap();
+        let data = root.path().join("input");
+        std::fs::write(&data, b"preserve").unwrap();
+        let cancel = AtomicBool::new(false);
+        for ext in ["zip", "7z", "tar", "tar.zst"] {
+            let path = root.path().join(format!("test.{ext}"));
+            let dest = root.path().join(format!("out-{ext}"));
+            let items = ["a.txt", "b.txt"].map(|name| AddItem { source: data.clone(), name: name.into() });
+            let (out, temp) = archive::temp_output(root.path()).unwrap();
+            archive::write_pack(out, &path, &items, &mut |_, _| true, &cancel).unwrap();
+            temp.persist(&path).unwrap();
+            let original = std::fs::read(&path).unwrap();
+            let result = run(OpRequest {
+                kind: OpKind::Move,
+                sources: items.iter().map(|item| Source::Archive { archive: path.clone(), inner: item.name.clone(), is_dir: false }).collect(),
+                dest: Some(Dest::Dir(dest.clone())),
+                mask: if ext == "zip" { "same.txt" } else { "*.*" }.into(),
+            });
+            assert!(!result.errors.is_empty(), "{ext}");
+            assert!(result.done_sources.is_empty());
+            assert!(!dest.exists(), "{ext}");
+            assert_eq!(std::fs::read(&path).unwrap(), original);
+        }
+    }
+
+    #[test]
+    fn archive_move_to_zip_respects_size_conflict_choice() {
+        let root = tempfile::tempdir().unwrap();
+        let src = root.path().join("data.txt");
+        std::fs::write(&src, b"longer original").unwrap();
+        let zip = root.path().join("test.zip");
+        let add = archive::expand_sources(std::slice::from_ref(&src), "").unwrap();
+        archive::rebuild(&zip, &|_| true, &add, &mut |_, _| true, &AtomicBool::new(false)).unwrap();
+        let original = std::fs::read(&zip).unwrap();
+        std::fs::write(&src, b"new").unwrap();
+        let request = OpRequest { kind: OpKind::Move, sources: vec![Source::Fs(src.clone())], mask: "*.*".into(),
+            dest: Some(Dest::Archive { archive: zip.clone(), inner: String::new() }) };
+        let result = run_with_conflict(request.clone(), Decision::CopyLarger);
+        assert!(result.errors.is_empty() && result.done_sources.is_empty());
+        assert_eq!(std::fs::read(&src).unwrap(), b"new");
+        assert_eq!(std::fs::read(&zip).unwrap(), original);
+        let result = run_with_conflict(request, Decision::CopySmaller);
+        assert!(result.errors.is_empty() && !src.exists());
+        archive::extract_one(&ArchiveIndex::open(&zip).unwrap(), "data.txt", &src).unwrap();
+        assert_eq!(std::fs::read(&src).unwrap(), b"new");
+    }
+
+    #[test]
     fn incomplete_extraction_does_not_remove_zip_members_on_move() {
         let dir = tempfile::tempdir().unwrap();
         let zip = dir.path().join("test.zip");
@@ -2389,6 +2668,22 @@ mod tests {
         assert!(!p.errors.is_empty());
         assert!(p.done_sources.is_empty());
         assert_eq!(std::fs::read(&zip).unwrap(), original);
+    }
+
+    #[test]
+    fn archive_move_never_deletes_new_children_or_replaced_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let tree = dir.path().join("tree");
+        std::fs::create_dir(&tree).unwrap();
+        let file = tree.join("doc.txt");
+        std::fs::write(&file, b"old").unwrap();
+        let add = archive::expand_sources(std::slice::from_ref(&tree), "").unwrap();
+        let manifest = Worker::pack_manifest(&add, true).unwrap();
+        std::fs::write(&file, b"new contents").unwrap();
+        std::fs::write(tree.join("new"), b"new child").unwrap();
+        for entry in manifest.iter().rev() { assert!(entry.remove_unchanged().is_err()); }
+        assert_eq!(std::fs::read(&file).unwrap(), b"new contents");
+        assert_eq!(std::fs::read(tree.join("new")).unwrap(), b"new child");
     }
 
     #[test]

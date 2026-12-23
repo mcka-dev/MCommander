@@ -78,6 +78,7 @@ pub struct SiteEdit {
     pub save_password: bool,
     pub dir: String,
     pub passive: bool,
+    pub timeout_seconds: u16,
     pub key_file: String,
     pub error: Option<String>,
     pub init: bool,
@@ -105,6 +106,7 @@ impl SiteEdit {
             save_password: site.save_password,
             dir: p.remote_dir.clone(),
             passive: p.passive,
+            timeout_seconds: p.timeout_seconds,
             key_file: p.key_file.as_ref().map(|k| k.to_string_lossy().into_owned()).unwrap_or_default(),
             error: None,
             init: true,
@@ -132,6 +134,7 @@ impl SiteEdit {
         p.user = if self.anonymous && p.protocol.is_ftp() { String::new() } else { self.user.trim().to_string() };
         p.remote_dir = self.dir.trim().to_string();
         p.passive = self.passive;
+        p.timeout_seconds = self.timeout_seconds;
         p.key_file = (p.protocol == Protocol::Sftp && !self.key_file.trim().is_empty()).then(|| PathBuf::from(self.key_file.trim()));
         let name = if self.name.trim().is_empty() { p.host.clone() } else { self.name.trim().to_string() };
         Ok(Site { name, params: p, save_password: self.save_password && !(self.anonymous && self.protocol.is_ftp()) })
@@ -790,6 +793,9 @@ fn site_form(ui: &mut egui::Ui, st: &mut SiteEdit, first: bool) -> Option<usize>
             ui.add_enabled(named, crate::text_edit::field(&mut st.password, 360.0).password().hint_text(if st.old_target.is_some() { "(saved - leave empty to keep)" } else { "" }));
             ui.add_enabled(named, egui::Checkbox::new(&mut st.save_password, "Save password (Windows Credential Manager)"));
         });
+        ui.end_row();
+        ui.label("Timeout:");
+        ui.add(egui::DragValue::new(&mut st.timeout_seconds).range(1..=3600).suffix(" s"));
         ui.end_row();
         ui.label("Remote dir:");
         ui.add(crate::text_edit::field(&mut st.dir, 360.0).hint_text("/ (optional)"));

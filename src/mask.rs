@@ -101,6 +101,7 @@ impl MaskSet {
 
 #[derive(Default)]
 pub(crate) struct TransferDirectories {
+    related: Option<String>,
     include: Vec<DirectoryPattern>,
     exclude: Vec<DirectoryPattern>,
     include_files: Vec<(DirectoryPattern, String)>,
@@ -143,6 +144,12 @@ impl TransferDirectories {
         let (include, exclude) = spec.split_once('|').unwrap_or((spec, ""));
         let mut files = MaskSet::default();
         let mut dirs = Self::default();
+        let include = if let Some((primary, related)) = include.split_once('>') {
+            dirs.related = Some(related.trim().to_owned());
+            primary
+        } else {
+            include
+        };
         for (text, excluded) in [(include, false), (exclude, true)] {
             for pattern in split_patterns(text) {
                 if pattern.ends_with(['\\', '/']) {
@@ -198,8 +205,26 @@ impl TransferDirectories {
         if !path_filter && plain.include.is_empty() && plain.exclude.is_empty() {
             return true;
         }
-        (plain.include.iter().any(|pattern| wildcard(pattern, filename)) || matches(&self.include_files))
+        (self.related.is_some() || plain.include.iter().any(|pattern| wildcard(pattern, filename)) || matches(&self.include_files))
             && !plain.exclude.iter().any(|pattern| wildcard(pattern, filename)) && !matches(&self.exclude_files)
+    }
+
+    /// Only pair files that survived the selection and exclusions in the same source folder.
+    pub(crate) fn related_paths<'a>(&self, paths: impl Iterator<Item = &'a std::path::Path>) -> Option<std::collections::HashSet<std::path::PathBuf>> {
+        let related = self.related.as_ref()?;
+        let mut selected = std::collections::HashSet::new();
+        for path in paths {
+            let Some(name) = path.file_name().and_then(|n| n.to_str()) else { continue };
+            if self.plain_files.matches(name, false) {
+                selected.insert(path.with_file_name(name.to_lowercase()));
+                selected.insert(path.with_file_name(apply_rename_mask(related, name).to_lowercase()));
+            }
+        }
+        Some(selected)
+    }
+
+    pub(crate) fn selected_path(paths: &std::collections::HashSet<std::path::PathBuf>, path: &std::path::Path) -> bool {
+        path.file_name().is_some_and(|name| paths.contains(&path.with_file_name(name.to_string_lossy().to_lowercase())))
     }
 }
 
