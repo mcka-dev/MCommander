@@ -55,6 +55,10 @@ enum ListKind {
 
 /// Expands the placeholders of a parameter string.
 pub fn expand(template: &str, ctx: &Context) -> Expanded {
+    expand_with_alias(template, ctx, None)
+}
+
+pub(crate) fn expand_with_alias(template: &str, ctx: &Context, alias: Option<&str>) -> Expanded {
     let mut t = template.trim_start();
     let ask = t.starts_with('?');
     if ask {
@@ -81,6 +85,7 @@ pub fn expand(template: &str, ctx: &Context) -> Expanded {
         unquote_env: false,
         left_right: false,
         list_file: None,
+        alias,
     };
     let mut out = String::new();
     let mut word = String::new();
@@ -110,6 +115,7 @@ struct State<'a> {
     unquote_env: bool,
     left_right: bool,
     list_file: Option<PathBuf>,
+    alias: Option<&'a str>,
 }
 
 /// One expanded piece of a word.
@@ -121,12 +127,24 @@ enum Piece {
     Text(String),
 }
 
+#[derive(Clone, Copy, Default)]
+struct NameAffixes<'a> {
+    prefix: &'a str,
+    before_extension: &'a str,
+    suffix: &'a str,
+}
+
 impl State<'_> {
     /// Expands one whitespace-separated word, quoting it when a single
     /// value with spaces went into it (unless it has quotes of its own).
     fn word(&mut self, w: &str) -> String {
         if w.is_empty() {
             return String::new();
+        }
+        if let Some(inner) = w.strip_prefix('"').and_then(|value| value.strip_suffix('"'))
+            && let Some(expanded) = self.quoted_selection(inner)
+        {
+            return expanded;
         }
         let chars: Vec<char> = w.chars().collect();
         let mut i = 0;
@@ -153,6 +171,41 @@ impl State<'_> {
         } else {
             out
         }
+    }
+
+    fn quoted_selection(&self, word: &str) -> Option<String> {
+        let ctx = self.ctx;
+        let (source, target) = if self.left_right && !ctx.source_is_left {
+            (&ctx.target, &ctx.source)
+        } else {
+            (&ctx.source, &ctx.target)
+        };
+        let mut rest = word;
+        while let Some((_, placeholder)) = rest.split_once('%') {
+            let maybe = ["P%S", "p%s", "P%s", "p%S", "T%R", "t%r", "T%r", "t%R", "S", "s", "R", "r"]
+                .into_iter().find(|code| placeholder.starts_with(code));
+            if let Some(code) = maybe {
+                let panel = if code.ends_with(['R', 'r']) { target } else { source };
+                let chars: Vec<char> = placeholder[code.len()..].chars().collect();
+                let (names, used) = self.names(panel, &chars);
+                let remainder: String = chars[used..].iter().collect();
+                let (before_extension, suffix) = remainder.split_once("%E").unwrap_or(("", &remainder));
+                let prefix = &word[..word.len() - placeholder.len() - 1];
+                if prefix.contains('%') || before_extension.contains('%') || suffix.contains('%') {
+                    return None;
+                }
+                let short = code.ends_with(['r', 's']);
+                let path = (code.len() > 1).then(|| code.starts_with(['p', 't']));
+                return Some(self.format_names(panel, names, short, path, NameAffixes { prefix, before_extension, suffix }));
+            }
+            if placeholder.is_empty() {
+                break;
+            }
+            rest = if let Some(stripped) = placeholder.strip_prefix('%') { stripped }
+                else if let Some(env) = placeholder.strip_prefix('|') { env.split_once('|').map_or("", |(_, after)| after) }
+                else { placeholder };
+        }
+        None
     }
 
     /// Expands the placeholder after a `%`; returns it and the number of
@@ -191,11 +244,11 @@ impl State<'_> {
             // %P%S / %T%R: every selected name with its path.
             'P' | 'p' if matches!(next, Some('%')) && matches!(s.get(2), Some('S' | 's')) => {
                 let (names, used) = self.names(src, &s[3..]);
-                (Piece::Multi(self.format_names(src, names, s[2] == 's', Some(s[0] == 'p'))), 3 + used)
+                (Piece::Multi(self.format_names(src, names, s[2] == 's', Some(s[0] == 'p'), NameAffixes::default())), 3 + used)
             }
             'T' | 't' if matches!(next, Some('%')) && matches!(s.get(2), Some('R' | 'r')) => {
                 let (names, used) = self.names(trg, &s[3..]);
-                (Piece::Multi(self.format_names(trg, names, s[2] == 'r', Some(s[0] == 't'))), 3 + used)
+                (Piece::Multi(self.format_names(trg, names, s[2] == 'r', Some(s[0] == 't'), NameAffixes::default())), 3 + used)
             }
             'P' | 'p' => single(self.directory(src, s[0] == 'p'), &s[1..], 1),
             'T' | 't' => single(self.directory(trg, s[0] == 't'), &s[1..], 1),
@@ -212,11 +265,11 @@ impl State<'_> {
             }
             'S' | 's' => {
                 let (names, used) = self.names(src, &s[1..]);
-                (Piece::Multi(self.format_names(src, names, s[0] == 's', None)), 1 + used)
+                (Piece::Multi(self.format_names(src, names, s[0] == 's', None, NameAffixes::default())), 1 + used)
             }
             'R' | 'r' => {
                 let (names, used) = self.names(trg, &s[1..]);
-                (Piece::Multi(self.format_names(trg, names, s[0] == 'r', None)), 1 + used)
+                (Piece::Multi(self.format_names(trg, names, s[0] == 'r', None, NameAffixes::default())), 1 + used)
             }
             'C' | 'c' if next.is_some_and(|d| d.is_ascii_digit() && d != '0') => {
                 let n = next.unwrap().to_digit(10).unwrap() as usize;
@@ -251,11 +304,11 @@ impl State<'_> {
                 let kind = if matches!(ch, 'D' | 'd') { ListKind::Oem } else { ListKind::Ansi };
                 (self.list(src, trg, with_path, short, kind), 1)
             }
-            'A' | 'a' => {
-                // Alias parameters (%A, %A1, %A2-4): not used here.
-                let used = 1 + s[1..].iter().take_while(|c| c.is_ascii_digit() || matches!(c, '-' | '+')).count();
-                (Piece::Text(String::new()), used)
+            'A' => {
+                let (value, used) = alias_value(self.alias.unwrap_or_default(), &s[1..]);
+                (Piece::Text(if self.unquote_env { value.replace('"', "") } else { value }), 1 + used)
             }
+            'a' => (Piece::Text(String::new()), 1),
             other => (Piece::Text(format!("%{other}")), 1),
         }
     }
@@ -278,7 +331,7 @@ impl State<'_> {
         Path::new(&short).file_name().map_or_else(|| name.into(), |name| name.to_string_lossy().into_owned())
     }
 
-    fn format_names(&self, panel: &PanelInfo, names: Vec<String>, short: bool, path: Option<bool>) -> String {
+    fn format_names(&self, panel: &PanelInfo, names: Vec<String>, short: bool, path: Option<bool>, affixes: NameAffixes<'_>) -> String {
         let directory = path.map(|short| self.directory(panel, short));
         names.into_iter().map(|name| {
             let value = if directory.is_some() && (Path::new(&name).is_absolute() || name.contains("://")) {
@@ -290,7 +343,16 @@ impl State<'_> {
                     None => name,
                 }
             };
-            quote_if_needed(value)
+            let NameAffixes { prefix, before_extension, suffix } = affixes;
+            if prefix.is_empty() && before_extension.is_empty() && suffix.is_empty() {
+                return quote_if_needed(value);
+            }
+            let (dir, filename) = value.rsplit_once(['\\', '/']).map_or(("", value.as_str()), |(_, name)| {
+                (&value[..value.len() - name.len()], name)
+            });
+            let (stem, extension) = crate::format::split_ext(filename, false);
+            let extension = if extension.is_empty() { String::new() } else { format!(".{extension}") };
+            quote_if_needed(format!("{dir}{prefix}{stem}{before_extension}{extension}{suffix}"))
         }).collect::<Vec<_>>().join(" ")
     }
 
@@ -382,6 +444,45 @@ impl State<'_> {
         self.list_file = Some(path.clone());
         Piece::Single(path.to_string_lossy().into_owned())
     }
+}
+
+fn alias_value(line: &str, selector: &[char]) -> (String, usize) {
+    let number = |start: usize| {
+        let digits = selector[start..].iter().take_while(|ch| ch.is_ascii_digit()).count();
+        let n = selector[start..start + digits].iter().collect::<String>().parse::<usize>().ok();
+        (n, start + digits)
+    };
+    let negative = selector.first() == Some(&'-') && selector.get(1).is_some_and(|c| c.is_ascii_digit());
+    let (first, mut used) = number(usize::from(negative));
+    let Some(first) = first else { return (line.to_owned(), 0) };
+    let last = match selector.get(used) {
+        Some('-') => {
+            let (last, end) = number(used + 1);
+            used = end;
+            last
+        }
+        Some('+') => { used += 1; None }
+        _ => Some(first),
+    };
+    let mut ranges = Vec::new();
+    let mut quoted = false;
+    let mut escapes = 0usize;
+    let mut start = None;
+    for (offset, ch) in line.char_indices() {
+        if ch.is_ascii_whitespace() && !quoted {
+            if let Some(from) = start.take() { ranges.push(from..offset); }
+        } else {
+            start.get_or_insert(offset);
+        }
+        if ch == '"' && escapes.is_multiple_of(2) { quoted = !quoted; }
+        escapes = if ch == '\\' { escapes + 1 } else { 0 };
+    }
+    if let Some(start) = start { ranges.push(start..line.len()); }
+    let index = |n: usize| if n == 0 { None } else if negative { ranges.len().checked_sub(n) } else { n.checked_sub(1) };
+    let from = index(first).and_then(|i| ranges.get(i));
+    let to = last.map_or_else(|| ranges.last(), |n| index(n).and_then(|i| ranges.get(i)));
+    let value = from.zip(to).map_or("", |(a, b)| &line[a.start.min(b.start)..a.end.max(b.end)]);
+    (value.to_owned(), used)
 }
 
 fn full_name(dir: &str, name: &str) -> String {
@@ -538,6 +639,14 @@ mod tests {
         assert_eq!(x("%R"), "old.txt");
         assert_eq!(x("%Y%R"), "");
         assert_eq!(x("%C1 %C2"), r#""C:\My Files\a.txt" "C:\My Files\b c.txt""#);
+    }
+
+    #[test]
+    fn quoted_selection_applies_affixes_to_each_name_and_preserves_its_directory() {
+        assert_eq!(x(r#""pre-%S2-old%E.done""#), r#"pre-a-old.txt.done "pre-b c-old.txt.done""#);
+        assert_eq!(x(r#""pre-%P%S+2_old%E.done""#), r#""C:\My Files\pre-b c_old.txt.done""#);
+        assert_eq!(x(r#""pre-%T%R%E.done""#), r"D:\Backup\pre-old.txt.done");
+        assert_eq!(x(r#""%Y%R""#), "\"\"");
     }
 
     #[test]

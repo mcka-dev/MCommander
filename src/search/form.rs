@@ -11,6 +11,8 @@ impl SearchWindow {
             ui.selectable_value(&mut self.page, Page::General, "General");
             let advanced = if self.criteria.advanced.active() { "Advanced *" } else { "Advanced" };
             ui.selectable_value(&mut self.page, Page::Advanced, advanced);
+            let plugins = if self.criteria.content_field.trim().is_empty() { "Plugins" } else { "Plugins *" };
+            ui.selectable_value(&mut self.page, Page::Plugins, plugins);
             ui.selectable_value(&mut self.page, Page::Presets, "Load/Save");
         });
         ui.separator();
@@ -20,6 +22,22 @@ impl SearchWindow {
         match self.page {
             Page::General => return self.general(ui),
             Page::Advanced => advanced(ui, &mut self.criteria.advanced),
+            Page::Plugins => {
+                use crate::plugins::content::Comparison;
+                let criteria = &mut self.criteria;
+                ui.horizontal(|ui| {
+                    ui.label("Content field");
+                    ui.add(field(&mut criteria.content_field, 320.0).hint_text("[=plugin.field.unit]"));
+                });
+                ui.horizontal(|ui| {
+                    ComboBox::from_id_salt("wdx-compare").selected_text(criteria.content_op.label()).show_ui(ui, |ui| {
+                        for op in Comparison::ALL {
+                            ui.selectable_value(&mut criteria.content_op, op, op.label());
+                        }
+                    });
+                    ui.add(field(&mut criteria.content_value, 320.0).hint_text("Value"));
+                });
+            }
             Page::Presets => self.presets(ui),
         }
         false

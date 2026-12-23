@@ -1,0 +1,362 @@
+//! Configuration and compatibility checks for native Total Commander modules.
+
+pub(crate) mod content;
+
+use crate::ini::Ini;
+use std::io::{self, Read, Seek, SeekFrom};
+use std::path::{Path, PathBuf};
+use windows::Win32::Foundation::{FreeLibrary, HMODULE};
+use windows::Win32::System::LibraryLoader::{
+    GetProcAddress, LOAD_LIBRARY_SEARCH_DEFAULT_DIRS, LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR,
+    LoadLibraryExW,
+};
+use windows::core::{PCSTR, PCWSTR};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Kind {
+    Packer,
+    FileSystem,
+    Lister,
+    Content,
+}
+
+impl Kind {
+    fn from_path(path: &Path) -> Option<Self> {
+        let extension = path.extension()?.to_str()?.to_ascii_lowercase();
+        match extension.trim_end_matches("64") {
+            "wcx" => Some(Self::Packer),
+            "wfx" => Some(Self::FileSystem),
+            "wlx" => Some(Self::Lister),
+            "wdx" => Some(Self::Content),
+            _ => None,
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Packer => "WCX",
+            Self::FileSystem => "WFX",
+            Self::Lister => "WLX",
+            Self::Content => "WDX",
+        }
+    }
+
+    fn required(self) -> &'static [&'static [&'static [u8]]] {
+        match self {
+            Self::Packer => &[
+                &[b"OpenArchiveW\0", b"OpenArchive\0"],
+                &[b"ReadHeaderExW\0", b"ReadHeaderEx\0", b"ReadHeader\0"],
+                &[b"ProcessFileW\0", b"ProcessFile\0"],
+                &[b"CloseArchive\0"],
+            ],
+            Self::FileSystem => &[
+                &[b"FsInitW\0", b"FsInit\0"],
+                &[b"FsFindFirstW\0", b"FsFindFirst\0"],
+                &[b"FsFindNextW\0", b"FsFindNext\0"],
+                &[b"FsFindClose\0"],
+            ],
+            Self::Lister => &[&[b"ListLoadW\0", b"ListLoad\0"], &[b"ListCloseWindow\0"]],
+            Self::Content => &[
+                &[b"ContentGetSupportedField\0"],
+                &[b"ContentGetValueW\0", b"ContentGetValue\0"],
+            ],
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Plugin {
+    pub path: PathBuf,
+    pub kind: Kind,
+    pub enabled: bool,
+}
+
+impl Plugin {
+    fn from_path(path: PathBuf, enabled: bool) -> io::Result<Self> {
+        let kind = Kind::from_path(&path)
+            .ok_or_else(|| io::Error::other("Choose a WCX, WFX, WLX or WDX module."))?;
+        if !path.is_absolute() {
+            return Err(io::Error::other("Enter the full path to the plugin."));
+        }
+        Ok(Self {
+            path,
+            kind,
+            enabled,
+        })
+    }
+
+    pub fn name(&self) -> &str {
+        self.path
+            .file_stem()
+            .and_then(|name| name.to_str())
+            .unwrap_or_default()
+    }
+
+    pub(crate) fn load(&self) -> io::Result<Module> {
+        if !self.enabled {
+            return Err(io::Error::other("The plugin is disabled."));
+        }
+        let path = self.path.canonicalize()?;
+        check_header(&path)?;
+        let wide = crate::win::wide_path(&path);
+        let module = Module(
+            unsafe {
+                LoadLibraryExW(
+                    PCWSTR(wide.as_ptr()),
+                    None,
+                    LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS,
+                )
+            }
+            .map_err(io::Error::other)?,
+        );
+        for required in self.kind.required() {
+            if required
+                .iter()
+                .all(|symbol| module.symbol(symbol).is_none())
+            {
+                let symbol = String::from_utf8_lossy(&required[0][..required[0].len() - 1]);
+                return Err(io::Error::other(format!(
+                    "{} module is missing the {symbol} entry point",
+                    self.kind.label()
+                )));
+            }
+        }
+        Ok(module)
+    }
+}
+
+pub(crate) struct Module(HMODULE);
+
+impl Module {
+    pub(crate) fn symbol(&self, name: &'static [u8]) -> windows::Win32::Foundation::FARPROC {
+        assert_eq!(name.last(), Some(&0));
+        unsafe { GetProcAddress(self.0, PCSTR(name.as_ptr())) }
+    }
+}
+
+impl Drop for Module {
+    fn drop(&mut self) {
+        let _ = unsafe { FreeLibrary(self.0) };
+    }
+}
+
+fn check_header(path: &Path) -> io::Result<()> {
+    let mut file = std::fs::File::open(path)?;
+    let invalid = || io::Error::other("The plugin is not a Windows DLL.");
+    let mut dos = [0; 64];
+    file.read_exact(&mut dos).map_err(|_| invalid())?;
+    if dos[..2] != *b"MZ" {
+        return Err(invalid());
+    }
+    let offset = u32::from_le_bytes(dos[60..64].try_into().unwrap());
+    if offset < 64 {
+        return Err(invalid());
+    }
+    file.seek(SeekFrom::Start(u64::from(offset)))?;
+    let mut pe = [0; 26];
+    file.read_exact(&mut pe).map_err(|_| invalid())?;
+    if pe[..4] != *b"PE\0\0" || u16::from_le_bytes(pe[22..24].try_into().unwrap()) & 0x2000 == 0 {
+        return Err(invalid());
+    }
+    if u16::from_le_bytes(pe[4..6].try_into().unwrap()) != 0x8664
+        || u16::from_le_bytes(pe[24..26].try_into().unwrap()) != 0x020b
+    {
+        return Err(io::Error::other("MCommander requires an x64 plugin."));
+    }
+    Ok(())
+}
+
+pub(crate) fn read(ini: &Ini) -> Vec<Plugin> {
+    (0..256)
+        .map_while(|i| {
+            let section = format!("Plugin{i}");
+            let path = ini.get(&section, "Path")?;
+            Some(Plugin::from_path(
+                PathBuf::from(path),
+                ini.get_bool(&section, "Enabled", true),
+            ))
+        })
+        .filter_map(Result::ok)
+        .collect()
+}
+
+pub(crate) fn write(ini: &mut Ini, plugins: &[Plugin]) {
+    for (i, plugin) in plugins.iter().enumerate() {
+        let section = format!("Plugin{i}");
+        ini.set(&section, "Path", plugin.path.to_string_lossy());
+        ini.set(&section, "Enabled", u8::from(plugin.enabled));
+    }
+}
+
+pub(crate) struct Editor {
+    pub pending: Vec<Plugin>,
+    path: String,
+    status: String,
+}
+
+impl Editor {
+    pub fn new(pending: Vec<Plugin>, source: Option<&Path>) -> Self {
+        Self {
+            pending,
+            path: source
+                .unwrap_or(Path::new(""))
+                .to_string_lossy()
+                .into_owned(),
+            status: String::new(),
+        }
+    }
+
+    pub fn draw(&mut self, ui: &mut egui::Ui) -> Option<usize> {
+        ui.horizontal(|ui| {
+            ui.add(crate::text_edit::field(&mut self.path, 410.0).hint_text("Full path to plugin"));
+            if ui.button("Add").clicked() {
+                let path =
+                    PathBuf::from(crate::vfs::expand_env(self.path.trim().trim_matches('"')));
+                match Plugin::from_path(path, true).and_then(|plugin| {
+                    check_header(&plugin.path)?;
+                    if self.pending.iter().any(|existing| {
+                        existing
+                            .path
+                            .to_string_lossy()
+                            .eq_ignore_ascii_case(&plugin.path.to_string_lossy())
+                    }) {
+                        return Err(io::Error::other("This plugin is already listed"));
+                    }
+                    Ok(plugin)
+                }) {
+                    Ok(plugin) => {
+                        self.pending.push(plugin);
+                        self.path.clear();
+                        self.status.clear();
+                    }
+                    Err(error) => self.status = error.to_string(),
+                }
+            }
+        });
+        let mut remove = None;
+        egui::ScrollArea::vertical()
+            .max_height(280.0)
+            .show(ui, |ui| {
+                for (i, plugin) in self.pending.iter_mut().enumerate() {
+                    ui.push_id(i, |ui| {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.checkbox(&mut plugin.enabled, "Enabled");
+                            ui.label(plugin.kind.label());
+                            ui.label(plugin.name())
+                                .on_hover_text(plugin.path.display().to_string());
+                            if ui
+                                .add_enabled(plugin.enabled, egui::Button::new("Check interface"))
+                                .on_hover_text("Load this module to check its required exports")
+                                .clicked()
+                            {
+                                self.status = match plugin.load() {
+                                    Ok(_) => match crate::win::file_version(&plugin.path) {
+                                        Some((hi, lo)) => format!(
+                                            "Interface available. File version {}.{}.{}.{}",
+                                            hi >> 16,
+                                            hi & 0xffff,
+                                            lo >> 16,
+                                            lo & 0xffff
+                                        ),
+                                        None => {
+                                            "Interface available. No file version resource.".into()
+                                        }
+                                    },
+                                    Err(error) => error.to_string(),
+                                };
+                            }
+                            if ui.button("Remove").clicked() {
+                                remove = Some(i);
+                            }
+                        });
+                    });
+                }
+            });
+        if let Some(i) = remove {
+            self.pending.remove(i);
+        }
+        if !self.status.is_empty() {
+            ui.label(&self.status);
+        }
+        crate::dialogs::buttons(ui, &["OK", "Cancel"], Some(0))
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
+
+    pub(crate) fn build_fixture(dir: &Path) -> PathBuf {
+        let output = dir.join("fixture.dll");
+        let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/support/tc_plugin.rs");
+        let rustc = std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into());
+        let result = std::process::Command::new(rustc)
+            .args(["--crate-type=cdylib", "--edition=2024"])
+            .arg(source)
+            .arg("-o")
+            .arg(&output)
+            .output()
+            .expect("run rustc");
+        assert!(
+            result.status.success(),
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        output
+    }
+
+    #[test]
+    fn loads_and_persists_each_x64_plugin_kind_and_reports_disabled_or_invalid_modules() {
+        let dir = tempfile::tempdir().unwrap();
+        let sample = build_fixture(dir.path());
+        let mut plugins = Vec::new();
+        for (extension, kind) in [
+            ("wcx64", Kind::Packer),
+            ("wfx64", Kind::FileSystem),
+            ("wlx64", Kind::Lister),
+            ("wdx64", Kind::Content),
+        ] {
+            let path = dir.path().join(format!("пример.{extension}"));
+            std::fs::copy(&sample, &path).unwrap();
+            let plugin = Plugin::from_path(path, true).unwrap();
+            assert_eq!(plugin.kind, kind);
+            assert!(plugin.load().is_ok());
+            plugins.push(plugin);
+        }
+        plugins[0].enabled = false;
+        assert!(
+            plugins[0]
+                .load()
+                .err()
+                .unwrap()
+                .to_string()
+                .contains("disabled")
+        );
+        let mut ini = Ini::default();
+        write(&mut ini, &plugins);
+        assert_eq!(read(&ini), plugins);
+
+        let invalid = dir.path().join("wrong.wdx");
+        let mut header = [0; 90];
+        header[..2].copy_from_slice(b"MZ");
+        header[60..64].copy_from_slice(&64u32.to_le_bytes());
+        header[64..68].copy_from_slice(b"PE\0\0");
+        header[68..70].copy_from_slice(&0x14cu16.to_le_bytes());
+        header[86..88].copy_from_slice(&0x2000u16.to_le_bytes());
+        std::fs::write(&invalid, header).unwrap();
+        assert!(
+            Plugin::from_path(invalid, true)
+                .unwrap()
+                .load()
+                .err()
+                .unwrap()
+                .to_string()
+                .contains("x64")
+        );
+        let missing = Plugin::from_path(dir.path().join("missing.wdx64"), true).unwrap();
+        assert_eq!(
+            missing.load().err().unwrap().kind(),
+            io::ErrorKind::NotFound
+        );
+    }
+}

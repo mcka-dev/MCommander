@@ -54,6 +54,13 @@ struct Search<'a> {
     report: &'a mut dyn FnMut(PathBuf),
 }
 
+pub(super) fn archive_members(index: &archive::ArchiveIndex, query: &Query, cancel: &AtomicBool,
+    scanned: &AtomicU64, mut report: impl FnMut(PathBuf)) -> io::Result<()> {
+    let matcher = query.text_matcher().map_err(io::Error::other)?;
+    Search { query, cancel, scanned, selected: HashSet::new(), matcher, report: &mut report }
+        .archive_index(index, "")
+}
+
 impl Search<'_> {
     fn accepts(&self, name: &str, dir: bool, size: u64, attrs: u32, modified: Option<std::time::SystemTime>) -> bool {
         self.scanned.fetch_add(1, Ordering::Relaxed);
@@ -116,6 +123,10 @@ impl Search<'_> {
 
     fn archive(&mut self, path: &Path, inner: &str) -> io::Result<()> {
         let index = archive::ArchiveIndex::open(path)?;
+        self.archive_index(&index, inner)
+    }
+
+    fn archive_index(&mut self, index: &archive::ArchiveIndex, inner: &str) -> io::Result<()> {
         let prefix = if inner.is_empty() { String::new() } else { format!("{inner}/") };
         let mut dirs = HashSet::new();
         let mut explicit_dirs = HashSet::new();
@@ -167,7 +178,7 @@ impl Search<'_> {
             }
         }
         if let Some(matcher) = &self.matcher && !wanted.is_empty() {
-            archive::for_each_entry(&index, &|name| wanted.contains(name), &mut |entry, reader| {
+            archive::for_each_entry(index, &|name| wanted.contains(name), &mut |entry, reader| {
                 let found = matcher.reader_contains(reader, self.cancel)?;
                 if found {
                     // Finish reading a positive match so a late decompression or CRC error is noticed.
@@ -226,13 +237,42 @@ mod tests {
         w.criteria.search_archives = true;
         search(&mut w);
         assert!(w.status.contains("1 archive(s) could not be fully searched"));
-        let (&row, (outer, inner)) = w.archive_hits.iter().next().unwrap();
-        assert_eq!(outer, &archive);
-        assert_eq!(inner, Path::new("nested/hello.txt"));
+        let (&row, hit) = w.archive_hits.iter().next().unwrap();
+        assert_eq!(hit.archive, archive);
+        assert_eq!(hit.member, Path::new("nested/hello.txt"));
         assert!(matches!(w.go_to(row, false), SearchAction::GoTo(Location::Archive { archive: path, inner }, _, false)
             if path == archive && inner == "nested"));
         let mixed = w.result_location();
         assert!(matches!(mixed, Location::Results { origin: None, items, .. } if items.contains(&archive)));
+    }
+
+    #[test]
+    fn directory_search_finds_and_opens_files_inside_nested_archives() {
+        let host = tempfile::tempdir().unwrap();
+        let stage = tempfile::tempdir().unwrap();
+        let leaf = stage.path().join("документ.txt");
+        std::fs::write(&leaf, "Needle with Unicode").unwrap();
+        let tar = stage.path().join("inside.tar.gz");
+        let cancel = AtomicBool::new(false);
+        archive::write_pack(std::fs::File::create(&tar).unwrap(), &tar,
+            &[archive::AddItem { source: leaf, name: "docs/документ.txt".into() }], &mut |_, _| true, &cancel).unwrap();
+        let outer = host.path().join("outside.zip");
+        archive::rebuild(&outer, &|_| true, &[archive::AddItem { source: tar, name: "packed/inside.tar.gz".into() }],
+            &mut |_, _| true, &cancel).unwrap();
+        let mut w = window(Location::fs(host.path()));
+        w.criteria.pattern = "*.txt".into();
+        w.criteria.search_archives = true;
+        w.criteria.use_text = true;
+        w.criteria.text = "Needle".into();
+        search(&mut w);
+        let hit = w.archive_hits.get(&0).unwrap();
+        assert_eq!(hit.archive, outer);
+        assert_eq!(hit.containers, ["packed/inside.tar.gz"]);
+        assert_eq!(hit.member, Path::new("docs/документ.txt"));
+        assert!(hit.read(&cancel).is_ok());
+        assert!(matches!(w.view(0), SearchAction::ViewNested(found) if found.display_path() == hit.display_path()));
+        assert!(matches!(w.go_to(0, false), SearchAction::GoTo(Location::Archive { archive, inner }, name, false)
+            if archive == outer && inner == "packed" && name == "inside.tar.gz"));
     }
 
     #[test]

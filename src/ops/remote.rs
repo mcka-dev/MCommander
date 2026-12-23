@@ -4,6 +4,33 @@
 use super::*;
 use crate::remote::{self, Connection, JobSession, RemoteEntry};
 use std::collections::HashMap;
+use std::io::{self, Read, Seek, Write};
+
+#[derive(Clone, Copy)]
+struct Filtered<'a> {
+    rules: &'a TransferRules,
+    entries: &'a crate::search::EntryFilter,
+    directories: &'a crate::mask::TransferDirectories,
+}
+
+impl Filtered<'_> {
+    fn selects(self, item: &Item, relative: &str, metadata: Option<&std::fs::Metadata>) -> bool {
+        use crate::format::{ATTR_DIRECTORY, ATTR_HIDDEN};
+        use std::os::windows::fs::MetadataExt;
+        if relative.is_empty() { return false; }
+        let (parent, name) = relative.rsplit_once('/').unwrap_or(("", relative));
+        if if item.is_dir {
+            self.directories.skip_empty || self.directories.excludes(relative) || !self.directories.includes(relative)
+        } else {
+            !self.directories.includes_file(parent, name)
+        } {
+            return false;
+        }
+        let attrs = metadata.map_or(
+            u32::from(item.is_dir) * ATTR_DIRECTORY | u32::from(name.starts_with('.')) * ATTR_HIDDEN, MetadataExt::file_attributes);
+        self.entries.matches_values(name, item.is_dir, item.size, attrs, item.modified)
+    }
+}
 
 /// One file or directory of a planned transfer, in depth-first order
 /// (a directory comes before its contents).
@@ -18,6 +45,31 @@ struct Item {
     modified: Option<SystemTime>,
     /// Index of the top-level source this item belongs to.
     top: usize,
+}
+
+struct ResumeWriter<'a> {
+    overlap: &'a [u8],
+    staged: &'a mut std::fs::File,
+    remaining: u64,
+}
+
+impl Write for ResumeWriter<'_> {
+    fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+        let check = self.overlap.len().min(data.len());
+        if self.overlap[..check] != data[..check] {
+            return Err(io::Error::other("The partial file differs from the server at the resume point."));
+        }
+        self.overlap = &self.overlap[check..];
+        let rest = &data[check..];
+        if rest.len() as u64 > self.remaining {
+            return Err(io::Error::other("The server returned more data than expected for this resume."));
+        }
+        self.staged.write_all(rest)?;
+        self.remaining -= rest.len() as u64;
+        Ok(data.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> { self.staged.flush() }
 }
 
 /// Directories nested deeper than this are not followed (symlink loops).
@@ -229,7 +281,7 @@ impl Worker {
         Ok(plan)
     }
 
-    fn plan_local(&mut self, sources: &[PathBuf], mask: &str) -> R<Vec<Item>> {
+    fn plan_local(&mut self, sources: &[PathBuf], mask: &str, exclude_links: bool) -> R<Vec<Item>> {
         let mut plan = Vec::new();
         for (top, src) in sources.iter().enumerate() {
             let name = src.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
@@ -238,13 +290,15 @@ impl Worker {
                 if self.cancelled() {
                     return Err(CANCELLED.into());
                 }
-                let meta = match std::fs::metadata(&path) {
+                let metadata = if exclude_links { path.symlink_metadata() } else { path.metadata() };
+                let meta = match metadata {
                     Ok(m) => m,
                     Err(e) => {
                         self.error(format!("{}: {e}", path.display()));
                         continue;
                     }
                 };
+                if exclude_links && crate::safe_output::is_reparse(&meta) { continue; }
                 let src_str = path.to_string_lossy().into_owned();
                 if meta.is_dir() {
                     plan.push(Item { src: src_str, rel: rel.clone(), is_dir: true, is_link: false, size: 0, modified: meta.modified().ok(), top });
@@ -302,9 +356,9 @@ impl Worker {
         let local: Vec<PathBuf> = req.sources.iter().filter_map(|s| if let Source::Fs(p) = s { Some(p.clone()) } else { None }).collect();
         let remote_src = remote_sources(&req.sources);
         match dest {
-            Dest::Dir(dir) => self.download(&req.sources, &dir, &req.mask, is_move),
+            Dest::Dir(dir) => self.download(&req.sources, &dir, &req.mask, is_move, None),
             Dest::Archive { .. } => Err("Files on a server cannot be copied into an archive directly; download them first.".into()),
-            Dest::Remote { conn, dir } if remote_src.is_empty() => self.upload(&conn, &local, &dir, &req.mask, is_move),
+            Dest::Remote { conn, dir } if remote_src.is_empty() => self.upload(&conn, &local, &dir, &req.mask, is_move, None),
             Dest::Remote { conn, dir } => {
                 if !local.is_empty() {
                     return Err("Select either local files or files on the server, not both.".into());
@@ -318,13 +372,65 @@ impl Worker {
         }
     }
 
+    pub(super) fn run_filtered_remote(&mut self, request: &OpRequest, moving: bool, rules: &TransferRules,
+        entries: &crate::search::EntryFilter, directories: &crate::mask::TransferDirectories) -> R<()> {
+        let filter = Some(Filtered { rules, entries, directories });
+        match request.dest.as_ref() {
+            Some(Dest::Dir(dir)) if request.sources.iter().all(|source| matches!(source, Source::Remote { .. })) => {
+                self.download(&request.sources, dir, &request.mask, moving, filter)
+            }
+            Some(Dest::Remote { conn, dir }) if request.sources.iter().all(|source| matches!(source, Source::Fs(_))) => {
+                let paths: Vec<_> = request.sources.iter().filter_map(|source| match source {
+                    Source::Fs(path) => Some(path.clone()), _ => None,
+                }).collect();
+                self.upload(conn, &paths, dir, &request.mask, moving, filter)
+            }
+            _ => Err("A filtered server transfer requires one file-system side.".into()),
+        }
+    }
+
     // ---- download ------------------------------------------------------------------
 
-    fn download(&mut self, sources: &[Source], dir: &Path, mask: &str, is_move: bool) -> R<()> {
+    fn download(&mut self, sources: &[Source], dir: &Path, mask: &str, is_move: bool, filtered: Option<Filtered<'_>>) -> R<()> {
         let Some((conn, ..)) = remote_sources(sources).first().copied() else { return Ok(()) };
         let conn = conn.clone();
         let mut sess = self.open_download_session(&conn)?;
-        let plan = self.plan_remote(&mut sess, sources, mask, true)?;
+        let mut plan = self.plan_remote(&mut sess, sources, mask, filtered.is_none())?;
+        if let Some(filter) = filtered {
+            let mut selected = Vec::new();
+            let mut targets = HashSet::new();
+            for item in plan {
+                if self.cancelled() { return Err(CANCELLED.into()); }
+                let Source::Remote { path, conn: source_conn, .. } = &sources[item.top] else { continue };
+                if source_conn.id != conn.id { return Err("Select filtered files from a single server.".into()); }
+                let root = remote::split(path).map_or_else(|| "/".to_owned(), |(parent, _)| parent);
+                let relative = item.src.strip_prefix(&root).unwrap_or(&item.src).trim_start_matches('/');
+                let Some(target) = archive::safe_join(dir, &item.rel) else { return Err("Unsafe remote file name.".into()); };
+                if item.is_link || filter.rules.ignored.hides(&target, item.is_dir)
+                    || filter.rules.ignored.hides_remote_below(&conn, &item.src, item.is_dir, Some(&root))
+                    || !filter.selects(&item, relative, None)
+                {
+                    continue;
+                }
+                if !item.is_dir && filter.entries.reads_contents() {
+                    use std::io::Seek;
+                    let mut data = sess.call(|fs| {
+                        let mut file = tempfile::tempfile()?;
+                        fs.download(&item.src, &mut file, &mut |_| !self.cancelled())?;
+                        file.rewind()?;
+                        Ok(file)
+                    }).map_err(|error| error.to_string())?;
+                    if !filter.entries.matches_reader(&mut data, self.sh.cancel.flag()).map_err(|error| error.to_string())? {
+                        continue;
+                    }
+                }
+                if !item.is_dir && !targets.insert(target.to_string_lossy().to_lowercase()) {
+                    return Err(format!("Multiple files would write to {}", target.display()));
+                }
+                selected.push(item);
+            }
+            plan = selected;
+        }
         self.add_totals(&plan);
         std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
         let mut failed = HashSet::new();
@@ -332,7 +438,11 @@ impl Worker {
             if self.cancelled() {
                 return Err(CANCELLED.into());
             }
-            let target = local_target(dir, &item.rel);
+            let target = if filtered.is_some() {
+                archive::safe_join(dir, &item.rel).ok_or("Unsafe remote destination.")?
+            } else {
+                local_target(dir, &item.rel)
+            };
             if item.is_dir {
                 if let Err(e) = std::fs::create_dir_all(&target) {
                     self.error(format!("{}: {e}", target.display()));
@@ -340,30 +450,76 @@ impl Worker {
                 }
                 continue;
             }
-            if !self.download_file(&mut sess, &conn, item, target)? {
+            if !self.download_file(&mut sess, &conn, item, target, filtered.is_some(), !is_move)? {
                 failed.insert(item.top);
+            } else if filtered.is_some() {
+                if is_move && !self.cancelled() {
+                    let removed = sess.call_once(|fs| {
+                        let current = fs.properties(&item.src)?;
+                        if current.kind != Some(crate::remote::RemoteKind::File) || current.size != Some(item.size)
+                            || item.modified.is_some() && current.modified != item.modified
+                        {
+                            return Err(std::io::Error::other("The source changed and was kept."));
+                        }
+                        fs.remove_file(&item.src)
+                    });
+                    if let Err(error) = removed {
+                        self.error(format!("{}: {error}", item.src));
+                        continue;
+                    }
+                }
+                if matches!(&sources[item.top], Source::Remote { path, .. } if path == &item.src) {
+                    self.update(|p| p.done_sources.push(sources[item.top].name()));
+                }
             }
         }
         // Directory times last: writing files into them updates them.
         for item in plan.iter().filter(|i| i.is_dir) {
             if let Some(t) = item.modified {
-                let _ = set_dir_mtime(&local_target(dir, &item.rel), t);
+                let path = if filtered.is_some() { archive::safe_join(dir, &item.rel) } else { Some(local_target(dir, &item.rel)) };
+                if let Some(path) = path {
+                    let _ = set_dir_mtime(&path, t);
+                }
             }
         }
-        self.finish_tops(&mut sess, sources, &failed, is_move);
+        if filtered.is_none() {
+            self.finish_tops(&mut sess, sources, &failed, is_move);
+        }
         Ok(())
     }
 
-    fn download_file(&mut self, sess: &mut JobSession, conn: &Connection, item: &Item, target: PathBuf) -> R<bool> {
+    fn download_file(&mut self, sess: &mut JobSession, conn: &Connection, item: &Item, target: PathBuf, check_size: bool,
+        can_resume: bool) -> R<bool> {
         let mut target = target;
-        match self.resolve(&target, item.size, item.modified) {
+        let partial = target.symlink_metadata().ok().filter(|info| {
+            can_resume && info.is_file() && !crate::safe_output::is_reparse(info) && info.len() > 0 && info.len() < item.size
+        });
+        let mut resume = None;
+        let resolution = if let Some(partial) = partial {
+            let conflict = Conflict {
+                target: target.to_string_lossy().into_owned(), src_size: item.size, src_time: item.modified,
+                dst_size: partial.len(), dst_time: partial.modified().ok(), local_files: None,
+                allow_append: false, allow_rename_existing: false, allow_resume: true,
+            };
+            match self.ask_conflict(conflict) {
+                Choice::Resume => { resume = Some(partial); Resolution::Write }
+                Choice::Write => Resolution::Write,
+                Choice::Rename => Resolution::RenameTo(unique_name(&target)),
+                Choice::RenameCopied(name) => self.conflict_name(&target, &name).map_or(Resolution::Skip, Resolution::RenameTo),
+                Choice::Skip | Choice::Append | Choice::Displace(_) => Resolution::Skip,
+                Choice::Cancel => Resolution::Cancel,
+            }
+        } else {
+            self.resolve(&target, item.size, item.modified)
+        };
+        match resolution {
             Resolution::Write => {}
             Resolution::Skip => {
                 self.skip_file(item.size);
                 return Ok(false);
             }
             Resolution::RenameTo(p) => target = p,
-            Resolution::Cancel | Resolution::Append => return Err(CANCELLED.into()),
+            Resolution::Cancel | Resolution::Append | Resolution::Displace(_) => return Err(CANCELLED.into()),
         }
         let parent = target.parent().unwrap_or_else(|| Path::new("."));
         let base = self.start_file(&format!("{}{}", conn.url_prefix(), item.src), &target.to_string_lossy(), item.size);
@@ -372,7 +528,14 @@ impl Worker {
         let result = sess.call(|fs| {
             std::fs::create_dir_all(parent)?;
             let mut file = tempfile::NamedTempFile::new_in(parent)?;
-            fs.download(&item.src, file.as_file_mut(), &mut progress)?;
+            if let Some(partial) = &resume {
+                self.resume_into(fs, item, &target, partial, file.as_file_mut(), &mut progress)?;
+            } else {
+                fs.download(&item.src, file.as_file_mut(), &mut progress)?;
+            }
+            if (resume.is_some() || check_size) && file.as_file().metadata()?.len() != item.size {
+                return Err(std::io::Error::other("Downloaded data differs from the listed file size."));
+            }
             if let Some(t) = item.modified {
                 let _ = file.as_file().set_modified(t);
             }
@@ -381,6 +544,12 @@ impl Worker {
         drop(progress);
         let result = result.and_then(|file| {
             self.sh.cancel.check()?;
+            if let Some(partial) = &resume
+                && !target.symlink_metadata().is_ok_and(|info| file_stamp(&info) == file_stamp(partial))
+            {
+                return Err(io::Error::other("The partial file changed while the download was running."));
+            }
+            file.as_file().sync_all()?;
             let (handle, temp) = file.into_parts();
             drop(handle);
             crate::safe_output::replace(&temp, &target)?;
@@ -400,6 +569,46 @@ impl Worker {
                 Ok(false)
             }
         }
+    }
+
+    fn resume_into(&self, fs: &mut dyn crate::remote::RemoteFs, item: &Item, partial: &Path,
+        expected: &std::fs::Metadata, staged: &mut std::fs::File, progress: &mut dyn FnMut(u64) -> bool) -> io::Result<()> {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows::Win32::Storage::FileSystem::FILE_SHARE_READ;
+        let mut input = std::fs::OpenOptions::new().read(true).share_mode(FILE_SHARE_READ.0).open(partial)?;
+        if file_stamp(&input.metadata()?) != file_stamp(expected) {
+            return Err(io::Error::other("The partial file changed before the download could resume."));
+        }
+        let before = fs.properties(&item.src)?;
+        if before.kind != Some(crate::remote::RemoteKind::File) || before.size != Some(item.size)
+            || item.modified.is_some() && item.modified != before.modified
+        {
+            return Err(io::Error::other("The source changed before the download could resume."));
+        }
+        let size = expected.len();
+        let start = size.saturating_sub(64 * 1024);
+        let mut buffer = vec![0; 256 * 1024];
+        let mut copied = 0;
+        while copied < size {
+            self.sh.cancel.check()?;
+            let len = (size - copied).min(buffer.len() as u64) as usize;
+            input.read_exact(&mut buffer[..len])?;
+            staged.write_all(&buffer[..len])?;
+            copied += len as u64;
+        }
+        input.seek(io::SeekFrom::Start(start))?;
+        let mut overlap = vec![0; (size - start) as usize];
+        input.read_exact(&mut overlap)?;
+        let mut checked = ResumeWriter { overlap: &overlap, staged, remaining: item.size - size };
+        fs.download_from(&item.src, start, &mut checked, &mut |done| progress(start + done))?;
+        if !checked.overlap.is_empty() || checked.remaining != 0 {
+            return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "Incomplete resumed download."));
+        }
+        let after = fs.properties(&item.src)?;
+        if (before.kind, before.size, before.modified) != (after.kind, after.size, after.modified) {
+            return Err(io::Error::other("The source changed while the download was running."));
+        }
+        Ok(())
     }
 
     /// Marks fully transferred top-level sources as done; for moves, deletes
@@ -443,8 +652,42 @@ impl Worker {
         Ok(())
     }
 
-    fn upload(&mut self, conn: &Arc<Connection>, sources: &[PathBuf], dir: &str, mask: &str, is_move: bool) -> R<()> {
-        let plan = self.plan_local(sources, mask)?;
+    fn upload(&mut self, conn: &Arc<Connection>, sources: &[PathBuf], dir: &str, mask: &str, is_move: bool,
+        filtered: Option<Filtered<'_>>) -> R<()> {
+        let mut plan = self.plan_local(sources, mask, filtered.is_some())?;
+        if let Some(filter) = filtered {
+            let mut selected = Vec::new();
+            let mut targets = HashSet::new();
+            for mut item in plan {
+                if self.cancelled() { return Err(CANCELLED.into()); }
+                let path = Path::new(&item.src);
+                let from = filter.rules.relative_to.as_deref().or_else(|| sources[item.top].parent());
+                let relative = from.and_then(|base| path.strip_prefix(base).ok()).ok_or("Source is outside the branch directory.")?;
+                let metadata = path.symlink_metadata().map_err(|error| error.to_string())?;
+                if crate::safe_output::is_reparse(&metadata) || filter.rules.ignored.hides(path, item.is_dir)
+                    || !filter.selects(&item, &relative.to_string_lossy().replace('\\', "/"), Some(&metadata))
+                {
+                    continue;
+                }
+                if !item.is_dir && filter.entries.reads_contents() {
+                    let mut input = std::fs::File::open(path).map_err(|error| error.to_string())?;
+                    if !filter.entries.matches_reader(&mut input, self.sh.cancel.flag()).map_err(|error| error.to_string())? {
+                        continue;
+                    }
+                }
+                if filter.rules.relative_to.is_some() {
+                    item.rel = if path == sources[item.top] {
+                        relative.with_file_name(apply_rename_mask(mask, &relative.file_name().unwrap_or_default().to_string_lossy()))
+                    } else { relative.to_owned() }.to_string_lossy().replace('\\', "/");
+                }
+                if filter.rules.ignored.hides_remote(conn, &remote::join(dir, &item.rel), item.is_dir) { continue; }
+                if !item.is_dir && !targets.insert(item.rel.to_lowercase()) {
+                    return Err(format!("Multiple files would write to {}", item.rel));
+                }
+                selected.push(item);
+            }
+            plan = selected;
+        }
         self.add_totals(&plan);
         let mut sess = self.open_session(conn)?;
         let mut cache = HashMap::new();
@@ -456,6 +699,9 @@ impl Worker {
             }
             let target = format!("{}/{}", dir.trim_end_matches('/'), item.rel);
             let (parent, name) = remote::split(&target).unwrap_or(("/".into(), item.rel.clone()));
+            if filtered.is_some() {
+                self.ensure_remote_dir(&mut sess, &mut cache, &parent)?;
+            }
             let existing = Self::listing(&mut sess, &mut cache, &parent).get(&name).cloned();
             if item.is_dir {
                 if existing.as_ref().is_some_and(|e| e.is_dir) {
@@ -474,11 +720,33 @@ impl Worker {
                 }
                 continue;
             }
+            let stamp = if filtered.is_some() && is_move {
+                Some(file_stamp(&Path::new(&item.src).symlink_metadata().map_err(|error| error.to_string())?))
+            } else {
+                None
+            };
             if !self.upload_file(&mut sess, conn, &mut cache, item, &parent, name)? {
                 failed.insert(item.top);
+            } else if filtered.is_some() && !self.cancelled() {
+                let path = Path::new(&item.src);
+                if let Some(stamp) = stamp {
+                    if !path.symlink_metadata().is_ok_and(|meta| meta.is_file() && file_stamp(&meta) == stamp) {
+                        self.error(format!("{} changed during the upload and was kept.", item.src));
+                        continue;
+                    }
+                    clear_readonly(path);
+                    if let Err(error) = std::fs::remove_file(path) {
+                        self.error(format!("{}: {error}", item.src));
+                        continue;
+                    }
+                }
+                if path == sources[item.top] {
+                    self.update(|p| p.done_sources.push(path.file_name().unwrap_or_default().to_string_lossy().into_owned()));
+                }
             }
         }
         drop(sess);
+        if filtered.is_some() { return Ok(()); }
         for (top, src) in sources.iter().enumerate() {
             if failed.contains(&top) || self.cancelled() {
                 continue;
@@ -527,7 +795,7 @@ impl Worker {
                     let names = Self::listing(sess, cache, parent);
                     name = unique_remote_name(&name, |n| names.contains_key(n));
                 }
-                Choice::Cancel | Choice::RenameCopied(_) | Choice::Append => return Err(CANCELLED.into()),
+                Choice::Cancel | Choice::RenameCopied(_) | Choice::Displace(_) | Choice::Append | Choice::Resume => return Err(CANCELLED.into()),
             }
         }
         let target = remote::join(parent, &name);
@@ -633,7 +901,7 @@ impl Worker {
                         let names = Self::listing(&mut sess, &mut cache, dir);
                         new_name = unique_remote_name(&new_name, |n| names.contains_key(n));
                     }
-                    Choice::Cancel | Choice::RenameCopied(_) | Choice::Append => return Err(CANCELLED.into()),
+                    Choice::Cancel | Choice::RenameCopied(_) | Choice::Displace(_) | Choice::Append | Choice::Resume => return Err(CANCELLED.into()),
                 }
             }
             if self.cancelled() {
@@ -960,6 +1228,95 @@ mod tests {
                 assert_eq!(std::fs::read_dir(dest.path()).unwrap().count(), 1);
             }
             assert!(conn.with(|fs| fs.list("/")).unwrap().iter().any(|entry| entry.name == "hello.txt"));
+        }
+    }
+
+    #[test]
+    fn filtered_ftp_moves_use_exact_files_from_local_and_remote_trees() {
+        let server = tempfile::tempdir().unwrap();
+        let local = tempfile::tempdir().unwrap();
+        let trust = trust_in(local.path());
+        let mut params = ConnParams::new(Protocol::Ftp, "127.0.0.1");
+        params.port = servers::ftp(server.path(), None);
+        let conn = Connection::new(params.clone(), "filter".into(), trust.clone(), remote::connect(&params, &trust).unwrap());
+        let source = local.path().join("tree");
+        std::fs::create_dir_all(source.join("sub")).unwrap();
+        std::fs::write(source.join("sub/file.txt"), b"accepted").unwrap();
+        std::fs::write(source.join("sub/excluded.bak"), b"keep local").unwrap();
+        let transfer = |spec: &str| OpKind::FilteredTransfer { moving: true, verify: false, rules: Box::new(TransferRules {
+            spec: spec.into(), preset: None, relative_to: None, ignored: Arc::default(),
+        }) };
+        let sent = run(OpRequest { kind: transfer(r"sub\**\*.txt | **\"),
+            sources: vec![Source::Fs(source.clone())],
+            dest: Some(Dest::Remote { conn: conn.clone(), dir: "/".into() }), mask: "*.*".into() });
+        assert!(sent.errors.is_empty(), "{:?}", sent.errors);
+        assert!(!source.join("sub/file.txt").exists());
+        assert!(source.join("sub/excluded.bak").is_file());
+        let remote_file = server.path().join("tree/sub/file.txt");
+        assert_eq!(std::fs::read(&remote_file).unwrap(), b"accepted");
+        std::fs::write(server.path().join("tree/sub/excluded.bak"), b"keep on server").unwrap();
+        let down = local.path().join("downloads");
+        let received = run(OpRequest { kind: transfer(r"sub\**\*.txt | **\"),
+            sources: vec![remote_src(&conn, "/tree", true)],
+            dest: Some(Dest::Dir(down.clone())), mask: "*.*".into() });
+        assert!(received.errors.is_empty(), "{:?}", received.errors);
+        assert_eq!(std::fs::read(down.join("tree/sub/file.txt")).unwrap(), b"accepted");
+        assert!(!remote_file.exists());
+        assert!(server.path().join("tree/sub/excluded.bak").is_file() && !down.join("tree/sub/excluded.bak").exists());
+    }
+
+    #[test]
+    fn resumed_ftp_and_sftp_download_validates_overlap_before_replacing_the_partial_copy() {
+        let server = tempfile::tempdir().unwrap();
+        let local = tempfile::tempdir().unwrap();
+        let data: Vec<u8> = (0..256 * 1024).map(|offset| ((offset * 31 + offset / 113) % 251) as u8).collect();
+        std::fs::write(server.path().join("payload.bin"), &data).unwrap();
+        let trust = trust_in(local.path());
+        let ftp = servers::ftp(server.path(), None);
+        let sftp = servers::sftp(server.path(), "u", "p");
+        trust.store.save_host_key("127.0.0.1", sftp.port, &sftp.host_key.to_openssh().unwrap()).unwrap();
+        for (protocol, port) in [(Protocol::Ftp, ftp), (Protocol::Sftp, sftp.port)] {
+            let mut params = ConnParams::new(protocol, "127.0.0.1");
+            params.port = port;
+            if protocol == Protocol::Sftp {
+                params.user = "u".into();
+                params.password = Some(Secret("p".into()));
+                params.key_file = Some(local.path().join("no-key"));
+            }
+            let conn = Connection::new(params.clone(), "resume".into(), trust.clone(), remote::connect(&params, &trust).unwrap());
+            let path = local.path().join("payload.bin");
+            let start = 128 * 1024;
+            for corrupted in [true, false] {
+                let mut prefix = data[..start].to_vec();
+                if corrupted { prefix[start - 27] ^= 0xFF; }
+                std::fs::write(&path, &prefix).unwrap();
+                let request = OpRequest { kind: OpKind::Copy, sources: vec![Source::Remote {
+                    conn: conn.clone(), path: "/payload.bin".into(), is_dir: false, is_link: false,
+                    size: data.len() as u64, modified: None,
+                }], dest: Some(Dest::Dir(local.path().into())), mask: "*.*".into() };
+                let job = Job::start(1, request, egui::Context::default(), None);
+                let start = Instant::now();
+                let mut chosen = false;
+                let result = loop {
+                    let progress = job.progress();
+                    if let Some(conflict) = &progress.conflict && !chosen {
+                        assert!(conflict.allow_resume);
+                        job.decide(Decision::Resume);
+                        chosen = true;
+                    }
+                    if progress.finished { break progress; }
+                    assert!(start.elapsed().as_secs() < 15);
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                };
+                assert!(chosen);
+                if corrupted {
+                    assert!(result.errors.iter().any(|error| error.contains("resume point")), "{protocol:?} {:?}", result.errors);
+                    assert_eq!(std::fs::read(&path).unwrap(), prefix);
+                } else {
+                    assert!(result.errors.is_empty(), "{protocol:?} {:?}", result.errors);
+                    assert_eq!(std::fs::read(&path).unwrap(), data);
+                }
+            }
         }
     }
 

@@ -149,18 +149,16 @@ pub fn parse_action(cmd: &str) -> Action {
     if parameter_steps.first().and_then(|step| parameterized(step)).is_some() {
         return Action::Internal(parameter_steps.iter().map(|step| parse_step(step)).collect());
     }
-    let (first, rest) = t.split_once(char::is_whitespace).map_or((t, ""), |(a, b)| (a, b.trim()));
-    if ["OPENBARMENU", "OPENBAR", "OPENBAR1", "OPENBAR2"].contains(&first) && !rest.is_empty() {
-        return Action::SubBar(PathBuf::from(crate::vfs::expand_env(rest.trim_matches('"'))));
+    let first_step = parameter_steps.first().map_or(t, String::as_str);
+    let (first, rest) = first_step.split_once(char::is_whitespace).map_or((first_step, ""), |(a, b)| (a, b.trim()));
+    let lower = first.to_ascii_lowercase();
+    let internal = lower.starts_with("cm_") || lower.starts_with("em_") || lower == "cd" || first.chars().all(|c| c.is_ascii_digit());
+    if internal {
+        return Action::Internal(parameter_steps.iter().map(|s| parse_step(s)).collect());
     }
     let unquoted = t.trim_matches('"');
     if unquoted.to_ascii_lowercase().ends_with(".bar") {
         return Action::SubBar(PathBuf::from(crate::vfs::expand_env(unquoted)));
-    }
-    let lower = first.to_ascii_lowercase();
-    let internal = lower.starts_with("cm_") || lower.starts_with("em_") || lower == "cd" || first.chars().all(|c| c.is_ascii_digit());
-    if internal {
-        return Action::Internal(split_commands(t).iter().map(|s| parse_step(s)).collect());
     }
     if first.chars().all(|c| c.is_ascii_uppercase() || c.is_ascii_digit()) && first.len() > 4 && !rest.is_empty() {
         // TC's capitalised commands (FTPOPEN, OPENTABS, SELECTFILES...).
@@ -219,10 +217,27 @@ fn parse_step(s: &str) -> Step {
 }
 
 pub(crate) fn parameterized(input: &str) -> Option<Cmd> {
+    if input.trim().eq_ignore_ascii_case("ZIPFROMLIST") {
+        return Some(Cmd::ZipFromList(String::new()));
+    }
     let (name, value) = input.trim().split_once(char::is_whitespace)?;
-    let value = value.trim().trim_matches('"');
+    let raw = value.trim();
+    let value = raw.strip_prefix('"').and_then(|initial| initial.strip_suffix('"'))
+        .filter(|inside| !inside.contains('"')).unwrap_or(raw);
     if value.is_empty() { return None; }
     let upper = name.to_ascii_uppercase();
+    if let Some(suffix) = upper.strip_prefix("OPENCUSTOMVIEW") {
+        let panels = match suffix { "" | "S" => 'S', "L" => 'L', "R" => 'R', "T" => 'T', "B" => 'B', _ => return None };
+        return Some(Cmd::OpenNamedColumnSet { name: value.into(), panels });
+    }
+    if let Some(suffix) = upper.strip_prefix("SELECTFILES").filter(|suffix| !suffix.is_empty()) {
+        if !suffix.chars().all(|flag| matches!(flag, 'D' | 'B' | 'U' | 'L' | 'R' | 'T' | 'S'))
+            || suffix.chars().filter(|flag| matches!(flag, 'B' | 'L' | 'R' | 'T')).count() > 1
+        {
+            return None;
+        }
+        return Some(Cmd::SelectBySpecOnPanels { spec: raw.into(), flags: suffix.into() });
+    }
     for (prefix, append) in [("OPENTABS", false), ("APPENDTABS", true)] {
         if let Some(suffix) = upper.strip_prefix(prefix) {
             let side = match suffix { "" => None, "L" => Some(crate::panel::Side::Left), "R" => Some(crate::panel::Side::Right), _ => return None };
@@ -248,8 +263,13 @@ pub(crate) fn parameterized(input: &str) -> Option<Cmd> {
         "FTPOPEN" => Cmd::OpenNamedSite(value.into()),
         "LOADLIST" | "LOADLIST0" => Cmd::LoadFileList { name: value.into(), quiet: name.ends_with('0') },
         "LOADSELECTION" => Cmd::LoadFileSelection(value.into()),
-        "SELECTFILES" => Cmd::SelectBySpec(value.into()),
+        "ZIPFROMLIST" => Cmd::ZipFromList(raw.into()),
+        "SELECTFILES" => Cmd::SelectBySpec(raw.into()),
         "LOADSEARCH" => Cmd::LoadSearchPreset(value.into()),
+        "OPENBAR" | "OPENBAR1" | "OPENBAR2" | "OPENBARMENU" => Cmd::OpenButtonBar {
+            name: value.into(), kind: if upper.ends_with('2') { BarKind::Vertical } else { BarKind::Main },
+            popup: upper == "OPENBARMENU",
+        },
         _ => return None,
     })
 }
@@ -620,7 +640,9 @@ mod tests {
             Action::Program { program: r"C:\Tools\my app.exe".into(), args: "-x".into(), admin: true }
         );
         assert_eq!(parse_action(r"d:\bars\tools.bar"), Action::SubBar(PathBuf::from(r"d:\bars\tools.bar")));
-        assert_eq!(parse_action("OPENBARMENU extra.bar"), Action::SubBar(PathBuf::from("extra.bar")));
+        assert_eq!(parse_action("OPENBARMENU extra.bar"), Action::Internal(vec![Step::Cmd(Cmd::OpenButtonBar {
+            name: "extra.bar".into(), kind: BarKind::Main, popup: true,
+        })]));
         assert_eq!(parse_action("905"), Action::Internal(vec![Step::Cmd(Cmd::Copy)]));
         assert_eq!(parse_action("FTPOPEN mysite"), Action::Internal(vec![Step::Cmd(Cmd::OpenNamedSite("mysite".into()))]));
         assert_eq!(parse_action(""), Action::Nothing);

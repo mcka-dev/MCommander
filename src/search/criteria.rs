@@ -4,6 +4,7 @@ use super::Query;
 use crate::{ini::Ini, mask::MaskSet};
 use chrono::{DateTime, Local, NaiveDate};
 use std::fs::Metadata;
+use crate::plugins::content::Comparison;
 
 pub const UNITS: [&str; 4] = ["bytes", "KiB", "MiB", "GiB"];
 pub const ENCODINGS: [(&str, u8); 4] = [("Windows ANSI", 1), ("DOS OEM", 2), ("UTF-8", 4), ("UTF-16", 8)];
@@ -150,6 +151,9 @@ pub struct Criteria {
     pub hex_text: bool,
     pub encodings: u8,
     pub advanced: Advanced,
+    pub(crate) content_field: String,
+    pub(crate) content_op: Comparison,
+    pub(crate) content_value: String,
 }
 
 impl Default for Criteria {
@@ -172,6 +176,9 @@ impl Default for Criteria {
             hex_text: false,
             encodings: 0,
             advanced: Advanced::default(),
+            content_field: String::new(),
+            content_op: Comparison::default(),
+            content_value: String::new(),
         }
     }
 }
@@ -217,6 +224,7 @@ impl Criteria {
             include_hidden: self.include_hidden,
             everything: self.use_everything.then(|| self.pattern.clone()),
             limits: self.advanced.limits()?,
+            content: None,
         })
     }
 }
@@ -270,6 +278,11 @@ impl Preset {
         ini.set(sec, "ExcludeAttrs", a.exclude_attrs);
         ini.set(sec, "Duplicates", a.duplicates);
         ini.set(sec, "Encodings", c.encodings);
+        if !c.content_field.is_empty() {
+            ini.set(sec, "WdxField", &c.content_field);
+            ini.set(sec, "WdxCompare", c.content_op as u8);
+            ini.set(sec, "WdxValue", format!("\"{}\"", c.content_value));
+        }
     }
 
     pub fn read(ini: &Ini) -> Vec<Self> {
@@ -299,6 +312,9 @@ impl Preset {
                         exclude_text: flag("ExcludeText"),
                         hex_text: flag("HexText"),
                         encodings: get("Encodings").parse().unwrap_or(0),
+                        content_field: get("WdxField"),
+                        content_op: get("WdxCompare").parse::<usize>().ok().and_then(|index| Comparison::ALL.get(index)).copied().unwrap_or_default(),
+                        content_value: unquote(&get("WdxValue")),
                         advanced: Advanced {
                             min_size: get("MinSize"),
                             max_size: get("MaxSize"),

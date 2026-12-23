@@ -197,6 +197,31 @@ pub fn shell_open(target: &Path, dir: Option<&Path>) -> Result<(), String> {
     shell_execute("open", &target.to_string_lossy(), "", dir)
 }
 
+pub(crate) fn file_version(path: &Path) -> Option<(u32, u32)> {
+    use windows::Win32::Storage::FileSystem::{GetFileVersionInfoSizeW, GetFileVersionInfoW, VS_FIXEDFILEINFO, VerQueryValueW};
+    use windows::core::w;
+
+    if !path.extension().is_some_and(|ext| ["exe", "dll", "ocx", "sys", "wcx", "wfx", "wlx", "wdx", "wcx64", "wfx64", "wlx64", "wdx64"]
+        .iter().any(|e| ext.eq_ignore_ascii_case(e)))
+    {
+        return None;
+    }
+    let path = wide_path(path);
+    let length = unsafe { GetFileVersionInfoSizeW(pcwstr(&path), None) };
+    if length == 0 { return None; }
+    let mut buffer = vec![0u8; length as usize];
+    unsafe { GetFileVersionInfoW(pcwstr(&path), None, length, buffer.as_mut_ptr().cast()) }.ok()?;
+    let mut fixed = std::ptr::null_mut();
+    let mut size = 0;
+    if !unsafe { VerQueryValueW(buffer.as_ptr().cast(), w!("\\"), &mut fixed, &mut size) }.as_bool()
+        || fixed.is_null() || size as usize != std::mem::size_of::<VS_FIXEDFILEINFO>()
+    {
+        return None;
+    }
+    let info = unsafe { fixed.cast::<VS_FIXEDFILEINFO>().read_unaligned() };
+    (info.dwSignature == 0xFEEF04BD).then_some((info.dwFileVersionMS, info.dwFileVersionLS))
+}
+
 pub(crate) fn create_shortcut(target: &Path, shortcut: &Path) -> std::io::Result<()> {
     use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx, CoUninitialize, IPersistFile};
     use windows::Win32::UI::Shell::{IShellLinkW, ShellLink};
@@ -1286,6 +1311,14 @@ unsafe fn track_shell_menu(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn reads_the_fixed_version_resource_of_a_windows_system_dll() {
+        let windows = std::env::var_os("SystemRoot").expect("Windows directory");
+        let path = std::path::PathBuf::from(windows).join("System32/kernel32.dll");
+        let (version, _) = super::file_version(&path).expect("fixed file version");
+        assert!(version >> 16 >= 10);
+    }
+
     use super::*;
 
     #[test]

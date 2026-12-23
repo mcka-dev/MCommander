@@ -11,7 +11,7 @@ use russh_sftp::protocol::{FileAttributes, StatusCode};
 use std::io::{self, Read, Write};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
 
 /// Checks the server's host key against the trust store.
 struct Client {
@@ -311,9 +311,14 @@ impl RemoteFs for SftpFs {
     }
 
     fn download(&mut self, path: &str, out: &mut dyn Write, progress: Progress) -> io::Result<()> {
+        self.download_from(path, 0, out, progress)
+    }
+
+    fn download_from(&mut self, path: &str, offset: u64, out: &mut dyn Write, progress: Progress) -> io::Result<()> {
         let sftp = &self.sftp;
         super::runtime().block_on(async {
             let mut f = sftp.open(path).await.map_err(io_err)?;
+            if offset != 0 { f.seek(io::SeekFrom::Start(offset)).await?; }
             let mut buf = vec![0u8; 256 * 1024];
             let mut done = 0u64;
             loop {

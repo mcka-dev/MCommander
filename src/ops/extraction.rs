@@ -8,7 +8,7 @@ use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use tempfile::{TempDir, TempPath};
 
-pub(super) fn write_entry(
+pub(crate) fn write_entry(
     input: &mut dyn Read, output: &mut dyn Write, buf: &mut [u8], size: u64,
     mut progress: impl FnMut(u64, usize) -> bool,
 ) -> io::Result<()> {
@@ -17,6 +17,9 @@ pub(super) fn write_entry(
         let n = input.read(buf)?;
         if n == 0 {
             break;
+        }
+        if n as u64 > size.saturating_sub(done) {
+            return Err(io::Error::other("Archive entry is larger than its declared size"));
         }
         output.write_all(&buf[..n])?;
         done += n as u64;

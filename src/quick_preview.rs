@@ -1,7 +1,7 @@
 use crate::{app::Preview, archive::ArchiveIndex, ops::Source, remote::{Cancellation, JobSession}, vfs::FileEntry};
 use std::io::{self, Read, Write};
 use std::path::Path;
-use std::sync::{Arc, mpsc};
+use std::sync::{Arc, Mutex, mpsc};
 use std::time::SystemTime;
 
 const TEXT_LIMIT: usize = 64 * 1024;
@@ -11,7 +11,7 @@ pub(crate) struct QuickPreview {
     source: Source,
     modified: Option<SystemTime>,
     receiver: mpsc::Receiver<Preview>,
-    result: Preview,
+    result: Arc<Preview>,
     cancel: Arc<Cancellation>,
 }
 
@@ -35,14 +35,137 @@ impl QuickPreview {
                 ctx.request_repaint();
             }
         });
-        Self { source, modified, receiver, cancel, result: Preview::Info("Loading preview...".into()) }
+        Self { source, modified, receiver, cancel, result: Arc::new(Preview::Info("Loading preview…".into())) }
     }
 
     pub fn get(&mut self) -> &Preview {
-        if let Ok(result) = self.receiver.try_recv() {
-            self.result = result;
-        }
+        self.update();
         &self.result
+    }
+
+    fn update(&mut self) {
+        if let Ok(result) = self.receiver.try_recv() {
+            self.result = Arc::new(result);
+        }
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct SeparateWindow {
+    view: Arc<Mutex<WindowState>>,
+}
+
+#[derive(Default)]
+pub(crate) struct WindowState {
+    closed: bool,
+    find: String,
+    find_visible: bool,
+    previous: Option<std::ops::Range<usize>>,
+    shown: Option<Arc<Preview>>,
+}
+
+impl SeparateWindow {
+    pub(crate) fn show(&self, ctx: &egui::Context, name: &str, preview: Option<&mut QuickPreview>) -> bool {
+        let id = egui::ViewportId::from_hash_of("separate-quick-view");
+        if self.view.lock().unwrap().closed { return false; }
+        let content = preview.map(|preview| {
+            preview.update();
+            preview.result.clone()
+        });
+        let builder = egui::ViewportBuilder::default().with_title(format!("Lister * - [{name}]"))
+            .with_inner_size([720.0, 480.0]).with_min_inner_size([320.0, 240.0]);
+        let state = self.view.clone();
+        ctx.show_viewport_deferred(id, builder, move |ui, _| {
+            let mut view = state.lock().unwrap();
+            if ui.input(|input| input.viewport().close_requested() || input.key_pressed(egui::Key::Escape)
+                || input.modifiers.ctrl && input.modifiers.shift && !input.modifiers.alt && input.key_pressed(egui::Key::Q)) {
+                view.closed = true;
+                ui.ctx().request_repaint_of(egui::ViewportId::ROOT);
+                return;
+            }
+            if match (&view.shown, &content) {
+                (Some(old), Some(new)) => !Arc::ptr_eq(old, new),
+                (None, None) => false,
+                _ => true,
+            } {
+                view.previous = None;
+                view.shown = content.clone();
+            }
+            egui::CentralPanel::default().show(ui, |ui| {
+                let Some(content) = content.as_deref() else {
+                    ui.label("No item under cursor");
+                    return;
+                };
+                match content {
+                    Preview::Image(texture, size) => {
+                        ui.add(egui::Image::new((texture.id(), egui::vec2(size[0] as f32, size[1] as f32)))
+                            .max_size(ui.available_size()).shrink_to_fit());
+                    }
+                    Preview::Info(info) => { ui.label(info); }
+                    Preview::Text(text) => view.text(ui, text),
+                }
+            });
+        });
+        true
+    }
+}
+
+impl WindowState {
+    fn ids(viewport: egui::ViewportId) -> (egui::Id, egui::Id) {
+        (egui::Id::unique(("quick-view-text", viewport)), egui::Id::unique(("quick-view-find", viewport)))
+    }
+
+    pub(crate) fn focused(ctx: &egui::Context) -> bool {
+        let (body, find) = Self::ids(ctx.viewport_id());
+        ctx.memory(|memory| memory.has_focus(body) || memory.has_focus(find))
+    }
+
+    pub(crate) fn reset(&mut self) {
+        self.previous = None;
+    }
+
+    pub(crate) fn text(&mut self, ui: &mut egui::Ui, mut text: &str) {
+        let viewport = ui.ctx().viewport_id();
+        let (body, find) = Self::ids(viewport);
+        let has_focus = viewport != egui::ViewportId::ROOT || Self::focused(ui.ctx());
+        let focus_find = has_focus && ui.input_mut(|input| input.consume_key(egui::Modifiers::CTRL, egui::Key::F)
+            || input.consume_key(egui::Modifiers::NONE, egui::Key::F7));
+        let mut next = has_focus && ui.input_mut(|input| input.consume_key(egui::Modifiers::SHIFT, egui::Key::F7)
+            || input.consume_key(egui::Modifiers::NONE, egui::Key::F3)
+            || input.consume_key(egui::Modifiers::NONE, egui::Key::F5));
+        self.find_visible |= focus_find;
+        if self.find_visible {
+            ui.horizontal(|ui| {
+                let edit = ui.add(crate::text_edit::field(&mut self.find, 280.0).id(find).hint_text("Find text"));
+                if focus_find { edit.request_focus(); }
+                if edit.changed() { self.previous = None; }
+                next |= ui.button("Find next").clicked()
+                    || edit.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter));
+            });
+        }
+        if next && !self.find.is_empty() {
+            let start = self.previous.as_ref().map_or(0, |hit| hit.end);
+            self.previous = regex::RegexBuilder::new(&regex::escape(&self.find)).case_insensitive(true).build().ok()
+                .and_then(|regex| regex.find_at(text, start).or_else(|| regex.find(text)).map(|hit| hit.range()));
+            if let Some(hit) = &self.previous {
+                let mut state = egui::TextEdit::load_state(ui.ctx(), body).unwrap_or_default();
+                let cursor = |index| egui::text::CCursor::new(text[..index].chars().count());
+                state.cursor.set_char_range(Some(egui::text::CCursorRange::two(cursor(hit.start), cursor(hit.end))));
+                state.store(ui.ctx(), body);
+                ui.memory_mut(|mem| mem.request_focus(body));
+            } else {
+                ui.label("Text not found");
+            }
+        }
+        egui::ScrollArea::vertical().show(ui, |ui| {
+            let output = egui::TextEdit::multiline(&mut text).id(body).font(egui::TextStyle::Monospace)
+                .desired_width(ui.available_width()).show(ui);
+            if next && let Some(hit) = &self.previous {
+                let cursor = egui::text::CCursor::new(text[..hit.start].chars().count());
+                let row = output.galley.pos_from_cursor(cursor).translate(output.galley_pos.to_vec2());
+                ui.scroll_to_rect(row, Some(egui::Align::Center));
+            }
+        });
     }
 }
 
@@ -58,7 +181,8 @@ fn load(ctx: &egui::Context, source: &Source, entry: &FileEntry, cancel: &Arc<Ca
             Source::Fs(path) => crate::vfs::dir_size(path, cancel.flag(), ignored).0,
             Source::Archive { archive, inner, .. } => ArchiveIndex::open(archive)?.items.iter()
                 .filter(|item| !item.is_dir && crate::archive::within(&item.path, inner)).map(|item| item.size).sum(),
-            Source::Remote { conn, path, .. } => crate::remote::directory_bytes(&mut JobSession::open_cancellable(conn, cancel.clone())?, path)?,
+            Source::Remote { conn, path, .. } => crate::remote::directory_bytes(
+                &mut JobSession::open_cancellable(conn, cancel.clone())?, conn, path, ignored)?,
         };
         return Ok(Preview::Info(format!("{}\n\nFolder\n{} bytes", entry.name, crate::format::thousands(bytes))));
     }
@@ -161,7 +285,7 @@ mod tests {
         let second = Source::Fs("new".into());
         let preview = QuickPreview {
             source: first.clone(), modified: None, receiver, cancel: cancel.clone(),
-            result: Preview::Info("Loading".into()),
+            result: Arc::new(Preview::Info("Loading".into())),
         };
         assert!(preview.is_current(&first, None) && !preview.is_current(&second, None));
         drop(preview);

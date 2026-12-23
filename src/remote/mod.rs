@@ -287,6 +287,10 @@ pub trait RemoteFs: Send {
     }
     fn set_permissions(&mut self, path: &str, mode: u32) -> io::Result<()>;
     fn download(&mut self, path: &str, out: &mut dyn Write, progress: Progress) -> io::Result<()>;
+    fn download_from(&mut self, path: &str, offset: u64, out: &mut dyn Write, progress: Progress) -> io::Result<()> {
+        if offset == 0 { self.download(path, out, progress) }
+        else { Err(io::Error::new(io::ErrorKind::Unsupported, "This protocol cannot resume a download.")) }
+    }
     fn upload(&mut self, path: &str, input: &mut dyn Read, progress: Progress) -> io::Result<()>;
     fn mkdir(&mut self, path: &str) -> io::Result<()>;
     fn remove_file(&mut self, path: &str) -> io::Result<()>;
@@ -573,7 +577,7 @@ impl Drop for JobSession {
     }
 }
 
-pub(crate) fn directory_bytes(session: &mut JobSession, root: &str) -> io::Result<u64> {
+pub(crate) fn directory_bytes(session: &mut JobSession, conn: &Connection, root: &str, ignored: &crate::ignore_list::IgnoreList) -> io::Result<u64> {
     let mut total = 0u64;
     let mut stack = vec![(root.to_owned(), 0)];
     while let Some((path, depth)) = stack.pop() {
@@ -589,8 +593,10 @@ pub(crate) fn directory_bytes(session: &mut JobSession, root: &str) -> io::Resul
             {
                 continue;
             }
+            let child = join(&path, &entry.name);
+            if ignored.hides_remote_below(conn, &child, entry.is_dir, Some(root)) { continue; }
             if entry.is_dir {
-                stack.push((join(&path, &entry.name), depth + 1));
+                stack.push((child, depth + 1));
             } else {
                 total = total.saturating_add(entry.size);
             }

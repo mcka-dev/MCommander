@@ -8,7 +8,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::File;
 use std::io::{self, BufReader, Read, Write};
 use std::path::{Component, Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Mutex, atomic::{AtomicBool, Ordering}};
 use std::time::SystemTime;
 use zip::write::SimpleFileOptions;
 
@@ -27,6 +27,52 @@ pub enum Format {
     SevenZ,
     Tar(Compression),
     Rar,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum Encryption {
+    #[default]
+    None,
+    Aes128,
+    Aes192,
+    Aes256,
+}
+
+impl Encryption {
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            Self::None => "None",
+            Self::Aes128 => "AES-128",
+            Self::Aes192 => "AES-192",
+            Self::Aes256 => "AES-256",
+        }
+    }
+
+    fn zip(self) -> Option<zip::AesMode> {
+        match self {
+            Self::None => None,
+            Self::Aes128 => Some(zip::AesMode::Aes128),
+            Self::Aes192 => Some(zip::AesMode::Aes192),
+            Self::Aes256 => Some(zip::AesMode::Aes256),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct PackSettings {
+    pub level: u8,
+    pub dictionary_mib: Option<u16>,
+    pub threads: u8,
+    pub encryption: Encryption,
+    pub password: crate::remote::Secret,
+    pub encrypt_headers: bool,
+}
+
+impl Default for PackSettings {
+    fn default() -> Self {
+        Self { level: 6, dictionary_mib: None, threads: 1, encryption: Encryption::None,
+            password: crate::remote::Secret::default(), encrypt_headers: false }
+    }
 }
 
 impl Format {
@@ -96,6 +142,64 @@ pub struct ArchiveIndex {
     pub format: Format,
     pub items: Vec<ArchiveItem>,
     pub modified: Option<SystemTime>,
+    password: Option<crate::remote::Secret>,
+}
+
+struct UnlockedArchive {
+    path: PathBuf,
+    stamp: crate::archive_edit::Stamp,
+    password: crate::remote::Secret,
+}
+
+static UNLOCKED_ARCHIVES: Mutex<Vec<UnlockedArchive>> = Mutex::new(Vec::new());
+
+fn archive_password(path: &Path) -> Option<crate::remote::Secret> {
+    if UNLOCKED_ARCHIVES.lock().unwrap().is_empty() { return None; }
+    let path = path.canonicalize().ok()?;
+    let stamp = crate::archive_edit::Stamp::read(&path).ok()?;
+    let mut entries = UNLOCKED_ARCHIVES.lock().unwrap();
+    entries.retain(|entry| entry.path != path || entry.stamp == stamp);
+    entries.iter().find(|entry| entry.path == path).map(|entry| entry.password.clone())
+}
+
+pub(crate) fn unlock(path: &Path, password: crate::remote::Secret, cancel: &AtomicBool) -> io::Result<()> {
+    let path = path.canonicalize()?;
+    let stamp = crate::archive_edit::Stamp::read(&path)?;
+    let index = ArchiveIndex::open_with_password(&path, Some(password.clone()))?;
+    let copy_checked = |reader: &mut dyn Read| -> io::Result<()> {
+        let mut buffer = vec![0; 128 * 1024];
+        loop {
+            if cancel.load(Ordering::Relaxed) { return Err(io::ErrorKind::Interrupted.into()); }
+            if reader.read(&mut buffer)? == 0 { return Ok(()); }
+        }
+    };
+    match index.format {
+        Format::Zip => {
+            let mut reader = open_archive(&path)?;
+            let mut encrypted = None;
+            for i in 0..reader.len() {
+                if reader.by_index_raw(i).map_err(other)?.encrypted() { encrypted = Some(i); break; }
+            }
+            let item = encrypted.ok_or_else(|| io::Error::other("This ZIP contains no password-protected files."))?;
+            copy_checked(&mut reader.by_index_decrypt(item, password.0.as_bytes()).map_err(other)?)?;
+        }
+        Format::SevenZ => {
+            for_each_entry(&index, &|_| true, &mut |_, reader| {
+                copy_checked(reader)?;
+                Ok(false)
+            }, cancel)?;
+        }
+        _ => return Err(io::Error::other("Password entry is available for ZIP and 7z archives.")),
+    }
+    if cancel.load(Ordering::Relaxed) { return Err(io::ErrorKind::Interrupted.into()); }
+    if crate::archive_edit::Stamp::read(&path)? != stamp {
+        return Err(io::Error::other("The archive changed while checking the password."));
+    }
+    let mut unlocked = UNLOCKED_ARCHIVES.lock().unwrap();
+    unlocked.retain(|entry| entry.path != path);
+    if unlocked.len() == 16 { unlocked.remove(0); }
+    unlocked.push(UnlockedArchive { path, stamp, password });
+    Ok(())
 }
 
 pub fn normalize_inner(name: &str) -> Option<String> {
@@ -141,6 +245,10 @@ impl ArchiveIndex {
     /// Opens an archive by its extension; unknown extensions are tried as ZIP
     /// (Ctrl+PgDn on a self-extracting or renamed archive).
     pub fn open(path: &Path) -> io::Result<ArchiveIndex> {
+        Self::open_with_password(path, archive_password(path))
+    }
+
+    fn open_with_password(path: &Path, password: Option<crate::remote::Secret>) -> io::Result<ArchiveIndex> {
         let format = format_of(&path.to_string_lossy()).unwrap_or(Format::Zip);
         let mut items = Vec::new();
         match format {
@@ -160,7 +268,16 @@ impl ArchiveIndex {
                 }
             }
             Format::SevenZ => {
-                let archive = sevenz_rust2::Archive::open(path).map_err(other)?;
+                let archive = match &password {
+                    Some(password) => sevenz_rust2::Archive::open_with_password(path, &password.0.as_str().into()),
+                    None => sevenz_rust2::Archive::open(path),
+                }.map_err(|error| {
+                    if matches!(error, sevenz_rust2::Error::PasswordRequired) {
+                        io::Error::other("This archive requires a password. Use Files > Unlock Archive.")
+                    } else {
+                        other(error)
+                    }
+                })?;
                 for (i, f) in archive.files.iter().enumerate() {
                     let Some(norm) = normalize_inner(f.name()) else { continue };
                     items.push(ArchiveItem {
@@ -203,7 +320,7 @@ impl ArchiveIndex {
             }
         }
         let modified = std::fs::metadata(path).and_then(|m| m.modified()).ok();
-        Ok(ArchiveIndex { path: path.to_path_buf(), format, items, modified })
+        Ok(ArchiveIndex { path: path.to_path_buf(), format, items, modified, password })
     }
 
     /// Direct children of `inner` (empty = root), including directories that
@@ -294,14 +411,21 @@ pub fn for_each_entry(
                 if cancel.load(Ordering::Relaxed) {
                     return Err(stopped());
                 }
-                let mut entry = zip.by_index(item.index).map_err(other)?;
+                let encrypted = zip.by_index_raw(item.index).map_err(other)?.encrypted();
+                let mut entry = if encrypted {
+                    let password = index.password.as_ref().ok_or_else(|| io::Error::other("Choose Files > Unlock archive to enter the ZIP password."))?;
+                    zip.by_index_decrypt(item.index, password.0.as_bytes()).map_err(other)?
+                } else {
+                    zip.by_index(item.index).map_err(other)?
+                };
                 if !f(item, &mut entry)? {
                     break;
                 }
             }
         }
         Format::SevenZ => {
-            let mut reader = sevenz_rust2::ArchiveReader::open(&index.path, sevenz_rust2::Password::empty()).map_err(other)?;
+            let password = index.password.as_ref().map_or_else(sevenz_rust2::Password::empty, |password| password.0.as_str().into());
+            let mut reader = sevenz_rust2::ArchiveReader::open(&index.path, password).map_err(other)?;
             let mut failure: Option<io::Error> = None;
             let result = reader.for_each_entries(|entry, data| {
                 if cancel.load(Ordering::Relaxed) {
@@ -487,8 +611,12 @@ pub fn expand_sources(sources: &[PathBuf], prefix: &str) -> io::Result<Vec<AddIt
 }
 
 fn walk_add(path: &Path, name: &str, out: &mut Vec<AddItem>) -> io::Result<()> {
+    let metadata = path.symlink_metadata()?;
+    if crate::safe_output::is_reparse(&metadata) {
+        return Err(io::Error::other(format!("Cannot pack a link or reparse point: {}", path.display())));
+    }
     out.push(AddItem { source: path.to_path_buf(), name: name.to_string() });
-    if path.is_dir() {
+    if metadata.is_dir() {
         // A partial listing cannot be treated as a successful move into an archive.
         let mut children = std::fs::read_dir(path)
             .and_then(|rd| rd.collect::<io::Result<Vec<_>>>())
@@ -505,18 +633,19 @@ fn walk_add(path: &Path, name: &str, out: &mut Vec<AddItem>) -> io::Result<()> {
 pub type ProgressFn<'a> = dyn FnMut(&str, u64) -> bool + 'a;
 
 /// Reads a source file in chunks, reporting progress and honouring cancel.
-struct ProgressReader<'a, 'b> {
-    inner: File,
+struct ProgressReader<'a, 'b, R> {
+    inner: R,
     name: &'a str,
     progress: &'a mut ProgressFn<'b>,
     cancel: &'a AtomicBool,
 }
 
-impl Read for ProgressReader<'_, '_> {
+impl<R: Read> Read for ProgressReader<'_, '_, R> {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         let n = self.inner.read(buf)?;
         if (n > 0 && !(self.progress)(self.name, n as u64)) || self.cancel.load(Ordering::Relaxed) {
-            return Err(io::Error::new(io::ErrorKind::Interrupted, "cancelled"));
+            // io::copy retries Interrupted, including when a cancellation is permanent.
+            return Err(io::Error::other("cancelled"));
         }
         Ok(n)
     }
@@ -550,12 +679,93 @@ pub(crate) fn rebuild_checked(
     check_destination: impl FnOnce() -> io::Result<()>,
 ) -> io::Result<()> {
     let (out, tmp) = temp_output(archive.parent().unwrap_or(Path::new(".")))?;
-    write_zip(out, archive, keep, add, progress, cancel)?;
+    let result = write_zip(out, archive, keep, add, progress, cancel, &PackSettings::default());
+    if cancel.load(Ordering::Relaxed) {
+        return Err(io::ErrorKind::Interrupted.into());
+    }
+    result?;
+    check_destination()?;
+    std::fs::rename(tmp, archive)
+}
+
+pub(crate) fn append_tar_directories(archive: &Path, compression: Compression, directories: &[AddItem], cancel: &AtomicBool,
+    check_destination: impl FnOnce() -> io::Result<()>) -> io::Result<()> {
+    let (out, temp) = temp_output(archive.parent().unwrap_or(Path::new(".")))?;
+    write_tar(out, compression, 6, |writer| {
+        let mut input = tar_reader(archive, compression)?;
+        input.set_ignore_zeros(true);
+        for entry in input.entries()?.raw(true) {
+            if cancel.load(Ordering::Relaxed) {
+                return Err(io::ErrorKind::Interrupted.into());
+            }
+            let entry = entry?;
+            let header = entry.header().clone();
+            if header.entry_type().is_gnu_sparse() {
+                return Err(io::Error::other("This TAR archive contains GNU sparse entries and cannot be changed safely."));
+            }
+            let expected = header.entry_size()?;
+            let mut copied = 0;
+            let mut progress = |_: &str, bytes: u64| {
+                copied += bytes;
+                !cancel.load(Ordering::Relaxed)
+            };
+            let result = writer.append(&header, ProgressReader { inner: entry, name: "", progress: &mut progress, cancel });
+            if cancel.load(Ordering::Relaxed) {
+                return Err(io::ErrorKind::Interrupted.into());
+            }
+            result?;
+            if copied != expected {
+                return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "Incomplete TAR entry"));
+            }
+        }
+        for directory in directories {
+            if cancel.load(Ordering::Relaxed) {
+                return Err(io::ErrorKind::Interrupted.into());
+            }
+            writer.append_dir(&directory.name, &directory.source)?;
+        }
+        Ok(())
+    })?;
     if cancel.load(Ordering::Relaxed) {
         return Err(io::ErrorKind::Interrupted.into());
     }
     check_destination()?;
-    std::fs::rename(tmp, archive)
+    crate::safe_output::replace(&temp, archive)
+}
+
+fn write_tar(out: File, compression: Compression, level: u8,
+    add: impl FnOnce(&mut tar::Builder<&mut dyn Write>) -> io::Result<()>) -> io::Result<()> {
+    let write = |sink: &mut dyn Write| {
+        let mut archive = tar::Builder::new(sink);
+        add(&mut archive)?;
+        archive.finish()
+    };
+    let out = io::BufWriter::new(out);
+    let mut out = match compression {
+        Compression::None => {
+            let mut out = out;
+            write(&mut out)?;
+            out
+        }
+        Compression::Gzip => {
+            let mut sink = flate2::write::GzEncoder::new(out, flate2::Compression::new(u32::from(level.min(9))));
+            write(&mut sink)?;
+            sink.finish()?
+        }
+        Compression::Xz => {
+            let mut sink = lzma_rust2::XzWriter::new(out, lzma_rust2::XzOptions::with_preset(u32::from(level.min(9)))).map_err(other)?;
+            write(&mut sink)?;
+            sink.finish()?
+        }
+        Compression::Bzip2 => {
+            let mut sink = bzip2::write::BzEncoder::new(out, bzip2::Compression::new(u32::from(level.clamp(1, 9))));
+            write(&mut sink)?;
+            sink.finish()?
+        }
+        Compression::Zstd => return Err(io::Error::other("Writing .tar.zst archives is not supported.")),
+    };
+    out.flush()?;
+    out.get_ref().sync_all()
 }
 
 fn write_zip(
@@ -565,6 +775,7 @@ fn write_zip(
     add: &[AddItem],
     progress: &mut ProgressFn,
     cancel: &AtomicBool,
+    settings: &PackSettings,
 ) -> io::Result<()> {
     let mut writer = zip::ZipWriter::new(io::BufWriter::new(out));
     let replaced: HashSet<&str> = add.iter().map(|a| a.name.as_str()).collect();
@@ -575,6 +786,9 @@ fn write_zip(
                 return Err(io::ErrorKind::Interrupted.into());
             }
             let f = zip.by_index_raw(i).map_err(other)?;
+            if f.encrypted() {
+                return Err(io::Error::other("This protected ZIP cannot be modified in place. Choose a new archive."));
+            }
             let name = f.name().map_err(other)?.into_owned();
             let norm = normalize_inner(&name).unwrap_or_default();
             if !keep(&norm) || replaced.contains(norm.as_str()) {
@@ -589,13 +803,17 @@ fn write_zip(
         }
         let meta = std::fs::metadata(&item.source)?;
         let mtime = meta.modified().map(system_to_zip_time).unwrap_or_default();
-        let opts = SimpleFileOptions::default()
-            .compression_method(zip::CompressionMethod::Deflated)
+        let mut opts = SimpleFileOptions::default()
+            .compression_method(if settings.level == 0 { zip::CompressionMethod::Stored } else { zip::CompressionMethod::Deflated })
+            .compression_level((settings.level != 0).then_some(i64::from(settings.level.min(9))))
             .last_modified_time(mtime)
             .large_file(meta.len() > u32::MAX as u64);
         if meta.is_dir() {
             writer.add_directory(format!("{}/", item.name), opts).map_err(other)?;
             continue;
+        }
+        if let Some(mode) = settings.encryption.zip() {
+            opts = opts.with_aes_encryption(mode, &settings.password.0);
         }
         writer.start_file(item.name.as_str(), opts).map_err(other)?;
         let mut reader = ProgressReader { inner: File::open(&item.source)?, name: &item.name, progress, cancel };
@@ -607,13 +825,42 @@ fn write_zip(
 }
 
 /// Write into a staging file while reading existing ZIP entries from the real destination.
+#[cfg(test)]
 pub fn write_pack(out: File, archive: &Path, add: &[AddItem], progress: &mut ProgressFn, cancel: &AtomicBool) -> io::Result<()> {
+    write_pack_with(out, archive, add, progress, cancel, &PackSettings::default())
+}
+
+pub(crate) fn write_pack_with(out: File, archive: &Path, add: &[AddItem], progress: &mut ProgressFn,
+    cancel: &AtomicBool, settings: &PackSettings) -> io::Result<()> {
     let format = format_of(&archive.to_string_lossy()).unwrap_or(Format::Zip);
+    if settings.encryption != Encryption::None && (settings.password.0.is_empty()
+        || !matches!(format, Format::Zip | Format::SevenZ) || format == Format::SevenZ && settings.encryption != Encryption::Aes256)
+    {
+        return Err(io::Error::other("Select encryption supported by the archive format and enter a password."));
+    }
     match format {
-        Format::Zip => write_zip(out, archive, &|_| true, add, progress, cancel),
+        Format::Zip => write_zip(out, archive, &|_| true, add, progress, cancel, settings),
         Format::Rar => Err(io::Error::other("RAR archives can only be read, not created.")),
         Format::SevenZ => {
+            use sevenz_rust2::{EncoderConfiguration, EncoderMethod, encoder_options::{AesEncoderOptions, EncoderOptions, Lzma2Options}};
             let mut writer = sevenz_rust2::ArchiveWriter::new(out).map_err(other)?;
+            let method = if settings.level == 0 {
+                EncoderConfiguration::new(EncoderMethod::COPY)
+            } else {
+                let mut options = Lzma2Options::from_level_mt(u32::from(settings.level.min(9)), u32::from(settings.threads.clamp(1, 8)), 16 * 1024 * 1024);
+                if let Some(size) = settings.dictionary_mib {
+                    options.set_dictionary_size(u32::from(size.clamp(1, 64)) * 1024 * 1024);
+                }
+                EncoderConfiguration::new(EncoderMethod::LZMA2).with_options(EncoderOptions::Lzma2(options))
+            };
+            let mut methods = Vec::new();
+            if settings.encryption == Encryption::Aes256 {
+                writer.set_encrypt_header(settings.encrypt_headers);
+                methods.push(EncoderConfiguration::new(EncoderMethod::AES256_SHA256)
+                    .with_options(AesEncoderOptions::new(settings.password.0.as_str().into()).into()));
+            }
+            methods.push(method);
+            writer.set_content_methods(methods);
             for item in add {
                 let mut entry = sevenz_rust2::ArchiveEntry::from_path(&item.source, item.name.clone());
                 if item.source.is_dir() {
@@ -626,18 +873,11 @@ pub fn write_pack(out: File, archive: &Path, add: &[AddItem], progress: &mut Pro
             }
             writer.finish().map(|_| ())
         }
-        Format::Tar(c) => {
-            let out = io::BufWriter::new(out);
-            let mut sink: Box<dyn Write> = match c {
-                Compression::None => Box::new(out),
-                Compression::Gzip => Box::new(flate2::write::GzEncoder::new(out, flate2::Compression::default())),
-                Compression::Xz => Box::new(lzma_rust2::XzWriter::new(out, lzma_rust2::XzOptions::with_preset(6)).map_err(other)?),
-                Compression::Bzip2 => Box::new(bzip2::write::BzEncoder::new(out, bzip2::Compression::default())),
-                Compression::Zstd => return Err(io::Error::other("Creating .tar.zst archives is not supported; use .tar.xz or .tar.gz.")),
-            };
-            {
-                let mut builder = tar::Builder::new(&mut sink);
+        Format::Tar(c) => write_tar(out, c, settings.level, |builder| {
                 for item in add {
+                    if cancel.load(Ordering::Relaxed) {
+                        return Err(io::ErrorKind::Interrupted.into());
+                    }
                     if item.source.is_dir() {
                         builder.append_dir(&item.name, &item.source)?;
                     } else {
@@ -648,19 +888,159 @@ pub fn write_pack(out: File, archive: &Path, add: &[AddItem], progress: &mut Pro
                         builder.append_data(&mut header, &item.name, reader)?;
                     }
                 }
-                builder.finish()?;
-            }
-            sink.flush()?;
-            // The boxed encoders finish their stream when dropped.
-            drop(sink);
-            Ok(())
-        }
+                Ok(())
+        }),
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn compressed_tar_folder_creation_preserves_the_original_long_named_entry() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("original.txt");
+        let folder = dir.path().join("new folder");
+        std::fs::write(&source, b"preserve me").unwrap();
+        std::fs::create_dir(&folder).unwrap();
+        let name = format!("{}/Данные.txt", "a".repeat(155));
+        let cancel = AtomicBool::new(false);
+        for (extension, compression) in [("gz", Compression::Gzip), ("xz", Compression::Xz), ("bz2", Compression::Bzip2)] {
+            let path = dir.path().join(format!("archive.tar.{extension}"));
+            write_pack(File::create(&path).unwrap(), &path, &[AddItem { source: source.clone(), name: name.clone() }],
+                &mut |_, _| true, &cancel).unwrap();
+            let stamp = crate::archive_edit::Stamp::read(&path).unwrap();
+            append_tar_directories(&path, compression, &[AddItem { source: folder.clone(), name: "new folder".into() }],
+                &cancel, || {
+                    assert_eq!(crate::archive_edit::Stamp::read(&path)?, stamp);
+                    Ok(())
+                }).unwrap();
+            let index = ArchiveIndex::open(&path).unwrap();
+            assert!(index.items.iter().any(|entry| entry.path == "new folder" && entry.is_dir));
+            let mut original = Vec::new();
+            for_each_entry(&index, &|entry| entry == name, &mut |_, reader| {
+                reader.read_to_end(&mut original)?;
+                Ok(true)
+            }, &cancel).unwrap();
+            assert_eq!(original, b"preserve me");
+        }
+    }
+
+    #[test]
+    fn encrypted_zip_and_7z_reject_an_incorrect_password_and_open_after_unlock() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("Данные.txt");
+        let payload = b"encrypted archive test content";
+        std::fs::write(&source, payload).unwrap();
+        let items = [AddItem { source, name: "Данные.txt".into() }];
+        let cancel = AtomicBool::new(false);
+        for (name, encryption, encrypt_headers) in [
+            ("128.zip", Encryption::Aes128, false),
+            ("192.zip", Encryption::Aes192, false),
+            ("256.zip", Encryption::Aes256, false),
+            ("private.7z", Encryption::Aes256, true),
+        ] {
+            let path = dir.path().join(name);
+            let password = crate::remote::Secret("Пароль test 123".into());
+            let settings = PackSettings { encryption, password: password.clone(), encrypt_headers, ..Default::default() };
+            let temporary = tempfile::NamedTempFile::new_in(dir.path()).unwrap();
+            write_pack_with(temporary.reopen().unwrap(), &path, &items, &mut |_, _| true, &cancel, &settings).unwrap();
+            temporary.persist(&path).unwrap();
+            let read = || -> io::Result<Vec<u8>> {
+                let mut result = Vec::new();
+                for_each_entry(&ArchiveIndex::open(&path)?, &|_| true, &mut |item, reader| {
+                    assert_eq!(item.path, "Данные.txt");
+                    reader.read_to_end(&mut result)?;
+                    Ok(true)
+                }, &cancel)?;
+                Ok(result)
+            };
+            assert!(read().is_err(), "{name}");
+            assert!(unlock(&path, crate::remote::Secret("wrong".into()), &cancel).is_err(), "{name}");
+            assert!(read().is_err(), "{name}");
+            unlock(&path, password, &cancel).unwrap_or_else(|error| panic!("{name}: {error}"));
+            assert_eq!(read().unwrap(), payload, "{name}");
+            assert!(unlock(&path, crate::remote::Secret("wrong".into()), &cancel).is_err(), "{name}");
+            assert_eq!(read().unwrap(), payload, "{name}");
+            if name.ends_with(".zip") {
+                let original = std::fs::read(&path).unwrap();
+                assert!(rebuild(&path, &|_| false, &[], &mut |_, _| true, &cancel).is_err());
+                assert_eq!(std::fs::read(&path).unwrap(), original);
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "requires 7-Zip installed in Program Files"]
+    fn encrypted_archives_are_interoperable_with_7_zip_in_both_directions() {
+        let exe = PathBuf::from(std::env::var_os("ProgramFiles").expect("Program Files"))
+            .join("7-Zip").join("7z.exe");
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("Данные.txt");
+        let payload = b"interoperability fixture";
+        std::fs::write(&source, payload).unwrap();
+        let items = [AddItem { source: source.clone(), name: "Данные.txt".into() }];
+        let cancel = AtomicBool::new(false);
+        let password = crate::remote::Secret("archive-interop-test".into());
+        for ext in ["zip", "7z"] {
+            let run = |operation: &str, path: &Path, args: &[&str]| {
+                let result = std::process::Command::new(&exe)
+                    .current_dir(dir.path()).arg(operation).arg(path)
+                    .arg(format!("-p{}", password.0)).args(args).output().unwrap();
+                assert!(result.status.success(), "7-Zip {operation} {ext}: {}", String::from_utf8_lossy(&result.stderr));
+            };
+            let path = dir.path().join(format!("created-by-mc.{ext}"));
+            let temp = tempfile::NamedTempFile::new_in(dir.path()).unwrap();
+            let settings = PackSettings { encryption: Encryption::Aes256, password: password.clone(),
+                encrypt_headers: ext == "7z", ..Default::default() };
+            write_pack_with(temp.reopen().unwrap(), &path, &items, &mut |_, _| true, &cancel, &settings).unwrap();
+            temp.persist(&path).unwrap();
+            run("t", &path, &[]);
+            let path = dir.path().join(format!("created-by-7z.{ext}"));
+            let method = if ext == "zip" { "-mem=AES256" } else { "-mhe=on" };
+            run("a", &path, &[method, "Данные.txt"]);
+            unlock(&path, password.clone(), &cancel).unwrap();
+            let index = ArchiveIndex::open(&path).unwrap();
+            let mut found = Vec::new();
+            for_each_entry(&index, &|_| true, &mut |item, reader| {
+                assert_eq!(item.path, "Данные.txt");
+                reader.read_to_end(&mut found)?;
+                Ok(true)
+            }, &cancel).unwrap();
+            assert_eq!(found, payload);
+        }
+    }
+
+    #[test]
+    fn pack_settings_write_stored_zip_and_configurable_7z_without_altering_inputs() {
+        let dir = tempfile::tempdir().unwrap();
+        let original = dir.path().join("Данные.txt");
+        let payload = vec![b'x'; 200_000];
+        std::fs::write(&original, &payload).unwrap();
+        let items = [AddItem { source: original.clone(), name: "Данные.txt".into() }];
+        let cancelled = AtomicBool::new(false);
+        for (name, settings) in [
+            ("store.zip", PackSettings { level: 0, ..Default::default() }),
+            ("lzma.7z", PackSettings { level: 3, dictionary_mib: Some(2), threads: 2, ..Default::default() }),
+        ] {
+            let path = dir.path().join(name);
+            let temporary = tempfile::NamedTempFile::new_in(dir.path()).unwrap();
+            write_pack_with(temporary.reopen().unwrap(), &path, &items, &mut |_, _| true, &cancelled, &settings).unwrap();
+            temporary.persist(&path).unwrap();
+            if name.ends_with(".zip") {
+                assert_eq!(open_archive(&path).unwrap().by_index(0).unwrap().compression(), zip::CompressionMethod::Stored);
+            }
+            let index = ArchiveIndex::open(&path).unwrap();
+            let mut found = Vec::new();
+            for_each_entry(&index, &|_| true, &mut |_, reader| {
+                reader.read_to_end(&mut found)?;
+                Ok(true)
+            }, &cancelled).unwrap();
+            assert_eq!(found, payload);
+        }
+        assert_eq!(std::fs::read(original).unwrap(), payload);
+    }
 
     #[test]
     fn checked_archive_rebuild_never_publishes_over_a_changed_destination() {

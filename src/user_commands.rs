@@ -8,6 +8,12 @@ pub(crate) enum MenuEntry {
     Separator,
 }
 
+pub(crate) fn aliases(ini: &Ini) -> Vec<(String, String)> {
+    ini.section("Alias").into_iter().flat_map(|section| &section.entries)
+        .filter(|(name, command)| !name.is_empty() && !name.contains(char::is_whitespace) && !command.trim().is_empty())
+        .map(|(name, command)| (name.clone(), command.clone())).collect()
+}
+
 fn button(lookup: impl Fn(&str) -> Option<String>) -> BarButton {
     BarButton {
         cmd: lookup("cmd").unwrap_or_default(),
@@ -90,12 +96,16 @@ impl App {
     }
 
     pub(crate) fn run_user_command(&mut self, ctx: &egui::Context, name: &str, params: &str, dropped: Vec<PathBuf>) {
+        self.run_user_command_with_alias(ctx, name, params, dropped, None);
+    }
+
+    pub(crate) fn run_user_command_with_alias(&mut self, ctx: &egui::Context, name: &str, params: &str, dropped: Vec<PathBuf>, alias: Option<&str>) {
         match Ini::load_tc(&self.user_command_file()).map_err(|e| e.to_string()).and_then(|ini| validate(&ini, name, &mut Vec::new())) {
             Ok(mut command) => {
                 if !params.is_empty() {
                     command.params = params.into();
                 }
-                self.run_button(ctx, command, dropped);
+                self.run_button_with_alias(ctx, command, dropped, alias);
             }
             Err(error) => self.error(error),
         }

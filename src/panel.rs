@@ -63,6 +63,10 @@ pub struct ArchiveCache {
 }
 
 impl ArchiveCache {
+    pub(crate) fn forget(&mut self, path: &std::path::Path) {
+        self.map.remove(path);
+    }
+
     pub fn get(&mut self, path: &std::path::Path) -> Result<Arc<ArchiveIndex>, String> {
         let mtime = std::fs::metadata(path).and_then(|m| m.modified()).ok();
         if let Some((t, idx)) = self.map.get(path) {
@@ -371,11 +375,14 @@ impl Tab {
 
     fn apply(&mut self, mut entries: Vec<FileEntry>) {
         if !self.ignored.is_empty() {
-            entries.retain(|entry| entry.is_parent || self.loc.child_path(entry)
+            entries.retain(|entry| entry.is_parent || match self.loc.remote() {
+                Some((conn, directory)) => !self.ignored.hides_remote_below(conn, &crate::remote::join(directory, &entry.name), entry.is_dir, Some(directory)),
+                None => self.loc.child_path(entry)
                 .is_none_or(|path| {
                     let base = if self.branch { self.loc.fs_path() } else { path.parent() };
                     !self.ignored.hides_below(&path, entry.is_dir, base)
-                }));
+                }),
+            });
         }
         if self.filter != FileFilter::All {
             let filter = MaskSet::parse(self.filter.mask());

@@ -9,6 +9,8 @@ use crate::panel::Side;
 use crate::vfs::Location;
 use egui::{Color32, Pos2, Rect, RichText, Sense, Stroke, StrokeKind, Ui, pos2, vec2};
 use std::path::{Path, PathBuf};
+use std::collections::VecDeque;
+use std::time::{Duration, Instant};
 
 /// Size of a button in the bar under the menu.
 const MAIN_BUTTON: f32 = 30.0;
@@ -29,10 +31,54 @@ pub struct PendingRun {
     pub focus: bool,
 }
 
+pub(crate) struct CommandChain {
+    steps: VecDeque<Step>,
+    params: String,
+    other_path: String,
+    dropped: Vec<PathBuf>,
+    alias: Option<String>,
+    wait: Option<ChainWait>,
+}
+
+enum ChainWait {
+    Timer { until: Instant, side: Side, tab: u64 },
+    Listing { side: Side, tab: u64, generation: u64 },
+    Connection { side: Side },
+}
+
 impl App {
     /// The file a bar is kept in, next to the settings.
     pub fn bar_file(&self, kind: BarKind) -> PathBuf {
+        self.active_bar_files[kind.index()].clone().unwrap_or_else(|| self.default_bar_file(kind))
+    }
+
+    fn default_bar_file(&self, kind: BarKind) -> PathBuf {
         self.cfg.file.parent().map(Path::to_path_buf).unwrap_or_default().join(kind.file_name())
+    }
+
+    pub(crate) fn open_named_bar(&mut self, name: &str, kind: BarKind, popup: bool) {
+        let expanded = crate::vfs::expand_env(name);
+        let file = if name == "*" {
+            self.default_bar_file(kind)
+        } else if expanded.starts_with(".\\") || expanded.starts_with("./") {
+            self.atab().loc.host_dir().unwrap_or_default().join(&expanded)
+        } else {
+            let path = PathBuf::from(&expanded);
+            if path.is_absolute() { path } else { self.default_bar_file(kind).with_file_name(path) }
+        };
+        if popup {
+            self.open_sub_bar(&file);
+        } else {
+            let bar = if name == "*" && !file.exists() { Ok(ButtonBar::default_for(kind)) } else { ButtonBar::load(&file) };
+            match bar {
+                Ok(bar) => {
+                    self.active_bar_files[kind.index()] = (name != "*").then_some(file);
+                    self.bars[kind.index()] = bar;
+                    self.bar_icons.clear();
+                }
+                Err(error) => self.error(format!("Could not open {}: {error}", file.display())),
+            }
+        }
     }
 
     /// Reads both bars (the built-in ones when there is no file yet).
@@ -60,6 +106,7 @@ impl App {
             let Some(file) = file else { continue };
             if let Ok(mut bar) = ButtonBar::load(&file) {
                 bar.resolve_commander_path(&tc_dir);
+                self.active_bar_files[kind.index()] = None;
                 self.set_bar(kind, bar);
                 done.push(kind.title());
             }
@@ -107,6 +154,10 @@ impl App {
 
     /// Runs a button: internal commands, a sub-bar menu or a program.
     pub fn run_button(&mut self, ctx: &egui::Context, b: BarButton, dropped: Vec<PathBuf>) {
+        self.run_button_with_alias(ctx, b, dropped, None);
+    }
+
+    pub(crate) fn run_button_with_alias(&mut self, ctx: &egui::Context, b: BarButton, dropped: Vec<PathBuf>, alias: Option<&str>) {
         match b.action() {
             Action::Nothing => {}
             Action::SubBar(path) => self.open_sub_bar(&path),
@@ -116,39 +167,10 @@ impl App {
                     self.error(format!("{} is not available in MCommander (yet).", unknown.join(", ")));
                     return;
                 }
-                let mut delay = 0;
-                let mut cd = false;
-                for s in steps {
-                    let cmd = match s {
-                        Step::Cmd(Cmd::UserCommand { name, params }) if delay == 0 => {
-                            let params = if params.is_empty() { &b.params } else { &params };
-                            self.run_user_command(ctx, &name, params, dropped.clone());
-                            continue;
-                        }
-                        Step::Wait(ms) => {
-                            delay += ms;
-                            continue;
-                        }
-                        Step::Cmd(c) => c,
-                        Step::Cd(p) => {
-                            cd = true;
-                            Cmd::GotoPath(p)
-                        }
-                        Step::Unknown(_) => continue,
-                    };
-                    if delay == 0 {
-                        self.exec(ctx, cmd);
-                    } else {
-                        self.delayed.push((std::time::Instant::now() + std::time::Duration::from_millis(delay), cmd));
-                    }
-                }
-                // "cd" buttons: the start path goes to the other panel.
-                let other = crate::vfs::expand_env(b.path.trim());
-                if cd && !other.is_empty() {
-                    let side = self.active.other();
-                    self.goto_typed_path(side, &other);
-                    self.active = side.other();
-                }
+                let has_cd = steps.iter().any(|step| matches!(step, Step::Cd(_)));
+                self.advance_button_chain(ctx, CommandChain { steps: steps.into(), params: b.params,
+                    other_path: if has_cd { crate::vfs::expand_env(b.path.trim()) } else { String::new() },
+                    dropped, alias: alias.map(str::to_owned), wait: None });
             }
             Action::Program { mut program, mut args, admin } => {
                 let show = match b.iconic {
@@ -170,7 +192,11 @@ impl App {
                     }
                 }
                 let (extra, list_file, ask) = if dropped.is_empty() {
-                    let e = crate::params::expand(&b.params, &self.param_context());
+                    let context = self.param_context();
+                    let e = match alias {
+                        Some(raw) => crate::params::expand_with_alias(&b.params, &context, Some(raw)),
+                        None => crate::params::expand(&b.params, &context),
+                    };
                     (e.args, e.list_file, e.ask)
                 } else {
                     // Dropped files replace the parameters, as in TC.
@@ -185,6 +211,92 @@ impl App {
                     self.launch(run);
                 }
             }
+        }
+    }
+
+    fn advance_button_chain(&mut self, ctx: &egui::Context, mut chain: CommandChain) {
+        if self.dialog.is_some() { return; }
+        if let Some(wait) = &chain.wait {
+            let pending = match *wait {
+                ChainWait::Timer { until, side, tab } => {
+                    if self.active != side || self.tab(side).id != tab { return; }
+                    ctx.request_repaint_after(until.saturating_duration_since(Instant::now()));
+                    Instant::now() < until
+                }
+                ChainWait::Listing { side, tab, generation } => {
+                    let current = self.tab(side);
+                    if self.active != side || current.id != tab || current.listing_generation != generation || current.error.is_some() {
+                        return;
+                    }
+                    current.loading.is_some()
+                }
+                ChainWait::Connection { side } => {
+                    if self.connecting.is_none() && (self.active != side || self.tab(side).loc.remote().is_none()) { return; }
+                    self.connecting.is_some()
+                }
+            };
+            if pending {
+                self.button_chains.push(chain);
+                return;
+            }
+            chain.wait = None;
+        }
+        while let Some(step) = chain.steps.pop_front() {
+            let side = self.active;
+            let generation = self.tab(side).listing_generation;
+            let tab_id = self.tab(side).id;
+            let connecting = self.connecting;
+            match step {
+                Step::Wait(ms) if !chain.steps.is_empty() || !chain.other_path.is_empty() => {
+                    let delay = Duration::from_millis(ms);
+                    chain.wait = Some(ChainWait::Timer { until: Instant::now() + delay, side, tab: tab_id });
+                    ctx.request_repaint_after(delay);
+                    self.button_chains.push(chain);
+                    return;
+                }
+                Step::Wait(_) => {}
+                Step::Cmd(Cmd::UserCommand { name, params }) => {
+                    let params = if params.is_empty() { &chain.params } else { &params };
+                    self.run_user_command_with_alias(ctx, &name, params, chain.dropped.clone(), chain.alias.as_deref());
+                }
+                Step::Cmd(Cmd::ZipFromList(spec)) => {
+                    let parameters = [spec.trim(), chain.params.trim()].join(" ");
+                    let expanded = crate::params::expand_with_alias(&parameters, &self.param_context(), chain.alias.as_deref());
+                    self.exec(ctx, Cmd::ZipFromList(expanded.args));
+                    if let Some(list) = expanded.list_file {
+                        let _ = std::fs::remove_file(list);
+                    }
+                }
+                Step::Cmd(cmd) => self.exec(ctx, cmd),
+                Step::Cd(path) => {
+                    if !self.goto_typed_path(self.active, &path) { return; }
+                }
+                Step::Unknown(_) => return,
+            }
+            if self.dialog.is_some() { return; }
+            if chain.steps.is_empty() && chain.other_path.is_empty() { continue; }
+            let active = self.active;
+            let tab = self.tab(active);
+            if self.connecting.is_some() && self.connecting != connecting {
+                chain.wait = Some(ChainWait::Connection { side: active });
+            } else if tab.loading.is_some() && (tab.id != tab_id || tab.listing_generation != generation) {
+                chain.wait = Some(ChainWait::Listing { side: active, tab: tab.id, generation: tab.listing_generation });
+            }
+            if chain.wait.is_some() {
+                self.button_chains.push(chain);
+                return;
+            }
+        }
+        if !chain.other_path.is_empty() {
+            let side = self.active;
+            self.goto_typed_path(side.other(), &chain.other_path);
+            self.active = side;
+        }
+    }
+
+    pub(crate) fn poll_button_chains(&mut self, ctx: &egui::Context) {
+        for chain in std::mem::take(&mut self.button_chains) {
+            self.advance_button_chain(ctx, chain);
         }
     }
 

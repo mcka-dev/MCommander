@@ -75,6 +75,11 @@ pub(crate) fn owns_key(name: &str) -> bool {
     ShortcutKey::parse(name).is_some() || name.strip_suffix("_params").and_then(ShortcutKey::parse).is_some()
 }
 
+pub(crate) fn imports_key(ini: &Ini, name: &str) -> bool {
+    ShortcutKey::parse(name).is_some() || name.to_ascii_lowercase().strip_suffix("_params")
+        .is_some_and(|base| ShortcutKey::parse(base).is_some() && ini.get("Shortcuts", base).is_some())
+}
+
 pub(crate) fn binding(shortcuts: &[Shortcut], key: Key, mods: Modifiers) -> Option<Cmd> {
     let key = ShortcutKey::from_event(key, mods);
     shortcuts.iter().rev().find(|sc| sc.key == key).map(|sc| {

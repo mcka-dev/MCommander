@@ -4,6 +4,7 @@ use std::io::{self, Read, Write};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver};
+mod large;
 
 const READ_LIMIT: u64 = 8 * 1024 * 1024;
 const EDIT_LIMIT: usize = 1024 * 1024;
@@ -119,6 +120,10 @@ struct Comparison {
     binary: bool,
     current: usize,
     show_changed: bool,
+    context_lines: usize,
+    case_sensitive: bool,
+    ignore_spaces: bool,
+    ignore_frequent: bool,
     editing: bool,
     scroll_to: Option<usize>,
     undo: Vec<(usize, String)>,
@@ -132,6 +137,7 @@ impl Comparison {
         let mut comparison = Self {
             files, binary, hunks: Vec::new(), rows: Vec::new(), offsets: [Vec::new(), Vec::new()],
             current: 0, show_changed: false, editing: false, scroll_to: None, undo: Vec::new(),
+            context_lines: 0, case_sensitive: true, ignore_spaces: false, ignore_frequent: false,
         };
         comparison.rebuild();
         Ok(comparison)
@@ -146,15 +152,22 @@ impl Comparison {
             let a = self.files[0].original.chunks(HEX_WIDTH).collect::<Vec<_>>();
             let b = self.files[1].original.chunks(HEX_WIDTH).collect::<Vec<_>>();
             self.hunks = hex_changes(&a, &b);
-            self.rows = aligned_rows(&self.hunks, [a.len(), b.len()], self.show_changed);
+            self.rows = aligned_rows(&self.hunks, [a.len(), b.len()], self.show_changed, self.context_lines);
         } else {
             self.offsets = self.files.each_ref().map(|file| {
                 std::iter::once(0).chain(file.text.match_indices('\n').map(|(index, _)| index + 1)).collect()
             });
             let a: Vec<_> = self.files[0].text.split('\n').collect();
             let b: Vec<_> = self.files[1].text.split('\n').collect();
-            self.hunks = text_changes(&a, &b);
-            self.rows = aligned_rows(&self.hunks, [a.len(), b.len()], self.show_changed);
+            self.hunks = if self.case_sensitive && !self.ignore_spaces {
+                text_changes(&a, &b, self.ignore_frequent)
+            } else {
+                let normalized = [&a, &b].map(|lines| lines.iter()
+                    .map(|line| comparison_line(line, self.case_sensitive, self.ignore_spaces)).collect::<Vec<_>>());
+                let [left, right] = normalized.each_ref().map(|lines| lines.iter().map(String::as_str).collect::<Vec<_>>());
+                text_changes(&left, &right, self.ignore_frequent)
+            };
+            self.rows = aligned_rows(&self.hunks, [a.len(), b.len()], self.show_changed, self.context_lines);
         }
         self.current = self.current.min(self.hunks.len().saturating_sub(1));
     }
@@ -207,14 +220,23 @@ fn hex_changes(left: &[&[u8]], right: &[&[u8]]) -> Vec<Hunk> {
     changes
 }
 
-fn text_changes(left: &[&str], right: &[&str]) -> Vec<Hunk> {
+fn comparison_line(line: &str, case_sensitive: bool, ignore_spaces: bool) -> String {
+    let line = if ignore_spaces {
+        line.split_whitespace().collect::<Vec<_>>().join(" ")
+    } else {
+        line.to_owned()
+    };
+    if case_sensitive { line } else { line.to_lowercase() }
+}
+
+fn text_changes(left: &[&str], right: &[&str], ignore_frequent: bool) -> Vec<Hunk> {
     let prefix = left.iter().zip(right).take_while(|(a, b)| a == b).count();
     let suffix = left[prefix..].iter().rev().zip(right[prefix..].iter().rev()).take_while(|(a, b)| a == b).count();
     let a = &left[prefix..left.len() - suffix];
     let b = &right[prefix..right.len() - suffix];
     if a.is_empty() && b.is_empty() { return Vec::new(); }
     let end = (prefix + a.len(), prefix + b.len());
-    if a.len().saturating_mul(b.len()) > 2_000_000 {
+    if a.len().saturating_mul(b.len()) > 2_000_000 || ignore_frequent {
         return anchored_changes(a, b, prefix);
     }
     let cols = b.len() + 1;
@@ -266,12 +288,14 @@ fn push_hunk(changes: &mut Vec<Hunk>, from: (usize, usize), to: (usize, usize)) 
     if from != to { changes.push(Hunk { left: from.0..to.0, right: from.1..to.1 }); }
 }
 
-fn aligned_rows(changes: &[Hunk], ends: [usize; 2], only_changes: bool) -> Vec<Row> {
+fn aligned_rows(changes: &[Hunk], ends: [usize; 2], only_changes: bool, context: usize) -> Vec<Row> {
     let mut rows = Vec::new();
     let mut at = [0, 0];
     for hunk in changes {
-        if !only_changes {
-            for (l, r) in (at[0]..hunk.left.start).zip(at[1]..hunk.right.start) {
+        for (i, (l, r)) in (at[0]..hunk.left.start).zip(at[1]..hunk.right.start).enumerate() {
+            let near_previous = at != [0, 0] && i < context;
+            let near_next = hunk.left.start - l <= context;
+            if !only_changes || near_previous || near_next {
                 rows.push(Row { index: [Some(l), Some(r)], changed: false });
             }
         }
@@ -284,21 +308,26 @@ fn aligned_rows(changes: &[Hunk], ends: [usize; 2], only_changes: bool) -> Vec<R
         }
         at = [hunk.left.end, hunk.right.end];
     }
-    if !only_changes {
-        for (l, r) in (at[0]..ends[0]).zip(at[1]..ends[1]) {
-            rows.push(Row { index: [Some(l), Some(r)], changed: false });
-        }
+    let after = (at[0]..ends[0]).zip(at[1]..ends[1]);
+    let limit = if !only_changes { usize::MAX } else if changes.is_empty() { 0 } else { context };
+    for (l, r) in after.take(limit) {
+        rows.push(Row { index: [Some(l), Some(r)], changed: false });
     }
     rows
 }
 
 pub(crate) struct CompareView {
     paths: [String; 2],
-    current: Option<Comparison>,
-    loading: Option<Receiver<Result<Comparison, String>>>,
+    current: Option<Loaded>,
+    loading: Option<Receiver<Result<Loaded, String>>>,
     status: String,
     confirm: Option<bool>,
     read_only: bool,
+}
+
+enum Loaded {
+    Standard(Comparison),
+    Large(large::View),
 }
 
 impl CompareView {
@@ -323,14 +352,16 @@ impl CompareView {
         self.loading = Some(receiver);
         self.status = "Comparing files…".into();
         std::thread::spawn(move || {
-            let result = Comparison::open(paths).map_err(|error| error.to_string());
+            let oversized = paths.iter().any(|path| path.metadata().is_ok_and(|info| info.len() > READ_LIMIT));
+            let result = if oversized { large::View::open(paths).map(Loaded::Large) }
+                else { Comparison::open(paths).map(Loaded::Standard) }.map_err(|error| error.to_string());
             let _ = sender.send(result);
             ctx.request_repaint();
         });
     }
 
     fn dirty(&self) -> bool {
-        self.current.as_ref().is_some_and(|comparison| comparison.files.iter().any(Document::changed))
+        matches!(&self.current, Some(Loaded::Standard(comparison)) if comparison.files.iter().any(Document::changed))
     }
 
     pub fn close_requested(&mut self) -> bool {
@@ -348,7 +379,10 @@ impl CompareView {
             match result {
                 Ok(mut comparison) => {
                     self.status.clear();
-                    comparison.jump(0);
+                    match &mut comparison {
+                        Loaded::Standard(view) => view.jump(0),
+                        Loaded::Large(view) => view.find_first(ui.ctx()),
+                    }
                     self.current = Some(comparison);
                 }
                 Err(error) => self.status = error,
@@ -359,7 +393,7 @@ impl CompareView {
             match crate::dialogs::buttons(ui, &["Save changes", "Discard changes", "Cancel"], Some(2)) {
                 Some(0) => {
                     self.confirm = None;
-                    if let Some(comp) = &mut self.current {
+                    if let Some(Loaded::Standard(comp)) = &mut self.current {
                         for doc in &mut comp.files {
                             if let Err(error) = doc.save() {
                                 self.status = format!("{} · {error}", doc.path.display());
@@ -391,7 +425,10 @@ impl CompareView {
         }
         if !self.status.is_empty() { ui.label(&self.status); }
         if let Some(comp) = self.current.as_mut().filter(|_| self.loading.is_none()) {
-            comp.draw(ui, pal, &mut self.status, self.read_only);
+            match comp {
+                Loaded::Standard(view) => view.draw(ui, pal, &mut self.status, self.read_only),
+                Loaded::Large(view) => view.draw(ui, pal),
+            }
         }
         crate::dialogs::buttons(ui, &["Close"], None).is_some() && self.close_requested()
     }
@@ -410,9 +447,22 @@ impl Comparison {
             if !edit.changed() && editable && ui.input_mut(|input| input.consume_key(Modifiers::NONE, Key::F6)) {
                 self.editing = !self.editing;
             }
-            if !self.editing && ui.checkbox(&mut self.show_changed, "Only differences").changed() { self.rebuild(); }
+            if !self.editing {
+                let only = ui.checkbox(&mut self.show_changed, "Only differences").changed();
+                let context = self.show_changed && ui.add(egui::DragValue::new(&mut self.context_lines)
+                    .range(0..=50).suffix(" context lines")).changed();
+                if only || context { self.rebuild(); self.jump(0); }
+            }
             ui.label(if enabled { format!("{} of {} differences", self.current + 1, self.hunks.len()) } else { "Files are identical".into() });
         });
+        if !self.binary {
+            ui.horizontal_wrapped(|ui| {
+                let case = ui.checkbox(&mut self.case_sensitive, "Case sensitive").changed();
+                let spaces = ui.checkbox(&mut self.ignore_spaces, "Ignore repeated spaces").changed();
+                let frequent = ui.checkbox(&mut self.ignore_frequent, "Ignore frequent lines").changed();
+                if case || spaces || frequent { self.rebuild(); self.jump(0); }
+            });
+        }
         let height = (ui.available_height() - 112.0).clamp(128.0, 620.0);
         if self.editing {
             ui.horizontal_wrapped(|ui| {
@@ -470,11 +520,30 @@ mod tests {
 
     #[test]
     fn compares_insertions_and_separate_binary_differences() {
-        let text = text_changes(&["one", "two", "three", "four"], &["one", "inserted", "two", "three", "replaced"]);
+        let text = text_changes(&["one", "two", "three", "four"], &["one", "inserted", "two", "three", "replaced"], false);
         assert_eq!(text, [Hunk { left: 1..1, right: 1..2 }, Hunk { left: 3..4, right: 4..5 }]);
         let a = [b"a".as_slice(), b"b".as_slice(), b"c".as_slice()];
         let b = [b"y".as_slice(), b"b".as_slice(), b"z".as_slice()];
         assert_eq!(hex_changes(&a, &b).len(), 2);
+    }
+
+    #[test]
+    fn comparison_options_match_case_and_spacing_but_keep_the_original_context() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = [dir.path().join("left.txt"), dir.path().join("right.txt")];
+        std::fs::write(&paths[0], "header\n  TeSt   текст  \nfirst\nend\nfooter").unwrap();
+        std::fs::write(&paths[1], "header\ntest текст\nsecond\nend\nfooter").unwrap();
+        let mut comparison = Comparison::open(paths).unwrap();
+        assert_eq!(comparison.hunks, [Hunk { left: 1..3, right: 1..3 }]);
+        comparison.case_sensitive = false;
+        comparison.ignore_spaces = true;
+        comparison.show_changed = true;
+        comparison.context_lines = 1;
+        comparison.rebuild();
+        assert_eq!(comparison.hunks, [Hunk { left: 2..3, right: 2..3 }]);
+        assert_eq!(comparison.rows.iter().map(|row| row.changed).collect::<Vec<_>>(), [false, true, false]);
+        assert!(comparison.line(0, 1).ends_with("  TeSt   текст  "));
+        assert!(!comparison.files[0].changed() && !comparison.files[1].changed());
     }
 
     #[test]

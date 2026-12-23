@@ -1,6 +1,7 @@
 //! Lister (F3): a separate window that shows a file as text, hex or image.
 
 use crate::theme::Palette;
+use crate::ops::Source;
 use egui::{Align2, Color32, FontId, Key, PointerButton, Rect, Sense, Stroke, ViewportBuilder, ViewportId, pos2, vec2};
 use std::borrow::Cow;
 use std::fs::File;
@@ -8,6 +9,8 @@ use std::io::{self, BufReader, Read, Seek, SeekFrom};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, Receiver};
 use unicode_segmentation::UnicodeSegmentation;
 
 const TEXT_CAP: u64 = 32 * 1024 * 1024;
@@ -25,6 +28,73 @@ pub enum Mode {
 struct TextPosition {
     line: usize,
     byte: usize,
+}
+
+type PageMatch = Option<(u64, Range<usize>)>;
+
+struct TextSearch {
+    result: Receiver<io::Result<PageMatch>>,
+    cancel: Arc<AtomicBool>,
+}
+
+struct ProviderSequence {
+    items: Vec<Source>,
+    index: usize,
+    load: Option<ProviderLoad>,
+}
+
+struct ProviderLoad {
+    result: Receiver<io::Result<(PathBuf, ViewerFile)>>,
+    cancel: Arc<crate::remote::Cancellation>,
+}
+
+impl Drop for ProviderLoad {
+    fn drop(&mut self) {
+        self.cancel.cancel();
+    }
+}
+
+fn provider_display(source: &Source) -> PathBuf {
+    match source {
+        Source::Fs(path) => path.clone(),
+        Source::Archive { archive, inner, .. } => archive.join(inner),
+        Source::Remote { conn, path, .. } => PathBuf::from(format!("{}{path}", conn.url_prefix())),
+    }
+}
+
+fn read_provider_file(source: &Source, cancel: &Arc<crate::remote::Cancellation>) -> io::Result<ViewerFile> {
+    if let Source::Fs(path) = source { return ViewerFile::open(path); }
+    let mut file = tempfile::tempfile()?;
+    match source {
+        Source::Archive { archive, inner, is_dir: false } => {
+            let index = crate::archive::ArchiveIndex::open(archive)?;
+            let mut found = false;
+            crate::archive::for_each_entry(&index, &|name| name == inner, &mut |item, reader| {
+                let mut buffer = vec![0; 128 * 1024];
+                crate::ops::extraction::write_entry(reader, &mut file, &mut buffer, item.size, |_, _| !cancel.is_cancelled())?;
+                found = true;
+                Ok(false)
+            }, cancel.flag())?;
+            if !found { return Err(io::ErrorKind::NotFound.into()); }
+        }
+        Source::Remote { conn, path, is_dir: false, size, .. } => {
+            let mut session = crate::remote::JobSession::open_cancellable(conn, cancel.clone())?;
+            session.call_once(|provider| provider.download(path, &mut file, &mut |_| !cancel.is_cancelled()))?;
+            if file.metadata()?.len() != *size {
+                return Err(io::Error::other("Downloaded data differs from the listed file size."));
+            }
+        }
+        _ => return Err(io::Error::other("The selected item is a directory.")),
+    }
+    cancel.check()?;
+    file.rewind()?;
+    ViewerFile::read(file)
+}
+
+impl Drop for TextSearch {
+    fn drop(&mut self) {
+        self.cancel.store(true, Ordering::Relaxed);
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -212,6 +282,31 @@ fn read_text_page(file: &mut File, size: u64, index: u64, code_page: u32) -> io:
     Ok((start, bytes))
 }
 
+fn search_text_pages(file: &Mutex<File>, size: u64, page: u64, cp: u32, at: usize, backwards: bool,
+    regex: &regex::Regex, cancel: &AtomicBool) -> io::Result<PageMatch> {
+    let total = size.div_ceil(TEXT_PAGE_BYTES);
+    for step in 0..=total {
+        if cancel.load(Ordering::Relaxed) {
+            return Err(io::ErrorKind::Interrupted.into());
+        }
+        let index = if backwards { (page + total - step) % total } else { (page + step) % total };
+        let (offset, bytes) = read_text_page(&mut file.lock().unwrap(), size, index, cp)?;
+        let bom = if offset == 0 { matching_bom(&bytes, cp) } else { 0 };
+        let text = decode_forced(&bytes[bom..], cp).replace("\r\n", "\n").replace('\r', "\n");
+        let hits = regex.find_iter(&text).filter(|m| !m.is_empty() && if step == 0 {
+            (m.start() < at) == backwards
+        } else if step == total {
+            (m.start() >= at) == backwards
+        } else {
+            true
+        });
+        if let Some(hit) = if backwards { hits.last() } else { hits.into_iter().next() } {
+            return Ok(Some((index, hit.range())));
+        }
+    }
+    Ok(None)
+}
+
 const CODE_PAGES: &[(Option<u32>, &str)] = &[
     (None, "Automatic"), (Some(65001), "UTF-8"), (Some(1200), "UTF-16 LE"),
     (Some(1201), "UTF-16 BE"), (Some(0), "ANSI"), (Some(1), "OEM"),
@@ -293,6 +388,17 @@ impl ViewerWindow {
         self.state.lock().unwrap().sequence = Some(paths);
     }
 
+    pub(crate) fn open_provider_sequence(ctx: &egui::Context, id: u64, items: Vec<Source>, pal: &Palette, code_page: Option<u32>) -> io::Result<Self> {
+        let first = items.first().ok_or(io::ErrorKind::NotFound)?;
+        let window = Self::open(id, provider_display(first), ViewerFile::read(tempfile::tempfile()?)?, pal, code_page);
+        {
+            let mut viewer = window.state.lock().unwrap();
+            viewer.provider_sequence = Some(ProviderSequence { items, index: 0, load: None });
+            viewer.load_provider(ctx, 0);
+        }
+        Ok(window)
+    }
+
     /// Keeps the window alive for this frame. Returns false once it was closed.
     pub fn show(&mut self, ctx: &egui::Context, pal: &Palette) -> bool {
         let title = {
@@ -329,6 +435,7 @@ pub struct Viewer {
     closed: bool,
     path: PathBuf,
     sequence: Option<Vec<PathBuf>>,
+    provider_sequence: Option<ProviderSequence>,
     mode: Mode,
     size: u64,
     head: Vec<u8>,
@@ -363,9 +470,10 @@ pub struct Viewer {
     find_hex: bool,
     hex_found: Option<Range<u64>>,
     found: Option<(TextPosition, TextPosition)>,
+    file_search: Option<TextSearch>,
     message: String,
     open_error: Option<(PathBuf, io::Error)>,
-    file: File,
+    file: Arc<Mutex<File>>,
     hex_cache: (u64, Vec<u8>),
 }
 
@@ -377,6 +485,7 @@ impl Viewer {
             closed: false,
             path,
             sequence: None,
+            provider_sequence: None,
             mode: Mode::Text,
             size: 0,
             head: Vec::new(),
@@ -410,9 +519,10 @@ impl Viewer {
             find_hex: false,
             hex_found: None,
             found: None,
+            file_search: None,
             message: String::new(),
             open_error: None,
-            file: source.file,
+            file: Arc::new(Mutex::new(source.file)),
             hex_cache: (u64::MAX, Vec::new()),
         };
         v.set_preview(source.size, source.head);
@@ -421,11 +531,12 @@ impl Viewer {
 
     fn load(&mut self, path: PathBuf, source: ViewerFile) {
         self.path = path;
-        self.file = source.file;
+        self.file = Arc::new(Mutex::new(source.file));
         self.set_preview(source.size, source.head);
     }
 
     fn set_preview(&mut self, size: u64, head: Vec<u8>) {
+        self.file_search = None;
         self.size = size;
         self.head = head;
         self.paged = size > TEXT_CAP;
@@ -483,8 +594,10 @@ impl Viewer {
     }
 
     fn load_page(&mut self, index: u64) {
+        self.file_search = None;
         let index = index.min(self.size.div_ceil(TEXT_PAGE_BYTES).saturating_sub(1));
-        match read_text_page(&mut self.file, self.size, index, self.code_page.unwrap_or(self.auto_code_page)) {
+        let page = read_text_page(&mut self.file.lock().unwrap(), self.size, index, self.code_page.unwrap_or(self.auto_code_page));
+        match page {
             Ok((offset, bytes)) => {
                 self.text_page = index;
                 self.page_offset = offset;
@@ -526,6 +639,7 @@ impl Viewer {
         if self.code_page == cp || cp.is_some_and(|id| !code_page_supported(id)) {
             return;
         }
+        self.file_search = None;
         self.top_source = if self.mode == Mode::Text { self.visual.get(self.top).map(|&(line, from, _)| (line, from)) } else { None };
         self.code_page = cp;
         self.encoding_changed = true;
@@ -536,6 +650,12 @@ impl Viewer {
     }
 
     fn next_file(&mut self, ctx: &egui::Context, delta: isize) {
+        if let Some(sequence) = &self.provider_sequence {
+            if let Some(index) = sequence.index.checked_add_signed(delta).filter(|&index| index < sequence.items.len()) {
+                self.load_provider(ctx, index);
+            }
+            return;
+        }
         if let Some(paths) = &self.sequence {
             let next = paths.iter().position(|path| *path == self.path)
                 .and_then(|index| index.checked_add_signed(delta)).and_then(|index| paths.get(index)).cloned();
@@ -552,6 +672,41 @@ impl Viewer {
                 let path = files.swap_remove(j as usize);
                 self.open_next(ctx, path);
             }
+        }
+    }
+
+    fn load_provider(&mut self, ctx: &egui::Context, index: usize) {
+        let Some(sequence) = self.provider_sequence.as_mut() else { return };
+        let source = sequence.items[index].clone();
+        let (send, result) = mpsc::channel();
+        let cancel = Arc::new(crate::remote::Cancellation::default());
+        let active = cancel.clone();
+        let ctx = ctx.clone();
+        let id = self.id;
+        sequence.index = index;
+        sequence.load = Some(ProviderLoad { result, cancel });
+        self.file_search = None;
+        self.message = format!("Loading {}…", source.name());
+        std::thread::spawn(move || {
+            let result = read_provider_file(&source, &active).map(|file| (provider_display(&source), file));
+            let _ = send.send(result);
+            ctx.request_repaint_of(id);
+            ctx.request_repaint_of(ViewportId::ROOT);
+        });
+    }
+
+    fn poll_provider(&mut self) {
+        let Some(sequence) = self.provider_sequence.as_mut() else { return };
+        let Some(load) = sequence.load.as_ref() else { return };
+        let result = match load.result.try_recv() {
+            Ok(result) => result,
+            Err(mpsc::TryRecvError::Empty) => return,
+            Err(mpsc::TryRecvError::Disconnected) => Err(io::Error::other("The viewer stopped before receiving the file.")),
+        };
+        sequence.load = None;
+        match result {
+            Ok((path, file)) => self.load(path, file),
+            Err(error) => self.message = format!("Could not load {} ({error})", sequence.items[sequence.index].name()),
         }
     }
 
@@ -608,8 +763,8 @@ impl Viewer {
         let block = offset / 65536 * 65536;
         if self.hex_cache.0 != block {
             let mut buf = vec![0u8; 65536 + 4096];
-            let n = self.file.seek(SeekFrom::Start(block))
-                .and_then(|_| self.file.read(&mut buf)).unwrap_or(0);
+            let mut file = self.file.lock().unwrap();
+            let n = file.seek(SeekFrom::Start(block)).and_then(|_| file.read(&mut buf)).unwrap_or(0);
             buf.truncate(n);
             self.hex_cache = (block, buf);
         }
@@ -618,7 +773,13 @@ impl Viewer {
         data.get(start..).map(|data| &data[..len.min(data.len())]).unwrap_or_default()
     }
 
+    #[cfg(test)]
     fn find_next(&mut self, backwards: bool) {
+        self.search_next(backwards, None);
+    }
+
+    fn search_next(&mut self, backwards: bool, ctx: Option<&egui::Context>) {
+        self.file_search = None;
         if self.find.is_empty() {
             return;
         }
@@ -638,6 +799,21 @@ impl Viewer {
             let (line, byte, _) = self.visual.get(self.top).copied().unwrap_or((0, 0, 0));
             TextPosition { line, byte }
         }, |(first, end)| if backwards { first } else { end });
+        if self.paged && let Some(ctx) = ctx {
+            let at = self.lines.iter().take(start.line).map(|line| line.len() + 1).sum::<usize>() + start.byte;
+            let (send, result) = mpsc::channel();
+            let cancel = Arc::new(AtomicBool::new(false));
+            let active = cancel.clone();
+            let (file, size, page, cp) = (self.file.clone(), self.size, self.text_page, self.code_page.unwrap_or(self.auto_code_page));
+            let (ctx, id) = (ctx.clone(), self.id);
+            self.file_search = Some(TextSearch { result, cancel });
+            self.message = "Searching file…".into();
+            std::thread::spawn(move || {
+                let _ = send.send(search_text_pages(&file, size, page, cp, at, backwards, &regex, &active));
+                ctx.request_repaint_of(id);
+            });
+            return;
+        }
         let matched = if find.contains('\n') || self.find_regex {
             let document = self.lines.join("\n");
             let mut line_start = 0usize;
@@ -684,13 +860,50 @@ impl Viewer {
             else { format!("\"{}\" not found", self.find) };
     }
 
+    fn poll_text_search(&mut self) {
+        let Some(search) = &self.file_search else { return };
+        let result = match search.result.try_recv() {
+            Ok(result) => result,
+            Err(mpsc::TryRecvError::Empty) => return,
+            Err(mpsc::TryRecvError::Disconnected) => Err(io::Error::other("The search stopped before returning a result.")),
+        };
+        self.file_search = None;
+        match result {
+            Ok(Some((page, hit))) => {
+                if page != self.text_page {
+                    self.load_page(page);
+                }
+                if !self.message.is_empty() && self.text_page != page { return; }
+                let position = |mut at: usize| {
+                    for (line, text) in self.lines.iter().enumerate() {
+                        if at <= text.len() {
+                            return TextPosition { line, byte: text.floor_char_boundary(at) };
+                        }
+                        at -= text.len() + 1;
+                    }
+                    TextPosition { line: self.lines.len().saturating_sub(1), byte: self.lines.last().map_or(0, String::len) }
+                };
+                let selection = (position(hit.start), position(hit.end));
+                self.sel = Some(selection);
+                self.found = Some(selection);
+                self.mode = Mode::Text;
+                self.top_source = Some((selection.0.line, selection.0.byte));
+                self.visual_cols = 0;
+                self.message.clear();
+            }
+            Ok(None) => self.message = format!("\"{}\" not found", self.find),
+            Err(error) => self.message = error.to_string(),
+        }
+    }
+
     fn find_hex_next(&mut self, backwards: bool) -> Result<(), String> {
         let needle = hex_pattern(&self.find)?;
         let here = if self.mode == Mode::Hex { self.top as u64 * HEX_ROW_BYTES } else { 0 };
         let at = self.hex_found.as_ref().map_or(here, |m| if backwards { m.start } else { m.end });
         let mut ranges = if backwards { [0..at, at..self.size] } else { [at..self.size, 0..at] };
         for range in &mut ranges {
-            if let Some(start) = find_bytes(&mut self.file, self.size, &needle, range.clone(), backwards).map_err(|e| e.to_string())? {
+            let found = find_bytes(&mut self.file.lock().unwrap(), self.size, &needle, range.clone(), backwards).map_err(|e| e.to_string())?;
+            if let Some(start) = found {
                 let end = start + needle.len() as u64;
                 self.hex_found = Some(start..end);
                 self.hex_sel = Some((start, end));
@@ -803,10 +1016,12 @@ impl Viewer {
     }
 
     fn read_hex_selection(&mut self, range: Range<u64>) -> std::io::Result<Cow<'_, [u8]>> {
-        if range.end <= self.head.len() as u64 {
-            return Ok(Cow::Borrowed(&self.head[range.start as usize..range.end as usize]));
+        if range.start >= self.page_offset && range.end <= self.page_offset + self.head.len() as u64 {
+            let start = (range.start - self.page_offset) as usize;
+            let end = (range.end - self.page_offset) as usize;
+            return Ok(Cow::Borrowed(&self.head[start..end]));
         }
-        let file = &mut self.file;
+        let mut file = self.file.lock().unwrap();
         file.seek(SeekFrom::Start(range.start))?;
         let mut bytes = vec![0; (range.end - range.start) as usize];
         file.read_exact(&mut bytes)?;
@@ -914,6 +1129,8 @@ impl Viewer {
                 self.close(&ctx);
                 return;
             }
+            self.poll_text_search();
+            self.poll_provider();
             self.handle_keys(&ctx);
             if self.closed {
                 return;
@@ -952,7 +1169,9 @@ impl Viewer {
         let pressed = |k: Key| ctx.input(|i| i.key_pressed(k));
         let mods = ctx.input(|i| i.modifiers);
         if pressed(Key::Escape) {
-            if self.find_open {
+            if self.file_search.take().is_some() {
+                self.message.clear();
+            } else if self.find_open {
                 self.find_open = false;
             } else {
                 self.close(ctx);
@@ -985,7 +1204,7 @@ impl Viewer {
             self.find_focus = true;
         }
         if pressed(Key::F3) || pressed(Key::F5) || (mods.shift && pressed(Key::F7)) {
-            self.find_next(mods.shift && !pressed(Key::F7) || mods.ctrl);
+            self.search_next(mods.shift && !pressed(Key::F7) || mods.ctrl, Some(ctx));
         }
         if mods.ctrl && pressed(Key::A) {
             if self.mode == Mode::Hex {
@@ -1116,11 +1335,14 @@ impl Viewer {
                 changed |= ui.checkbox(&mut self.find_regex, "RegEx").changed();
             }
             if changed {
+                if self.file_search.take().is_some() {
+                    self.message.clear();
+                }
                 self.found = None;
                 self.hex_found = None;
             }
             if !close && (find.clicked() || crate::dialogs::default_enter(ui)) {
-                self.find_next(false);
+                self.search_next(false, Some(ui.ctx()));
             }
             if close {
                 self.find_open = false;
@@ -1372,8 +1594,9 @@ impl Viewer {
     fn draw_image(&mut self, ui: &mut egui::Ui, rect: Rect, pal: &Palette) {
         if self.image.is_none() {
             let decoded = (|| {
-                self.file.rewind()?;
-                let mut reader = image::ImageReader::new(BufReader::new(&mut self.file));
+                let mut file = self.file.lock().unwrap();
+                file.rewind()?;
+                let mut reader = image::ImageReader::new(BufReader::new(&mut *file));
                 if let Ok(format) = image::ImageFormat::from_path(&self.path) {
                     reader.set_format(format);
                 }
@@ -1818,6 +2041,41 @@ mod tests {
     }
 
     #[test]
+    fn lister_provider_sequence_reads_only_chosen_zip_members_and_navigates_both_ways() {
+        use std::{io::Write, time::{Duration, Instant}};
+        let dir = tempfile::tempdir().unwrap();
+        let archive = dir.path().join("archive.zip");
+        let mut zip = zip::ZipWriter::new(File::create(&archive).unwrap());
+        for name in ["dir/one.txt", "dir/skipped.txt", "dir/two.txt"] {
+            zip.start_file(name, zip::write::SimpleFileOptions::default()).unwrap();
+            zip.write_all(name.as_bytes()).unwrap();
+        }
+        zip.finish().unwrap();
+        let sequence = ["dir/one.txt", "dir/two.txt"].into_iter().map(|name| Source::Archive {
+            archive: archive.clone(), inner: name.into(), is_dir: false,
+        }).collect();
+        let ctx = egui::Context::default();
+        let window = ViewerWindow::open_provider_sequence(&ctx, 7, sequence, &Palette::light(), None).unwrap();
+        let mut viewer = window.state.lock().unwrap();
+        let wait = |viewer: &mut Viewer| {
+            let deadline = Instant::now() + Duration::from_secs(8);
+            while viewer.provider_sequence.as_ref().unwrap().load.is_some() {
+                viewer.poll_provider();
+                assert!(Instant::now() < deadline);
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        };
+        wait(&mut viewer);
+        assert_eq!(viewer.lines, ["dir/one.txt"]);
+        viewer.next_file(&ctx, 1);
+        wait(&mut viewer);
+        assert_eq!(viewer.lines, ["dir/two.txt"]);
+        viewer.next_file(&ctx, -1);
+        wait(&mut viewer);
+        assert_eq!(viewer.lines, ["dir/one.txt"]);
+    }
+
+    #[test]
     fn binary_detection_and_decoding() {
         assert!(!looks_binary(b"hello\r\nworld\t!"));
         assert!(looks_binary(&[0u8, 1, 2, 3, 0, 0, 5, 6, 7, 0]));
@@ -1889,5 +2147,36 @@ mod tests {
         assert_eq!(decode_forced(b"\x1f\x04", 1200), "П");
         assert_eq!(decode_forced(b"\x04\x1f", 1201), "П");
         assert_eq!(decode_forced("П".as_bytes(), 65001), "П");
+    }
+    #[test]
+    fn lister_searches_later_text_pages_at_offsets_beyond_two_gibibytes() {
+        use std::{io::Write, os::windows::io::AsRawHandle, time::{Duration, Instant}};
+        use windows::Win32::{Foundation::HANDLE, System::{IO::DeviceIoControl, Ioctl::FSCTL_SET_SPARSE}};
+        let mut file = tempfile::NamedTempFile::new().unwrap();
+        let mut returned = 0;
+        unsafe {
+            DeviceIoControl(HANDLE(file.as_file().as_raw_handle()), FSCTL_SET_SPARSE,
+                None, 0, None, 0, Some(&mut returned), None).unwrap();
+        }
+        let page = 2049;
+        let address = page * TEXT_PAGE_BYTES;
+        file.seek(SeekFrom::Start(address)).unwrap();
+        file.write_all("Первая строка\r\nПример найден\r\n".as_bytes()).unwrap();
+        file.flush().unwrap();
+        let path = file.path().to_owned();
+        let ctx = egui::Context::default();
+        let mut viewer = Viewer::new(ViewportId::ROOT, path.clone(), ViewerFile::open(&path).unwrap(), Palette::light());
+        viewer.mode = Mode::Text;
+        viewer.load_page(page - 1);
+        viewer.find = "пример найден".into();
+        viewer.search_next(false, Some(&ctx));
+        let deadline = Instant::now() + Duration::from_secs(8);
+        while viewer.file_search.is_some() {
+            viewer.poll_text_search();
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(viewer.page_offset, address);
+        assert_eq!(viewer.selected_text().as_deref(), Some("Пример найден"));
     }
 }

@@ -63,7 +63,7 @@ impl Default for Rules {
 pub enum RenameResult {
     Open,
     Close,
-    Done(String),
+    Done { message: String, changed: usize },
     Error(String),
 }
 
@@ -147,6 +147,11 @@ fn two(v: u32) -> String {
 
 /// Expands placeholders: [N] [N2-5] [N2,3] [E] [C] [C10+5:3] [P] [G] [Y] [M] [D] [h] [m] [s] [[.
 pub fn expand(mask: &str, path: &Path, e: &FileEntry, index: usize, rules: &Rules) -> String {
+    expand_with_content(mask, path, e, index, rules, None).expect("only WDX substitutions can fail")
+}
+
+fn expand_with_content(mask: &str, path: &Path, e: &FileEntry, index: usize, rules: &Rules,
+    mut content: Option<&mut dyn FnMut(crate::plugins::content::Reference) -> Result<String, String>>) -> Result<String, String> {
     use chrono::{Datelike, Timelike};
     let (stem, ext) = crate::format::split_ext(&e.name, e.is_dir);
     let dt: Option<chrono::DateTime<chrono::Local>> = e.modified.map(Into::into);
@@ -171,6 +176,15 @@ pub fn expand(mask: &str, path: &Path, e: &FileEntry, index: usize, rules: &Rule
         let head = chars.next().unwrap_or(' ');
         let spec = chars.as_str();
         let value = match head {
+            '=' => {
+                let raw = format!("[{tag}]");
+                if let Some(content) = content.as_deref_mut() {
+                    let field = crate::plugins::content::Reference::parse(&raw).ok_or("Invalid WDX field reference")?;
+                    content(field)?
+                } else {
+                    raw
+                }
+            }
             'N' if spec.is_empty() => stem.to_string(),
             'N' => substr(stem, spec),
             'E' if spec.is_empty() => ext.to_string(),
@@ -210,7 +224,7 @@ pub fn expand(mask: &str, path: &Path, e: &FileEntry, index: usize, rules: &Rule
         out.push_str(&value);
     }
     out.push_str(rest);
-    out
+    Ok(out)
 }
 
 fn apply_case(s: &str, mode: CaseMode) -> String {
@@ -266,9 +280,10 @@ fn braced_groups(replacement: &str) -> String {
 }
 
 /// Computes the new name for one entry.
-pub fn new_name(path: &Path, e: &FileEntry, index: usize, rules: &Rules) -> Result<String, String> {
-    let name = expand(&rules.name_mask, path, e, index, rules);
-    let ext = expand(&rules.ext_mask, path, e, index, rules);
+fn new_name_with_content(path: &Path, e: &FileEntry, index: usize, rules: &Rules,
+    mut content: impl FnMut(crate::plugins::content::Reference) -> Result<String, String>) -> Result<String, String> {
+    let name = expand_with_content(&rules.name_mask, path, e, index, rules, Some(&mut content))?;
+    let ext = expand_with_content(&rules.ext_mask, path, e, index, rules, Some(&mut content))?;
     let mut full = if ext.is_empty() { name } else { format!("{name}.{ext}") };
     if !rules.search.is_empty() {
         if rules.regex {
@@ -278,17 +293,9 @@ pub fn new_name(path: &Path, e: &FileEntry, index: usize, rules: &Rules) -> Resu
         } else if rules.case_sensitive {
             full = full.replace(&rules.search, &rules.replace);
         } else {
-            let lower = full.to_lowercase();
-            let needle = rules.search.to_lowercase();
-            let mut out = String::new();
-            let mut i = 0;
-            while let Some(pos) = lower[i..].find(&needle) {
-                out.push_str(&full[i..i + pos]);
-                out.push_str(&rules.replace);
-                i += pos + needle.len();
-            }
-            out.push_str(&full[i..]);
-            full = out;
+            let re = regex::RegexBuilder::new(&regex::escape(&rules.search)).case_insensitive(true)
+                .build().map_err(|error| error.to_string())?;
+            full = re.replace_all(&full, regex::NoExpand(&rules.replace)).into_owned();
         }
     }
     let full = apply_case(&full, rules.case);
@@ -304,14 +311,20 @@ pub fn new_name(path: &Path, e: &FileEntry, index: usize, rules: &Rules) -> Resu
     Ok(full)
 }
 
+#[cfg(test)]
+fn new_name(path: &Path, e: &FileEntry, index: usize, rules: &Rules) -> Result<String, String> {
+    new_name_with_content(path, e, index, rules, |_| Err("No content plugin configured".into()))
+}
+
 impl RenameTool {
     pub fn new(items: Vec<(PathBuf, FileEntry)>) -> RenameTool {
         RenameTool { items, rules: Rules::default(), focus: 2 }
     }
 
-    fn preview(&self) -> Vec<Result<String, String>> {
+    fn preview(&self, mut content: impl FnMut(&Path, &FileEntry, crate::plugins::content::Reference) -> Result<String, String>) -> Vec<Result<String, String>> {
         let results: Vec<Result<String, String>> =
-            self.items.iter().enumerate().map(|(i, (p, e))| new_name(p, e, i, &self.rules)).collect();
+            self.items.iter().enumerate()
+                .map(|(i, (p, e))| new_name_with_content(p, e, i, &self.rules, |field| content(p, e, field))).collect();
         // Flag duplicates (case-insensitive, as on NTFS).
         let mut seen = HashSet::new();
         let mut dup = HashSet::new();
@@ -333,7 +346,8 @@ impl RenameTool {
             .collect()
     }
 
-    pub fn ui(&mut self, ui: &mut Ui, pal: &Palette, undo: &mut Option<UndoBatch>) -> RenameResult {
+    pub fn ui(&mut self, ui: &mut Ui, pal: &Palette, undo: &mut Option<UndoBatch>,
+        plugins: &[crate::plugins::Plugin], cache: &mut crate::plugins::content::Cache) -> RenameResult {
         let no_focus = ui.memory(|m| m.focused().is_none());
         let r = &mut self.rules;
         egui::Grid::new("mrt").num_columns(4).spacing([10.0, 6.0]).show(ui, |ui| {
@@ -392,7 +406,10 @@ impl RenameTool {
             }
         });
         ui.add_space(6.0);
-        let preview = self.preview();
+        let preview = self.preview(|path, entry, field| {
+            cache.value(ui.ctx(), plugins, path, entry, field).ok_or("Reading content field")?
+                .and_then(|value| value.ok_or("Content field has no value".into()))
+        });
         let errors = preview.iter().filter(|p| p.is_err()).count();
         egui::Frame::new().fill(pal.list_bg).stroke(egui::Stroke::new(1.0, pal.border)).inner_margin(4.0).show(ui, |ui| {
             let height = crate::dialogs::list_height(ui, 300.0, 44.0);
@@ -433,7 +450,7 @@ impl RenameTool {
                     && let Some(batch) = undo.as_ref()
                 {
                     result = batch.restore();
-                    if matches!(result, RenameResult::Done(_)) {
+                    if matches!(result, RenameResult::Done { .. }) {
                         *undo = None;
                     }
                 }
@@ -468,11 +485,11 @@ impl RenameTool {
             return RenameResult::Close;
         }
         let result = execute_moves(plan);
-        if matches!(result, RenameResult::Done(_)) {
+        if matches!(result, RenameResult::Done { .. }) {
             *undo = history.into_iter().map(|(from, to, identity)| identity.ok().map(|id| (from, to, id)))
                 .collect::<Option<Vec<_>>>().map(UndoBatch);
-            if undo.is_none() && let RenameResult::Done(message) = result {
-                return RenameResult::Done(format!("{message}. Undo is unavailable because the file system did not report every file identity."));
+            if undo.is_none() && let RenameResult::Done { message, changed } = result {
+                return RenameResult::Done { message: format!("{message}. Undo is unavailable because the file system did not report every file identity."), changed };
             }
         }
         result
@@ -543,7 +560,7 @@ fn apply_steps(steps: &[RenameStep<'_>], mut rename: impl FnMut(&Path, &Path) ->
         }
         undo.push((to, from));
     }
-    RenameResult::Done(format!("Renamed {} file(s)", steps.len()))
+    RenameResult::Done { message: format!("Renamed {} file(s)", steps.len()), changed: steps.len() }
 }
 
 #[cfg(test)]
@@ -559,7 +576,7 @@ mod tests {
         let mut undo = None;
         {
             let tool = RenameTool::new(vec![(old.clone(), entry("old.txt"))]);
-            assert!(matches!(tool.execute(&[Ok("new.txt".into())], &mut undo), RenameResult::Done(_)));
+            assert!(matches!(tool.execute(&[Ok("new.txt".into())], &mut undo), RenameResult::Done { changed: 1, .. }));
         }
         let batch = undo.unwrap();
         std::fs::write(&old, b"unrelated").unwrap();
@@ -573,7 +590,7 @@ mod tests {
         assert_eq!(std::fs::read(&renamed).unwrap(), b"replacement");
         std::fs::remove_file(&renamed).unwrap();
         std::fs::rename(parked, &renamed).unwrap();
-        assert!(matches!(batch.restore(), RenameResult::Done(_)));
+        assert!(matches!(batch.restore(), RenameResult::Done { changed: 1, .. }));
         assert_eq!(std::fs::read(&old).unwrap(), b"original");
         assert!(!renamed.exists());
     }
@@ -595,6 +612,25 @@ mod tests {
             display: None,
             mode: None,
         }
+    }
+
+    #[test]
+    fn rename_preview_uses_the_wdx_value_and_preserves_extension() {
+        use crate::plugins::{Kind, Plugin, content::Reader, tests::build_fixture};
+        let dir = tempfile::tempdir().unwrap();
+        let plugin = Plugin { path: build_fixture(dir.path()), kind: Kind::Content, enabled: true };
+        let reader = Reader::open(&plugin).unwrap();
+        let path = dir.path().join("Старое.txt");
+        std::fs::write(&path, "original").unwrap();
+        let mut tool = RenameTool::new(vec![(path, entry("Старое.txt"))]);
+        tool.rules.name_mask = "[=fixture.Label.long]_[N]".into();
+        let cancel = std::sync::atomic::AtomicBool::new(false);
+        let preview = tool.preview(|path, _, field| reader.get(path, &field, &cancel)
+            .map_err(|error| error.to_string()).and_then(|value| value.map(|item| item.to_string()).ok_or("missing value".into())));
+        assert_eq!(preview, [Ok("Пример_Старое.txt".into())]);
+        let mut undo = None;
+        assert!(matches!(tool.execute(&preview, &mut undo), RenameResult::Done { changed: 1, .. }));
+        assert_eq!(std::fs::read(dir.path().join("Пример_Старое.txt")).unwrap(), b"original");
     }
 
     #[test]
@@ -684,7 +720,7 @@ mod tests {
         let conflict = dir.path().join(format!("~mcren0_{}_0", std::process::id()));
         std::fs::write(&conflict, b"keep").unwrap();
         let preview = vec![Ok("b.txt".to_string()), Ok("a.txt".to_string())];
-        assert!(matches!(tool.execute(&preview, &mut None), RenameResult::Done(_)));
+        assert!(matches!(tool.execute(&preview, &mut None), RenameResult::Done { changed: 2, .. }));
         assert_eq!(std::fs::read(conflict).unwrap(), b"keep");
         assert_eq!(std::fs::read(&a).unwrap(), b"B");
         assert_eq!(std::fs::read(&b).unwrap(), b"A");

@@ -1,6 +1,9 @@
 use crate::ini::Ini;
 use crate::mask::MaskSet;
+use crate::search::{EntryFilter, Preset};
+use crate::vfs::FileEntry;
 use std::path::Path;
+use std::sync::{Arc, atomic::AtomicBool};
 
 #[derive(Clone, Debug, Default)]
 pub(crate) struct Rule {
@@ -11,6 +14,7 @@ pub(crate) struct Rule {
     pub icon: String,
     pub verbs: Vec<Verb>,
     filter: MaskSet,
+    saved: Option<Arc<EntryFilter>>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -21,15 +25,37 @@ pub(crate) struct Verb {
 
 impl Rule {
     fn matches(&self, name: &str) -> bool {
-        !self.mask.trim().is_empty() && self.filter.matches(name, false)
+        !self.mask.trim().is_empty() && !self.mask.trim_start().starts_with('>') && self.filter.matches(name, false)
     }
 
     fn update_mask(&mut self) {
         self.filter = MaskSet::parse(&self.mask);
     }
+
+    fn matches_path(&self, name: &str, path: Option<&Path>) -> bool {
+        if let Some(filter) = self.saved.as_ref() {
+            let Some(path) = path else { return false };
+            path.metadata().is_ok_and(|meta| {
+                filter.matches_path(path, &meta, &AtomicBool::new(false)).unwrap_or(false)
+            })
+        } else {
+            self.matches(name)
+        }
+    }
+
+    fn bind(&mut self, presets: &[Preset]) {
+        self.saved = self.mask.trim_start().starts_with('>')
+            .then(|| EntryFilter::parse(&self.mask, presets).ok().map(Arc::new)).flatten();
+    }
 }
 
-pub(crate) fn read(ini: &Ini) -> Vec<Rule> {
+pub(crate) fn refresh_presets(rules: &mut [Rule], presets: &[Preset]) {
+    for rule in rules {
+        rule.bind(presets);
+    }
+}
+
+pub(crate) fn read(ini: &Ini, presets: &[Preset]) -> Vec<Rule> {
     (0..1000).map_while(|i| {
         let section = format!("Association{i}");
         let mask = ini.get(&section, "Mask")?.to_owned();
@@ -44,8 +70,10 @@ pub(crate) fn read(ini: &Ini) -> Vec<Rule> {
                 command: ini.get(&section, &format!("Command{i}"))?.to_owned(),
             })).collect(),
             filter: MaskSet::default(),
+            saved: None,
         };
         rule.update_mask();
+        rule.bind(presets);
         Some(rule)
     }).collect()
 }
@@ -65,31 +93,35 @@ pub(crate) fn write(ini: &mut Ini, rules: &[Rule]) {
     }
 }
 
-pub(crate) fn choose<'a>(rules: &'a [Rule], name: &str, viewer: bool, fallback: &'a str) -> &'a str {
+pub(crate) fn choose<'a>(rules: &'a [Rule], name: &str, path: Option<&Path>, viewer: bool, fallback: &'a str) -> &'a str {
     rules.iter().find_map(|rule| {
         let command = if viewer { &rule.viewer } else { &rule.editor };
-        (!command.trim().is_empty() && rule.matches(name))
+        (!command.trim().is_empty() && rule.matches_path(name, path))
             .then(|| command.as_str())
     }).unwrap_or(fallback)
 }
 
-pub(crate) fn open_command<'a>(rules: &'a [Rule], name: &str) -> Option<&'a str> {
+pub(crate) fn open_command<'a>(rules: &'a [Rule], name: &str, path: Option<&Path>) -> Option<&'a str> {
     let ext = Path::new(name).extension().unwrap_or_default();
     if ["exe", "com", "bat", "cmd", "lnk"].iter().any(|own| ext.eq_ignore_ascii_case(own)) {
         return None;
     }
     let archive = crate::archive::is_archive_name(name);
-    rules.iter().find(|rule| rule.matches(name) && !rule.open.trim().is_empty()
-        && (!archive || rule.open.starts_with("***"))).map(|rule| rule.open.trim())
+    rules.iter().find(|rule| !rule.open.trim().is_empty() && (!archive || rule.open.starts_with("***"))
+        && rule.matches_path(name, path)).map(|rule| rule.open.trim())
 }
 
-pub(crate) fn icon<'a>(rules: &'a [Rule], name: &str) -> Option<&'a str> {
-    rules.iter().find(|rule| rule.matches(name) && !rule.icon.trim().is_empty()).map(|rule| rule.icon.trim())
+pub(crate) fn icon<'a>(rules: &'a [Rule], entry: &FileEntry) -> Option<&'a str> {
+    rules.iter().find(|rule| !rule.icon.trim().is_empty() && match rule.saved.as_ref() {
+        Some(filter) if !filter.reads_contents() => filter.matches(entry, None, &AtomicBool::new(false)).unwrap_or(false),
+        Some(_) => false,
+        None => rule.matches(&entry.name),
+    }).map(|rule| rule.icon.trim())
 }
 
 pub(crate) fn menu<'a>(rules: &'a [Rule], paths: &[std::path::PathBuf]) -> &'a [Verb] {
     rules.iter().find(|rule| !rule.verbs.is_empty() && !paths.is_empty() && paths.iter().all(|path| {
-        path.file_name().is_some_and(|name| rule.matches(&name.to_string_lossy()))
+        path.file_name().is_some_and(|name| rule.matches_path(&name.to_string_lossy(), Some(path)))
     })).map_or(&[], |rule| rule.verbs.as_slice())
 }
 
@@ -143,17 +175,19 @@ fn invocation(command: &str, paths: &[std::path::PathBuf]) -> (String, String) {
     (program, arguments)
 }
 
-pub(crate) fn draw(ui: &mut egui::Ui, rules: &mut Vec<Rule>) {
+pub(crate) fn draw(ui: &mut egui::Ui, rules: &mut Vec<Rule>, presets: &[Preset]) {
     let mut action = None;
     for (index, rule) in rules.iter_mut().enumerate() {
         ui.push_id(index, |ui| {
             ui.horizontal_wrapped(|ui| {
-                ui.add(crate::text_edit::field(&mut rule.mask, 120.0).hint_text("File mask"));
+                if ui.add(crate::text_edit::field(&mut rule.mask, 160.0).hint_text("Mask or >saved search")).changed() {
+                    rule.update_mask();
+                    rule.bind(presets);
+                }
                 ui.add(crate::text_edit::field(&mut rule.viewer, 260.0).hint_text("View command"));
                 if ui.add_enabled(index > 0, egui::Button::new("Up")).clicked() { action = Some((index, true)); }
                 if ui.button("Remove").clicked() { action = Some((index, false)); }
             });
-            rule.update_mask();
             ui.add(crate::text_edit::field(&mut rule.editor, 260.0).hint_text("Edit command"));
             ui.add(crate::text_edit::field(&mut rule.open, 260.0).hint_text("Open command"));
             ui.add(crate::text_edit::field(&mut rule.icon, 260.0).hint_text("Icon file"));
@@ -189,8 +223,8 @@ mod tests {
             Rule { mask: "*.*".into(), viewer: "two.exe".into(), editor: "edit.exe".into(), ..Rule::default() },
         ];
         for rule in &mut rules { rule.update_mask(); }
-        assert_eq!(choose(&rules, "Notes.MD", true, "default.exe"), "one.exe");
-        assert_eq!(choose(&rules, "Notes.MD", false, "default.exe"), "edit.exe");
+        assert_eq!(choose(&rules, "Notes.MD", None, true, "default.exe"), "one.exe");
+        assert_eq!(choose(&rules, "Notes.MD", None, false, "default.exe"), "edit.exe");
         let path: std::path::PathBuf = r"D:\Два слова\файл.md".into();
         assert_eq!(invocation(r#""C:\Viewer Tool\view.exe" --path "%1""#, std::slice::from_ref(&path)),
             (r"C:\Viewer Tool\view.exe".into(), r#"--path "D:\Два слова\файл.md""#.into()));
@@ -200,16 +234,41 @@ mod tests {
     #[test]
     fn internal_rules_preserve_priority_executable_defaults_and_common_context_actions() {
         let ini = Ini::parse("[Association0]\nMask=*.txt\nOpen=first.exe %1\nIcon=note.ico\nVerb0=For text\nCommand0=first.exe %2\n[Association1]\nMask=*.txt *.md *.exe\nOpen=second.exe %1\nVerb0=For both\nCommand0=second.exe %2\n");
-        let rules = read(&ini);
-        assert_eq!(open_command(&rules, "note.txt"), Some("first.exe %1"));
-        assert_eq!(open_command(&rules, "real.exe"), None);
-        assert_eq!(icon(&rules, "note.txt"), Some("note.ico"));
+        let rules = read(&ini, &[]);
+        assert_eq!(open_command(&rules, "note.txt", None), Some("first.exe %1"));
+        assert_eq!(open_command(&rules, "real.exe", None), None);
+        let mut entry = FileEntry::parent_entry(None, 0);
+        entry.name = "note.txt".into();
+        entry.is_parent = false;
+        entry.is_dir = false;
+        assert_eq!(icon(&rules, &entry), Some("note.ico"));
         let paths = [r"C:\One A.txt".into(), r"C:\Two.md".into()];
         let common = menu(&rules, &paths);
         assert_eq!(common[0].title, "For both");
         assert_eq!(invocation(&common[0].command, &paths).1, r#""C:\One A.txt" "C:\Two.md""#);
         let mut saved = Ini::default();
         write(&mut saved, &rules);
-        assert_eq!(open_command(&read(&saved), "note.txt"), Some("first.exe %1"));
+        assert_eq!(open_command(&read(&saved, &[]), "note.txt", None), Some("first.exe %1"));
+    }
+
+    #[test]
+    fn saved_search_priority_applies_to_open_edit_and_actions_on_every_target() {
+        let dir = tempfile::tempdir().unwrap();
+        let first = dir.path().join("first.txt");
+        let second = dir.path().join("second.txt");
+        std::fs::write(&first, "important").unwrap();
+        std::fs::write(&second, "ordinary").unwrap();
+        let preset = Preset { name: "Notes".into(), start: None, criteria: crate::search::Criteria {
+            pattern: "*.txt".into(), use_text: true, text: "important".into(), ..Default::default()
+        } };
+        let ini = Ini::parse("[Association0]\nMask=>Notes\nOpen=first.exe\nEditor=edit.exe\nVerb0=Matches\nCommand0=first.exe\n[Association1]\nMask=*.txt\nOpen=fallback.exe\nVerb0=Both\nCommand0=fallback.exe\n");
+        let mut rules = read(&ini, &[preset]);
+        assert_eq!(open_command(&rules, "first.txt", Some(&first)), Some("first.exe"));
+        assert_eq!(choose(&rules, "first.txt", Some(&first), false, "fallback.exe"), "edit.exe");
+        assert_eq!(open_command(&rules, "second.txt", Some(&second)), Some("fallback.exe"));
+        assert_eq!(menu(&rules, std::slice::from_ref(&first))[0].title, "Matches");
+        assert_eq!(menu(&rules, &[first.clone(), second])[0].title, "Both");
+        refresh_presets(&mut rules, &[]);
+        assert_eq!(open_command(&rules, "first.txt", Some(&first)), Some("fallback.exe"));
     }
 }

@@ -5,6 +5,8 @@ use crate::ini::Ini;
 use crate::vfs::{SortColumn, SortSpec};
 use std::path::{Path, PathBuf};
 
+mod import_report;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ThemeMode {
     Light,
@@ -127,6 +129,7 @@ pub struct Config {
     pub operation_log: crate::operation_log::Settings,
     pub lister_code_page: Option<u32>,
     pub(crate) shortcuts: Vec<crate::shortcuts::Shortcut>,
+    pub(crate) aliases: Vec<(String, String)>,
     pub space_calculates_dirs: bool,
     pub num_plus_selects_dirs: bool,
     /// Total Commander's mouse mode: the right button selects files and
@@ -138,6 +141,7 @@ pub struct Config {
     pub viewer: String,
     pub view_selected: bool,
     pub(crate) associations: Vec<crate::associations::Rule>,
+    pub(crate) file_colors: Vec<crate::file_colors::Rule>,
     pub terminal: String,
     pub font_family: String,
     pub font_size: f32,
@@ -150,6 +154,7 @@ pub struct Config {
     /// Widths of the Ext, Size, Date and Attr columns; Name takes the rest.
     pub columns: [f32; 4],
     pub(crate) column_sets: Vec<crate::custom_columns::Set>,
+    pub(crate) plugins: Vec<crate::plugins::Plugin>,
     /// Left panel share of the width (0..1).
     pub divider: f32,
     /// Separate folder trees: 0 none, 1 one for the active panel, 2 one per panel.
@@ -200,6 +205,7 @@ impl Default for Config {
             operation_log: crate::operation_log::Settings::default(),
             lister_code_page: None,
             shortcuts: Vec::new(),
+            aliases: Vec::new(),
             space_calculates_dirs: true,
             num_plus_selects_dirs: true,
             right_button_select: true,
@@ -208,6 +214,7 @@ impl Default for Config {
             viewer: String::new(),
             view_selected: false,
             associations: Vec::new(),
+            file_colors: Vec::new(),
             terminal: "cmd.exe".into(),
             font_family: crate::fonts::DEFAULT_UI_FONT.into(),
             font_size: 12.0,
@@ -219,6 +226,7 @@ impl Default for Config {
             show_status: true,
             columns: [100.0, 82.0, 108.0, 40.0],
             column_sets: Vec::new(),
+            plugins: Vec::new(),
             divider: 0.5,
             separate_tree: 0,
             tree_width: 160.0,
@@ -325,6 +333,7 @@ impl Config {
             _ => ThemeMode::System,
         };
         let column_sets = crate::custom_columns::read(ini);
+        let search_presets = crate::search::Preset::read(ini);
         let panel = |sec: &str, def: &PanelConfig| -> PanelConfig {
             let mut tabs = Vec::new();
             for i in 0..64 {
@@ -404,6 +413,7 @@ impl Config {
             operation_log: crate::operation_log::Settings::read(ini),
             lister_code_page: ini.get_i64("Configuration", "ListerCodePage").and_then(|v| u32::try_from(v).ok()),
             shortcuts: crate::shortcuts::read(ini),
+            aliases: crate::user_commands::aliases(ini),
             space_calculates_dirs: b("SpaceCalculatesDirs", d.space_calculates_dirs),
             num_plus_selects_dirs: b("NumPlusSelectsDirs", d.num_plus_selects_dirs),
             right_button_select: b("RightButtonSelect", d.right_button_select),
@@ -412,7 +422,8 @@ impl Config {
             editor: s("Editor", &d.editor),
             viewer: s("Viewer", &d.viewer),
             view_selected: b("ViewSelected", false),
-            associations: crate::associations::read(ini),
+            associations: crate::associations::read(ini, &search_presets),
+            file_colors: crate::file_colors::read(ini, &search_presets),
             terminal: s("Terminal", &d.terminal),
             font_family: ini.get("Configuration", "FontFamily").filter(|name| !name.is_empty()).unwrap_or(&d.font_family).to_string(),
             font_size: ini
@@ -444,6 +455,7 @@ impl Config {
             left: panel("Left", &d.left),
             right: panel("Right", &d.right),
             column_sets,
+            plugins: crate::plugins::read(ini),
             active_right: ini.get_bool("Layout", "activeright", false),
             hotlist,
             cmd_history: list("CmdHistory"),
@@ -452,7 +464,7 @@ impl Config {
                 if l.is_empty() { d.select_history.clone() } else { l }
             },
             search_history: list("SearchHistory"),
-            search_presets: crate::search::Preset::read(ini),
+            search_presets,
             imported_from: ini.get("Configuration", "ImportedFrom").map(str::to_string),
             sites: crate::remote::sites::from_ini(ini),
             ftp_history: list("FtpHistory"),
@@ -558,9 +570,14 @@ impl Config {
         ini.set("Configuration", "Viewer", &self.viewer);
         ini.set("Configuration", "ViewSelected", self.view_selected as u8);
         crate::associations::write(&mut ini, &self.associations);
+        crate::file_colors::write(&mut ini, &self.file_colors);
         crate::shortcuts::write(&mut ini, &self.shortcuts);
+        for (alias, command) in &self.aliases {
+            ini.set("Alias", alias, command);
+        }
         self.operation_log.write(&mut ini);
         crate::custom_columns::write(&mut ini, &self.column_sets);
+        crate::plugins::write(&mut ini, &self.plugins);
         ini
     }
 
@@ -596,15 +613,16 @@ impl Config {
                     "hotlist" => numbered(&lower, "name") || numbered(&lower, "path") || numbered(&lower, "target"),
                     "cmdhistory" | "selecthistory" | "searchhistory" | "ftphistory" | "ignored" => numbered(&lower, ""),
                     "shortcuts" => crate::shortcuts::owns_key(&lower),
+                    "alias" => true,
                     _ if numbered(&name, "association") && next.section(&section.name).is_some() => numbered(&lower, "verb") || numbered(&lower, "command"),
                     _ if numbered(&name, "columnset") && next.section(&section.name).is_some() =>
-                        ["field", "title", "width", "right"].iter().any(|prefix| numbered(&lower, prefix)),
-                    _ => ["site", "findpreset", "association", "columnset"].iter().any(|prefix| numbered(&name, prefix))
+                        ["field", "title", "width", "right", "expression"].iter().any(|prefix| numbered(&lower, prefix)),
+                    _ => ["site", "findpreset", "association", "columnset", "plugin", "filecolor"].iter().any(|prefix| numbered(&name, prefix))
                         && next.section(&section.name).is_none(),
                 };
                 let optional = matches!((name.as_str(), lower.as_str()),
                     ("layout", "window") | ("configuration", "importedfrom" | "listercodepage"))
-                    || (numbered(&name, "findpreset") && matches!(lower.as_str(), "text" | "depth" | "start"));
+                    || (numbered(&name, "findpreset") && matches!(lower.as_str(), "text" | "depth" | "start" | "wdxfield" | "wdxcompare" | "wdxvalue"));
                 if !indexed && !optional && next.get(&section.name, &key).is_none() {
                     next.set(&section.name, &key, value);
                 }
@@ -643,67 +661,85 @@ impl Config {
 
     /// Imports the parts of a `wincmd.ini` that map onto MCommander settings.
     pub fn import_tc(&mut self, ini: &Ini) -> Vec<String> {
+        self.import_tc_audit(ini).0
+    }
+
+    pub(crate) fn import_tc_audit(&mut self, ini: &Ini) -> (Vec<String>, String) {
+        let audit = import_report::Audit::new(ini);
         let cfg = "Configuration";
-        if ini.section("Shortcuts").is_some() {
+        if let Some(shortcuts) = ini.section("Shortcuts") {
             self.shortcuts = crate::shortcuts::read(ini);
+            for (name, _) in &shortcuts.entries {
+                if crate::shortcuts::imports_key(ini, name) {
+                    audit.note("Shortcuts", name, "Used shortcut text");
+                }
+            }
         }
-        if let Some(enabled) = ini.get_i64(cfg, "VerifyCopy") {
+        for (alias, command) in crate::user_commands::aliases(ini) {
+            if !self.aliases.iter().any(|(name, _)| name.eq_ignore_ascii_case(&alias)) {
+                audit.note("Alias", &alias, "Used alias command");
+                self.aliases.push((alias, command));
+            } else {
+                audit.note("Alias", &alias, "Kept existing alias");
+            }
+        }
+        if let Some(enabled) = audit.integer(cfg, "VerifyCopy") {
             self.verify_copy = enabled != 0;
         }
-        if let Some(v) = ini.get_i64(cfg, "AltSearch") {
+        if let Some(v) = audit.integer(cfg, "AltSearch") {
             self.quick_search = QuickSearchMode::from_i64(v);
         }
         // 1 and 2 turn the filter on (2 without saving the state; -1 is off).
-        if let Some(v) = ini.get_i64(cfg, "QuickSearchAutoFilter") {
+        if let Some(v) = audit.integer(cfg, "QuickSearchAutoFilter") {
             self.filter_while_searching = v == 1 || v == 2;
         }
-        if let Some(v) = ini.get_i64(cfg, "QuickSearchMatchBeginning") {
+        if let Some(v) = audit.integer(cfg, "QuickSearchMatchBeginning") {
             self.quick_search_beginning = v != 0;
         }
-        if let Some(v) = ini.get_i64(cfg, "QuickSearchExactMatch") {
+        if let Some(v) = audit.integer(cfg, "QuickSearchExactMatch") {
             self.quick_search_exact_end = v != 0;
         }
-        if let Some(v) = ini.get_i64(cfg, "QuickSearchAllowNoMatch") {
+        if let Some(v) = audit.integer(cfg, "QuickSearchAllowNoMatch") {
             self.quick_search_allow_no_match = v != 0;
         }
-        if let Some(v) = ini.get_i64(cfg, "DarkMode") {
+        if let Some(v) = audit.integer(cfg, "DarkMode") {
             self.theme = match v {
                 0 => ThemeMode::Light,
                 2 => ThemeMode::Dark,
                 _ => ThemeMode::System,
             };
         }
-        if let Some(v) = ini.get_i64(cfg, "ShowHiddenSystem") {
+        if let Some(v) = audit.integer(cfg, "ShowHiddenSystem") {
             self.show_hidden = matches!(v, 1 | 2);
             self.show_system = matches!(v, 1 | 3);
         }
-        if let Some(v) = ini.get_i64(cfg, "DirBrackets") {
+        if let Some(v) = audit.integer(cfg, "DirBrackets") {
             self.dir_brackets = v & 1 == 1;
         }
-        if let Some(v) = ini.get_i64(cfg, "MarkDirectories") {
+        if let Some(v) = audit.integer(cfg, "MarkDirectories") {
             self.num_plus_selects_dirs = v != 0;
         }
         // TC's default is the right button; the key is only written when changed.
-        self.right_button_select = ini.get_i64(cfg, "UseRightButton").is_none_or(|v| v != 0);
-        if let Some(v) = ini.get_i64(cfg, "PopupDelay") {
+        self.right_button_select = audit.integer(cfg, "UseRightButton").is_none_or(|v| v != 0);
+        if let Some(v) = audit.integer(cfg, "PopupDelay") {
             self.popup_delay_ms = v.clamp(100, 3000) as u32;
         }
-        if let Some(v) = ini.get_i64(cfg, "SeparateTree") {
+        if let Some(v) = audit.integer(cfg, "SeparateTree") {
             self.separate_tree = v.clamp(0, 2) as u8;
         }
-        if let Some(v) = ini.get_i64(cfg, "SeparateTreeWidth") {
+        if let Some(v) = audit.integer(cfg, "SeparateTreeWidth") {
             self.tree_width = (v as f32).clamp(60.0, 800.0);
         }
         for (sec, tabs_sec, target) in [("left", "lefttabs", &mut self.left), ("right", "righttabs", &mut self.right)] {
             let mut tabs = Vec::new();
             for i in 0..64 {
-                match ini.get(tabs_sec, &format!("{i}_path")) {
+                match audit.text(tabs_sec, &format!("{i}_path")) {
                     Some(p) => tabs.push(p.to_string()),
                     None => break,
                 }
             }
-            let active_path = ini.get(sec, "path").map(str::to_string);
-            let active = ini.get_i64(tabs_sec, "activetab").unwrap_or(0).max(0) as usize;
+            let active_path = audit.text(sec, "path").map(str::to_string);
+            let active = audit.integer(tabs_sec, "activetab").unwrap_or(0).max(0) as usize;
             if let Some(p) = active_path {
                 // The active tab's path lives in [left]/[right], not in the tabs section.
                 if tabs.is_empty() {
@@ -719,23 +755,23 @@ impl Config {
                 target.tabs = tabs;
                 target.locked_tabs.clear();
             }
-            let col = match ini.get_i64(sec, "sortorder").unwrap_or(0) {
+            let col = match audit.integer(sec, "sortorder").unwrap_or(0) {
                 1 => SortColumn::Ext,
                 2 => SortColumn::Size,
                 3 => SortColumn::Date,
                 4 => SortColumn::Unsorted,
                 _ => SortColumn::Name,
             };
-            target.sort = SortSpec { column: col, reverse: ini.get_bool(sec, "negative Sortorder", false) };
+            target.sort = SortSpec { column: col, reverse: audit.boolean(sec, "negative Sortorder") };
         }
         if let Some(menu) = ini.section("DirMenu") {
             let mut list = Vec::new();
             for i in 1..1000 {
-                let Some(name) = menu.get(&format!("menu{i}")) else { break };
-                let command = menu.get(&format!("cmd{i}")).unwrap_or("").trim();
+                let Some(name) = audit.text(&menu.name, &format!("menu{i}")) else { break };
+                let command = audit.text(&menu.name, &format!("cmd{i}")).unwrap_or("").trim();
                 let path = command.get(..3).filter(|head| head.eq_ignore_ascii_case("cd "))
                     .map_or(command, |_| command[3..].trim());
-                let target = menu.get(&format!("path{i}")).unwrap_or("").trim().to_owned();
+                let target = audit.text(&menu.name, &format!("path{i}")).unwrap_or("").trim().to_owned();
                 list.push(HotlistEntry { name: name.to_string(), path: path.to_owned(), target });
             }
             if !list.is_empty() {
@@ -743,21 +779,40 @@ impl Config {
             }
         }
         if let Some(h) = ini.section("Command line history") {
-            self.cmd_history = h.entries.iter().map(|(_, v)| v.clone()).take(MAX_HISTORY).collect();
+            self.cmd_history = h.entries.iter().take(MAX_HISTORY).map(|(key, value)| {
+                audit.note(&h.name, key, "Used command history text");
+                value.clone()
+            }).collect();
         }
         if let Some(h) = ini.section("SearchName") {
-            let list: Vec<String> = h.entries.iter().map(|(_, v)| v.clone()).filter(|v| !v.is_empty()).collect();
+            let list: Vec<String> = h.entries.iter().filter(|(_, value)| !value.is_empty()).map(|(key, value)| {
+                audit.note(&h.name, key, "Used search history text");
+                value.clone()
+            }).collect();
             if !list.is_empty() {
                 self.search_history = list;
             }
         }
         let (presets, skipped) = crate::search::import_presets(ini);
         for incoming in presets {
+            for suffix in ["SearchFor", "SearchIn", "SearchText", "SearchFlags"] {
+                let key = format!("{}_{suffix}", incoming.name);
+                if ini.get("Searches", &key).is_some() {
+                    audit.note("Searches", &key, "Recognized saved search setting");
+                }
+            }
             if !self.search_presets.iter().any(|preset| preset.name.eq_ignore_ascii_case(&incoming.name)) {
                 self.search_presets.push(incoming);
             }
         }
-        skipped
+        crate::associations::refresh_presets(&mut self.associations, &self.search_presets);
+        if self.file_colors.is_empty() {
+            self.file_colors = crate::file_colors::import_tc(ini, &self.search_presets, |section, key, status| {
+                audit.note(section, key, status);
+            });
+        }
+        crate::file_colors::refresh(&mut self.file_colors, &self.search_presets);
+        (skipped, audit.finish())
     }
 
     pub fn push_history(list: &mut Vec<String>, value: &str) {
@@ -770,8 +825,12 @@ impl Config {
     }
 
     pub(crate) fn file_program(&self, name: &str, viewer: bool) -> &str {
+        self.file_program_for_path(name, None, viewer)
+    }
+
+    pub(crate) fn file_program_for_path(&self, name: &str, path: Option<&Path>, viewer: bool) -> &str {
         let fallback = if viewer { &self.viewer } else { &self.editor };
-        crate::associations::choose(&self.associations, name, viewer, fallback)
+        crate::associations::choose(&self.associations, name, path, viewer, fallback)
     }
 }
 
@@ -782,6 +841,22 @@ fn site_section(name: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tc_import_report_distinguishes_used_invalid_and_unknown_keys_without_copying_private_values() {
+        let ini = Ini::parse("[Configuration]\nDarkMode=2\nPopupDelay=bad\nUnknown=secret\n[left]\npath=C:\\Private Folder\nnegative Sortorder=yes\n[Shortcuts]\nCA+F8=cm_List\nCA+F8_params=private\n[Command line history]\n0=command with secret\n");
+        let mut cfg = Config::default();
+        let (_, report) = cfg.import_tc_audit(&ini);
+        assert!(report.contains("DarkMode — Used integer (2)"));
+        assert!(report.contains("PopupDelay — Ignored invalid integer"));
+        assert!(report.contains("Unknown — Unmapped"));
+        assert!(report.contains("negative Sortorder — Used boolean (true)"));
+        assert!(report.contains("CA+F8_params — Used shortcut text"));
+        assert!(report.contains("[Command line history] 0 — Used command history text"));
+        assert!(!report.contains("secret") && !report.contains("Private Folder"));
+        assert_eq!(cfg.left.tabs[0], r"C:\Private Folder");
+        assert!(cfg.left.sort.reverse);
+    }
 
     #[test]
     fn alternate_ftp_profile_keeps_main_connections_and_total_commander_settings() {

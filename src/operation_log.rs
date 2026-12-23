@@ -166,7 +166,13 @@ fn valid_header(file: &mut std::fs::File) -> io::Result<bool> {
 pub fn categories(request: &OpRequest) -> u16 {
     let mut flags = match &request.kind {
         OpKind::CreateDir(_) | OpKind::CreateDirs(_) => FOLDERS,
-        OpKind::Delete { .. } => DELETE,
+        OpKind::Delete { .. } => request.sources.iter().fold(0, |flags, source| {
+            flags | match source {
+                Source::Fs(path) if path.is_dir() => FOLDERS,
+                Source::Archive { is_dir: true, .. } | Source::Remote { is_dir: true, .. } => FOLDERS,
+                _ => DELETE,
+            }
+        }),
         OpKind::Pack { .. } => ARCHIVES,
         _ => TRANSFER,
     };
@@ -181,6 +187,20 @@ pub fn categories(request: &OpRequest) -> u16 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn deletion_respects_the_file_and_folder_log_categories() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("file");
+        std::fs::write(&file, b"").unwrap();
+        let mut request = OpRequest { kind: OpKind::Delete { recycle: false },
+            sources: vec![Source::Fs(dir.path().into())], dest: None, mask: String::new() };
+        assert_eq!(categories(&request), FOLDERS);
+        request.sources.push(Source::Fs(file.clone()));
+        assert_eq!(categories(&request), FOLDERS | DELETE);
+        request.sources = vec![Source::Fs(file)];
+        assert_eq!(categories(&request), DELETE);
+    }
 
     #[test]
     fn rotates_and_prunes_only_owned_log_files() {

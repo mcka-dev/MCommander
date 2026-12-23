@@ -1,20 +1,125 @@
 use super::{Query, TextMatcher, scope};
-use crate::vfs::Location;
 use quick_xml::{Reader, events::Event};
-use std::io::{self, Read};
+use std::io::{self, Read, Seek};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 const MAX_XML_ENTRY: u64 = 16 * 1024 * 1024;
 const MAX_XML_PER_DOCUMENT: u64 = 128 * 1024 * 1024;
+const MAX_NESTING: usize = 3;
+const MAX_NESTED_FILE: u64 = 128 * 1024 * 1024;
+const MAX_NESTED_BYTES: u64 = 512 * 1024 * 1024;
 
-pub fn members(archive: &Path, query: &Query, cancel: &AtomicBool, scanned: &AtomicU64) -> Result<Vec<PathBuf>, String> {
+#[derive(Clone, Debug)]
+pub struct Hit {
+    pub archive: PathBuf,
+    pub containers: Vec<String>,
+    pub member: PathBuf,
+}
+
+impl Hit {
+    pub fn display_path(&self) -> PathBuf {
+        let mut path = self.archive.clone();
+        path.extend(&self.containers);
+        path.join(&self.member)
+    }
+
+    pub(crate) fn read(&self, cancel: &AtomicBool) -> io::Result<crate::viewer::ViewerFile> {
+        let mut staged: Option<tempfile::NamedTempFile> = None;
+        for name in &self.containers {
+            let physical = staged.as_ref().map_or(self.archive.as_path(), |file| file.path());
+            let index = crate::archive::ArchiveIndex::open(physical)?;
+            let mut next = None;
+            crate::archive::for_each_entry(&index, &|entry| entry == name, &mut |item, reader| {
+                next = Some(stage_container(item, reader, cancel)?);
+                Ok(false)
+            }, cancel)?;
+            staged = Some(next.ok_or(io::ErrorKind::NotFound)?);
+        }
+        let physical = staged.as_ref().map_or(self.archive.as_path(), |file| file.path());
+        let index = crate::archive::ArchiveIndex::open(physical)?;
+        let member = self.member.to_string_lossy();
+        let mut file = tempfile::tempfile()?;
+        let mut found = false;
+        crate::archive::for_each_entry(&index, &|name| name == member, &mut |item, reader| {
+            transfer(item, reader, &mut file, cancel)?;
+            found = true;
+            Ok(false)
+        }, cancel)?;
+        if !found { return Err(io::ErrorKind::NotFound.into()); }
+        file.rewind()?;
+        crate::viewer::ViewerFile::read(file)
+    }
+}
+
+fn transfer(item: &crate::archive::ArchiveItem, reader: &mut dyn Read, file: &mut std::fs::File, cancel: &AtomicBool) -> io::Result<()> {
+    crate::ops::extraction::write_entry(reader, file, &mut [0; 65536], item.size,
+        |_, _| !cancel.load(Ordering::Relaxed))?;
+    Ok(())
+}
+
+fn stage_container(item: &crate::archive::ArchiveItem, reader: &mut dyn Read, cancel: &AtomicBool) -> io::Result<tempfile::NamedTempFile> {
+    if item.size > MAX_NESTED_FILE {
+        return Err(io::Error::other("Nested archive exceeds the search size limit."));
+    }
+    let format = crate::archive::format_of(&item.path).ok_or(io::ErrorKind::Unsupported)?;
+    let suffix = format!(".{}", format.label().to_ascii_lowercase());
+    let mut temp = tempfile::Builder::new().prefix("mc-nested-").suffix(&suffix).tempfile()?;
+    transfer(item, reader, temp.as_file_mut(), cancel)?;
+    Ok(temp)
+}
+
+pub fn members(archive: &Path, query: &Query, cancel: &AtomicBool, scanned: &AtomicU64) -> (Vec<Hit>, u64) {
+    struct Scan<'a> {
+        query: Query,
+        outer: &'a Path,
+        cancel: &'a AtomicBool,
+        scanned: &'a AtomicU64,
+        remaining: u64,
+        hits: Vec<Hit>,
+        errors: u64,
+    }
+    impl Scan<'_> {
+        fn descend(&mut self, path: &Path, chain: &mut Vec<String>) -> io::Result<()> {
+            let index = crate::archive::ArchiveIndex::open(path)?;
+            scope::archive_members(&index, &self.query, self.cancel, self.scanned, |member| {
+                self.hits.push(Hit {
+                    archive: self.outer.to_owned(), containers: chain.clone(), member,
+                });
+            })?;
+            if chain.len() == MAX_NESTING || self.cancel.load(Ordering::Relaxed) { return Ok(()); }
+            let depth = self.query.depth;
+            let cancel = self.cancel;
+            let wanted = |name: &str| {
+                depth.is_none_or(|depth| name.matches('/').count() <= depth)
+                    && crate::archive::is_archive_name(name)
+            };
+            if !index.items.iter().any(|entry| !entry.is_dir && wanted(&entry.path)) { return Ok(()); }
+            crate::archive::for_each_entry(&index, &wanted, &mut |entry, reader| {
+                if entry.size > self.remaining {
+                    self.errors += 1;
+                    return Ok(false);
+                }
+                self.remaining -= entry.size;
+                let result = stage_container(entry, reader, cancel).and_then(|file| {
+                    chain.push(entry.path.clone());
+                    let result = self.descend(file.path(), chain);
+                    chain.pop();
+                    result
+                });
+                if result.is_err() && !cancel.load(Ordering::Relaxed) { self.errors += 1; }
+                Ok(!cancel.load(Ordering::Relaxed))
+            }, cancel)
+        }
+    }
     let mut query = query.clone();
     query.selection = false;
-    let origin = Location::Archive { archive: archive.to_owned(), inner: String::new() };
-    let mut matches = Vec::new();
-    scope::run(&origin, &[], &query, cancel, scanned, |batch| matches.extend(batch))?;
-    Ok(matches)
+    let mut scan = Scan { query, outer: archive, cancel, scanned, remaining: MAX_NESTED_BYTES,
+        hits: Vec::new(), errors: 0 };
+    if scan.descend(archive, &mut Vec::new()).is_err() && !cancel.load(Ordering::Relaxed) {
+        scan.errors += 1;
+    }
+    (scan.hits, scan.errors)
 }
 
 pub fn is_office_document(path: &Path) -> bool {

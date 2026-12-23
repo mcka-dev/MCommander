@@ -740,7 +740,7 @@ pub fn draw(app: &mut App, ui: &mut Ui, rect: Rect, t: usize, side: Side) {
     }
     if let Some((path, start)) = drag {
         // Drag a folder to a panel, another tree folder or out to Explorer.
-        app.drag = Some(DragState { side, names: Vec::new(), start, active: false, paths: vec![path] });
+        app.drag = Some(DragState { side, names: Vec::new(), start, active: false, button: egui::PointerButton::Primary, paths: vec![path] });
     }
     app.tree_actions.extend(actions);
 }

@@ -73,6 +73,7 @@ pub struct DragState {
     pub names: Vec<String>,
     pub start: Pos2,
     pub active: bool,
+    pub button: egui::PointerButton,
     /// Folders dragged from a separate tree (instead of `names`).
     pub paths: Vec<PathBuf>,
 }
@@ -179,6 +180,7 @@ pub enum BgMsg {
     DriveInfo { letter: char, label: Option<String>, space: Option<(u64, u64)> },
     Occupied { cancel: Arc<AtomicBool>, space: vfs::OccupiedSpace },
     ArchivesTested { text: String, passed: u64, errors: usize },
+    NestedViewReady(PathBuf, std::io::Result<crate::viewer::ViewerFile>),
     /// A background directory listing finished (slow drives, servers).
     Listed { tab_id: u64, generation: u64, loc: Location, resolved: Option<Location>, listing: crate::panel::Listing, focus: Option<String>, target: ListingTarget, opts: ListOptions },
     /// Mapped resources found while Windows is still discovering the network.
@@ -192,6 +194,7 @@ pub enum BgMsg {
     },
     /// A quick server command (rename, make directory) finished.
     RemoteDone { side: Side, focus: Option<String>, error: Option<String> },
+    RemoteEditPrepared { conn: Arc<crate::remote::Connection>, dir: String, result: Result<(tempfile::TempDir, PathBuf, bool), String> },
     FilteredSelection {
         tab_id: u64,
         loaded_at: Instant,
@@ -240,6 +243,7 @@ pub struct App {
     pub zips: ArchiveCache,
     pub icons: IconCache,
     pub thumbs: crate::thumbs::ThumbCache,
+    pub(crate) content_cache: crate::plugins::content::Cache,
     pub cmdline: String,
     pub(crate) focus: MainFocus,
     /// History index and the draft to restore when stepping back past the newest entry.
@@ -267,6 +271,7 @@ pub struct App {
     pub right_sel: Option<RightSelect>,
     /// The bar under the menu and the vertical bar.
     pub bars: [crate::buttonbar::ButtonBar; 2],
+    pub(crate) active_bar_files: [Option<PathBuf>; 2],
     /// Where each button's picture comes from (by icon and command).
     pub bar_icons: HashMap<(String, String), crate::buttonbar::IconSource>,
     /// Button rectangles drawn this frame, for drops and menus.
@@ -274,8 +279,7 @@ pub struct App {
     pub bar_areas: [egui::Rect; 2],
     /// Below the last clicked button: where a sub-bar menu opens.
     pub bar_anchor: Option<Pos2>,
-    /// Commands waiting for a `cm_wait` in a button.
-    pub delayed: Vec<(Instant, Cmd)>,
+    pub(crate) button_chains: Vec<crate::bar_ui::CommandChain>,
     pub drives: Vec<win::DriveInfo>,
     drives_at: Instant,
     pub drive_extra: HashMap<char, DriveExtra>,
@@ -287,6 +291,8 @@ pub struct App {
     pub hwnd: Option<windows::Win32::Foundation::HWND>,
     pub toast: Option<Toast>,
     pub quick_view: bool,
+    pub(crate) separate_preview: Option<crate::quick_preview::SeparateWindow>,
+    pub(crate) panel_preview: crate::quick_preview::WindowState,
     pub(crate) preview: Option<crate::quick_preview::QuickPreview>,
     pub panel_rects: [egui::Rect; 2],
     pub list_rects: [egui::Rect; 2],
@@ -380,6 +386,7 @@ impl App {
             zips: ArchiveCache::default(),
             icons: IconCache::new(ctx.clone()),
             thumbs: crate::thumbs::ThumbCache::new(ctx.clone()),
+            content_cache: Default::default(),
             cmdline: String::new(),
             focus: MainFocus::Panel,
             cmd_recall: None,
@@ -404,11 +411,12 @@ impl App {
             drop_target: None,
             right_sel: None,
             bars: [crate::buttonbar::ButtonBar::default_main(), crate::buttonbar::ButtonBar::default_vertical()],
+            active_bar_files: [None, None],
             bar_icons: HashMap::new(),
             bar_hits: Vec::new(),
             bar_areas: [egui::Rect::NOTHING; 2],
             bar_anchor: None,
-            delayed: Vec::new(),
+            button_chains: Vec::new(),
             drives: win::drives(),
             drives_at: Instant::now(),
             drive_extra: HashMap::new(),
@@ -420,6 +428,8 @@ impl App {
             hwnd,
             toast: None,
             quick_view: false,
+            separate_preview: None,
+            panel_preview: Default::default(),
             preview: None,
             panel_rects: [egui::Rect::NOTHING; 2],
             list_rects: [egui::Rect::NOTHING; 2],
@@ -1209,7 +1219,7 @@ impl App {
         self.job_after.insert(id, after);
     }
 
-    fn ctx_clone(&self) -> egui::Context {
+    pub(crate) fn ctx_clone(&self) -> egui::Context {
         crate::CTX.get().cloned().unwrap_or_default()
     }
 
@@ -1304,8 +1314,8 @@ impl App {
                 for (index, name) in targets {
                     scan.cancel.check()?;
                     let target = loc.child_dir(&name);
-                    let size = if let (Some((_, path)), Some(session)) = (target.remote(), &mut session) {
-                        crate::remote::directory_bytes(session, path)
+                    let size = if let (Some((conn, path)), Some(session)) = (target.remote(), &mut session) {
+                        crate::remote::directory_bytes(session, conn, path, &ignored)
                     } else {
                         vfs::directory_bytes(target.fs_path().expect("a filesystem directory"), scan.cancel.flag(), &ignored)
                     };
@@ -1465,6 +1475,11 @@ impl App {
                     self.refresh_focus = focus.map(|f| (side, f));
                     self.refresh(side);
                 }
+                BgMsg::RemoteEditPrepared { conn, dir, result } => self.finish_remote_edit(conn, dir, result),
+                BgMsg::NestedViewReady(path, result) => match result {
+                    Ok(file) => self.show_viewer_file(path, file, None),
+                    Err(error) => self.error(format!("{}: {error}", path.display())),
+                },
                 BgMsg::FilteredSelection { tab_id, loaded_at, request, rows, select, failures } => {
                     if Arc::ptr_eq(&request, &self.selection_cancel)
                         && let Some(tab) = self.panels.iter_mut().flat_map(|panel| &mut panel.tabs)
@@ -1653,6 +1668,19 @@ impl App {
             return;
         }
         if self.handle_menu_input(ctx, raw_keys) {
+            return;
+        }
+        if self.quick_view && self.main_input_available() && crate::quick_preview::WindowState::focused(ctx) {
+            let separate = egui::Modifiers::CTRL | egui::Modifiers::SHIFT;
+            if ctx.input_mut(|input| input.consume_key(separate, Key::Q)) {
+                self.exec(ctx, Cmd::QuickViewSeparate);
+            } else if ctx.input_mut(|input| input.consume_key(egui::Modifiers::CTRL, Key::Q)) {
+                self.exec(ctx, Cmd::QuickView);
+            } else if ctx.input_mut(|input| input.consume_key(egui::Modifiers::NONE, Key::Tab)) {
+                ctx.memory_mut(|memory| {
+                    if let Some(id) = memory.focused() { memory.surrender_focus(id); }
+                });
+            }
             return;
         }
         let main_input = self.main_input_available();
@@ -2265,6 +2293,11 @@ impl App {
         self.cmd_recall = None;
         Config::push_history(&mut self.cfg.cmd_history, line);
         let first = line.split_whitespace().next().unwrap_or("");
+        if let Some((_, command)) = self.cfg.aliases.iter().find(|(name, _)| name.eq_ignore_ascii_case(first)) {
+            let command = crate::buttonbar::BarButton::command(command);
+            self.run_button_with_alias(&self.ctx_clone(), command, Vec::new(), Some(line[first.len()..].trim_start()));
+            return;
+        }
         if first.to_ascii_lowercase().starts_with("em_") || crate::commands::tc_command(line).is_some() && line.starts_with(['c', 'C'])
             || crate::buttonbar::parameterized(line).is_some()
         {
@@ -2469,6 +2502,38 @@ impl App {
                 }
             }
             Err(error) => self.error(format!("{}: {error}", file.display())),
+        }
+    }
+
+    fn zip_from_list(&mut self, side: Side, spec: &str) {
+        let (archive, tail) = split_program(spec);
+        let (list, extra) = split_program(tail);
+        if archive.is_empty() || list.is_empty() || !extra.is_empty() {
+            self.error("ZIPFROMLIST requires an archive and a file list. Quote paths containing spaces.");
+            return;
+        }
+        let base = self.tab(side).loc.host_dir().unwrap_or_else(|| PathBuf::from("."));
+        let mut archive = vfs::resolve_input_path(&base, &archive);
+        if archive.extension().is_none() {
+            archive.set_extension("zip");
+        }
+        if crate::archive::format_of(&archive.to_string_lossy()) != Some(crate::archive::Format::Zip) {
+            self.error("ZIPFROMLIST requires a ZIP archive.");
+            return;
+        }
+        let list = vfs::resolve_input_path(&base, &list);
+        match crate::file_list::load(&list, &base) {
+            Ok((paths, 0)) if !paths.is_empty() => {
+                self.start_job(OpRequest {
+                    kind: OpKind::Pack { archive, move_files: false, settings: Default::default() },
+                    sources: paths.into_iter().map(Source::Fs).collect(),
+                    dest: None,
+                    mask: "*.*".into(),
+                });
+            }
+            Ok((_, missing)) if missing != 0 => self.error(format!("{missing} file-list entries were not found.")),
+            Ok(_) => self.error("The file list is empty."),
+            Err(error) => self.error(format!("{}: {error}", list.display())),
         }
     }
 
@@ -2989,7 +3054,14 @@ impl App {
             }
             QuickView => {
                 self.quick_view = !self.quick_view;
-                self.preview = None;
+                if !self.quick_view && self.separate_preview.is_none() { self.preview = None; }
+            }
+            QuickViewSeparate => {
+                if self.separate_preview.take().is_none() {
+                    self.separate_preview = Some(Default::default());
+                } else if !self.quick_view {
+                    self.preview = None;
+                }
             }
             QuickFilter => self.open_quick(Some(true), None),
             QuickFilterLast => {
@@ -3150,6 +3222,9 @@ impl App {
             }
             ViewExternal => self.view_external(),
             RunFileAction { command, paths } => self.run_file_action(&command, &paths),
+            DropFolder { sources, location, modifiers } => {
+                self.drop_at_target(sources, crate::ui::DropTarget::Folder(location), modifiers);
+            }
             Edit => {
                 let c = self.atab().cursor;
                 if self.atab().cursor_entry().is_none_or(|entry| entry.is_dir) { return; }
@@ -3188,6 +3263,7 @@ impl App {
                 }
             }
             Pack => self.pack_dialog(),
+            UnlockArchive => self.unlock_archive_dialog(),
             Unpack => self.unpack_dialog(),
             TestArchive => self.test_archives(),
             Properties => {
@@ -3400,6 +3476,11 @@ impl App {
             Options => self.dialog = Some(Dialog::Options { config: Box::new(self.cfg.clone()), font_error: None }),
             ConfigureShortcuts => self.dialog = Some(Dialog::Shortcuts(crate::shortcuts::Editor::new(self.cfg.shortcuts.clone()))),
             ConfigureColumns => self.dialog = Some(Dialog::CustomColumns(crate::custom_columns::Editor::new(self.cfg.column_sets.clone()))),
+            ConfigurePlugins => {
+                let tab = self.atab();
+                let path = tab.cursor_entry().and_then(|entry| tab.loc.child_path(entry));
+                self.dialog = Some(Dialog::Plugins(crate::plugins::Editor::new(self.cfg.plugins.clone(), path.as_deref())));
+            }
             ColumnSet(index) => {
                 if index < self.cfg.column_sets.len() {
                     self.atab_mut().view = ViewMode::Custom(index);
@@ -3432,7 +3513,7 @@ impl App {
             ImportTc => match crate::config::find_tc_ini() {
                 Some(path) => match crate::ini::Ini::load_tc_profile(&path) {
                     Ok((ini, missing)) => {
-                        let skipped_searches = self.cfg.import_tc(&ini);
+                        let (skipped_searches, audit) = self.cfg.import_tc_audit(&ini);
                         if let Some(search) = &self.search {
                             search.replace_history(ctx, self.cfg.search_history.clone());
                         }
@@ -3454,7 +3535,7 @@ impl App {
                         self.dialog = Some(Dialog::Message {
                             title: "Import".into(),
                             text: format!(
-                                "Imported from {}:\n\n- {} hotlist entries\n- {} command line history entries\n- {} saved searches available\n- {sites} new FTP connection(s){bars}\n- panel paths, sort order, quick search mode, mouse mode, theme and hidden-file setting\n\nUnmapped Total Commander settings remain in the original INI.{}{}",
+                                "Imported from {}:\n\n- {} hotlist entries\n- {} command line history entries\n- {} saved searches available\n- {sites} new FTP connection(s){bars}\n- panel paths, sort order, quick search mode, mouse mode, theme and hidden-file setting\n\nUnmapped Total Commander settings remain in the original INI.{}{}\n\nProfile settings\n{audit}",
                                 path.display(),
                                 self.cfg.hotlist.len(),
                                 self.cfg.cmd_history.len(),
@@ -3537,10 +3618,61 @@ impl App {
                 }
             }
             LoadFileList { name, quiet } => self.open_file_list(side, &name, quiet, false),
+            ZipFromList(spec) => self.zip_from_list(side, &spec),
             SelectBySpec(spec) => {
                 let include_dirs = self.cfg.num_plus_selects_dirs;
                 self.select_by_filter(&spec, true, include_dirs);
             }
+            SelectBySpecOnPanels { spec, flags } => {
+                let selected = !flags.contains('U');
+                let folders_only = flags.contains('D');
+                let include_folders = folders_only || self.cfg.num_plus_selects_dirs
+                    || flags.contains('S') && ctx.input(|input| input.modifiers.shift);
+                let targets = match flags.chars().find(|flag| matches!(flag, 'L' | 'R' | 'T' | 'B')) {
+                    Some('L') => vec![Side::Left],
+                    Some('R') => vec![Side::Right],
+                    Some('T') => vec![side.other()],
+                    Some('B') => vec![Side::Left, Side::Right],
+                    _ => vec![side],
+                };
+                let filter = match crate::search::EntryFilter::parse(&spec, &self.cfg.search_presets) {
+                    Ok(filter) => filter,
+                    Err(error) => { self.error(error); return; }
+                };
+                if filter.reads_contents() && targets.len() > 1 {
+                    self.error("Content selection applies to one panel at a time.");
+                    return;
+                }
+                for target in targets {
+                    if filter.reads_contents() && !folders_only {
+                        self.active = target;
+                        self.select_by_filter(&spec, selected, include_folders);
+                        self.active = side;
+                    } else {
+                        let cancel = AtomicBool::new(false);
+                        for item in &mut self.tab_mut(target).entries {
+                            if (include_folders || !item.is_dir) && (!folders_only || item.is_dir)
+                                && filter.matches(item, None, &cancel).unwrap_or(false)
+                            {
+                                item.selected = selected;
+                            }
+                        }
+                    }
+                }
+            }
+            OpenNamedColumnSet { name, panels } => {
+                let Some(index) = self.cfg.column_sets.iter().position(|set| set.name == name) else {
+                    self.error(format!("No custom column set named {name}"));
+                    return;
+                };
+                let target = match panels { 'L' => Side::Left, 'R' => Side::Right, 'T' => side.other(), _ => side };
+                for target in [Side::Left, Side::Right].into_iter().filter(|&panel| panel == target || panels == 'B') {
+                    let tab = self.tab_mut(target);
+                    tab.view = ViewMode::Custom(index);
+                    tab.follow_cursor = true;
+                }
+            }
+            OpenButtonBar { name, kind, popup } => self.open_named_bar(&name, kind, popup),
             LoadSearchPreset(name) => {
                 self.exec(ctx, Search);
                 if self.search.as_ref().is_none_or(|search| !search.select_preset(&name, ctx)) {
@@ -3714,7 +3846,10 @@ impl App {
         };
         match parsed {
             Ok((dest, mask)) => {
-                let ignored = !self.ignored.is_empty() && matches!(dest, Dest::Dir(_)) && sources.iter().all(|source| matches!(source, Source::Fs(_)));
+                let all_local = sources.iter().all(|source| matches!(source, Source::Fs(_)));
+                let all_remote = sources.iter().all(|source| matches!(source, Source::Remote { .. }));
+                let ignored = !self.ignored.is_empty() && ((matches!(dest, Dest::Dir(_)) && (all_local || all_remote))
+                    || matches!(dest, Dest::Remote { .. }) && all_local);
                 let kind = if !extra.filter.trim().is_empty() || extra.keep_relative || ignored {
                     if let Err(error) = crate::search::EntryFilter::parse(&extra.filter, &self.cfg.search_presets) {
                         self.error(error);
@@ -3853,7 +3988,7 @@ impl App {
             // Servers have no recycle bin.
             let req = OpRequest { kind: OpKind::Delete { recycle: false }, sources, dest: None, mask: String::new() };
             if !self.cfg.confirm_delete {
-                self.start_job(req);
+                self.delete_confirmed(req.sources, false);
                 return;
             }
             let what = self.describe(side);
@@ -3884,7 +4019,7 @@ impl App {
         });
         let recycle = self.cfg.use_recycle_bin && !permanent && !in_archive && !network;
         if !self.cfg.confirm_delete && !(network && self.cfg.use_recycle_bin && !permanent) {
-            self.start_job(OpRequest { kind: OpKind::Delete { recycle }, sources, dest: None, mask: String::new() });
+            self.delete_confirmed(sources, recycle);
             return;
         }
         let text = if recycle {
@@ -3896,6 +4031,18 @@ impl App {
         };
         let title = if recycle { "Move to the recycle bin" } else { "Permanently delete" };
         self.dialog = Some(Dialog::Confirm { title: title.into(), text, action: ConfirmAction::Delete(sources, recycle) });
+    }
+
+    pub(crate) fn delete_confirmed(&mut self, sources: Vec<Source>, recycle: bool) {
+        if !recycle && !self.ignored.is_empty() && sources.iter().any(|source| match source {
+            Source::Fs(path) => path.is_dir(),
+            Source::Remote { is_dir, is_link, .. } => *is_dir && !is_link,
+            Source::Archive { .. } => false,
+        }) {
+            self.dialog = Some(Dialog::check_ignored_delete(&self.ctx_clone(), sources, self.ignored.clone()));
+        } else {
+            self.start_job(OpRequest { kind: OpKind::Delete { recycle }, sources, dest: None, mask: String::new() });
+        }
     }
 
     fn pack_dialog(&mut self) {
@@ -3917,7 +4064,28 @@ impl App {
             target: base.join(name).to_string_lossy().into_owned(),
             src_dir,
             move_files: false,
+            settings: crate::archive::PackSettings::default(),
             init: true,
+        });
+    }
+
+    fn unlock_archive_dialog(&mut self) {
+        use crate::archive::{Format, format_of};
+        let side = self.active;
+        let (path, inner) = match &self.atab().loc {
+            Location::Archive { archive, inner } => (archive.clone(), inner.clone()),
+            _ => match self.source_at(side, self.atab().cursor) {
+                Some(Source::Fs(path)) if path.is_file() => (path, String::new()),
+                _ => return,
+            },
+        };
+        if !matches!(format_of(&path.to_string_lossy()), Some(Format::Zip | Format::SevenZ)) {
+            self.toast("Password entry is available for ZIP and 7z archives.");
+            return;
+        }
+        self.dialog = Some(Dialog::ArchivePassword {
+            side, path, inner, password: Default::default(), error: None, init: true,
+            cancel: Arc::new(AtomicBool::new(false)), result: None,
         });
     }
 
@@ -4098,7 +4266,7 @@ impl App {
 
     pub(crate) fn launch_file_program(&mut self, path: &Path, viewer: bool) {
         let name = path.file_name().unwrap_or_default().to_string_lossy();
-        let command = self.cfg.file_program(&name, viewer);
+        let command = self.cfg.file_program_for_path(&name, Some(path), viewer);
         if command.trim().is_empty() || command.eq_ignore_ascii_case("none") {
             if viewer { self.open_viewer(path.to_owned()); }
         } else if let Err(error) = crate::associations::launch(command, path) {
@@ -4108,8 +4276,20 @@ impl App {
 
     fn view_selected(&mut self) {
         let tab = self.atab();
-        let sequence: Vec<_> = tab.entries.iter().filter(|e| e.selected && !e.is_dir && !e.is_parent)
-            .filter_map(|entry| tab.loc.child_path(entry)).collect();
+        let selected: Vec<_> = tab.entries.iter().enumerate().filter(|(_, entry)| entry.selected && !entry.is_dir && !entry.is_parent)
+            .filter_map(|(index, _)| self.source_at(self.active, index)).collect();
+        if selected.iter().any(|source| !matches!(source, Source::Fs(_))) {
+            let id = self.next_viewer;
+            self.next_viewer += 1;
+            match crate::viewer::ViewerWindow::open_provider_sequence(&self.ctx_clone(), id, selected, &self.pal, self.cfg.lister_code_page) {
+                Ok(window) => self.viewers.push(window),
+                Err(error) => self.error(error.to_string()),
+            }
+            return;
+        }
+        let sequence: Vec<_> = selected.into_iter().filter_map(|source| match source {
+            Source::Fs(path) => Some(path), _ => None,
+        }).collect();
         let Some(first) = sequence.first().cloned() else { self.view_current(); return; };
         let count = self.viewers.len();
         self.open_viewer(first);
@@ -4976,7 +5156,9 @@ impl App {
                 self.open_folder_context_menu(side, &dir, point, extended);
                 return;
             }
-            let has_open = all_files && targets.iter().any(|&i| crate::associations::open_command(&self.cfg.associations, &tab.entries[i].name).is_some());
+            let has_open = all_files && targets.iter().zip(&paths).any(|(&i, path)| {
+                crate::associations::open_command(&self.cfg.associations, &tab.entries[i].name, Some(path)).is_some()
+            });
             let labels: Vec<_> = actions.iter().map(|verb| verb.title.as_str()).collect();
             match win::shell_context_menu_with_actions(hwnd, &paths, Some(client), extended, has_open, &labels) {
                 Ok(win::MenuOutcome::Rename) => {
@@ -5033,7 +5215,7 @@ impl App {
     }
 
     fn open_associated(&mut self, name: &str, path: &Path) -> bool {
-        let Some(command) = crate::associations::open_command(&self.cfg.associations, name).map(str::to_owned) else { return false; };
+        let Some(command) = crate::associations::open_command(&self.cfg.associations, name, Some(path)).map(str::to_owned) else { return false; };
         if command == "*" {
             let actions = crate::associations::menu(&self.cfg.associations, &[path.to_owned()]);
             let items = actions.iter().filter(|verb| !verb.title.is_empty() && !verb.command.is_empty()).map(|verb| {
@@ -5091,6 +5273,13 @@ impl eframe::App for App {
         self.bar_hits.clear();
         self.drop_target = None;
         crate::ui::draw(self, ui);
+        if self.separate_preview.is_some() {
+            let name = crate::ui::refresh_quick_preview(self, &ctx);
+            if !self.separate_preview.as_ref().unwrap().show(&ctx, name.as_deref().unwrap_or("Quick View"), self.preview.as_mut()) {
+                self.separate_preview = None;
+                if !self.quick_view { self.preview = None; }
+            }
+        }
         crate::dialogs::draw(self, &ctx);
         crate::transfer_queue::Queue::draw(self, &ctx);
         crate::ui::draw_popup(self, &ctx);
@@ -5116,6 +5305,8 @@ impl eframe::App for App {
                     A::Close => s.hide(&ctx),
                     A::PresetsChanged(presets) => {
                         self.cfg.search_presets = presets;
+                        crate::associations::refresh_presets(&mut self.cfg.associations, &self.cfg.search_presets);
+                        crate::file_colors::refresh(&mut self.cfg.file_colors, &self.cfg.search_presets);
                         self.save_config();
                     }
                     A::GoTo(dir, name, new_tab) => {
@@ -5140,6 +5331,15 @@ impl eframe::App for App {
                         }
                         ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
                         s.hide(&ctx);
+                    }
+                    A::ViewNested(hit) => {
+                        let tx = self.bg_tx.clone();
+                        let ctx = ctx.clone();
+                        std::thread::spawn(move || {
+                            let result = hit.read(&AtomicBool::new(false));
+                            let _ = tx.send(BgMsg::NestedViewReady(hit.display_path(), result));
+                            ctx.request_repaint();
+                        });
                     }
                     A::View(origin, path) => {
                         match origin {
@@ -5167,15 +5367,7 @@ impl eframe::App for App {
             }
             self.search = Some(s);
         }
-        let now = Instant::now();
-        if !self.delayed.is_empty() {
-            let (due, wait): (Vec<_>, Vec<_>) = std::mem::take(&mut self.delayed).into_iter().partition(|(at, _)| *at <= now);
-            self.delayed = wait;
-            self.pending.extend(due.into_iter().map(|(_, c)| c));
-            if let Some(next) = self.delayed.iter().map(|(at, _)| *at).min() {
-                ctx.request_repaint_after(next.saturating_duration_since(now));
-            }
-        }
+        self.poll_button_chains(&ctx);
         for action in std::mem::take(&mut self.tree_actions) {
             self.tree_action(&ctx, action);
         }

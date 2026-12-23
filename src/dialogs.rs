@@ -32,10 +32,11 @@ fn archive_suffix(name: &str) -> &str {
 pub enum ConfirmAction {
     CloseTab(Side, u64),
     Delete(Vec<Source>, bool),
+    DeleteIncludingIgnored(Vec<Source>),
     /// Add a connection made with Ctrl+N to the saved list.
     SaveSite(Box<crate::remote::sites::Site>),
     /// Upload an edited temporary copy back to its server directory.
-    Upload(PathBuf, std::sync::Arc<crate::remote::Connection>, String),
+    Upload(PathBuf, std::sync::Arc<crate::remote::Connection>, String, bool),
     ReplaceChecksum { dir: PathBuf, files: Vec<PathBuf>, out: PathBuf, algorithm: Algorithm },
 }
 
@@ -70,12 +71,26 @@ pub(crate) struct ChecksumDialog {
 
 pub(crate) struct FileChange {
     title: &'static str,
-    result: Receiver<(String, bool)>,
+    result: Receiver<(String, bool, bool)>,
     cancel: Arc<AtomicBool>,
+    category: u16,
+}
+
+pub(crate) struct DeleteCheck {
+    sources: Vec<Source>,
+    result: Receiver<std::io::Result<bool>>,
+    cancel: Arc<crate::remote::Cancellation>,
+}
+
+impl Drop for DeleteCheck {
+    fn drop(&mut self) {
+        self.cancel.cancel();
+    }
 }
 
 impl FileChange {
-    fn start(ctx: &Context, title: &'static str, work: impl FnOnce(&AtomicBool) -> (String, bool) + Send + 'static) -> Dialog {
+    fn start(ctx: &Context, title: &'static str, category: u16,
+        work: impl FnOnce(&AtomicBool) -> (String, bool, bool) + Send + 'static) -> Dialog {
         let (tx, result) = mpsc::channel();
         let cancel = Arc::new(AtomicBool::new(false));
         let flag = cancel.clone();
@@ -84,15 +99,15 @@ impl FileChange {
             let _ = tx.send(work(&flag));
             ctx.request_repaint();
         });
-        Dialog::FileChange(Self { title, result, cancel })
+        Dialog::FileChange(Self { title, result, cancel, category })
     }
 
     fn checksums(ctx: &Context, dir: PathBuf, files: Vec<PathBuf>, out: PathBuf, algorithm: Algorithm, replace: bool) -> Dialog {
-        Self::start(ctx, "Create checksum files", move |cancel| {
+        Self::start(ctx, "Create checksum files", crate::operation_log::ARCHIVES, move |cancel| {
             match crate::checksum::create_manifest(&dir, &files, &out, algorithm, replace, cancel) {
-                Ok(count) => (format!("Wrote {count} checksum(s) to {}", out.display()), false),
-                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => ("Cancelled. No checksum file was replaced.".into(), false),
-                Err(e) => (format!("{}: {e}", out.display()), true),
+                Ok(count) => (format!("Wrote {count} checksum(s) to {}", out.display()), false, false),
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => ("Cancelled. No checksum file was replaced.".into(), false, true),
+                Err(e) => (format!("{}: {e}", out.display()), true, false),
             }
         })
     }
@@ -132,11 +147,23 @@ pub enum Dialog {
     CreateChecksums { dir: PathBuf, files: Vec<PathBuf>, algorithm: Algorithm },
     ChecksumVerification(ChecksumDialog),
     FileChange(FileChange),
+    DeleteCheck(DeleteCheck),
     ArchiveEdit(crate::archive_edit::Edit),
     Confirm { title: String, text: String, action: ConfirmAction },
     Input { kind: InputKind, prompt: String, text: String, history: Vec<String>, init: bool, opened: std::time::SystemTime },
     Transfer { mv: bool, sources: Vec<Source>, label: String, target: String, src_dir: Option<PathBuf>, init: bool, verify: bool, extra: TransferOptions },
-    Pack { label: String, sources: Vec<Source>, target: String, src_dir: PathBuf, move_files: bool, init: bool },
+    Pack { label: String, sources: Vec<Source>, target: String, src_dir: PathBuf, move_files: bool,
+        settings: crate::archive::PackSettings, init: bool },
+    ArchivePassword {
+        side: Side,
+        path: PathBuf,
+        inner: String,
+        password: crate::remote::Secret,
+        error: Option<String>,
+        init: bool,
+        cancel: Arc<AtomicBool>,
+        result: Option<Receiver<std::io::Result<()>>>,
+    },
     Unpack { archives: Vec<PathBuf>, target: String, separate: bool, init: bool },
     Attributes(AttrState),
     RemotePermissions(Box<crate::remote_permissions::RemotePermissions>),
@@ -146,6 +173,7 @@ pub enum Dialog {
     Options { config: Box<Config>, font_error: Option<String> },
     Shortcuts(crate::shortcuts::Editor),
     CustomColumns(crate::custom_columns::Editor),
+    Plugins(crate::plugins::Editor),
     MultiRename(Box<crate::rename::RenameTool>),
     Sync(Box<crate::sync::SyncTool>),
     Compare(Box<crate::compare_view::CompareView>),
@@ -168,6 +196,19 @@ pub enum Dialog {
 }
 
 impl Dialog {
+    pub(crate) fn check_ignored_delete(ctx: &Context, sources: Vec<Source>, ignored: Arc<crate::ignore_list::IgnoreList>) -> Self {
+        let (send, result) = mpsc::channel();
+        let cancel = Arc::new(crate::remote::Cancellation::default());
+        let scan = cancel.clone();
+        let tasks = sources.clone();
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            let _ = send.send(ignored.contains_for_delete(&tasks, &scan));
+            ctx.request_repaint();
+        });
+        Self::DeleteCheck(DeleteCheck { sources, result, cancel })
+    }
+
     pub fn input(kind: InputKind, prompt: &str, text: String, history: Vec<String>) -> Dialog {
         Dialog::Input { kind, prompt: prompt.to_string(), text, history, init: true, opened: std::time::SystemTime::now() }
     }
@@ -559,10 +600,10 @@ pub fn draw(app: &mut App, ctx: &Context) {
                     match crate::archive_edit::Stamp::read(&edit.local) {
                         Ok(stamp) if stamp != edit.local_stamp => {
                             let edit = edit.clone();
-                            app.dialog = Some(FileChange::start(ctx, "Update archive", move |cancel| {
+                            app.dialog = Some(FileChange::start(ctx, "Update archive", crate::operation_log::ARCHIVES, move |cancel| {
                                 match crate::archive_edit::save_edit(&edit, cancel) {
-                                    Ok(()) => ("Archive updated.".into(), false),
-                                    Err(e) => (format!("{e}\nWorking file: {}", edit.local.display()), true),
+                                    Ok(()) => ("Archive updated.".into(), false, false),
+                                    Err(e) => (format!("{e}\nWorking file: {}", edit.local.display()), true, e.kind() == std::io::ErrorKind::Interrupted),
                                 }
                             }));
                         }
@@ -575,15 +616,39 @@ pub fn draw(app: &mut App, ctx: &Context) {
                 _ => true,
             }
         }
-        Dialog::ChecksumVerification(state) => checksum_dialog(ctx, &pal, state),
+        Dialog::ChecksumVerification(state) => {
+            let pending = state.result.is_none();
+            let keep = checksum_dialog(ctx, &pal, state);
+            if pending {
+                let result = match &state.result {
+                    Some(Ok(report)) => Some((report.ok, report.ok + report.errors(), report.errors(), false)),
+                    Some(Err(_)) => Some((0, 1, 1, false)),
+                    None if !keep => Some((0, 0, 0, true)),
+                    None => None,
+                };
+                if let Some((completed, total, errors, cancelled)) = result {
+                    app.log_summary(crate::operation_log::ARCHIVES, crate::operation_log::Summary {
+                        title: "Verify checksums", completed: completed as u64, total: total as u64, bytes: 0, errors, cancelled,
+                    });
+                }
+            }
+            keep
+        }
         Dialog::FileChange(state) => {
             match state.result.try_recv() {
-                Ok((text, error)) => {
+                Ok((text, error, cancelled)) => {
+                    app.log_summary(state.category, crate::operation_log::Summary {
+                        title: state.title, completed: u64::from(!error && !cancelled), total: 1,
+                        bytes: 0, errors: usize::from(error), cancelled,
+                    });
                     app.refresh_all();
                     app.dialog = Some(Dialog::Message { title: state.title.into(), text, error });
                     return;
                 }
                 Err(TryRecvError::Disconnected) => {
+                    app.log_summary(state.category, crate::operation_log::Summary {
+                        title: state.title, completed: 0, total: 1, bytes: 0, errors: 1, cancelled: false,
+                    });
                     app.refresh_all();
                     app.error("The operation stopped before returning a result.");
                     return;
@@ -600,9 +665,39 @@ pub fn draw(app: &mut App, ctx: &Context) {
             }
             true
         }
+        Dialog::DeleteCheck(state) => {
+            let result = match state.result.try_recv() {
+                Ok(result) => Some(result),
+                Err(TryRecvError::Disconnected) => Some(Err(std::io::Error::other("The check stopped before returning a result."))),
+                Err(TryRecvError::Empty) => None,
+            };
+            if let Some(result) = result {
+                let sources = std::mem::take(&mut state.sources);
+                match result {
+                    Ok(false) => {
+                        app.start_job(OpRequest { kind: OpKind::Delete { recycle: false }, sources, dest: None, mask: String::new() });
+                    }
+                    Ok(true) | Err(_) => {
+                        let text = result.err().map_or_else(
+                            || "The selected folders contain items hidden by the ignore list. Permanently delete everything in the selected folders?".into(),
+                            |error| format!("The folders could not be checked for ignored items.\n\n{error}\n\nPermanently delete the selected folders?"),
+                        );
+                        app.dialog = Some(Dialog::Confirm { title: "Permanently delete".into(), text,
+                            action: ConfirmAction::DeleteIncludingIgnored(sources) });
+                    }
+                }
+                return;
+            }
+            let (response, esc) = modal(ctx, "dlg-check-ignored-delete", "Permanently delete", &pal, 420.0, |ui| {
+                ui.spinner();
+                ui.label("Checking selected folders for ignored items…");
+                buttons(ui, &["Cancel"], None)
+            });
+            response.is_none() && !esc
+        }
         Dialog::Confirm { title, text, action } => {
             let can_recycle = matches!(action, ConfirmAction::Delete(_, true));
-            let default = usize::from(matches!(action, ConfirmAction::ReplaceChecksum { .. }));
+            let default = usize::from(matches!(action, ConfirmAction::ReplaceChecksum { .. } | ConfirmAction::DeleteIncludingIgnored(_)));
             let title = if can_recycle && ctx.input(|i| i.modifiers.shift_only()) { "Permanently delete" } else { title.as_str() };
             let (r, esc) = modal_layout(ctx, "dlg-confirm", title, &pal, 420.0, |ui| {
                 scroll_above_actions(ui, &pal, "confirmation", |ui| {
@@ -620,16 +715,19 @@ pub fn draw(app: &mut App, ctx: &Context) {
                     match action {
                         ConfirmAction::CloseTab(side, id) => app.close_tab(*side, *id),
                         ConfirmAction::Delete(sources, recycle) => {
-                            let req = OpRequest { kind: OpKind::Delete { recycle: *recycle && !permanent }, sources: std::mem::take(sources), dest: None, mask: String::new() };
-                            app.start_job(req);
+                            app.delete_confirmed(std::mem::take(sources), *recycle && !permanent);
+                        }
+                        ConfirmAction::DeleteIncludingIgnored(sources) => {
+                            app.start_job(OpRequest { kind: OpKind::Delete { recycle: false },
+                                sources: std::mem::take(sources), dest: None, mask: String::new() });
                         }
                         ConfirmAction::SaveSite(site) => {
                             app.cfg.sites.push((**site).clone());
                             app.save_config();
                             app.toast("Connection saved (Ctrl+F)");
                         }
-                        ConfirmAction::Upload(local, conn, dir) => {
-                            app.upload_edited(local.clone(), conn.clone(), dir.clone());
+                        ConfirmAction::Upload(local, conn, dir, new) => {
+                            app.upload_edited(local.clone(), conn.clone(), dir.clone(), *new);
                         }
                         ConfirmAction::ReplaceChecksum { dir, files, out, algorithm } => {
                             app.dialog = Some(FileChange::checksums(ctx, std::mem::take(dir), std::mem::take(files), std::mem::take(out), *algorithm, true));
@@ -739,7 +837,8 @@ pub fn draw(app: &mut App, ctx: &Context) {
                 _ => true,
             }
         }
-        Dialog::Pack { label, sources, target, src_dir, move_files, init } => {
+        Dialog::Pack { label, sources, target, src_dir, move_files, settings, init } => {
+            use crate::archive::{Encryption, Format};
             let first = std::mem::take(init);
             let (r, esc) = modal(ctx, "dlg-pack", "Pack files", &pal, 520.0, |ui| {
                 ui.label(label.as_str());
@@ -762,12 +861,67 @@ pub fn draw(app: &mut App, ctx: &Context) {
                         }
                     }
                 });
+                let format = crate::archive::format_of(target).unwrap_or(Format::Zip);
+                if format != Format::Tar(crate::archive::Compression::None) {
+                    ui.horizontal(|ui| {
+                        ui.label("Compression level");
+                        ui.add(egui::DragValue::new(&mut settings.level).range(0..=9));
+                    });
+                }
+                if format == Format::SevenZ && settings.level > 0 {
+                    ui.horizontal(|ui| {
+                        ui.label("Dictionary");
+                        egui::ComboBox::from_id_salt("pack-dictionary")
+                            .selected_text(settings.dictionary_mib.map_or("Automatic".into(), |size| format!("{size} MiB")))
+                            .show_ui(ui, |ui| {
+                                ui.selectable_value(&mut settings.dictionary_mib, None, "Automatic");
+                                for size in [1, 2, 4, 8, 16, 32, 64] {
+                                    ui.selectable_value(&mut settings.dictionary_mib, Some(size), format!("{size} MiB"));
+                                }
+                            });
+                        ui.label("Threads");
+                        ui.add(egui::DragValue::new(&mut settings.threads).range(1..=8));
+                    });
+                }
+                if matches!(format, Format::Zip | Format::SevenZ) {
+                    if format == Format::SevenZ && matches!(settings.encryption, Encryption::Aes128 | Encryption::Aes192) {
+                        settings.encryption = Encryption::Aes256;
+                    }
+                    ui.horizontal(|ui| {
+                        ui.label("Encryption");
+                        egui::ComboBox::from_id_salt("pack-encryption")
+                            .selected_text(settings.encryption.label())
+                            .show_ui(ui, |ui| {
+                                for mode in [Encryption::None, Encryption::Aes128, Encryption::Aes192, Encryption::Aes256] {
+                                    if format == Format::Zip || matches!(mode, Encryption::None | Encryption::Aes256) {
+                                        ui.selectable_value(&mut settings.encryption, mode, mode.label());
+                                    }
+                                }
+                            });
+                    });
+                    if settings.encryption != Encryption::None {
+                        ui.label("Password");
+                        ui.add(crate::text_edit::field(&mut settings.password.0, f32::INFINITY).password());
+                        if format == Format::SevenZ {
+                            ui.checkbox(&mut settings.encrypt_headers, "Encrypt file names");
+                        }
+                    }
+                } else {
+                    settings.encryption = Encryption::None;
+                }
+                if settings.encryption == Encryption::None {
+                    settings.password = Default::default();
+                }
                 ui.checkbox(move_files, "Move to archive (delete originals)");
                 ui.label(RichText::new("Existing ZIP archives are updated; 7z and TAR archives are created new.").weak().small());
                 buttons(ui, &["OK", "Cancel"], Some(0))
             });
             match (r, esc) {
-                (Some(0), _) => {
+                (Some(0), false) if settings.encryption != Encryption::None && settings.password.0.is_empty() => {
+                    app.toast("Enter a password for the encrypted archive.");
+                    true
+                }
+                (Some(0), false) => {
                     let mut archive = PathBuf::from(crate::vfs::expand_env(target.trim().trim_matches('"')));
                     if archive.file_name().is_none() {
                         app.error("No archive name specified.");
@@ -777,7 +931,7 @@ pub fn draw(app: &mut App, ctx: &Context) {
                         archive.set_extension("zip");
                     }
                     let req = OpRequest {
-                        kind: OpKind::Pack { archive: src_dir.join(archive), move_files: *move_files },
+                        kind: OpKind::Pack { archive: src_dir.join(archive), move_files: *move_files, settings: std::mem::take(settings) },
                         sources: std::mem::take(sources),
                         dest: None,
                         mask: "*.*".into(),
@@ -787,6 +941,60 @@ pub fn draw(app: &mut App, ctx: &Context) {
                 }
                 (Some(_), _) | (_, true) => false,
                 _ => true,
+            }
+        }
+        Dialog::ArchivePassword { side, path, inner, password, error, init, cancel, result } => {
+            if let Some(outcome) = result.as_ref().and_then(|rx| match rx.try_recv() {
+                Ok(outcome) => Some(outcome),
+                Err(TryRecvError::Disconnected) => Some(Err(std::io::Error::other("Password check stopped."))),
+                Err(TryRecvError::Empty) => None,
+            }) {
+                *result = None;
+                match outcome {
+                    Ok(()) => {
+                        app.zips.forget(path);
+                        app.go(*side, crate::vfs::Location::Archive { archive: path.clone(), inner: inner.clone() }, None);
+                        return;
+                    }
+                    Err(reason) => {
+                        *error = Some(reason.to_string());
+                        *init = true;
+                    }
+                }
+            }
+            let first = std::mem::take(init);
+            let (choice, escape) = modal(ctx, "dlg-archive-password", "Unlock archive", &pal, 460.0, |ui| {
+                ui.label(path.display().to_string());
+                if let Some(reason) = error {
+                    ui.colored_label(ui.visuals().error_fg_color, reason.as_str());
+                }
+                if result.is_some() {
+                    ui.label("Checking password…");
+                    return buttons(ui, &["Cancel"], Some(0)).map(|_| 1);
+                }
+                let id = egui::Id::unique("dlg-archive-password-input");
+                focus_select_modal(ui, id, first, 0, password.0.chars().count());
+                ui.add(crate::text_edit::field(&mut password.0, f32::INFINITY).id(id).password());
+                buttons(ui, &["Unlock", "Cancel"], Some(0))
+            });
+            if escape || choice == Some(1) {
+                cancel.store(true, Ordering::Relaxed);
+                false
+            } else {
+                if choice == Some(0) && !password.0.is_empty() {
+                    let secret = std::mem::take(password);
+                    let path = path.clone();
+                    let cancel = cancel.clone();
+                    let ctx = ctx.clone();
+                    let (tx, rx) = mpsc::channel();
+                    *error = None;
+                    *result = Some(rx);
+                    std::thread::spawn(move || {
+                        let _ = tx.send(crate::archive::unlock(&path, secret, &cancel));
+                        ctx.request_repaint();
+                    });
+                }
+                true
             }
         }
         Dialog::Unpack { archives, target, separate, init } => {
@@ -840,7 +1048,7 @@ pub fn draw(app: &mut App, ctx: &Context) {
                         Err(e) => { app.error(e); return; }
                     };
                     let (paths, flags, recursive) = (std::mem::take(&mut st.paths), st.flags, st.recursive);
-                    app.dialog = Some(FileChange::start(ctx, "Change attributes", move |cancel| {
+                    app.dialog = Some(FileChange::start(ctx, "Change attributes", 0, move |cancel| {
                         let report = crate::attributes::apply(paths, flags, time, recursive, cancel);
                         let mut text = if report.cancelled { "Cancelled. ".to_owned() } else { String::new() };
                         text.push_str(&format!("Changed {} item(s). Skipped {} link(s).", report.changed, report.skipped));
@@ -848,7 +1056,7 @@ pub fn draw(app: &mut App, ctx: &Context) {
                             text.push_str("\n\n");
                             text.push_str(&report.errors.join("\n"));
                         }
-                        (text, !report.errors.is_empty())
+                        (text, !report.errors.is_empty(), report.cancelled)
                     }));
                     false
                 }
@@ -925,6 +1133,22 @@ pub fn draw(app: &mut App, ctx: &Context) {
                 _ => true,
             }
         }
+        Dialog::Plugins(editor) => {
+            let (r, esc) = modal(ctx, "dlg-plugins", "Plugins", &pal, 590.0, |ui| editor.draw(ui));
+            match (r, esc) {
+                (Some(0), false) => {
+                    app.cfg.plugins = std::mem::take(&mut editor.pending);
+                    app.content_cache = Default::default();
+                    if let Some(search) = &app.search {
+                        search.replace_plugins(app.cfg.plugins.clone());
+                    }
+                    app.save_config();
+                    false
+                }
+                (Some(_), _) | (_, true) => false,
+                _ => true,
+            }
+        }
         Dialog::CustomColumns(editor) => {
             let (r, esc) = modal(ctx, "dlg-custom-columns", "Custom columns", &pal, 590.0, |ui| editor.draw(ui));
             match (r, esc) {
@@ -979,16 +1203,24 @@ pub fn draw(app: &mut App, ctx: &Context) {
             }
         }
         Dialog::MultiRename(tool) => {
-            let (r, esc) = modal(ctx, "dlg-mrt", "Multi-Rename Tool", &pal, 820.0, |ui| tool.ui(ui, &pal, &mut app.rename_undo));
+            let (r, esc) = modal(ctx, "dlg-mrt", "Multi-Rename Tool", &pal, 820.0, |ui| {
+                tool.ui(ui, &pal, &mut app.rename_undo, &app.cfg.plugins, &mut app.content_cache)
+            });
             match r {
-                crate::rename::RenameResult::Done(msg) => {
+                crate::rename::RenameResult::Done { message, changed } => {
                     app.refresh_all();
-                    app.toast(msg);
+                    app.toast(message);
+                    app.log_summary(crate::operation_log::TRANSFER, crate::operation_log::Summary {
+                        title: "Multi-rename", completed: changed as u64, total: changed as u64, bytes: 0, errors: 0, cancelled: false,
+                    });
                     false
                 }
                 crate::rename::RenameResult::Error(msg) => {
                     app.refresh_all();
                     app.error(msg);
+                    app.log_summary(crate::operation_log::TRANSFER, crate::operation_log::Summary {
+                        title: "Multi-rename", completed: 0, total: 0, bytes: 0, errors: 1, cancelled: false,
+                    });
                     false
                 }
                 crate::rename::RenameResult::Close => false,
@@ -1178,10 +1410,10 @@ fn finish_input(app: &mut App, ctx: &Context, kind: InputKind, value: String, op
                     });
                 }
                 crate::vfs::Location::Archive { archive, inner } => {
-                    app.dialog = Some(FileChange::start(ctx, "Create archive folder", move |cancel| {
+                    app.dialog = Some(FileChange::start(ctx, "Create archive folder", crate::operation_log::ARCHIVES, move |cancel| {
                         match create_archive_dirs(&archive, &inner, &names, cancel) {
-                            Ok(()) => ("Archive updated.".into(), false),
-                            Err(error) => (error.to_string(), true),
+                            Ok(()) => ("Archive updated.".into(), false, false),
+                            Err(error) => (error.to_string(), true, error.kind() == std::io::ErrorKind::Interrupted),
                         }
                     }));
                 }
@@ -1284,7 +1516,11 @@ fn search_filter_choices(ui: &mut Ui, id: &str, spec: &mut String, presets: &[cr
 fn create_archive_dirs(archive: &std::path::Path, inner: &str, names: &[String], cancel: &AtomicBool) -> std::io::Result<()> {
     let stamp = crate::archive_edit::Stamp::read(archive)?;
     let index = crate::archive::ArchiveIndex::open(archive)?;
-    if !index.format.writable() {
+    let tar = match index.format {
+        crate::archive::Format::Tar(compression) if compression != crate::archive::Compression::Zstd => Some(compression),
+        _ => None,
+    };
+    if !index.format.writable() && tar.is_none() {
         return Err(std::io::Error::other("This archive can only be read."));
     }
     let temp = tempfile::tempdir()?;
@@ -1303,12 +1539,17 @@ fn create_archive_dirs(archive: &std::path::Path, inner: &str, names: &[String],
         }
     }
     if items.is_empty() { return Ok(()); }
-    crate::archive::rebuild_checked(archive, &|_| true, &items, &mut |_, _| true, cancel, || {
+    let check_destination = || {
         if crate::archive_edit::Stamp::read(archive)? != stamp {
             return Err(std::io::Error::other("The archive changed."));
         }
         Ok(())
-    })
+    };
+    if let Some(compression) = tar {
+        crate::archive::append_tar_directories(archive, compression, &items, cancel, check_destination)
+    } else {
+        crate::archive::rebuild_checked(archive, &|_| true, &items, &mut |_, _| true, cancel, check_destination)
+    }
 }
 
 fn hotlist_editor(
@@ -1574,7 +1815,8 @@ fn options_fields(ui: &mut Ui, cfg: &mut Config, font_error: &mut Option<String>
             ui.label("External viewer (Alt+F3)");
             ui.add(crate::text_edit::field(&mut cfg.viewer, 320.0));
             ui.checkbox(&mut cfg.view_selected, "Browse selected files in Lister (F3)");
-            egui::CollapsingHeader::new("File rules").show(ui, |ui| crate::associations::draw(ui, &mut cfg.associations));
+            egui::CollapsingHeader::new("File rules").show(ui, |ui| crate::associations::draw(ui, &mut cfg.associations, &cfg.search_presets));
+            egui::CollapsingHeader::new("Colors by file type").show(ui, |ui| crate::file_colors::draw(ui, &mut cfg.file_colors, &cfg.search_presets));
             ui.checkbox(&mut cfg.ignore_enabled, "Use ignore list");
             egui::CollapsingHeader::new("Ignore patterns").show(ui, |ui| {
                 ui.add(egui::TextEdit::multiline(&mut cfg.ignore_text).desired_rows(5).desired_width(320.0)
@@ -1734,6 +1976,9 @@ fn draw_job(app: &mut App, ctx: &Context) {
             let main = ui.horizontal_wrapped(|ui| button_choices(ui, &labels, 96.0, default)).inner
                 .map(|(i, _)| Action::Decide(choices[i].1.clone()));
             let mut action = main;
+            if c.allow_resume && ui.button("Resume download").clicked() {
+                action = Some(Action::Decide(Decision::Resume));
+            }
             if let Some(paths) = &c.local_files {
                 ui.horizontal_wrapped(|ui| {
                     if ui.button("View target (F3)").clicked()
@@ -1766,6 +2011,21 @@ fn draw_job(app: &mut App, ctx: &Context) {
                         action = Some(Action::Decide(Decision::RenameCopied(name.trim().to_owned())));
                     }
                     ui.data_mut(|data| data.insert_temp(id, name));
+                    if c.allow_rename_existing {
+                        let id = id.with("existing-target");
+                        let mut name = ui.data_mut(|data| data.get_temp::<String>(id)).unwrap_or_default();
+                        ui.add(crate::text_edit::field(&mut name, f32::INFINITY).hint_text("New name for the existing target"));
+                        if ui.add_enabled(!name.trim().is_empty(), egui::Button::new("Rename existing target")).clicked() {
+                            action = Some(Action::Decide(Decision::RenameExisting(name.trim().to_owned())));
+                        }
+                        ui.data_mut(|data| data.insert_temp(id, name));
+                        if ui.button("Auto-rename existing targets").clicked() {
+                            action = Some(Action::Decide(Decision::AutoRenameExisting));
+                        }
+                        if ui.button("Rename older targets, skip newer").clicked() {
+                            action = Some(Action::Decide(Decision::RenameOlderExisting));
+                        }
+                    }
                 });
             }
             action.or_else(|| default_enter(ui).then_some(Action::Decide(Decision::Skip)))

@@ -99,6 +99,110 @@ impl MaskSet {
     }
 }
 
+#[derive(Default)]
+pub(crate) struct TransferDirectories {
+    include: Vec<DirectoryPattern>,
+    exclude: Vec<DirectoryPattern>,
+    include_files: Vec<(DirectoryPattern, String)>,
+    exclude_files: Vec<(DirectoryPattern, String)>,
+    plain_files: MaskSet,
+    pub(crate) exclude_root_files: bool,
+    pub(crate) skip_empty: bool,
+}
+
+struct DirectoryPattern {
+    parts: Vec<String>,
+    rooted: bool,
+    recursive: bool,
+}
+
+impl DirectoryPattern {
+    fn parse(pattern: &str) -> Self {
+        let rooted = pattern.starts_with(['\\', '/']);
+        let mut parts: Vec<_> = pattern.split(['\\', '/']).filter(|p| !p.is_empty()).map(str::to_owned).collect();
+        let recursive = parts.last().is_some_and(|part| part == "**");
+        if recursive { parts.pop(); }
+        Self { parts, rooted, recursive }
+    }
+
+    fn matches(&self, path: &[&str], inherit: bool) -> bool {
+        let len = self.parts.len();
+        if len == 0 { return self.recursive || self.rooted && path.is_empty(); }
+        if path.len() < len { return false; }
+        let first = if inherit || self.recursive || self.rooted { 0 } else { path.len() - len };
+        let last = if self.rooted { 0 } else { path.len() - len };
+        (first..=last).any(|start| {
+            ((inherit || self.recursive) || start + len == path.len())
+                && self.parts.iter().zip(&path[start..start + len]).all(|(pattern, name)| wildcard(pattern, name))
+        })
+    }
+}
+
+impl TransferDirectories {
+    pub(crate) fn parse(spec: &str) -> Self {
+        let (include, exclude) = spec.split_once('|').unwrap_or((spec, ""));
+        let mut files = MaskSet::default();
+        let mut dirs = Self::default();
+        for (text, excluded) in [(include, false), (exclude, true)] {
+            for pattern in split_patterns(text) {
+                if pattern.ends_with(['\\', '/']) {
+                    if excluded && matches!(pattern.as_str(), "\\" | "/") {
+                        dirs.exclude_root_files = true;
+                    } else if excluded && matches!(pattern.as_str(), "**\\" | "**/") {
+                        dirs.skip_empty = true;
+                    } else if excluded {
+                        dirs.exclude.push(DirectoryPattern::parse(&pattern));
+                    } else {
+                        dirs.include.push(DirectoryPattern::parse(&pattern));
+                    }
+                } else if let Some((directory, filename)) = pattern.rsplit_once(['\\', '/']) {
+                    let directory = if directory.is_empty() { "\\" } else { directory };
+                    let parts = (DirectoryPattern::parse(directory), filename.to_owned());
+                    if excluded { dirs.exclude_files.push(parts); }
+                    else { dirs.include_files.push(parts); }
+                } else if excluded {
+                    files.exclude.push(pattern);
+                } else {
+                    files.include.push(pattern);
+                }
+            }
+        }
+        if files.include.is_empty() && dirs.include_files.is_empty() { files.include.push("*".into()); }
+        dirs.plain_files = files;
+        dirs
+    }
+
+    pub(crate) fn excludes(&self, directory: &str) -> bool {
+        if self.exclude.is_empty() { return false; }
+        let parts: Vec<_> = directory.split(['\\', '/']).filter(|part| !part.is_empty()).collect();
+        self.exclude.iter().any(|pattern| pattern.matches(&parts, true))
+    }
+
+    pub(crate) fn includes(&self, directory: &str) -> bool {
+        if directory.is_empty() { return !self.exclude_root_files; }
+        if self.include.is_empty() { return true; }
+        let parts: Vec<_> = directory.split(['\\', '/']).filter(|part| !part.is_empty()).collect();
+        self.include.iter().any(|pattern| pattern.matches(&parts, false))
+    }
+
+    pub(crate) fn includes_file(&self, directory: &str, filename: &str) -> bool {
+        if !self.includes(directory) || self.excludes(directory) {
+            return false;
+        }
+        let parts: Vec<_> = directory.split(['\\', '/']).filter(|part| !part.is_empty()).collect();
+        let matches = |patterns: &[(DirectoryPattern, String)]| patterns.iter().any(|(directory, name)| {
+            directory.matches(&parts, false) && wildcard(name, filename)
+        });
+        let plain = &self.plain_files;
+        let path_filter = !self.include_files.is_empty() || !self.exclude_files.is_empty();
+        if !path_filter && plain.include.is_empty() && plain.exclude.is_empty() {
+            return true;
+        }
+        (plain.include.iter().any(|pattern| wildcard(pattern, filename)) || matches(&self.include_files))
+            && !plain.exclude.iter().any(|pattern| wildcard(pattern, filename)) && !matches(&self.exclude_files)
+    }
+}
+
 /// Splits on spaces and semicolons while honouring double quotes.
 fn split_patterns(s: &str) -> Vec<String> {
     let mut out = Vec::new();

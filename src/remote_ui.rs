@@ -38,7 +38,7 @@ pub enum After {
     Open(PathBuf),
     View(PathBuf),
     ExternalView(PathBuf),
-    Edit { local: PathBuf, conn: Arc<Connection>, remote_dir: String },
+    Edit { local: PathBuf, conn: Arc<Connection>, remote_dir: String, new: bool },
 }
 
 /// A downloaded file opened in the editor; changes are offered for upload.
@@ -47,6 +47,7 @@ pub struct RemoteEdit {
     pub conn: Arc<Connection>,
     pub remote_dir: String,
     pub modified: Option<SystemTime>,
+    new: bool,
 }
 
 pub(crate) struct RemoteDrive {
@@ -352,7 +353,7 @@ impl App {
         let after = match what {
             "view" => After::View(local),
             "external view" => After::ExternalView(local),
-            "edit" => After::Edit { local, conn: conn.clone(), remote_dir: dir },
+            "edit" => After::Edit { local, conn: conn.clone(), remote_dir: dir, new: false },
             _ => After::Open(local),
         };
         let id = self.start_job(OpRequest { kind: OpKind::CopyReplace, sources: vec![source], dest: Some(Dest::Dir(tmp)), mask: "*.*".into() });
@@ -364,15 +365,15 @@ impl App {
             After::Open(p) => self.shell_open(&p),
             After::View(p) => self.open_viewer(p),
             After::ExternalView(p) => self.launch_file_program(&p, true),
-            After::Edit { local, conn, remote_dir } => {
+            After::Edit { local, conn, remote_dir, new } => {
                 let name = local.file_name().unwrap_or_default().to_string_lossy();
-                let editor = self.cfg.file_program(&name, false);
+                let editor = self.cfg.file_program_for_path(&name, Some(&local), false);
                 if editor.trim().is_empty() || editor.eq_ignore_ascii_case("none") { return; }
+                let modified = std::fs::metadata(&local).and_then(|m| m.modified()).ok();
                 match crate::associations::launch(editor, &local) {
                     Ok(()) => {
-                        let modified = std::fs::metadata(&local).and_then(|m| m.modified()).ok();
                         self.remote_edits.retain(|e| e.local != local);
-                        self.remote_edits.push(RemoteEdit { local, conn, remote_dir, modified });
+                        self.remote_edits.push(RemoteEdit { local, conn, remote_dir, modified, new });
                     }
                     Err(e) => self.error(format!("Could not start editor \"{editor}\": {e}")),
                 }
@@ -381,18 +382,44 @@ impl App {
     }
 
     pub(crate) fn edit_new_remote(&mut self, name: &str, conn: Arc<Connection>, remote_dir: String) {
-        let result = (|| -> std::io::Result<PathBuf> {
-            let stage = tempfile::Builder::new().prefix("mc-remote-edit-").tempdir()?;
-            let name = crate::archive::normalize_inner(name).filter(|name| !name.contains('/'))
-                .ok_or(std::io::ErrorKind::InvalidInput)?;
-            let local = crate::archive::safe_join(stage.path(), &name).ok_or(std::io::ErrorKind::InvalidInput)?;
-            std::fs::File::create_new(&local)?;
-            let _ = stage.keep();
-            Ok(local)
-        })();
+        let Some(name) = crate::archive::normalize_inner(name).filter(|name| !name.contains('/')) else {
+            self.error("Invalid file name.");
+            return;
+        };
+        let tx = self.bg_tx.clone();
+        let ctx = self.ctx_clone();
+        std::thread::spawn(move || {
+            let result = (|| -> std::io::Result<(tempfile::TempDir, PathBuf, bool)> {
+                let stage = tempfile::Builder::new().prefix("mc-remote-edit-").tempdir()?;
+                let local = crate::archive::safe_join(stage.path(), &name).ok_or(std::io::ErrorKind::InvalidInput)?;
+                let mut session = remote::JobSession::open(&conn)?;
+                let exists = session.call(|fs| fs.list(&remote_dir))?.into_iter().find(|entry| entry.name == name);
+                if exists.as_ref().is_some_and(|entry| entry.is_dir || entry.is_link) {
+                    return Err(std::io::Error::other("The name belongs to a folder or link."));
+                }
+                if exists.is_some() {
+                    let path = remote::join(&remote_dir, &name);
+                    session.call(|fs| fs.download(&path, &mut std::fs::File::create(&local)?, &mut |_| true))?;
+                } else {
+                    std::fs::File::create_new(&local)?;
+                }
+                Ok((stage, local, exists.is_none()))
+            })().map_err(|error| format!("{name}: {error}"));
+            let _ = tx.send(BgMsg::RemoteEditPrepared { conn, dir: remote_dir, result });
+            ctx.request_repaint();
+        });
+    }
+
+    pub(crate) fn finish_remote_edit(&mut self, conn: Arc<Connection>, remote_dir: String,
+        result: Result<(tempfile::TempDir, PathBuf, bool), String>) {
         match result {
-            Ok(local) => self.run_after(After::Edit { local, conn, remote_dir }),
-            Err(e) => self.error(format!("{name}: {e}")),
+            Ok((stage, local, new)) => {
+                self.run_after(After::Edit { local: local.clone(), conn, remote_dir, new });
+                if self.remote_edits.iter().any(|edit| edit.local == local) {
+                    let _ = stage.keep();
+                }
+            }
+            Err(error) => self.error(error),
         }
     }
 
@@ -410,15 +437,16 @@ impl App {
                 self.dialog = Some(Dialog::Confirm {
                     title: "Upload changed file".into(),
                     text: format!("\"{name}\" was changed in the editor.\n\nUpload it to {}{}?", e.conn.url_prefix(), remote::join(&e.remote_dir, &name)),
-                    action: ConfirmAction::Upload(e.local.clone(), e.conn.clone(), e.remote_dir.clone()),
+                    action: ConfirmAction::Upload(e.local.clone(), e.conn.clone(), e.remote_dir.clone(), e.new),
                 });
                 break;
             }
         }
     }
 
-    pub fn upload_edited(&mut self, local: PathBuf, conn: Arc<Connection>, dir: String) {
-        self.start_job(OpRequest { kind: OpKind::CopyReplace, sources: vec![Source::Fs(local)], dest: Some(Dest::Remote { conn, dir }), mask: "*.*".into() });
+    pub fn upload_edited(&mut self, local: PathBuf, conn: Arc<Connection>, dir: String, new: bool) {
+        let kind = if new { OpKind::Copy } else { OpKind::CopyReplace };
+        self.start_job(OpRequest { kind, sources: vec![Source::Fs(local)], dest: Some(Dest::Remote { conn, dir }), mask: "*.*".into() });
     }
 
     /// Runs a quick server command (rename, make directory) off the UI

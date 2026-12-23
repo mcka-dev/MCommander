@@ -19,11 +19,12 @@ pub(crate) struct Column {
     title: String,
     width: f32,
     right: bool,
+    expression: String,
 }
 
 impl Column {
     fn new(field: SortColumn, title: &str, width: f32) -> Self {
-        Self { field, title: title.into(), width, right: field == SortColumn::Size }
+        Self { field, title: title.into(), width, right: field == SortColumn::Size, expression: String::new() }
     }
 
     fn text(&self, entry: &FileEntry) -> String {
@@ -69,7 +70,7 @@ impl Set {
     }
 
     pub(crate) fn sort_column(&self, number: usize) -> Option<SortColumn> {
-        if number == 0 { Some(SortColumn::Name) } else { self.columns.get(number - 1).map(|column| column.field) }
+        if number == 0 { Some(SortColumn::Name) } else { self.columns.get(number - 1).filter(|column| column.expression.is_empty()).map(|column| column.field) }
     }
 
     pub(crate) fn header(&self, ui: &mut Ui, pal: &crate::theme::Palette, rect: Rect, origin: f32, name_width: f32,
@@ -78,28 +79,30 @@ impl Set {
         painter.rect_filled(rect, 0.0, pal.col_header_bg);
         let mut x = origin;
         let mut click = None;
-        let fields = std::iter::once((SortColumn::Name, "Name", name_width, false))
-            .chain(self.columns.iter().map(|column| (column.field, column.title.as_str(), column.width, column.right)));
+        let fields = std::iter::once((Some(SortColumn::Name), "Name", name_width, false))
+            .chain(self.columns.iter().map(|column| (column.expression.is_empty().then_some(column.field), column.title.as_str(), column.width, column.right)));
         for (i, (field, title, width, right)) in fields.enumerate() {
             let cell = Rect::from_min_size(pos2(x, rect.top()), vec2(width, rect.height()));
             x += width;
             let visible = cell.intersect(rect);
             if !visible.is_positive() { continue; }
             let response = ui.interact(visible, egui::Id::unique(("custom-column", side.index(), i)), Sense::click());
-            let sorted = sort.column == field;
+            let sorted = Some(sort.column) == field;
             if sorted || response.hovered() {
                 painter.rect_filled(visible, 0.0, if sorted { pal.col_header_sorted } else { pal.hover });
             }
             painter.vline(cell.right() - 0.5, cell.y_range(), Stroke::new(1.0, pal.col_sep));
             let label = if sorted {
-                let descending = field.descending() != sort.reverse;
+                let descending = sort.column.descending() != sort.reverse;
                 format!("{} {title}", if descending { "↓" } else { "↑" })
             } else {
                 title.to_owned()
             };
             let (anchor, align) = cell_anchor(cell, right);
             painter.with_clip_rect(visible).text(anchor, align, label, font.clone(), pal.text);
-            if (response.clicked() || response.secondary_clicked()) && let Some(point) = response.interact_pointer_pos() {
+            if (response.clicked() || response.secondary_clicked())
+                && let (Some(field), Some(point)) = (field, response.interact_pointer_pos())
+            {
                 click = Some((field, response.secondary_clicked(), point));
             }
         }
@@ -108,7 +111,8 @@ impl Set {
     }
 
     pub(crate) fn draw_row(&self, painter: &egui::Painter, clip: Rect, origin: Pos2, height: f32,
-        entry: &FileEntry, font: &FontId, color: egui::Color32) {
+        entry: &FileEntry, font: &FontId, color: egui::Color32,
+        mut content: impl FnMut(crate::plugins::content::Reference) -> Option<String>) {
         let mut x = origin.x;
         for column in &self.columns {
             let cell = Rect::from_min_size(pos2(x, origin.y), vec2(column.width, height));
@@ -116,8 +120,32 @@ impl Set {
             let visible = cell.intersect(clip);
             if !visible.is_positive() { continue; }
             let (anchor, align) = cell_anchor(cell, column.right);
-            painter.with_clip_rect(visible).text(anchor, align, column.text(entry), font.clone(), color);
+            let value = column.value(entry, &mut content);
+            painter.with_clip_rect(visible).text(anchor, align, value, font.clone(), color);
         }
+    }
+}
+
+impl Column {
+    fn value(&self, entry: &FileEntry, content: &mut impl FnMut(crate::plugins::content::Reference) -> Option<String>) -> String {
+        if self.expression.is_empty() {
+            return self.text(entry);
+        }
+        let mut out = String::new();
+        let mut rest = self.expression.as_str();
+        while let Some(start) = rest.find("[=") {
+            out.push_str(&rest[..start]);
+            rest = &rest[start..];
+            let Some(end) = rest.find(']') else { break };
+            if let Some(field) = crate::plugins::content::Reference::parse(&rest[..=end])
+                && let Some(value) = content(field)
+            {
+                out.push_str(&value);
+            }
+            rest = &rest[end + 1..];
+        }
+        out.push_str(rest);
+        out
     }
 }
 
@@ -138,6 +166,7 @@ pub(crate) fn read(ini: &Ini) -> Vec<Set> {
                 field, title: ini.get_or(&section, &format!("Title{j}"), "").to_owned(),
                 width: width(&format!("Width{j}")).unwrap_or(100.0),
                 right: ini.get_bool(&section, &format!("Right{j}"), false),
+                expression: ini.get_or(&section, &format!("Expression{j}"), "").to_owned(),
             })
         }).filter(|column| FIELDS.iter().any(|&(field, _, _)| field == column.field)).collect();
         Some(Set {
@@ -159,6 +188,7 @@ pub(crate) fn write(ini: &mut Ini, sets: &[Set]) {
             ini.set(&section, &format!("Title{j}"), &column.title);
             ini.set(&section, &format!("Width{j}"), column.width);
             ini.set(&section, &format!("Right{j}"), column.right as u8);
+            ini.set(&section, &format!("Expression{j}"), &column.expression);
         }
     }
 }
@@ -217,7 +247,8 @@ impl Editor {
             egui::ScrollArea::vertical().max_height(280.0).show(ui, |ui| {
                 let count = set.columns.len();
                 for (index, column) in set.columns.iter_mut().enumerate() {
-                    ui.push_id(index, |ui| ui.horizontal(|ui| {
+                    ui.push_id(index, |ui| {
+                        ui.horizontal(|ui| {
                         egui::ComboBox::from_id_salt("field").width(112.0)
                             .selected_text(FIELDS.iter().find(|f| f.0 == column.field).map_or("", |f| f.1))
                             .show_ui(ui, |ui| {
@@ -235,7 +266,12 @@ impl Editor {
                             action = Some((index, Some(index + 1)));
                         }
                         if ui.button("Remove").clicked() { action = Some((index, None)); }
-                    }));
+                        });
+                        ui.horizontal(|ui| {
+                            ui.label("WDX contents");
+                            ui.add(crate::text_edit::field(&mut column.expression, 250.0).hint_text("[=plugin.field.unit]"));
+                        });
+                    });
                 }
             });
             match action {

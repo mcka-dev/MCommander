@@ -259,8 +259,16 @@ impl RemoteFs for FtpFs {
     }
 
     fn download(&mut self, path: &str, out: &mut dyn Write, progress: Progress) -> io::Result<()> {
+        self.download_from(path, 0, out, progress)
+    }
+
+    fn download_from(&mut self, path: &str, offset: u64, out: &mut dyn Write, progress: Progress) -> io::Result<()> {
         let path = self.native(path);
         self.run(async |ftp| {
+            if offset != 0 {
+                let offset = usize::try_from(offset).map_err(|error| FtpError::ConnectionError(io::Error::other(error)))?;
+                ftp_wait(ftp.resume_transfer(offset)).await?;
+            }
             let mut stream = ftp_wait(ftp.retr_as_stream(path)).await?;
             let mut buf = vec![0; 256 * 1024];
             let mut done = 0;
