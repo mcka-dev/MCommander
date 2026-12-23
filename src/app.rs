@@ -89,7 +89,6 @@ pub struct RightSelect {
     /// Last entry the selection state was applied to.
     pub last: Option<usize>,
     pub state: bool,
-    pub menu_on_click: bool,
     pub hold_at: Option<f64>,
     pub pos: Pos2,
     pub dragged: bool,
@@ -5291,8 +5290,10 @@ impl eframe::App for App {
         self.process_startup_paths();
         self.handle_input(&ctx, &win::take_raw_keys());
         for side in [Side::Left, Side::Right] {
+            let selecting = self.right_sel.as_ref().is_some_and(|gesture| gesture.side == side && gesture.tab_id == self.tab(side).id);
             let tab = self.tab_mut(side);
-            if tab.only_selected {
+            // Keep the rows under the pointer stable until the right-button gesture ends.
+            if tab.only_selected && !selecting {
                 tab.update_selected_visibility();
             }
         }
