@@ -3,7 +3,7 @@
 
 use crate::mask::MaskSet;
 use crate::theme::Palette;
-use egui::{RichText, Ui};
+use egui::{Align2, FontId, Rect, RichText, Sense, Stroke, Ui, pos2, vec2};
 use std::collections::{BTreeMap, HashMap};
 use std::io;
 use std::path::{Path, PathBuf};
@@ -256,6 +256,21 @@ pub enum SyncResult {
     Start(SyncPlan),
 }
 
+const MIN_PATH_WIDTH: f32 = 96.0;
+const FILE_INFO_WIDTH: f32 = 200.0;
+const DIRECTION_WIDTH: f32 = 36.0;
+const DETAILS_WIDTH: f32 = 2.0 * FILE_INFO_WIDTH + DIRECTION_WIDTH;
+
+fn result_columns(row: Rect, path_width: f32) -> [Rect; 4] {
+    let left_info = row.width() - path_width - DIRECTION_WIDTH - FILE_INFO_WIDTH;
+    let mut x = row.left();
+    [path_width, left_info, DIRECTION_WIDTH, FILE_INFO_WIDTH].map(|width| {
+        let rect = Rect::from_min_size(pos2(x, row.top()), vec2(width, row.height()));
+        x += width;
+        rect
+    })
+}
+
 pub struct SyncTool {
     left: String,
     right: String,
@@ -267,6 +282,7 @@ pub struct SyncTool {
     cancel: Arc<AtomicBool>,
     show: [bool; 4],
     items: Vec<Item>,
+    path_width: Option<f32>,
     running: Option<Receiver<Result<Vec<Item>, String>>>,
     status: String,
     confirm: Option<SyncPlan>,
@@ -286,6 +302,7 @@ impl SyncTool {
             cancel: Arc::default(),
             show: [false, true, true, true],
             items: Vec::new(),
+            path_width: None,
             running: None,
             status: "Press Compare to start.".into(),
             confirm: None,
@@ -354,6 +371,109 @@ impl SyncTool {
             SyncCopy { from, to, source, target, size: source.0, from_root: from_root.into(), to_root: to_root.into() }
         }).collect();
         SyncPlan { copies, directions, ask_overwrites: true }
+    }
+
+    fn results(&mut self, ui: &mut Ui, pal: &Palette, rows: &[usize]) {
+        const ROW_HEIGHT: f32 = 19.0;
+        const HEADER_HEIGHT: f32 = 24.0;
+        egui::Frame::new().fill(pal.list_bg).stroke(Stroke::new(1.0, pal.border)).inner_margin(4.0).show(ui, |ui| {
+            ui.spacing_mut().item_spacing.y = 0.0;
+            let height = crate::dialogs::list_height(ui, 320.0, 44.0) - HEADER_HEIGHT;
+            let available = ui.available_width();
+            let fit_width = if rows.len() as f32 * ROW_HEIGHT > height {
+                available - ui.spacing().scroll.allocated_width()
+            } else {
+                available
+            };
+            let path_width = self.path_width.unwrap_or_else(|| (fit_width - DETAILS_WIDTH).max(MIN_PATH_WIDTH));
+            let table_width = (path_width + DETAILS_WIDTH).max(fit_width);
+            let (header, _) = ui.allocate_exact_size(vec2(available, HEADER_HEIGHT), Sense::hover());
+            let font = FontId::proportional(12.5);
+            let mono = FontId::monospace(12.0);
+            let result = egui::ScrollArea::both().id_salt("sync-results-table")
+                .max_height(height).auto_shrink([false, false])
+                .show_rows(ui, ROW_HEIGHT, rows.len(), |ui, range| {
+                    ui.set_min_width(table_width);
+                    for (n, &index) in rows[range.clone()].iter().enumerate() {
+                        let (row, _) = ui.allocate_exact_size(vec2(table_width, ROW_HEIGHT), Sense::hover());
+                        if (range.start + n) % 2 == 1 {
+                            ui.painter().rect_filled(row, 0.0, pal.hover.gamma_multiply(0.5));
+                        }
+                        let item = &mut self.items[index];
+                        let [path, left, direction, right] = result_columns(row, path_width);
+                        let path = path.shrink2(vec2(4.0, 0.0));
+                        let painter = ui.painter();
+                        let mut job = egui::text::LayoutJob::simple_singleline(item.rel.clone(), font.clone(), pal.text);
+                        job.wrap = egui::text::TextWrapping::truncate_at_width(path.width());
+                        let galley = painter.layout_job(job);
+                        let at = Align2::LEFT_CENTER.anchor_size(path.left_center(), galley.size()).min;
+                        let visible = path.intersect(ui.clip_rect());
+                        if visible.is_positive() && (galley.elided || !visible.contains_rect(Rect::from_min_size(at, galley.size()))) {
+                            ui.interact(visible, ui.scope_id().with(("sync-path", index)), Sense::hover()).on_hover_text(item.rel.as_str());
+                        }
+                        painter.with_clip_rect(path).galley(at, galley, pal.text);
+                        for (cell, info) in [(left, item.left), (right, item.right)] {
+                            if let Some((size, modified)) = info {
+                                let text = format!("{}  {}", crate::format::thousands(size),
+                                    modified.map(crate::format::datetime).unwrap_or_default());
+                                painter.with_clip_rect(cell).text(cell.right_center() - vec2(4.0, 0.0),
+                                    Align2::RIGHT_CENTER, text, mono.clone(), pal.text);
+                            }
+                        }
+                        let (symbol, color) = match item.action {
+                            Action::ToRight => ("→", pal.accent),
+                            Action::ToLeft => ("←", Color::GREEN),
+                            Action::None if item.state == State::Equal => ("=", pal.text_dim),
+                            Action::None => ("≠", pal.error),
+                        };
+                        let arrow = direction.shrink2(vec2(4.0, 1.0));
+                        let response = ui.interact(arrow, ui.scope_id().with(("sync-arrow", index)), Sense::click());
+                        let fill = if response.hovered() { pal.pressed } else { pal.bar };
+                        painter.rect(arrow, 3.0, fill, Stroke::new(1.0, pal.border), egui::StrokeKind::Inside);
+                        painter.text(arrow.center(), Align2::CENTER_CENTER, symbol, FontId::proportional(14.0), color);
+                        if response.on_hover_text("Click to change the direction").clicked() {
+                            item.action = match (item.action, item.left.is_some(), item.right.is_some()) {
+                                (Action::None, true, _) => Action::ToRight,
+                                (Action::None, false, _) => Action::ToLeft,
+                                (Action::ToRight, _, true) => Action::ToLeft,
+                                (Action::ToRight, _, false) => Action::None,
+                                (Action::ToLeft, _, _) => Action::None,
+                            };
+                        }
+                    }
+                });
+
+            // Keep the header fixed vertically and align it with the scrolled rows.
+            let origin = header.min - vec2(result.state.unclamped_offset().x, 0.0);
+            let table = Rect::from_min_size(origin, vec2(table_width, HEADER_HEIGHT));
+            let clip = Rect::from_x_y_ranges(result.inner_rect.x_range(), header.y_range());
+            let cells = result_columns(table, path_width);
+            let divider = cells[0].right();
+            let handle = Rect::from_center_size(pos2(divider, header.center().y), vec2(8.0, HEADER_HEIGHT)).intersect(clip);
+            if handle.is_positive() {
+                let grip = ui.interact(handle, ui.scope_id().with("sync-path-width"), Sense::drag());
+                if grip.hovered() || grip.dragged() {
+                    ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeColumn);
+                }
+                if grip.dragged() {
+                    self.path_width = Some((path_width + grip.drag_delta().x).max(MIN_PATH_WIDTH));
+                    ui.ctx().request_repaint();
+                }
+                grip.on_hover_text("Drag to resize the path column");
+            }
+            ui.painter().rect_filled(header, 0.0, pal.col_header_bg);
+            ui.painter().hline(header.x_range(), header.bottom() - 0.5, Stroke::new(1.0, pal.border));
+            let painter = ui.painter().with_clip_rect(clip);
+            for (index, (cell, title)) in cells.into_iter().zip(["Path", "Left size / date", "↔", "Right size / date"]).enumerate() {
+                let (at, align) = match index {
+                    0 => (cell.left_center() + vec2(4.0, 0.0), Align2::LEFT_CENTER),
+                    2 => (cell.center(), Align2::CENTER_CENTER),
+                    _ => (cell.right_center() - vec2(4.0, 0.0), Align2::RIGHT_CENTER),
+                };
+                painter.with_clip_rect(cell).text(at, align, title, font.clone(), pal.text);
+                painter.vline(cell.right() - 0.5, cell.y_range(), Stroke::new(1.0, pal.col_sep));
+            }
+        });
     }
 
     pub fn ui(&mut self, ui: &mut Ui, pal: &Palette) -> SyncResult {
@@ -442,62 +562,8 @@ impl SyncTool {
             ui.toggle_value(&mut self.show[3], "\u{2190} right only");
         });
         ui.label(RichText::new(&self.status).weak());
-        let fmt = |v: &Option<(u64, Option<SystemTime>)>| match v {
-            Some((s, t)) => format!("{}  {}", crate::format::thousands(*s), t.map(crate::format::datetime).unwrap_or_default()),
-            None => String::new(),
-        };
         let rows = self.visible_rows();
-        egui::Frame::new().fill(pal.list_bg).stroke(egui::Stroke::new(1.0, pal.border)).inner_margin(4.0).show(ui, |ui| {
-            let row_h = 19.0;
-            let height = crate::dialogs::list_height(ui, 320.0, 44.0);
-            crate::dialogs::scroll_panel_with(ui, pal, "sync-results", height, |area, ui| area.auto_shrink([false, false]).show_rows(ui, row_h, rows.len(), |ui, range| {
-                let font = egui::FontId::proportional(12.5);
-                let mono = egui::FontId::monospace(12.0);
-                for (n, &i) in rows[range.clone()].iter().enumerate() {
-                    let (r, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), row_h), egui::Sense::hover());
-                    if (range.start + n) % 2 == 1 {
-                        ui.painter().rect_filled(r, 0.0, pal.hover.gamma_multiply(0.5));
-                    }
-                    // Columns: name | left size+date | direction | right size+date
-                    let info_w = 200.0;
-                    let arrow_w = 36.0;
-                    let right_x = r.right() - info_w;
-                    let arrow_x = right_x - arrow_w;
-                    let left_x = arrow_x - info_w;
-                    let it = &mut self.items[i];
-                    let painter = ui.painter();
-                    painter.with_clip_rect(egui::Rect::from_min_max(r.min, egui::pos2(left_x - 6.0, r.bottom()))).text(
-                        egui::pos2(r.left() + 4.0, r.center().y),
-                        egui::Align2::LEFT_CENTER,
-                        &it.rel,
-                        font.clone(),
-                        pal.text,
-                    );
-                    painter.text(egui::pos2(arrow_x - 6.0, r.center().y), egui::Align2::RIGHT_CENTER, fmt(&it.left), mono.clone(), pal.text);
-                    painter.text(egui::pos2(r.right() - 4.0, r.center().y), egui::Align2::RIGHT_CENTER, fmt(&it.right), mono.clone(), pal.text);
-                    let (sym, color) = match it.action {
-                        Action::ToRight => ("\u{2192}", pal.accent),
-                        Action::ToLeft => ("\u{2190}", Color::GREEN),
-                        Action::None if it.state == State::Equal => ("=", pal.text_dim),
-                        Action::None => ("\u{2260}", pal.error),
-                    };
-                    let arect = egui::Rect::from_min_size(egui::pos2(arrow_x + 4.0, r.top() + 1.0), egui::vec2(arrow_w - 8.0, row_h - 2.0));
-                    let resp = ui.interact(arect, egui::Id::unique(("sync-arrow", i)), egui::Sense::click());
-                    let fill = if resp.hovered() { pal.pressed } else { pal.bar };
-                    ui.painter().rect(arect, 3.0, fill, egui::Stroke::new(1.0, pal.border), egui::StrokeKind::Inside);
-                    ui.painter().text(arect.center(), egui::Align2::CENTER_CENTER, sym, egui::FontId::proportional(14.0), color);
-                    if resp.on_hover_text("Click to change the direction").clicked() {
-                        it.action = match (it.action, it.left.is_some(), it.right.is_some()) {
-                            (Action::None, true, _) => Action::ToRight,
-                            (Action::None, false, _) => Action::ToLeft,
-                            (Action::ToRight, _, true) => Action::ToLeft,
-                            (Action::ToRight, _, false) => Action::None,
-                            (Action::ToLeft, _, _) => Action::None,
-                        };
-                    }
-                }
-            }));
-        });
+        self.results(ui, pal, &rows);
         let (mut to_right, mut to_left) = (0usize, 0usize);
         for item in self.transfers(&rows) {
             if item.action == Action::ToRight { to_right += 1 } else { to_left += 1 }
@@ -539,6 +605,80 @@ impl Color {
 mod tests {
     use super::*;
     use std::time::Duration;
+
+    #[test]
+    fn sync_results_resize_paths_and_scroll_to_the_direction_buttons() {
+        let mut tool = SyncTool::new(Path::new("left"), Path::new("right"));
+        let path = format!("Plugins\\{}\\Calibration.txt", "LongDirectory".repeat(12));
+        tool.items.push(Item {
+            rel: path.clone(), left_rel: None, right_rel: Some(path.clone()), left: None,
+            right: Some((25, None)), state: State::RightOnly, action: Action::ToLeft,
+        });
+        let ctx = egui::Context::default();
+        let pal = Palette::dark();
+        let draw = |tool: &mut SyncTool, events| {
+            let mut output = ctx.run_ui(egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(780.0, 530.0))),
+                events, ..Default::default()
+            }, |ui| {
+                egui::CentralPanel::default().show(ui, |ui| { tool.ui(ui, &pal); });
+            });
+            output.textures_delta.clear();
+            output
+        };
+        let text = |output: &egui::FullOutput, label: &str| {
+            output.shapes.iter().find_map(|shape| match &shape.shape {
+                egui::Shape::Text(text) if text.galley.text() == label => {
+                    Some((Rect::from_min_size(text.pos, text.galley.size()), shape.clip_rect, text.galley.elided))
+                }
+                _ => None,
+            }).unwrap_or_else(|| panic!("Missing result label {label}"))
+        };
+        let click = |pos, pressed| egui::Event::PointerButton {
+            pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE,
+        };
+
+        draw(&mut tool, vec![]);
+        let initial = draw(&mut tool, vec![]);
+        let (header, path_column, _) = text(&initial, "Path");
+        let (row, _, was_truncated) = text(&initial, &path);
+        assert!(was_truncated);
+        let divider = pos2(path_column.right(), header.center().y);
+        let end = divider + vec2(220.0, 0.0);
+        let hover = draw(&mut tool, vec![egui::Event::PointerMoved(divider)]);
+        assert_eq!(hover.platform_output.cursor_icon, egui::CursorIcon::ResizeColumn);
+        draw(&mut tool, vec![click(divider, true)]);
+        draw(&mut tool, vec![egui::Event::PointerMoved(end)]);
+        draw(&mut tool, vec![click(end, false)]);
+        let resized = draw(&mut tool, vec![]);
+        let (_, new_column, _) = text(&resized, "Path");
+        assert!((new_column.right() - end.x).abs() <= 2.0);
+        assert_eq!(tool.items[0].action, Action::ToLeft);
+        assert_eq!(tool.plan(&tool.visible_rows()).copies[0].from, Path::new("right").join(&path));
+
+        draw(&mut tool, vec![
+            egui::Event::PointerMoved(row.center()),
+            egui::Event::MouseWheel {
+                unit: egui::MouseWheelUnit::Point, delta: vec2(-400.0, 0.0),
+                phase: egui::TouchPhase::Move, source: egui::MouseWheelSource::Wheel,
+                modifiers: egui::Modifiers::NONE,
+            },
+        ]);
+        let mut scrolled = draw(&mut tool, vec![]);
+        for _ in 0..12 {
+            scrolled = draw(&mut tool, vec![]);
+        }
+        let (scrolled_header, _, _) = text(&scrolled, "Path");
+        assert!(scrolled_header.left() < header.left() - 50.0);
+        let (_, body_clip, _) = text(&scrolled, &path);
+        let (_, header_clip, _) = text(&scrolled, "Path");
+        assert!((body_clip.right() + 4.0 - header_clip.right()).abs() <= 2.0);
+        let (arrow, _, _) = text(&scrolled, "←");
+        let point = arrow.center();
+        draw(&mut tool, vec![egui::Event::PointerMoved(point), click(point, true)]);
+        draw(&mut tool, vec![click(point, false)]);
+        assert_eq!(tool.items[0].action, Action::None);
+    }
 
     fn compare(left: &Path, right: &Path, subdirs: bool, mask: &MaskSet, ignore_date: bool) -> Result<Vec<Item>, String> {
         compare_with(left, right, subdirs, mask, ignore_date, &CompareState { cache: None, cancel: Arc::default(), ignored: Arc::default() })
