@@ -28,6 +28,29 @@ pub(crate) fn refresh(rules: &mut [Rule], presets: &[Preset]) {
     for rule in rules { rule.bind(presets); }
 }
 
+fn luminance(color: Color32) -> f32 {
+    static LINEAR: std::sync::OnceLock<[f32; 256]> = std::sync::OnceLock::new();
+    let channels = LINEAR.get_or_init(|| std::array::from_fn(|i| {
+        let v = i as f32 / 255.0;
+        if v <= 0.04045 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) }
+    }));
+    0.2126 * channels[color.r() as usize] + 0.7152 * channels[color.g() as usize]
+        + 0.0722 * channels[color.b() as usize]
+}
+
+fn contrast(a: Color32, b: Color32) -> f32 {
+    let a = luminance(a) + 0.05;
+    let b = luminance(b) + 0.05;
+    a.max(b) / a.min(b)
+}
+
+pub(crate) fn readable(color: Color32, background: Color32, fallback: Color32) -> Color32 {
+    if contrast(color, background) >= 4.5 { color }
+    else if contrast(fallback, background) >= 4.5 { fallback }
+    else if contrast(Color32::WHITE, background) > contrast(Color32::BLACK, background) { Color32::WHITE }
+    else { Color32::BLACK }
+}
+
 pub(crate) fn color(rules: &[Rule], dark: bool, mut matches: impl FnMut(&Arc<EntryFilter>) -> bool) -> Option<Color32> {
     rules.iter().find(|rule| rule.filter.as_ref().is_some_and(&mut matches)).map(|rule| rule.colors[usize::from(dark)])
 }
@@ -117,7 +140,6 @@ pub(crate) fn import_tc(ini: &Ini, presets: &[Preset], mut note: impl FnMut(&str
     if ini.get("Configuration", "ColorFilters").is_some() {
         note("Configuration", "ColorFilters", "Read color filter switch");
     }
-    if !ini.get_bool("Configuration", "ColorFilters", true) { return Vec::new(); }
     (1..=MAX_RULES).filter_map(|index| {
         let key = format!("ColorFilter{index}");
         let filter = ini.get("Colors", &key)?;
@@ -216,6 +238,18 @@ mod tests {
                 std::thread::sleep(std::time::Duration::from_millis(5));
             }
         }
+    }
+
+    #[test]
+    fn p2_custom_colors_remain_readable_in_both_themes_and_on_cursor() {
+        for palette in [crate::theme::Palette::light(), crate::theme::Palette::dark()] {
+            for background in [palette.cursor_fill, palette.list_bg] {
+                assert!(contrast(readable(background, background, palette.text), background) >= 4.5);
+            }
+        }
+        let first = Rule::new("*.txt".into(), [Color32::DARK_BLUE; 2], &[]);
+        let second = Rule::new("*.*".into(), [Color32::BLACK; 2], &[]);
+        assert_eq!(color(&[first, second], false, |_| true), Some(Color32::DARK_BLUE));
     }
 
     #[test]

@@ -43,6 +43,7 @@ pub enum ConfirmAction {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum InputKind {
     RenameTab(Side, u64),
+    VolumeLabel { letter: char, serial: u32 },
     MkDir,
     MkDirOther,
     NewFile,
@@ -148,6 +149,8 @@ pub enum Dialog {
     CreateChecksums { dir: PathBuf, files: Vec<PathBuf>, algorithm: Algorithm },
     ChecksumVerification(ChecksumDialog),
     FileChange(FileChange),
+    FileParts { source: PathBuf, dest: String, size: Option<String> },
+    SystemAssociations { extension: String, program: String, kind: String },
     DeleteCheck(DeleteCheck),
     ArchiveEdit(crate::archive_edit::Edit),
     Confirm { title: String, text: String, action: ConfirmAction },
@@ -181,6 +184,7 @@ pub enum Dialog {
     Tree(Box<crate::tree::TreeDialog>),
     About,
     Keyboard,
+    Help { topic: usize, return_to: Option<Box<Dialog>> },
     /// Saved FTP/SFTP connections (Ctrl+F).
     Sites { sel: usize },
     SiteEdit(Box<crate::remote_ui::SiteEdit>),
@@ -601,7 +605,38 @@ fn text_field(ui: &mut Ui, text: &mut String, id: &str, first: bool) {
     ui.add(crate::text_edit::field(text, f32::INFINITY).id(id));
 }
 
+const HELP_TOPICS: [(&str, &str); 7] = [
+    ("Panels and keyboard", "Tab switches panels. Ctrl+T opens a folder tab and Ctrl+W closes it. Use the tab menu to save or load a group of tabs. Show > Vertical Alignment places the panels above each other."),
+    ("Copy, move and delete", "F5 copies selected files to the other panel. F6 moves them. Ctrl+Shift+F5 creates Windows shortcuts there. F8 opens the delete confirmation. The operation panel shows conflicts, errors and cancellation."),
+    ("Archives and file parts", "Alt+F5 creates an archive, Alt+F9 extracts by mask, and Alt+Shift+F9 tests archive data. Use Files > Split File to create numbered parts and a CRC manifest. Choose the first part and Files > Combine Files to restore it."),
+    ("Search and comparison", "Alt+F7 opens Find Files. Saved search filters can be used in selection and copying. Synchronize Directories compares two local folders and shows the planned differences before any file is copied."),
+    ("Settings and connections", "Open Configuration > Options for colors, layout, programs and controls. Use the Net menu to configure FTP, FTPS and SFTP. Settings can be imported from Total Commander. The import summary identifies unmapped settings."),
+    ("File associations", "Files > Associate With shows the Windows default app for the selected file. Open Windows Settings to change it. Configure internal file rules to change how MCommander opens, views and edits files."),
+    ("Compatibility", "MCommander supports local and UNC paths. Available file operations depend on the archive format, the server and Windows permissions. Check About for the settings path and version. System associations are managed by Windows."),
+];
+
+fn help_topic(dialog: Option<&Dialog>) -> usize {
+    match dialog {
+        Some(Dialog::Transfer { .. } | Dialog::Confirm { .. }) => 1,
+        Some(Dialog::Pack { .. } | Dialog::Unpack { .. } | Dialog::FileParts { .. }) => 2,
+        Some(Dialog::Sync(_) | Dialog::Compare(_)) => 3,
+        Some(Dialog::Options { .. } | Dialog::Sites { .. } | Dialog::SiteEdit(_)) => 4,
+        Some(Dialog::SystemAssociations { .. }) => 5,
+        Some(Dialog::About) => 6,
+        _ => 0,
+    }
+}
+
+pub(crate) fn open_help(app: &mut App) {
+    if matches!(app.dialog, Some(Dialog::Help { .. })) { return; }
+    let previous = app.dialog.take();
+    app.dialog = Some(Dialog::Help { topic: help_topic(previous.as_ref()), return_to: previous.map(Box::new) });
+}
+
 pub fn draw(app: &mut App, ctx: &Context) {
+    if app.dialog.is_some() && ctx.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::F1)) {
+        open_help(app);
+    }
     if app.dialog.is_none() {
         draw_job(app, ctx);
         return;
@@ -783,6 +818,61 @@ pub fn draw(app: &mut App, ctx: &Context) {
             }
             keep
         }
+        Dialog::SystemAssociations { extension, program, kind } => {
+            let (action, escape) = modal(ctx, "system-associations", "Associate with", &pal, 440.0, |ui| {
+                ui.label(format!("{kind} {extension}"));
+                ui.label(format!("Default application: {program}"));
+                buttons(ui, &["Open Windows Settings", "Close"], Some(1))
+            });
+            if action == Some(0) && !escape
+                && let Err(error) = crate::win::shell_execute("open", "ms-settings:defaultapps", "", None)
+            {
+                app.error(error);
+            }
+            action.is_none() && !escape
+        }
+        Dialog::FileParts { source, dest, size } => {
+            let title = if size.is_some() { "Split file" } else { "Combine files" };
+            let (action, escape) = modal(ctx, "file-parts", title, &pal, 510.0, |ui| {
+                ui.label(source.file_name().unwrap_or_default().to_string_lossy());
+                ui.label("Destination folder");
+                ui.add(crate::text_edit::field(dest, 440.0));
+                if let Some(size) = size {
+                    ui.label("Maximum part size (bytes, KiB, MiB or GiB)");
+                    ui.add(crate::text_edit::field(size, 140.0));
+                }
+                buttons(ui, &["OK", "Cancel"], Some(0))
+            });
+            match (action, escape) {
+                (Some(0), false) => {
+                    let source = source.clone();
+                    let base = source.parent().unwrap_or(std::path::Path::new("."));
+                    let dest = crate::vfs::resolve_input_path(base, dest.trim());
+                    let size = match size.as_deref().map(crate::file_parts::part_size).transpose() {
+                        Ok(size) => size,
+                        Err(error) => { app.error(error.to_string()); return; }
+                    };
+                    app.dialog = Some(FileChange::start(ctx, title, crate::operation_log::TRANSFER, move |cancel| {
+                        let result = if let Some(size) = size {
+                            crate::file_parts::split(&source, &dest, size, cancel)
+                                .map(|count| format!("Created {count} part(s) and a CRC manifest."))
+                        } else {
+                            crate::file_parts::combine(&source, &dest, cancel).map(|(path, count, verified)| {
+                                let status = if verified { "Size and CRC verified." } else { "CRC manifest unavailable." };
+                                format!("Combined {count} part(s) into {}. {status}", path.display())
+                            })
+                        };
+                        match result {
+                            Ok(message) => (message, false, false),
+                            Err(error) => (error.to_string(), true, error.kind() == std::io::ErrorKind::Interrupted),
+                        }
+                    }));
+                    false
+                }
+                (Some(_), _) | (_, true) => false,
+                _ => true,
+            }
+        }
         Dialog::FileChange(state) => {
             match state.result.try_recv() {
                 Ok((text, error, cancelled)) => {
@@ -894,6 +984,7 @@ pub fn draw(app: &mut App, ctx: &Context) {
                 InputKind::NewFile => "Edit new file",
                 InputKind::TreeRename => "Rename folder",
                 InputKind::RenameTab(..) => "Rename/Lock tab",
+                InputKind::VolumeLabel { .. } => "Volume label",
                 InputKind::SelectGroup { select: true, .. } => "Select",
                 InputKind::SelectGroup { select: false, .. } => "Unselect",
                 InputKind::CustomFilter => "Custom file filter",
@@ -1368,7 +1459,11 @@ pub fn draw(app: &mut App, ctx: &Context) {
                     let list_changed = new.show_hidden != app.cfg.show_hidden || new.show_system != app.cfg.show_system;
                     let ignore_changed = new.ignore_enabled != app.cfg.ignore_enabled || new.ignore_text != app.cfg.ignore_text;
                     let tree_changed = new.separate_tree != app.cfg.separate_tree;
+                    let refresh_changed = new.refresh != app.cfg.refresh;
                     app.cfg = new;
+                    if refresh_changed {
+                        app.update_watches();
+                    }
                     if tree_changed {
                         app.set_separate_tree(app.cfg.separate_tree);
                     }
@@ -1454,6 +1549,25 @@ pub fn draw(app: &mut App, ctx: &Context) {
                 buttons(ui, &["OK"], Some(0)).is_some()
             });
             !(r || esc)
+        }
+        Dialog::Help { topic, return_to } => {
+            let (close, escape) = modal_layout(ctx, "help-index", "MCommander Help", &pal, 630.0, |ui| {
+                ui.columns(2, |columns| {
+                    for (i, (name, _)) in HELP_TOPICS.iter().enumerate() {
+                        columns[0].selectable_value(topic, i, *name);
+                    }
+                    let (name, text) = HELP_TOPICS[*topic];
+                    columns[1].heading(name);
+                    columns[1].add(egui::Label::new(text).wrap());
+                });
+                buttons(ui, &["Close"], Some(0)).is_some()
+            });
+            if close || escape {
+                app.dialog = return_to.take().map(|previous| *previous);
+                false
+            } else {
+                true
+            }
         }
         Dialog::Keyboard => {
             let (r, esc) = modal_layout(ctx, "dlg-keys", "Keyboard", &pal, 620.0, |ui| {
@@ -1551,6 +1665,12 @@ fn planned_names(app: &App, side: Side, value: &str, opened: std::time::SystemTi
 fn finish_input(app: &mut App, ctx: &Context, kind: InputKind, value: String, opened: std::time::SystemTime) {
     let side = app.active;
     match kind {
+        InputKind::VolumeLabel { letter, serial } => {
+            match crate::win::volume::set(letter, serial, value.trim()) {
+                Ok(()) => app.invalidate_drive_label(letter),
+                Err(error) => app.error(format!("{letter}: {error}")),
+            }
+        }
         InputKind::RenameTab(side, id) => {
             if let Some(tab) = app.panels[side.index()].tabs.iter_mut().find(|t| t.id == id) {
                 tab.locked_name = Some(value.trim().replace(['\r', '\n'], " "));
@@ -2009,13 +2129,35 @@ fn options_fields(ui: &mut Ui, cfg: &mut Config, font_error: &mut Option<String>
         ui.add(crate::text_edit::field(&mut cfg.terminal, 320.0));
         ui.end_row();
         ui.label("Additional options");
-        egui::CollapsingHeader::new("File rules and logging").show(ui, |ui| {
+        egui::CollapsingHeader::new("File rules, refresh and logging").show(ui, |ui| {
+            egui::CollapsingHeader::new("Auto-refresh").show(ui, |ui| {
+                ui.checkbox(&mut cfg.refresh.on_activate, "When switching back to MCommander");
+                ui.add_enabled_ui(cfg.refresh.on_activate, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.label("Exclude from activation");
+                        ui.add(crate::text_edit::field(&mut cfg.refresh.activation_excluded, 85.0));
+                    });
+                });
+                ui.checkbox(&mut cfg.refresh.changes, "When files are created, deleted or renamed");
+                ui.add_enabled_ui(cfg.refresh.changes, |ui| {
+                    ui.checkbox(&mut cfg.refresh.metadata, "Also when size, date or attributes change");
+                    ui.checkbox(&mut cfg.refresh.foreground_only, "Apply changes only in the foreground");
+                    ui.horizontal(|ui| {
+                        ui.label("Exclude from monitoring");
+                        ui.add(crate::text_edit::field(&mut cfg.refresh.watching_excluded, 85.0));
+                    });
+                });
+                ui.checkbox(&mut cfg.refresh.slow_paths, "Include network and other slow locations");
+            });
             ui.checkbox(&mut cfg.view_selected, "Browse selected files in Lister (F3)");
             egui::CollapsingHeader::new("File rules").show(ui, |ui| {
                 ui.checkbox(&mut cfg.association_extra_actions, "Load extra actions from all matching file rules");
                 crate::associations::draw(ui, &mut cfg.associations, &cfg.search_presets);
             });
-            egui::CollapsingHeader::new("Colors by file type").show(ui, |ui| crate::file_colors::draw(ui, &mut cfg.file_colors, &cfg.search_presets));
+            egui::CollapsingHeader::new("Colors by file type").show(ui, |ui| {
+                ui.checkbox(&mut cfg.file_colors_enabled, "Apply colors by file type");
+                crate::file_colors::draw(ui, &mut cfg.file_colors, &cfg.search_presets);
+            });
             ui.checkbox(&mut cfg.ignore_enabled, "Use ignore list");
             egui::CollapsingHeader::new("Ignore patterns").show(ui, |ui| {
                 ui.add(egui::TextEdit::multiline(&mut cfg.ignore_text).desired_rows(5).desired_width(320.0)

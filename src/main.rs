@@ -17,6 +17,7 @@ mod custom_columns;
 mod file_colors;
 mod dialogs;
 mod file_list;
+mod file_parts;
 mod fonts;
 mod format;
 mod icons;

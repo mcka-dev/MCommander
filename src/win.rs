@@ -7,6 +7,7 @@ pub mod file_operation;
 mod menu_site;
 pub mod places;
 pub mod wsl;
+pub(crate) mod volume;
 
 use std::ffi::{OsString, c_void};
 use std::os::windows::ffi::{OsStrExt, OsStringExt};
@@ -249,6 +250,20 @@ fn preview_verb(path: &Path, mut registered: impl FnMut(&str, &str) -> bool) -> 
     if ext.is_empty() || ext.contains([':', '/', '\\']) { return None; }
     let extension = format!(".{ext}");
     ["QuickView", "Preview"].into_iter().find(|verb| registered(&extension, verb))
+}
+
+pub(crate) fn default_application(extension: &str) -> Option<String> {
+    use windows::Win32::UI::Shell::{AssocQueryStringW, ASSOCF_INIT_IGNOREUNKNOWN, ASSOCSTR_FRIENDLYAPPNAME};
+    let extension = wide(extension);
+    let mut length = 0;
+    unsafe {
+        AssocQueryStringW(ASSOCF_INIT_IGNOREUNKNOWN, ASSOCSTR_FRIENDLYAPPNAME, pcwstr(&extension), PCWSTR::null(), None, &mut length).ok().ok()?;
+        if length == 0 || length > 32768 { return None; }
+        let mut output = vec![0; length as usize];
+        AssocQueryStringW(ASSOCF_INIT_IGNOREUNKNOWN, ASSOCSTR_FRIENDLYAPPNAME, pcwstr(&extension), PCWSTR::null(),
+            Some(windows::core::PWSTR(output.as_mut_ptr())), &mut length).ok().ok()?;
+        Some(String::from_utf16_lossy(output.split(|&c| c == 0).next()?))
+    }
 }
 
 pub(crate) fn try_preview(path: &Path) -> bool {

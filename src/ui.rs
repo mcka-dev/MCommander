@@ -119,12 +119,20 @@ pub fn draw(app: &mut App, ui: &mut Ui) {
         }
         // Separator under the toolbar, like the Windows toolbar edge.
         ui.painter().hline(window.x_range(), window.top(), Stroke::new(1.0, pal.border.gamma_multiply(0.5)));
-        let mid_w = if app.cfg.show_middle_bar { MIDBAR_W } else { 6.0 };
-        let avail = full.width() - mid_w;
-        let left_w = (avail * app.cfg.divider).round();
-        let left = Rect::from_min_size(full.min, vec2(left_w, full.height()));
-        let mid = Rect::from_min_size(pos2(left.right(), full.top()), vec2(mid_w, full.height()));
-        let right = Rect::from_min_max(pos2(mid.right(), full.top()), full.max);
+        let thickness = if app.cfg.show_middle_bar { MIDBAR_W } else { 6.0 };
+        let (left, mid, right) = if app.cfg.stacked_panels {
+            let avail = (full.height() - thickness).max(0.0);
+            let edge = (avail * app.cfg.stacked_divider).round();
+            let top = Rect::from_min_size(full.min, vec2(full.width(), edge));
+            let mid = Rect::from_min_size(top.left_bottom(), vec2(full.width(), thickness));
+            (top, mid, Rect::from_min_max(mid.left_bottom(), full.max))
+        } else {
+            let avail = (full.width() - thickness).max(0.0);
+            let edge = (avail * app.cfg.divider).round();
+            let left = Rect::from_min_size(full.min, vec2(edge, full.height()));
+            let mid = Rect::from_min_size(left.right_top(), vec2(thickness, full.height()));
+            (left, mid, Rect::from_min_max(mid.right_top(), full.max))
+        };
         draw_half(app, ui, left, Side::Left);
         draw_half(app, ui, right, Side::Right);
         middle_bar(app, ui, mid, full);
@@ -158,6 +166,8 @@ pub fn checked(app: &App, cmd: &Cmd) -> Option<bool> {
         Cmd::ToggleHidden => app.cfg.show_hidden && app.cfg.show_system,
         Cmd::ToggleIgnoreList => app.cfg.ignore_enabled,
         Cmd::QuickView => app.quick_view,
+        Cmd::ToggleStackedPanels => app.cfg.stacked_panels,
+        Cmd::SyncChangeDir => app.sync_change_dir,
         Cmd::BranchView => tab.branch,
         Cmd::QuickFilter => !tab.search_text.is_empty(),
         Cmd::ToggleTheme => app.dark,
@@ -407,17 +417,21 @@ fn command_line(app: &mut App, ui: &mut Ui) {
 
 fn middle_bar(app: &mut App, ui: &mut Ui, rect: Rect, full: Rect) {
     let resp = ui.interact(rect, egui::Id::unique("divider"), Sense::click_and_drag());
+    let stacked = app.cfg.stacked_panels;
     if resp.hovered() || resp.dragged() {
-        ui.ctx().set_cursor_icon(CursorIcon::ResizeHorizontal);
+        ui.ctx().set_cursor_icon(if stacked { CursorIcon::ResizeVertical } else { CursorIcon::ResizeHorizontal });
     }
-    if resp.dragged() {
-        if let Some(p) = resp.interact_pointer_pos() {
-            let avail = full.width() - rect.width();
-            app.cfg.divider = ((p.x - full.left() - rect.width() / 2.0) / avail).clamp(0.1, 0.9);
-        }
+    let divider = if stacked { &mut app.cfg.stacked_divider } else { &mut app.cfg.divider };
+    if resp.dragged() && let Some(p) = resp.interact_pointer_pos() {
+        let (position, avail) = if stacked {
+            (p.y - full.top() - rect.height() / 2.0, full.height() - rect.height())
+        } else {
+            (p.x - full.left() - rect.width() / 2.0, full.width() - rect.width())
+        };
+        if avail > 0.0 { *divider = (position / avail).clamp(0.1, 0.9); }
     }
     if resp.double_clicked() {
-        app.cfg.divider = 0.5;
+        *divider = 0.5;
     }
     if resp.secondary_clicked() {
         let at = resp.interact_pointer_pos().unwrap_or(rect.center());
@@ -427,8 +441,12 @@ fn middle_bar(app: &mut App, ui: &mut Ui, rect: Rect, full: Rect) {
         app.bar_areas[1] = Rect::NOTHING;
         return;
     }
-    let top = rect.top() + if app.cfg.show_drive_buttons { DRIVEBAR_H } else { 0.0 } + 4.0;
-    crate::bar_ui::draw_vertical(app, ui, rect, top);
+    if stacked {
+        crate::bar_ui::draw_middle_horizontal(app, ui, rect);
+    } else {
+        let top = rect.top() + if app.cfg.show_drive_buttons { DRIVEBAR_H } else { 0.0 } + 4.0;
+        crate::bar_ui::draw_vertical(app, ui, rect, top);
+    }
 }
 
 // ---- one panel half ----------------------------------------------------------------------
@@ -792,7 +810,12 @@ fn path_text(app: &mut App, ui: &mut Ui, rect: Rect, text_rect: Rect, side: Side
     let mut parts = path_parts(&disp, app.tab(side).loc.fs_path().is_some());
     parts.push((suffix, None));
     let width = |s: &str| ui.painter().layout_no_wrap(s.to_string(), fnt.clone(), pal.header_text).size().x;
-    elide_path_parts(&mut parts, text_rect.width(), width);
+    let comparison = app.tab(side).comparison_active();
+    let prefix = if comparison { width("Comparison: ") } else { 0.0 };
+    elide_path_parts(&mut parts, text_rect.width() - prefix, width);
+    if comparison {
+        parts.insert(0, ("Comparison: ".to_owned(), None));
+    }
     let painter = ui.painter().with_clip_rect(text_rect);
     let secondary_pos = resp.interact_pointer_pos().filter(|_| resp.secondary_clicked());
     let primary_pos = resp.interact_pointer_pos().filter(|_| resp.clicked_by(egui::PointerButton::Primary));
@@ -1093,10 +1116,14 @@ fn column_header(app: &mut App, ui: &mut Ui, rect: Rect, side: Side, list_width:
     ui.painter().hline(rect.x_range(), rect.bottom() - 0.5, Stroke::new(1.0, pal.border));
 }
 
-fn entry_text_color(app: &mut App, ui: &Ui, loc: &Location, entry: &FileEntry, pal: &crate::theme::Palette) -> Color32 {
+fn entry_text_color(app: &mut App, ui: &Ui, loc: &Location, entry: &FileEntry, pal: &crate::theme::Palette, cursor: bool) -> Color32 {
     if entry.selected { return pal.marked; }
-    if let Some(color) = crate::file_colors::color(&app.cfg.file_colors, pal.dark, |filter|
-        app.rule_cache.matches(filter, entry, || loc.child_path(entry), ui.ctx())) { return color; }
+    if app.cfg.file_colors_enabled && let Some(color) = crate::file_colors::color(&app.cfg.file_colors, pal.dark, |filter|
+        app.rule_cache.matches(filter, entry, || loc.child_path(entry), ui.ctx()))
+    {
+        let background = if cursor { pal.cursor_fill } else { pal.list_bg };
+        return crate::file_colors::readable(color, background, pal.text);
+    }
     if entry.is_hidden() { pal.text_dim } else { pal.text }
 }
 
@@ -1570,7 +1597,7 @@ fn file_list(app: &mut App, ui: &mut Ui, body: Rect, side: Side) {
         if drop_row == Some(i) {
             outline_drop(row_rect);
         }
-        let color = entry_text_color(app, ui, &loc, &e, &pal);
+        let color = entry_text_color(app, ui, &loc, &e, &pal, is_current);
         let name_left = row_rect.left() - offset as f32;
         let icon_r = Rect::from_min_size(pos2(name_left + FILE_ICON_INSET, row_rect.center().y - FILE_ICON_W / 2.0), vec2(FILE_ICON_W, FILE_ICON_W));
         if icon_r.intersects(list_rect) {
@@ -1946,7 +1973,7 @@ fn draw_thumb_cell(app: &mut App, ui: &Ui, painter: &egui::Painter, r: Rect, e: 
     if renaming {
         return None;
     }
-    let color = entry_text_color(app, ui, loc, e, &pal);
+    let color = entry_text_color(app, ui, loc, e, &pal, is_cursor);
     let galley = painter.layout_no_wrap(entry_name(e, app.cfg.dir_brackets), font(app), color);
     let width = galley.size().x;
     let x = if width <= name_rect.width() { name_rect.center().x - width / 2.0 } else { name_rect.left() };
@@ -6932,6 +6959,252 @@ mod tests {
     }
 
     #[test]
+    fn p2_stacked_panels_persist_independent_dividers_and_use_panel_hit_areas() {
+        let temp = tempfile::tempdir().unwrap();
+        let (mut app, ctx) = test_app(temp.path(), ViewMode::Brief);
+        app.cfg.divider = 0.63;
+        app.exec(&ctx, commands::tc_command("305").unwrap().cmd.clone());
+        app.exec(&ctx, Cmd::SetPanelSplit(30));
+        for _ in 0..3 {
+            draw_frame(&mut app, &ctx, Vec::new());
+        }
+        for scale in [1.0, 1.5, 2.0] {
+            ctx.set_pixels_per_point(scale);
+            draw_frame(&mut app, &ctx, Vec::new());
+            draw_frame(&mut app, &ctx, Vec::new());
+            let [top, bottom] = app.panel_rects;
+            assert!(top.bottom() < bottom.top() && top.left() == bottom.left() && top.width() == bottom.width());
+            assert!(top.height() < bottom.height());
+        }
+        let config = crate::config::Config::load(app.cfg.file.clone());
+        assert!(config.stacked_panels);
+        assert_eq!(config.stacked_divider, 0.3);
+        assert_eq!(config.divider, 0.63);
+    }
+
+    #[test]
+    fn p2_tab_profiles_restore_both_active_tabs_and_allow_append() {
+        let temp = tempfile::tempdir().unwrap();
+        let dirs = ["левый", "second", "right"].map(|name| temp.path().join(name));
+        for dir in &dirs { std::fs::create_dir(dir).unwrap(); }
+        let (mut app, ctx) = test_app(temp.path(), ViewMode::Brief);
+        app.active = Side::Left;
+        let tab_file = temp.path().join("folders.tab").to_string_lossy().into_owned();
+        app.go(Side::Left, Location::fs(&dirs[0]), None);
+        app.exec(&ctx, Cmd::NewTab);
+        app.go(Side::Left, Location::fs(&dirs[1]), None);
+        app.go(Side::Right, Location::fs(&dirs[2]), None);
+        let left_count = app.panels[0].tabs.len();
+        let index = app.panels[0].active;
+        app.exec(&ctx, Cmd::SaveTabs { name: tab_file.clone(), side: Some(Side::Left), both: true });
+        app.go(Side::Left, Location::fs(temp.path()), None);
+        app.go(Side::Right, Location::fs(temp.path()), None);
+        app.exec(&ctx, Cmd::LoadTabs { name: tab_file.clone(), side: None, append: false });
+        assert_eq!(app.panels[0].active, index);
+        assert_eq!(app.tab(Side::Left).loc.fs_path(), Some(dirs[1].as_path()));
+        assert_eq!(app.tab(Side::Right).loc.fs_path(), Some(dirs[2].as_path()));
+        app.exec(&ctx, Cmd::LoadTabs { name: tab_file, side: Some(Side::Left), append: true });
+        assert_eq!(app.panels[0].tabs.len(), left_count * 2);
+        assert_eq!(app.panels[0].active, left_count + index);
+    }
+
+    #[test]
+    fn p2_lists_keep_unicode_names_and_shortcuts_preserve_existing_files() {
+        let temp = tempfile::tempdir().unwrap();
+        let dest = temp.path().join("links");
+        std::fs::create_dir(&dest).unwrap();
+        let name = "Пробелы и кириллица.txt";
+        std::fs::write(temp.path().join(name), "original").unwrap();
+        std::fs::write(dest.join(format!("{name}.lnk")), "existing").unwrap();
+        let (mut app, ctx) = test_app(temp.path(), ViewMode::Brief);
+        app.go(Side::Right, Location::fs(&dest), None);
+        app.active = Side::Left;
+        app.apply_selection_list(&format!("Name\tSize\tDate\tAttributes\r\n{name}\t8\t\t\r\nmissing.txt"));
+        assert_eq!(app.atab().entries.iter().filter(|entry| entry.selected).count(), 1);
+        let key = commands::map_key(Key::F5, egui::Modifiers::CTRL | egui::Modifiers::SHIFT,
+            commands::KeyCtx { editing: false, brief: true }).unwrap();
+        app.exec(&ctx, key);
+        assert_eq!(std::fs::read(dest.join(format!("{name}.lnk"))).unwrap(), b"existing");
+        assert_eq!(std::fs::read_dir(&dest).unwrap().count(), 2);
+        assert_eq!(std::fs::read(temp.path().join(name)).unwrap(), b"original");
+    }
+
+    #[test]
+    fn p2_sync_folder_change_tracks_children_and_resumes_after_missing_branch() {
+        let temp = tempfile::tempdir().unwrap();
+        let left = temp.path().join("left/base");
+        let right = temp.path().join("right/base");
+        for dir in [left.join("common"), left.join("only here/deeper"), right.join("common")] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        let (mut app, ctx) = test_app(&left, ViewMode::Brief);
+        app.go(Side::Right, Location::fs(&right), None);
+        app.cfg.sync_change_dir_mode = 7;
+        app.exec(&ctx, Cmd::SyncChangeDir);
+        app.go(Side::Left, Location::fs(left.join("common")), None);
+        assert_eq!(app.tab(Side::Right).loc.fs_path(), Some(right.join("common").as_path()));
+        app.go(Side::Left, Location::fs(&left), None);
+        assert_eq!(app.tab(Side::Right).loc.fs_path(), Some(right.as_path()));
+        app.go(Side::Left, Location::fs(left.join("only here")), None);
+        app.go(Side::Left, Location::fs(left.join("only here/deeper")), None);
+        assert_eq!(app.tab(Side::Right).loc.fs_path(), Some(right.as_path()));
+        app.go(Side::Left, Location::fs(&left), None);
+        app.go(Side::Left, Location::fs(left.join("common")), None);
+        assert_eq!(app.tab(Side::Right).loc.fs_path(), Some(right.join("common").as_path()));
+    }
+
+    #[test]
+    fn p2_selection_lists_round_trip_ansi_and_unicode_details() {
+        let temp = tempfile::tempdir().unwrap();
+        let ascii = "alpha.txt";
+        let unicode = "テスト и слова.txt";
+        for name in [ascii, unicode] {
+            std::fs::write(temp.path().join(name), b"data").unwrap();
+        }
+        let (mut app, ctx) = test_app(temp.path(), ViewMode::Brief);
+        app.active = Side::Left;
+        for (name, list, ansi) in [(ascii, "ansi.txt", true), (unicode, "wide.txt", false)] {
+            app.apply_selection_list(name);
+            app.exec(&ctx, Cmd::SaveFileSelection {
+                name: list.into(), details: !ansi, ansi, headers: !ansi,
+            });
+            assert_eq!(std::fs::read(temp.path().join(list)).unwrap().starts_with(&[255, 254]), !ansi);
+            for entry in &mut app.tab_mut(Side::Left).entries {
+                entry.selected = false;
+            }
+            app.exec(&ctx, Cmd::LoadFileSelection(list.into()));
+            let names: Vec<_> = app.atab().entries.iter().filter(|entry| entry.selected)
+                .map(|entry| entry.name.as_str()).collect();
+            assert_eq!(names, [name]);
+            for entry in &mut app.tab_mut(Side::Left).entries {
+                entry.selected = false;
+            }
+        }
+    }
+
+    #[test]
+    fn p2_mark_newer_hides_equal_files_and_restores_both_lists() {
+        let temp = tempfile::tempdir().unwrap();
+        let left = temp.path().join("left");
+        let right = temp.path().join("right");
+        let time = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000);
+        for (dir, age) in [(&left, 5), (&right, 0)] {
+            std::fs::create_dir(dir).unwrap();
+            for (file, age) in [("same.txt", 0), ("newer.txt", age)] {
+                let mut handle = std::fs::File::create(dir.join(file)).unwrap();
+                std::io::Write::write_all(&mut handle, b"example").unwrap();
+                handle.set_times(std::fs::FileTimes::new().set_modified(time + std::time::Duration::from_secs(age))).unwrap();
+            }
+        }
+        std::fs::write(right.join("only right.txt"), b"keep").unwrap();
+        let (mut app, ctx) = test_app(&left, ViewMode::Brief);
+        app.go(Side::Right, Location::fs(&right), None);
+        app.active = Side::Left;
+        app.exec(&ctx, Cmd::MarkNewerHideSame);
+        for side in [Side::Left, Side::Right] {
+            let tab = app.tab(side);
+            assert!(tab.comparison_active());
+            assert!(tab.index_of("same.txt").is_none());
+            assert_eq!(tab.entries[tab.index_of("newer.txt").unwrap()].selected, side == Side::Left);
+        }
+        let tab = app.tab(Side::Right);
+        assert!(tab.entries[tab.index_of("only right.txt").unwrap()].selected);
+        app.exec(&ctx, Cmd::Reread);
+        for side in [Side::Left, Side::Right] {
+            assert!(app.tab(side).index_of("same.txt").is_some());
+        }
+        app.exec(&ctx, Cmd::MarkNewerHideSame);
+        app.go(Side::Left, Location::fs(temp.path()), None);
+        assert!(!app.tab(Side::Left).comparison_active());
+        assert!(!app.tab(Side::Right).comparison_active());
+        assert_eq!(std::fs::read(right.join("same.txt")).unwrap(), b"example");
+    }
+
+    #[test]
+    fn p2_clipboard_listing_uses_names_paths_headers_and_target_side() {
+        let temp = tempfile::tempdir().unwrap();
+        let source = temp.path();
+        let target = source.join("target");
+        std::fs::create_dir(&target).unwrap();
+        let file = "notes α.txt";
+        let path = target.join(file);
+        std::fs::write(&path, b"text").unwrap();
+        let (mut app, _) = test_app(source, ViewMode::Brief);
+        app.go(Side::Right, Location::fs(&target), Some(file));
+        assert_eq!(app.clipboard_listing(&Cmd::CopyNames, Side::Right), file);
+        let details = app.clipboard_listing(
+            &Cmd::CopyListing { paths: true, network: true, details: true, headers: true },
+            Side::Right,
+        );
+        assert!(details.starts_with(&format!("Name\tSize\tDate\tAttributes\r\n{}\t4\t", path.display())));
+        assert_eq!(app.clipboard_listing(&Cmd::CopyDirectories, Side::Right), target.to_string_lossy());
+    }
+
+    #[test]
+    fn p2_nested_bar_commands_replace_only_requested_toolbar_or_open_popup() {
+        use crate::buttonbar::{Action, BarKind, Step, parse_action};
+        let temp = tempfile::tempdir().unwrap();
+        let (mut app, ctx) = test_app(temp.path(), ViewMode::Brief);
+        let path = temp.path().join("custom.bar");
+        std::fs::write(&path, "[Buttonbar]\r\nButtoncount=1\r\nCmd1=cm_RereadSource\r\nIconic1=0\r\nMenu1=Refresh Here\r\n").unwrap();
+        let execute = |app: &mut App, command: &str| {
+            let Action::Internal(steps) = parse_action(command) else { panic!("expected internal command"); };
+            let [Step::Cmd(command)] = steps.as_slice() else { panic!("expected one command"); };
+            app.exec(&ctx, command.clone());
+        };
+        let main = app.bar_file(BarKind::Main);
+        let vertical = app.bar_file(BarKind::Vertical);
+        execute(&mut app, &format!("OPENBAR2 \"{}\"", path.display()));
+        assert_eq!(app.bar_file(BarKind::Main), main);
+        assert_eq!(app.bar_file(BarKind::Vertical), path);
+        execute(&mut app, &format!("OPENBARMENU \"{}\"", path.display()));
+        assert_eq!(app.popup.take().unwrap().items[0].label, "Refresh Here");
+        assert_eq!(app.bar_file(BarKind::Main), main);
+        assert_eq!(app.bar_file(BarKind::Vertical), path);
+        execute(&mut app, "OPENBAR2 *");
+        execute(&mut app, &format!("OPENBAR1 \"{}\"", path.display()));
+        assert_eq!(app.bar_file(BarKind::Vertical), vertical);
+        assert_eq!(app.bar_file(BarKind::Main), path);
+        execute(&mut app, "OPENBAR *");
+        assert_eq!(app.bar_file(BarKind::Main), main);
+    }
+
+    #[test]
+    fn p2_activation_refresh_respects_each_drive_and_preserves_manual_refresh() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path();
+        let (mut app, ctx) = test_app(dir, ViewMode::Brief);
+        app.active = Side::Left;
+        let drive = app.atab().loc.drive_letter().unwrap();
+        app.cfg.refresh.changes = false;
+        app.cfg.refresh.activation_excluded = drive.to_ascii_lowercase().to_string();
+        app.update_watches();
+        std::fs::write(dir.join("new.txt"), b"new").unwrap();
+        app.refresh_on_activation();
+        assert!(app.atab().index_of("new.txt").is_none());
+        app.exec(&ctx, Cmd::Reread);
+        assert!(app.atab().index_of("new.txt").is_some());
+        std::fs::write(dir.join("activated.txt"), b"new").unwrap();
+        app.cfg.refresh.activation_excluded.clear();
+        app.refresh_on_activation();
+        assert!(app.atab().index_of("activated.txt").is_some());
+        app.save_config();
+        assert_eq!(crate::config::Config::load(app.cfg.file.clone()).refresh, app.cfg.refresh);
+    }
+
+    #[test]
+    fn p2_help_selects_context_and_returns_to_the_same_dialog() {
+        let temp = tempfile::tempdir().unwrap();
+        let (mut app, ctx) = test_app(temp.path(), ViewMode::Brief);
+        app.exec(&ctx, Cmd::Options);
+        draw_frame(&mut app, &ctx, Vec::new());
+        draw_frame(&mut app, &ctx, dialog_key(Key::F1));
+        assert!(matches!(app.dialog, Some(crate::dialogs::Dialog::Help { topic: 4, .. })));
+        draw_frame(&mut app, &ctx, dialog_key(Key::Escape));
+        assert!(matches!(app.dialog, Some(crate::dialogs::Dialog::Options { .. })));
+    }
+
+    #[test]
     fn divider_menu_applies_and_saves_split_and_updates_vertical_bar_action() {
         use egui::{Event, Modifiers, PointerButton};
 
@@ -7040,7 +7313,10 @@ mod tests {
         click_tab(&mut app);
         let popup = app.popup.as_ref().unwrap();
         assert_eq!(popup.items[0].detail, "Ctrl+Shift+T");
-        assert_eq!(popup.items.iter().filter(|i| !i.label.is_empty()).count(), 8);
+        assert_eq!(popup.items.iter().filter(|i| !i.label.is_empty()).count(), 12);
+        assert_eq!(popup.items.iter().filter(|item| matches!(
+            item.cmd, Some(Cmd::TabAt(_, _, TabAction::SaveFile { .. } | TabAction::LoadFile { .. }))
+        )).count(), 4);
         assert!(popup.items.iter().find(|i| i.label == "Close duplicate tabs").unwrap().cmd.is_none());
         draw_frame(&mut app, &ctx, dialog_key(Key::Enter));
         let panel = &app.panels[side.index()];

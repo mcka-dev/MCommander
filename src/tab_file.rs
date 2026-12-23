@@ -18,9 +18,11 @@ pub(crate) struct TabSettings {
 
 pub(crate) fn read(ini: &Ini, section: &str) -> (Vec<TabSettings>, usize) {
     let active = ini.get_i64(section, "activetab").unwrap_or(0).max(0) as usize;
-    let mut index = 0;
-    let tabs = (0..256).map_while(|i| {
-        let path = ini.get(section, &format!("{i}_path"))?.trim().to_owned();
+    let Some(entries) = ini.section(section) else { return (Vec::new(), 0); };
+    let mut index = 0usize;
+    let tabs = entries.indexed("", "_path").into_iter().filter_map(|(i, _, value)| {
+        let path = value.trim().to_owned();
+        if path.is_empty() { return None; }
         let options: Vec<_> = ini.get_or(section, &format!("{i}_options"), "").split('|').collect();
         let view = if options.first() == Some(&"0") { ViewMode::Brief } else { ViewMode::Full };
         let sort = SortSpec {
@@ -29,10 +31,10 @@ pub(crate) fn read(ini: &Ini, section: &str) -> (Vec<TabSettings>, usize) {
         };
         let caption = ini.get(section, &format!("{i}_name")).map(str::to_owned);
         let locked = ini.get_bool(section, &format!("{i}_locked"), false);
-        if i < active && !path.is_empty() { index += 1; }
+        if i <= active { index += 1; }
         Some(TabSettings { path, caption, sort, view, locked })
-    }).filter(|tab| !tab.path.is_empty()).collect();
-    (tabs, index)
+    }).collect();
+    (tabs, index.saturating_sub(1))
 }
 
 pub(crate) fn write(ini: &mut Ini, section: &str, tabs: &[Tab], active: usize) {
@@ -67,6 +69,15 @@ pub(crate) fn save(ini: &Ini, path: &Path) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn p2_tab_files_keep_sparse_indices_beyond_the_old_limit() {
+        let ini = Ini::parse("[activetabs]\n71_path=C:\\last\n1_path=C:\\first\n270_PATH=C:\\active\n270_locked=1\nactivetab=270\n");
+        let (tabs, active) = read(&ini, ACTIVE);
+        assert_eq!(tabs.iter().map(|tab| tab.path.as_str()).collect::<Vec<_>>(), [r"C:\first", r"C:\last", r"C:\active"]);
+        assert_eq!(active, 2);
+        assert!(tabs[active].locked);
+    }
 
     #[test]
     fn tab_file_reads_active_and_inactive_panels_and_round_trips_order() {

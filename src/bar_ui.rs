@@ -558,6 +558,18 @@ pub fn draw_vertical(app: &mut App, ui: &mut Ui, rect: Rect, top: f32) {
     }
 }
 
+pub fn draw_middle_horizontal(app: &mut App, ui: &mut Ui, rect: Rect) {
+    app.bar_areas[BarKind::Vertical.index()] = rect;
+    for i in 0..app.bars[1].buttons.len() {
+        let x = rect.left() + VERT_STEP * (i as f32 + 0.5);
+        let button = Rect::from_center_size(pos2(x, rect.center().y), vec2(VERT_BUTTON, VERT_BUTTON));
+        if button.right() > rect.right() { break; }
+        if !app.bars[1].buttons[i].is_spacer() {
+            bar_button(app, ui, button, BarKind::Vertical, i, 5.0);
+        }
+    }
+}
+
 /// Right-click on the panel divider: split presets and vertical bar actions.
 pub fn vertical_bar_menu(app: &mut App, at: Pos2) {
     app.bar_menu(BarKind::Vertical, None, at);

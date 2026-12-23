@@ -127,6 +127,7 @@ pub struct Config {
     pub confirm_delete: bool,
     pub verify_copy: bool,
     pub operation_log: crate::operation_log::Settings,
+    pub refresh: crate::watch::Settings,
     pub lister_code_page: Option<u32>,
     pub(crate) shortcuts: Vec<crate::shortcuts::Shortcut>,
     pub(crate) aliases: Vec<(String, String)>,
@@ -146,6 +147,7 @@ pub struct Config {
     pub(crate) tool_profiles: Ini,
     pub(crate) language: crate::language::Language,
     pub(crate) file_colors: Vec<crate::file_colors::Rule>,
+    pub(crate) file_colors_enabled: bool,
     pub terminal: String,
     pub font_family: String,
     pub font_size: f32,
@@ -161,6 +163,9 @@ pub struct Config {
     pub(crate) plugins: Vec<crate::plugins::Plugin>,
     /// Left panel share of the width (0..1).
     pub divider: f32,
+    pub stacked_panels: bool,
+    pub sync_change_dir_mode: u8,
+    pub stacked_divider: f32,
     /// Separate folder trees: 0 none, 1 one for the active panel, 2 one per panel.
     pub separate_tree: u8,
     /// Width of a separate tree (points).
@@ -207,6 +212,7 @@ impl Default for Config {
             confirm_delete: true,
             verify_copy: false,
             operation_log: crate::operation_log::Settings::default(),
+            refresh: Default::default(),
             lister_code_page: None,
             shortcuts: Vec::new(),
             aliases: Vec::new(),
@@ -223,6 +229,7 @@ impl Default for Config {
             tool_profiles: Ini::default(),
             language: crate::language::Language::default(),
             file_colors: Vec::new(),
+            file_colors_enabled: true,
             terminal: "cmd.exe".into(),
             font_family: crate::fonts::DEFAULT_UI_FONT.into(),
             font_size: 12.0,
@@ -236,6 +243,9 @@ impl Default for Config {
             column_sets: Vec::new(),
             plugins: Vec::new(),
             divider: 0.5,
+            stacked_panels: false,
+            sync_change_dir_mode: 2,
+            stacked_divider: 0.5,
             separate_tree: 0,
             tree_width: 160.0,
             tree_follows_cursor: true,
@@ -343,19 +353,17 @@ impl Config {
         let column_sets = crate::custom_columns::read(ini);
         let search_presets = crate::search::Preset::read(ini);
         let panel = |sec: &str, def: &PanelConfig| -> PanelConfig {
-            let mut tabs = Vec::new();
-            for i in 0..64 {
-                match ini.get(sec, &format!("tab{i}")) {
-                    Some(p) => tabs.push(p.to_string()),
-                    None => break,
-                }
-            }
-            if tabs.is_empty() {
-                tabs = def.tabs.clone();
-            }
-            let active_tab = (ini.get_i64(sec, "activetab").unwrap_or(0).max(0) as usize).min(tabs.len() - 1);
+            let indexed = ini.section(sec).map_or_else(Vec::new, |section| section.indexed("tab", ""));
+            let selected = ini.get_i64(sec, "activetab").unwrap_or(0).max(0) as usize;
+            let active_tab = indexed.partition_point(|(index, _, _)| *index <= selected).saturating_sub(1);
+            let tabs = if indexed.is_empty() {
+                def.tabs.clone()
+            } else {
+                indexed.iter().map(|(_, _, path)| (*path).to_owned()).collect()
+            };
             PanelConfig {
-                locked_tabs: (0..tabs.len()).filter_map(|i| ini.get(sec, &format!("locked{i}")).map(|name| (i, name.to_owned()))).collect(),
+                locked_tabs: indexed.iter().enumerate().filter_map(|(i, (original, _, _))|
+                    ini.get(sec, &format!("locked{original}")).map(|name| (i, name.to_owned()))).collect(),
                 tabs,
                 active_tab,
                 sort: ini.get(sec, "sort").map(sort_from_ini).unwrap_or_default(),
@@ -419,6 +427,15 @@ impl Config {
             confirm_delete: b("ConfirmDelete", d.confirm_delete),
             verify_copy: b("VerifyCopy", d.verify_copy),
             operation_log: crate::operation_log::Settings::read(ini),
+            refresh: {
+                let mut refresh = d.refresh.clone();
+                refresh.apply_watch_flags(ini.get_i64("Configuration", "WatchDirs").unwrap_or(i64::from(refresh.watch_flags())));
+                refresh.on_activate = b("RefreshOnActivate", refresh.on_activate);
+                refresh.slow_paths = b("RefreshSlowPaths", refresh.slow_paths);
+                refresh.watching_excluded = s("WatchDirsExclude", "");
+                refresh.activation_excluded = s("NoReread", "");
+                refresh
+            },
             lister_code_page: ini.get_i64("Configuration", "ListerCodePage").and_then(|v| u32::try_from(v).ok()),
             shortcuts: crate::shortcuts::read(ini),
             aliases: crate::user_commands::aliases(ini),
@@ -439,6 +456,7 @@ impl Config {
                 section.name.starts_with("RenameProfile:") || section.name.starts_with("SyncProfile:")
             }).cloned().collect() },
             file_colors: crate::file_colors::read(ini, &search_presets),
+            file_colors_enabled: b("ColorFilters", true),
             terminal: s("Terminal", &d.terminal),
             font_family: ini.get("Configuration", "FontFamily").filter(|name| !name.is_empty()).unwrap_or(&d.font_family).to_string(),
             font_size: ini
@@ -453,6 +471,11 @@ impl Config {
             show_fkeys: b("ShowFKeys", true),
             show_status: b("ShowStatus", true),
             columns,
+            stacked_panels: ini.get_bool("Layout", "StackedPanels", false),
+            sync_change_dir_mode: ini.get_i64("Configuration", "SyncChangeDirMode").filter(|mode| (0..=7).contains(mode))
+                .map_or(d.sync_change_dir_mode, |mode| mode as u8),
+            stacked_divider: ini.get("Layout", "StackedDivider").and_then(|v| v.parse::<f32>().ok())
+                .filter(|value| value.is_finite()).unwrap_or(0.5).clamp(0.1, 0.9),
             divider: ini
                 .get("Layout", "divider")
                 .and_then(|v| v.parse().ok())
@@ -506,6 +529,8 @@ impl Config {
             ("UseRecycleBin", self.use_recycle_bin),
             ("ConfirmDelete", self.confirm_delete),
             ("VerifyCopy", self.verify_copy),
+            ("RefreshOnActivate", self.refresh.on_activate),
+            ("RefreshSlowPaths", self.refresh.slow_paths),
             ("SpaceCalculatesDirs", self.space_calculates_dirs),
             ("NumPlusSelectsDirs", self.num_plus_selects_dirs),
             ("RightButtonSelect", self.right_button_select),
@@ -521,6 +546,9 @@ impl Config {
             ini.set(c, k, v as i32);
         }
         ini.set(c, "PopupDelay", self.popup_delay_ms);
+        ini.set(c, "WatchDirs", self.refresh.watch_flags());
+        ini.set(c, "WatchDirsExclude", &self.refresh.watching_excluded);
+        ini.set(c, "NoReread", &self.refresh.activation_excluded);
         ini.set(c, "Editor", &self.editor);
         ini.set(c, "Terminal", &self.terminal);
         if let Some(cp) = self.lister_code_page {
@@ -534,6 +562,9 @@ impl Config {
         let l = "Layout";
         ini.set(l, "columns", self.columns.iter().map(|w| format!("{w:.0}")).collect::<Vec<_>>().join(","));
         ini.set(l, "divider", format!("{:.4}", self.divider));
+        ini.set(c, "SyncChangeDirMode", self.sync_change_dir_mode);
+        ini.set(l, "StackedPanels", self.stacked_panels as u8);
+        ini.set(l, "StackedDivider", self.stacked_divider);
         ini.set(l, "SeparateTree", self.separate_tree);
         ini.set(l, "SeparateTreeWidth", format!("{:.0}", self.tree_width));
         if let Some(w) = self.window {
@@ -588,6 +619,7 @@ impl Config {
         ini.set("Configuration", "ViewSelected", self.view_selected as u8);
         ini.set("Configuration", "AssociationExtraActions", self.association_extra_actions as u8);
         crate::associations::write(&mut ini, &self.associations);
+        ini.set("Configuration", "ColorFilters", self.file_colors_enabled as u8);
         crate::file_colors::write(&mut ini, &self.file_colors);
         crate::shortcuts::write(&mut ini, &self.shortcuts);
         for (alias, command) in &self.aliases {
@@ -704,6 +736,15 @@ impl Config {
         if let Some(enabled) = audit.integer(cfg, "VerifyCopy") {
             self.verify_copy = enabled != 0;
         }
+        if let Some(flags) = audit.integer(cfg, "WatchDirs") {
+            self.refresh.apply_watch_flags(flags);
+        }
+        if let Some(excluded) = audit.text(cfg, "NoReread") {
+            self.refresh.activation_excluded = excluded.to_owned();
+        }
+        if let Some(excluded) = audit.text(cfg, "WatchDirsExclude") {
+            self.refresh.watching_excluded = excluded.to_owned();
+        }
         if let Some(viewer) = audit.text(cfg, "Viewer") {
             self.viewer = viewer.to_owned();
         }
@@ -760,28 +801,22 @@ impl Config {
             self.tree_width = (v as f32).clamp(60.0, 800.0);
         }
         for (sec, tabs_sec, target) in [("left", "lefttabs", &mut self.left), ("right", "righttabs", &mut self.right)] {
-            let mut tabs = Vec::new();
-            for i in 0..64 {
-                match audit.text(tabs_sec, &format!("{i}_path")) {
-                    Some(p) => tabs.push(p.to_string()),
-                    None => break,
+            let mut tabs = std::collections::BTreeMap::new();
+            if let Some(section) = ini.section(tabs_sec) {
+                for (index, key, _) in section.indexed("", "_path") {
+                    if let Some(path) = audit.text(tabs_sec, key) {
+                        tabs.insert(index, path.to_owned());
+                    }
                 }
             }
-            let active_path = audit.text(sec, "path").map(str::to_string);
             let active = audit.integer(tabs_sec, "activetab").unwrap_or(0).max(0) as usize;
-            if let Some(p) = active_path {
+            if let Some(path) = audit.text(sec, "path") {
                 // The active tab's path lives in [left]/[right], not in the tabs section.
-                if tabs.is_empty() {
-                    tabs.push(p);
-                } else if active < tabs.len() {
-                    tabs[active] = p;
-                } else {
-                    tabs.push(p);
-                }
+                tabs.insert(active, path.to_owned());
             }
             if !tabs.is_empty() {
-                target.active_tab = active.min(tabs.len() - 1);
-                target.tabs = tabs;
+                target.active_tab = tabs.range(..=active).count().saturating_sub(1);
+                target.tabs = tabs.into_values().collect();
                 target.locked_tabs.clear();
             }
             let col = match audit.integer(sec, "sortorder").unwrap_or(0) {
@@ -835,6 +870,12 @@ impl Config {
             }
         }
         crate::associations::refresh_presets(&mut self.associations, &self.search_presets);
+        if ini.get("Configuration", "ColorFilters").is_some() {
+            self.file_colors_enabled = audit.boolean("Configuration", "ColorFilters");
+        }
+        if let Some(mode) = audit.integer("Configuration", "SyncChangeDirMode").filter(|mode| (0..=7).contains(mode)) {
+            self.sync_change_dir_mode = mode as u8;
+        }
         if self.file_colors.is_empty() {
             self.file_colors = crate::file_colors::import_tc(ini, &self.search_presets, |section, key, status| {
                 audit.note(section, key, status);
@@ -962,6 +1003,25 @@ path=c:\Users\me\Downloads\
             let saved = Config::from_ini(&cfg.to_ini());
             assert_eq!((saved.show_hidden, saved.show_system), (hidden, system));
         }
+    }
+
+    #[test]
+    fn p2_settings_keep_more_than_64_tabs_and_preserve_sparse_selection() {
+        let mut ini = Ini::parse("[Left]\ntab1=C:\\first\nTab70=C:\\second\nlocked70=Name\nTAB90=C:\\last\nActiveTab=70\n");
+        let sparse = Config::from_ini(&ini);
+        assert_eq!(sparse.left.tabs, [r"C:\first", r"C:\second", r"C:\last"]);
+        assert_eq!(sparse.left.active_tab, 1);
+        assert_eq!(sparse.left.locked_tabs.get(&1).map(String::as_str), Some("Name"));
+        for i in 100..180 {
+            ini.set("Left", &format!("tab{i}"), format!(r"C:\{i}"));
+        }
+        let config = Config::from_ini(&ini);
+        assert_eq!(config.left.tabs.len(), 83);
+        assert_eq!(Config::from_ini(&config.to_ini()).left.tabs, config.left.tabs);
+        let mut imported = Config::default();
+        imported.import_tc(&Ini::parse("[lefttabs]\n2_path=C:\\first\n80_path=C:\\last\nactivetab=78\n[left]\npath=C:\\current\n"));
+        assert_eq!(imported.left.tabs, [r"C:\first", r"C:\current", r"C:\last"]);
+        assert_eq!(imported.left.active_tab, 1);
     }
 
     #[test]

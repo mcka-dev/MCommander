@@ -280,6 +280,7 @@ pub struct Tab {
     search_match: QuickMatch,
     /// The rows the search filter hides, with their index in the full listing.
     search_hidden: Vec<(usize, FileEntry)>,
+    comparison_hidden: Option<HashSet<String>>,
     pub branch: bool,
     pub branch_incomplete: bool,
     pub branch_cancel: Option<Arc<std::sync::atomic::AtomicBool>>,
@@ -322,6 +323,7 @@ impl Tab {
             only_selected: false,
             search_match: QuickMatch::default(),
             search_hidden: Vec::new(),
+            comparison_hidden: None,
             branch: false,
             branch_incomplete: false,
             branch_cancel: None,
@@ -401,18 +403,38 @@ impl Tab {
 
     fn partition_search(&mut self) {
         self.search_hidden.clear();
-        if self.search_text.is_empty() && !self.only_selected {
+        if self.search_text.is_empty() && !self.only_selected && self.comparison_hidden.is_none() {
             return;
         }
         // `..` stays, as in TC.
         let matches = quick_matcher(&self.search_text, self.search_match);
         for (index, entry) in std::mem::take(&mut self.entries).into_iter().enumerate() {
-            if entry.is_parent || ((!self.only_selected || entry.selected) && (self.search_text.is_empty() || matches(&entry.name))) {
+            let excluded = self.comparison_hidden.as_ref().is_some_and(|hidden| hidden.contains(&entry.name));
+            if entry.is_parent || (!excluded && (!self.only_selected || entry.selected)
+                && (self.search_text.is_empty() || matches(&entry.name))) {
                 self.entries.push(entry);
             } else {
                 self.search_hidden.push((index, entry));
             }
         }
+    }
+
+    pub fn comparison_active(&self) -> bool {
+        self.comparison_hidden.is_some()
+    }
+
+    pub fn set_comparison(&mut self, names: Option<HashSet<String>>) {
+        if self.comparison_hidden == names {
+            return;
+        }
+        let focus = self.cursor_entry().map(key_of);
+        self.restore_search_rows();
+        self.comparison_hidden = names;
+        self.partition_search();
+        self.cursor = focus.and_then(|key| self.index_of_key(&key))
+            .unwrap_or_else(|| self.cursor.min(self.entries.len().saturating_sub(1)));
+        self.anchor = None;
+        self.follow_cursor = true;
     }
 
     fn restore_search_rows(&mut self) {

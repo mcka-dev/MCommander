@@ -243,6 +243,9 @@ pub(crate) fn parameterized(input: &str) -> Option<Cmd> {
             Cmd::PanelCommand(side, inner) => (Some(*side), inner.as_ref()),
             other => (None, other),
         };
+        if *cmd == Cmd::SyncChangeDir && matches!(parameter, -1 | 1 | 2) {
+            return Some(Cmd::SetSyncChangeDir(parameter == 1));
+        }
         if matches!(cmd, Cmd::QuickView | Cmd::QuickViewSeparate) && matches!(parameter, -1 | 1 | 2) {
             return Some(Cmd::SetQuickView { separate: *cmd == Cmd::QuickViewSeparate, enabled: parameter == 1 });
         }

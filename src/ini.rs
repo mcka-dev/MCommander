@@ -190,6 +190,23 @@ impl std::fmt::Display for Ini {
 }
 
 impl Section {
+    pub(crate) fn indexed(&self, prefix: &str, suffix: &str) -> Vec<(usize, &str, &str)> {
+        let mut rows: Vec<_> = self.entries.iter().filter_map(|(key, value)| {
+            let end = key.len().checked_sub(suffix.len())?;
+            if !key.get(..prefix.len())?.eq_ignore_ascii_case(prefix) || !key.get(end..)?.eq_ignore_ascii_case(suffix) {
+                return None;
+            }
+            let digits = key.get(prefix.len()..end)?;
+            if digits.is_empty() || !digits.bytes().all(|byte| byte.is_ascii_digit()) {
+                return None;
+            }
+            Some((digits.parse().ok()?, key.as_str(), value.as_str()))
+        }).collect();
+        rows.sort_by_key(|row| row.0);
+        rows.dedup_by_key(|row| row.0);
+        rows
+    }
+
     pub fn get(&self, key: &str) -> Option<&str> {
         self.entries
             .iter()
