@@ -22,6 +22,7 @@ mod format;
 mod icons;
 mod ignore_list;
 mod ini;
+mod language;
 mod mask;
 mod menu;
 mod operation_log;

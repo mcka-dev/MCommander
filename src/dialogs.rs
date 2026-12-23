@@ -54,6 +54,7 @@ pub enum InputKind {
     CustomFilter,
 }
 
+#[derive(Clone)]
 pub struct AttrState {
     pub paths: Vec<PathBuf>,
     pub flags: [Option<bool>; 4],
@@ -193,6 +194,110 @@ pub enum Dialog {
     BarEditor(Box<crate::bar_ui::BarEditor>),
     /// Edit "?" parameters before a button's program starts.
     RunParams(Box<crate::bar_ui::PendingRun>),
+}
+
+pub(crate) enum ProfileAction {
+    Load(String),
+    Save(String),
+}
+
+pub(crate) fn profile_control(ui: &mut Ui, profiles: &crate::ini::Ini, kind: &str, name: &mut String) -> Option<ProfileAction> {
+    let mut action = None;
+    ui.horizontal(|ui| {
+        ui.label("Profile");
+        ui.add(crate::text_edit::field(name, 180.0));
+        ui.menu_button("Load", |ui| {
+            for section in &profiles.sections {
+                if let Some(label) = section.name.strip_prefix(kind) && !label.starts_with('<')
+                    && ui.button(label).clicked()
+                {
+                    *name = label.to_owned();
+                    action = Some(ProfileAction::Load(section.name.clone()));
+                    ui.close();
+                }
+            }
+        });
+        let name = name.trim();
+        let valid = !name.is_empty() && !name.starts_with(['=', '<']) && !name.contains(['[', ']', '\r', '\n']);
+        if ui.add_enabled(valid, egui::Button::new("Save profile")).clicked() {
+            action = Some(ProfileAction::Save(format!("{kind}{name}")));
+        }
+    });
+    action
+}
+
+impl AttrState {
+    pub(crate) fn apply_options(&mut self, args: &str, load: impl Fn(bool) -> Option<PathBuf>) -> Result<bool, String> {
+        use chrono::{Local, NaiveDate, NaiveTime};
+        use std::os::windows::fs::MetadataExt;
+        self.flags = [None; 4];
+        let (immediate, args) = args.trim_start().strip_prefix('=').map_or((false, args), |tail| (true, tail));
+        let mut tokens = args.split_whitespace().peekable();
+        while let Some(token) = tokens.next() {
+            let lower = token.to_ascii_lowercase();
+            match lower.as_str() {
+                "+f" => self.recursive = true,
+                "-f" => self.recursive = false,
+                "+a" | "-a" => self.flags[1] = Some(token.starts_with('+')),
+                "+r" | "-r" => self.flags[0] = Some(token.starts_with('+')),
+                "+h" | "-h" => self.flags[2] = Some(token.starts_with('+')),
+                "+s" | "-s" => self.flags[3] = Some(token.starts_with('+')),
+                "+l" | "+l1" | "+l2" => {
+                    let path = load(lower == "+l2").ok_or("Select a reference file.")?;
+                    let meta = path.metadata().map_err(|error| error.to_string())?;
+                    self.flags = ATTR_BITS.map(|(bit, _)| Some(meta.file_attributes() & bit != 0));
+                    self.time = format::datetime_secs(meta.modified().map_err(|error| error.to_string())?);
+                    self.set_time = true;
+                }
+                "+c" => {
+                    self.time = Local::now().format("%Y-%m-%d %H:%M:%S").to_string();
+                    self.set_time = true;
+                }
+                option if option.starts_with("+d") || option.starts_with("+t") => {
+                    let now = Local::now().naive_local();
+                    let current = chrono::NaiveDateTime::parse_from_str(&self.time, "%Y-%m-%d %H:%M:%S").unwrap_or(now);
+                    let value = if token.len() > 2 {
+                        Some(&token[2..])
+                    } else {
+                        tokens.next_if(|next| !next.starts_with(['+', '-']))
+                    };
+                    if let Some(value) = value {
+                        self.time = if option.starts_with("+d") {
+                            ["%Y-%m-%d", "%d.%m.%Y", "%d/%m/%Y"].into_iter()
+                                .find_map(|fmt| NaiveDate::parse_from_str(value, fmt).ok())
+                                .map(|date| date.and_time(current.time()))
+                        } else {
+                            ["%H:%M:%S", "%H:%M"].into_iter()
+                                .find_map(|fmt| NaiveTime::parse_from_str(value, fmt).ok())
+                                .map(|time| current.date().and_time(time))
+                        }.ok_or_else(|| format!("Invalid date/time: {value}"))?.format("%Y-%m-%d %H:%M:%S").to_string();
+                        self.set_time = true;
+                    } else if self.set_time {
+                        let original = self.paths.first().and_then(|path| path.metadata().ok()?.modified().ok())
+                            .map(chrono::DateTime::<Local>::from).map(|time| time.naive_local()).unwrap_or(now);
+                        self.time = if option.starts_with("+d") { original.date().and_time(current.time()) }
+                            else { current.date().and_time(original.time()) }.format("%Y-%m-%d %H:%M:%S").to_string();
+                    }
+                }
+                _ => return Err(format!("Unsupported OPENATTRIBUTES option: {token}")),
+            }
+        }
+        Ok(immediate)
+    }
+
+    pub(crate) fn start(self, ctx: &Context) -> Result<Dialog, String> {
+        let time = self.set_time.then(|| crate::attributes::parse_time(&self.time)).transpose()?;
+        Ok(FileChange::start(ctx, "Change attributes", 0, move |cancel| {
+            let report = crate::attributes::apply(self.paths, self.flags, time, self.recursive, cancel);
+            let mut text = if report.cancelled { "Cancelled. ".to_owned() } else { String::new() };
+            text.push_str(&format!("Changed {} item(s). Skipped {} link(s).", report.changed, report.skipped));
+            if !report.errors.is_empty() {
+                text.push_str("\n\n");
+                text.push_str(&report.errors.join("\n"));
+            }
+            (text, !report.errors.is_empty(), report.cancelled)
+        }))
+    }
 }
 
 impl Dialog {
@@ -1135,21 +1240,10 @@ pub fn draw(app: &mut App, ctx: &Context) {
             });
             match (r, esc) {
                 (Some(0), _) => {
-                    let time = match st.set_time.then(|| crate::attributes::parse_time(&st.time)).transpose() {
-                        Ok(time) => time,
-                        Err(e) => { app.error(e); return; }
-                    };
-                    let (paths, flags, recursive) = (std::mem::take(&mut st.paths), st.flags, st.recursive);
-                    app.dialog = Some(FileChange::start(ctx, "Change attributes", 0, move |cancel| {
-                        let report = crate::attributes::apply(paths, flags, time, recursive, cancel);
-                        let mut text = if report.cancelled { "Cancelled. ".to_owned() } else { String::new() };
-                        text.push_str(&format!("Changed {} item(s). Skipped {} link(s).", report.changed, report.skipped));
-                        if !report.errors.is_empty() {
-                            text.push_str("\n\n");
-                            text.push_str(&report.errors.join("\n"));
-                        }
-                        (text, !report.errors.is_empty(), report.cancelled)
-                    }));
+                    match st.clone().start(ctx) {
+                        Ok(dialog) => app.dialog = Some(dialog),
+                        Err(error) => app.error(error),
+                    }
                     false
                 }
                 (Some(_), _) | (_, true) => false,
@@ -1296,7 +1390,7 @@ pub fn draw(app: &mut App, ctx: &Context) {
         }
         Dialog::MultiRename(tool) => {
             let (r, esc) = modal(ctx, "dlg-mrt", "Multi-Rename Tool", &pal, 820.0, |ui| {
-                tool.ui(ui, &pal, &mut app.rename_undo, &app.cfg.plugins, &mut app.content_cache)
+                tool.ui(ui, &pal, &mut app.rename_undo, &app.cfg.plugins, &mut app.content_cache, &mut app.cfg.tool_profiles)
             });
             match r {
                 crate::rename::RenameResult::Done { message, changed } => {
@@ -1305,7 +1399,7 @@ pub fn draw(app: &mut App, ctx: &Context) {
                     app.log_summary(crate::operation_log::TRANSFER, crate::operation_log::Summary {
                         title: "Multi-rename", completed: changed as u64, total: changed as u64, bytes: 0, errors: 0, cancelled: false,
                     });
-                    false
+                    tool.keep_after_run()
                 }
                 crate::rename::RenameResult::Error(msg) => {
                     app.refresh_all();
@@ -1325,7 +1419,7 @@ pub fn draw(app: &mut App, ctx: &Context) {
             !close && !(esc && compare.close_requested())
         }
         Dialog::Sync(tool) => {
-            let (r, esc) = modal(ctx, "dlg-sync", "Synchronize directories", &pal, 940.0, |ui| tool.ui(ui, &pal));
+            let (r, esc) = modal(ctx, "dlg-sync", "Synchronize directories", &pal, 940.0, |ui| tool.ui(ui, &pal, &mut app.cfg.tool_profiles));
             match r {
                 crate::sync::SyncResult::Start(pairs) => {
                     app.start_job(OpRequest { kind: OpKind::CopyPairs(pairs), sources: Vec::new(), dest: None, mask: String::new() });
@@ -1612,7 +1706,8 @@ fn create_archive_dirs(archive: &std::path::Path, inner: &str, names: &[String],
         crate::archive::Format::Tar(compression) => Some(compression),
         _ => None,
     };
-    if !index.format.writable() && tar.is_none() {
+    let rar = index.format == crate::archive::Format::Rar;
+    if !index.format.writable() && tar.is_none() && !rar {
         return Err(std::io::Error::other("This archive can only be read."));
     }
     let temp = tempfile::tempdir()?;
@@ -1639,6 +1734,8 @@ fn create_archive_dirs(archive: &std::path::Path, inner: &str, names: &[String],
     };
     if let Some(compression) = tar {
         crate::archive::append_tar_directories(archive, compression, &items, cancel, check_destination)
+    } else if rar {
+        crate::archive::rar_write::add_directories(archive, &items, cancel, check_destination)
     } else {
         crate::archive::rebuild_checked(archive, &|_| true, &items, &mut |_, _| true, cancel, check_destination)
     }
@@ -1914,7 +2011,10 @@ fn options_fields(ui: &mut Ui, cfg: &mut Config, font_error: &mut Option<String>
         ui.label("Additional options");
         egui::CollapsingHeader::new("File rules and logging").show(ui, |ui| {
             ui.checkbox(&mut cfg.view_selected, "Browse selected files in Lister (F3)");
-            egui::CollapsingHeader::new("File rules").show(ui, |ui| crate::associations::draw(ui, &mut cfg.associations, &cfg.search_presets));
+            egui::CollapsingHeader::new("File rules").show(ui, |ui| {
+                ui.checkbox(&mut cfg.association_extra_actions, "Load extra actions from all matching file rules");
+                crate::associations::draw(ui, &mut cfg.associations, &cfg.search_presets);
+            });
             egui::CollapsingHeader::new("Colors by file type").show(ui, |ui| crate::file_colors::draw(ui, &mut cfg.file_colors, &cfg.search_presets));
             ui.checkbox(&mut cfg.ignore_enabled, "Use ignore list");
             egui::CollapsingHeader::new("Ignore patterns").show(ui, |ui| {

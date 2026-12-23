@@ -3135,6 +3135,23 @@ impl App {
                 self.refresh_visibility();
                 self.toast(if self.cfg.show_hidden { "Showing hidden and system files" } else { "Hiding hidden and system files" });
             }
+            SetQuickView { separate, enabled } => {
+                let current = if separate { self.separate_preview.is_some() } else { self.quick_view };
+                if current != enabled {
+                    self.exec(ctx, if separate { QuickViewSeparate } else { QuickView });
+                }
+            }
+            EditPath(panel) => {
+                use crate::commands::PanelRef;
+                let target = match panel {
+                    PanelRef::Left => Side::Left,
+                    PanelRef::Right => Side::Right,
+                    PanelRef::Source => side,
+                    PanelRef::Target => side.other(),
+                };
+                crate::ui::start_path_edit(self, target, false);
+            }
+            DriveMenuSource => self.exec(ctx, DriveMenu(side)),
             QuickView => {
                 self.quick_view = !self.quick_view;
                 if !self.quick_view && self.separate_preview.is_none() { self.preview = None; }
@@ -3291,11 +3308,31 @@ impl App {
                 }
                 _ => self.error("Synchronize needs a normal directory in both panels."),
             },
+            SyncOpen(args) => {
+                let (immediate, name) = args.strip_prefix('=').map_or((false, args.as_str()), |tail| (true, tail.trim()));
+                let (Some(left), Some(right)) = (self.tab(Side::Left).loc.fs_path(), self.tab(Side::Right).loc.fs_path()) else {
+                    self.error("Synchronize needs a normal directory in both panels.");
+                    return;
+                };
+                let mut sync = crate::sync::SyncTool::new(left, right);
+                sync.ignored = self.ignored.clone();
+                let section = if name.is_empty() { "SyncProfile:<Last>".into() } else { format!("SyncProfile:{name}") };
+                if !sync.load_profile(&self.cfg.tool_profiles, &section, !name.is_empty()) && !name.is_empty() {
+                    self.error(format!("Unknown synchronization profile: {name}"));
+                    return;
+                }
+                if immediate {
+                    sync.start(ctx);
+                }
+                self.dialog = Some(Dialog::Sync(Box::new(sync)));
+            }
             CdTree => {
                 if let Some(dir) = self.atab().loc.host_dir() {
                     self.dialog = Some(Dialog::Tree(Box::new(crate::tree::TreeDialog::new(&dir, self.list_opts()))));
                 }
             }
+            ViewInternal(selected) => if selected { self.view_selected(); } else { self.view_current(); },
+            ViewExternal => self.view_external(),
             View if self.cfg.view_external_by_default => {
                 if self.atab().cursor_entry().is_some_and(|entry| entry.is_dir) {
                     self.view_current();
@@ -3391,6 +3428,28 @@ impl App {
                     self.dialog = Some(Dialog::attributes(paths));
                 }
             }
+            AttributeOptions(args) => {
+                let paths: Vec<_> = self.sources(side).into_iter().filter_map(|source| match source {
+                    Source::Fs(path) => Some(path),
+                    _ => None,
+                }).collect();
+                if paths.is_empty() {
+                    self.error("Select files or directories on the Windows file system.");
+                    return;
+                }
+                let Dialog::Attributes(mut state) = Dialog::attributes(paths) else { unreachable!() };
+                match state.apply_options(&args, |other| {
+                    let tab = self.tab(if other { side.other() } else { side });
+                    tab.cursor_entry().filter(|entry| !entry.is_parent).and_then(|entry| tab.loc.child_path(entry))
+                }) {
+                    Ok(false) => self.dialog = Some(Dialog::Attributes(state)),
+                    Ok(true) => match state.start(ctx) {
+                        Ok(dialog) => self.dialog = Some(dialog),
+                        Err(error) => self.error(error),
+                    },
+                    Err(error) => self.error(error),
+                }
+            }
             OccupiedSpace => self.occupied_space(),
             AllDirSizes => {
                 self.cancel_dir_sizes(self.atab().id);
@@ -3398,7 +3457,7 @@ impl App {
                     .filter_map(|(index, entry)| (entry.is_dir && !entry.is_parent).then_some(index)).collect();
                 self.calc_dir_sizes(side, indices);
             }
-            MultiRename => {
+            MultiRename | MultiRenamePreset(_) => {
                 let tab = self.atab();
                 let mut items: Vec<(PathBuf, FileEntry)> = Vec::new();
                 if let Some(dir) = tab.loc.fs_path() {
@@ -3409,7 +3468,15 @@ impl App {
                     }
                 }
                 if !items.is_empty() || self.rename_undo.is_some() {
-                    self.dialog = Some(Dialog::MultiRename(Box::new(crate::rename::RenameTool::new(items))));
+                    let mut tool = crate::rename::RenameTool::new(items);
+                    if let MultiRenamePreset(args) = cmd && !args.eq_ignore_ascii_case("<UNDO>") {
+                        let name = args.trim_start_matches('=').trim();
+                        if !tool.load_profile(&self.cfg.tool_profiles, name, args.starts_with('='), args.starts_with('=') && !args.starts_with("==")) {
+                            self.error(format!("Unknown rename profile: {name}"));
+                            return;
+                        }
+                    }
+                    self.dialog = Some(Dialog::MultiRename(Box::new(tool)));
                 }
             }
             Search => {
@@ -3769,6 +3836,32 @@ impl App {
                 if self.search.as_ref().is_none_or(|search| !search.select_preset(&name, ctx)) {
                     self.error(format!("No saved search named {name}"));
                 }
+            }
+            OpenLanguageFile(name) => {
+                if name.is_empty() {
+                    self.cfg.language = crate::language::Language::default();
+                } else {
+                    let path = PathBuf::from(&name);
+                    let config_dir = self.cfg.file.parent().unwrap_or(Path::new("."));
+                    let candidates = if path.is_absolute() { vec![path] } else {
+                        let mut candidates = vec![config_dir.join("language").join(&path)];
+                        if let Ok(exe) = std::env::current_exe() && let Some(base) = exe.parent() {
+                            candidates.push(base.join("language").join(&path));
+                        }
+                        if let Some(programs) = std::env::var_os("ProgramFiles") {
+                            candidates.push(PathBuf::from(programs).join("totalcmd").join("language").join(&path));
+                        }
+                        candidates
+                    };
+                    let selected = candidates.into_iter().find(|path| path.is_file());
+                    match selected.ok_or_else(|| std::io::Error::new(std::io::ErrorKind::NotFound, "Language file not found."))
+                        .and_then(|path| crate::language::Language::read(&path))
+                    {
+                        Ok(language) => self.cfg.language = language,
+                        Err(error) => { self.error(error.to_string()); return; }
+                    }
+                }
+                self.save_config();
             }
             ConfigureBar(kind) => {
                 let bar = self.bars[kind.index()].clone();
@@ -4627,7 +4720,7 @@ impl App {
                 None => PopupItem::separator(),
                 Some(cmd) => PopupItem {
                     checked: crate::ui::checked(self, &cmd) == Some(true),
-                    ..PopupItem::new(it.label, it.shortcut, cmd)
+                    ..PopupItem::new(self.cfg.language.command(&cmd, it.label), it.shortcut, cmd)
                 },
             })
             .collect();
@@ -5260,8 +5353,12 @@ impl App {
             let targets = tab.context_targets(at.is_some(), background);
             let paths: Vec<_> = targets.iter().filter_map(|&i| tab.loc.child_path(&tab.entries[i])).collect();
             let all_files = targets.iter().all(|&i| !tab.entries[i].is_dir);
-            let actions = if all_files { crate::associations::menu(&self.cfg.associations, &paths) } else { &[] };
-            let actions: Vec<_> = actions.iter().filter(|verb| !verb.title.trim().is_empty() && !verb.command.trim().is_empty()).cloned().collect();
+            let actions = if all_files {
+                crate::associations::menu(&self.cfg.associations, &paths, self.cfg.association_extra_actions)
+                    .into_iter().cloned().collect::<Vec<_>>()
+            } else {
+                Vec::new()
+            };
             if paths.len() != targets.len() || paths.windows(2).any(|p| p[0].parent() != p[1].parent()) {
                 // Search results and branch views can span multiple physical directories.
                 let mut items = vec![
@@ -5298,9 +5395,18 @@ impl App {
                 }
                 Ok(win::MenuOutcome::Invoked) => self.refresh_all(),
                 Ok(win::MenuOutcome::OpenInPanel) => {
-                    for path in &paths {
-                        if !self.open_associated(&path.file_name().unwrap_or_default().to_string_lossy(), path) {
-                            self.shell_open(path);
+                    let groups: Vec<_> = crate::associations::open_groups(&self.cfg.associations, &paths).into_iter()
+                        .map(|(command, paths)| (command.map(str::to_owned), paths)).collect();
+                    for (command, files) in groups {
+                        match command.as_deref() {
+                            Some("*") => {
+                                let path = &files[0];
+                                if !self.open_associated(&path.file_name().unwrap_or_default().to_string_lossy(), path) {
+                                    self.shell_open(path);
+                                }
+                            }
+                            Some(command) => self.run_file_action(command, &files),
+                            None => self.shell_open(&files[0]),
                         }
                     }
                 }
@@ -5342,7 +5448,7 @@ impl App {
     fn open_associated(&mut self, name: &str, path: &Path) -> bool {
         let Some(command) = crate::associations::open_command(&self.cfg.associations, name, Some(path)).map(str::to_owned) else { return false; };
         if command == "*" {
-            let actions = crate::associations::menu(&self.cfg.associations, &[path.to_owned()]);
+            let actions = crate::associations::menu(&self.cfg.associations, &[path.to_owned()], self.cfg.association_extra_actions);
             let items = actions.iter().filter(|verb| !verb.title.is_empty() && !verb.command.is_empty()).map(|verb| {
                 PopupItem::new(&verb.title, "", Cmd::RunFileAction { command: verb.command.clone(), paths: vec![path.to_owned()] })
             }).collect::<Vec<_>>();

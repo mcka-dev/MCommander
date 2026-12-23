@@ -217,6 +217,12 @@ fn parse_step(s: &str) -> Step {
 }
 
 pub(crate) fn parameterized(input: &str) -> Option<Cmd> {
+    if input.trim().eq_ignore_ascii_case("OPENLANGUAGEFILE") {
+        return Some(Cmd::OpenLanguageFile(String::new()));
+    }
+    if input.trim().eq_ignore_ascii_case("OPENATTRIBUTES") {
+        return Some(Cmd::Attributes);
+    }
     if input.trim().eq_ignore_ascii_case("ZIPFROMLIST") {
         return Some(Cmd::ZipFromList(String::new()));
     }
@@ -237,6 +243,9 @@ pub(crate) fn parameterized(input: &str) -> Option<Cmd> {
             Cmd::PanelCommand(side, inner) => (Some(*side), inner.as_ref()),
             other => (None, other),
         };
+        if matches!(cmd, Cmd::QuickView | Cmd::QuickViewSeparate) && matches!(parameter, -1 | 1 | 2) {
+            return Some(Cmd::SetQuickView { separate: *cmd == Cmd::QuickViewSeparate, enabled: parameter == 1 });
+        }
         if matches!(cmd, Cmd::SortBy(_) | Cmd::ReverseSort | Cmd::SortColumnNumber(_)) {
             let action = Cmd::SortParameter(Box::new(cmd.clone()), parameter);
             return Some(if let Some(p) = panel { Cmd::PanelCommand(p, Box::new(action)) } else { action });
@@ -278,6 +287,10 @@ pub(crate) fn parameterized(input: &str) -> Option<Cmd> {
     }
     Some(match upper.as_str() {
         "FTPOPEN" => Cmd::OpenNamedSite(value.into()),
+        "OPENATTRIBUTES" => Cmd::AttributeOptions(raw.into()),
+        "OPENLANGUAGEFILE" => Cmd::OpenLanguageFile(value.into()),
+        "SYNCOPEN" => Cmd::SyncOpen(value.into()),
+        "MULTIRENAME" => Cmd::MultiRenamePreset(value.into()),
         "LOADLIST" | "LOADLIST0" => Cmd::LoadFileList { name: value.into(), quiet: name.ends_with('0') },
         "LOADSELECTION" => Cmd::LoadFileSelection(value.into()),
         "ZIPFROMLIST" => Cmd::ZipFromList(raw.into()),

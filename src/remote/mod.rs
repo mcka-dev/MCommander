@@ -77,6 +77,28 @@ impl Protocol {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum TransferMode {
+    #[default]
+    Binary,
+    Ascii,
+    Auto,
+}
+
+impl TransferMode {
+    pub fn from_code(value: &str) -> Self {
+        match value.trim().to_ascii_uppercase().as_str() {
+            "A" => Self::Ascii,
+            "X" => Self::Auto,
+            _ => Self::Binary,
+        }
+    }
+
+    pub fn code(self) -> &'static str {
+        match self { Self::Binary => "I", Self::Ascii => "A", Self::Auto => "X" }
+    }
+}
+
 /// A password that is never printed by `Debug`.
 #[derive(Clone, Default, PartialEq, Eq)]
 pub struct Secret(pub String);
@@ -101,11 +123,24 @@ pub struct ConnParams {
     /// Passive mode for FTP data connections (active mode otherwise).
     pub passive: bool,
     pub timeout_seconds: u16,
+    pub transfer_mode: TransferMode,
+    pub ascii_masks: String,
     /// Directory to open after connecting; empty for the login directory.
     pub remote_dir: String,
 }
 
 impl ConnParams {
+    pub fn ascii_transfer(&self, path: &str) -> bool {
+        self.protocol.is_ftp() && match self.transfer_mode {
+            TransferMode::Binary => false,
+            TransferMode::Ascii => true,
+            TransferMode::Auto => {
+                let name = path.rsplit(['/', '\\']).next().unwrap_or(path);
+                !self.ascii_masks.trim().is_empty() && crate::mask::MaskSet::parse(&self.ascii_masks).matches(name, false)
+            }
+        }
+    }
+
     pub fn timeout(&self) -> Duration {
         Duration::from_secs(u64::from(self.timeout_seconds.clamp(1, 3600)))
     }
@@ -120,6 +155,8 @@ impl ConnParams {
             key_file: None,
             passive: true,
             timeout_seconds: TIMEOUT.as_secs() as u16,
+            transfer_mode: TransferMode::Binary,
+            ascii_masks: "*.txt *.htm*".into(),
             remote_dir: String::new(),
         }
     }
@@ -293,6 +330,12 @@ pub trait RemoteFs: Send {
     }
     fn set_permissions(&mut self, path: &str, mode: u32) -> io::Result<()>;
     fn download(&mut self, path: &str, out: &mut dyn Write, progress: Progress) -> io::Result<()>;
+    fn download_ascii(&mut self, _path: &str, _out: &mut dyn Write, _progress: Progress) -> io::Result<()> {
+        Err(io::ErrorKind::Unsupported.into())
+    }
+    fn upload_ascii(&mut self, _path: &str, _input: &mut dyn Read, _progress: Progress) -> io::Result<()> {
+        Err(io::ErrorKind::Unsupported.into())
+    }
     fn download_from(&mut self, path: &str, offset: u64, out: &mut dyn Write, progress: Progress) -> io::Result<()> {
         if offset == 0 { self.download(path, out, progress) }
         else { Err(io::Error::new(io::ErrorKind::Unsupported, "This protocol cannot resume a download.")) }

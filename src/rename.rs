@@ -72,6 +72,9 @@ pub struct RenameTool {
     rules: Rules,
     /// Focus the name mask on the first frames (modals start with a sizing pass).
     focus: u8,
+    profile_name: String,
+    auto_start: bool,
+    keep_after_run: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -316,10 +319,70 @@ fn new_name(path: &Path, e: &FileEntry, index: usize, rules: &Rules) -> Result<S
     new_name_with_content(path, e, index, rules, |_| Err("No content plugin configured".into()))
 }
 
+#[test]
+fn rename_profiles_round_trip_literal_whitespace_and_quotes() {
+    let mut tool = RenameTool::new(Vec::new());
+    tool.rules.search = " \"word\" ".into();
+    tool.rules.replace = " ".into();
+    let mut ini = crate::ini::Ini::default();
+    tool.save_profile(&mut ini, "RenameProfile:Spaces");
+    let stored = crate::ini::Ini::parse(&ini.to_string());
+    let mut restored = RenameTool::new(Vec::new());
+    assert!(restored.load_profile(&stored, "Spaces", false, false));
+    assert_eq!(restored.rules.search, " \"word\" ");
+    assert_eq!(restored.rules.replace, " ");
+}
+
 impl RenameTool {
     pub fn new(items: Vec<(PathBuf, FileEntry)>) -> RenameTool {
-        RenameTool { items, rules: Rules::default(), focus: 2 }
+        RenameTool { items, rules: Rules::default(), focus: 2, profile_name: String::new(), auto_start: false, keep_after_run: false }
     }
+
+    pub(crate) fn load_profile(&mut self, profiles: &crate::ini::Ini, name: &str, auto_start: bool, keep: bool) -> bool {
+        let section = format!("RenameProfile:{name}");
+        if name.eq_ignore_ascii_case("<Default>") {
+            self.rules = Rules::default();
+        } else if profiles.section(&section).is_some() {
+            let text = |key, default| {
+                let value = profiles.get_or(&section, key, default);
+                value.strip_prefix('"').and_then(|value| value.strip_suffix('"')).unwrap_or(value).to_owned()
+            };
+            let integer = |key, default| profiles.get_i64(&section, key).unwrap_or(default);
+            self.rules = Rules {
+                name_mask: text("Name", "[N]"),
+                ext_mask: text("Extension", "[E]"),
+                search: text("Search", ""),
+                replace: text("Replace", ""),
+                regex: profiles.get_bool(&section, "Regex", false),
+                case_sensitive: profiles.get_bool(&section, "CaseSensitive", false),
+                case: CaseMode::ALL[integer("Case", 0).clamp(0, 4) as usize],
+                counter_start: integer("CounterStart", 1),
+                counter_step: integer("CounterStep", 1),
+                counter_digits: integer("CounterDigits", 1).clamp(1, 10) as usize,
+            };
+        } else {
+            return false;
+        }
+        self.profile_name = name.to_owned();
+        self.auto_start = auto_start;
+        self.keep_after_run = keep;
+        true
+    }
+
+    fn save_profile(&self, profiles: &mut crate::ini::Ini, section: &str) {
+        let rules = &self.rules;
+        for (key, value) in [("Name", &rules.name_mask), ("Extension", &rules.ext_mask), ("Search", &rules.search), ("Replace", &rules.replace)] {
+            profiles.set(section, key, format!("\"{value}\""));
+        }
+        profiles.set(section, "Regex", rules.regex as u8);
+        profiles.set(section, "CaseSensitive", rules.case_sensitive as u8);
+        profiles.set(section, "Case", rules.case as u8);
+        profiles.set(section, "CounterStart", rules.counter_start);
+        profiles.set(section, "CounterStep", rules.counter_step);
+        profiles.set(section, "CounterDigits", rules.counter_digits);
+    }
+
+    pub(crate) fn keep_after_run(&self) -> bool { self.keep_after_run }
 
     fn preview(&self, mut content: impl FnMut(&Path, &FileEntry, crate::plugins::content::Reference) -> Result<String, String>) -> Vec<Result<String, String>> {
         let results: Vec<Result<String, String>> =
@@ -347,7 +410,15 @@ impl RenameTool {
     }
 
     pub fn ui(&mut self, ui: &mut Ui, pal: &Palette, undo: &mut Option<UndoBatch>,
-        plugins: &[crate::plugins::Plugin], cache: &mut crate::plugins::content::Cache) -> RenameResult {
+        plugins: &[crate::plugins::Plugin], cache: &mut crate::plugins::content::Cache,
+        profiles: &mut crate::ini::Ini) -> RenameResult {
+        match crate::dialogs::profile_control(ui, profiles, "RenameProfile:", &mut self.profile_name) {
+            Some(crate::dialogs::ProfileAction::Load(section)) => {
+                self.load_profile(profiles, &section["RenameProfile:".len()..], false, false);
+            }
+            Some(crate::dialogs::ProfileAction::Save(section)) => self.save_profile(profiles, &section),
+            None => {}
+        }
         let no_focus = ui.memory(|m| m.focused().is_none());
         let r = &mut self.rules;
         egui::Grid::new("mrt").num_columns(4).spacing([10.0, 6.0]).show(ui, |ui| {
@@ -411,6 +482,11 @@ impl RenameTool {
                 .and_then(|value| value.ok_or("Content field has no value".into()))
         });
         let errors = preview.iter().filter(|p| p.is_err()).count();
+        let pending = preview.iter().any(|result| matches!(result, Err(error) if error == "Reading content field"));
+        if self.auto_start && !pending {
+            self.auto_start = false;
+            return self.execute_preview(&preview, undo);
+        }
         egui::Frame::new().fill(pal.list_bg).stroke(egui::Stroke::new(1.0, pal.border)).inner_margin(4.0).show(ui, |ui| {
             let height = crate::dialogs::list_height(ui, 300.0, 44.0);
             crate::dialogs::scroll_panel(ui, pal, "rename-preview", height, |ui| {
@@ -444,7 +520,7 @@ impl RenameTool {
                 }
                 let start = ui.add_enabled(errors == 0 && !preview.is_empty(), egui::Button::new("Start!").min_size(egui::vec2(84.0, 24.0)));
                 if start.clicked() {
-                    result = self.execute(&preview, undo);
+                    result = self.execute_preview(&preview, undo);
                 }
                 if ui.add_enabled(undo.is_some(), egui::Button::new("Undo")).clicked()
                     && let Some(batch) = undo.as_ref()
@@ -461,6 +537,22 @@ impl RenameTool {
         } else {
             result
         }
+    }
+
+    fn execute_preview(&mut self, preview: &[Result<String, String>], undo: &mut Option<UndoBatch>) -> RenameResult {
+        let result = self.execute(preview, undo);
+        if matches!(result, RenameResult::Done { .. }) && self.keep_after_run {
+            for ((path, entry), name) in self.items.iter_mut().zip(preview) {
+                if let Ok(name) = name {
+                    path.set_file_name(name);
+                    entry.name.clone_from(name);
+                    if entry.full_path.is_some() {
+                        entry.full_path = Some(path.clone());
+                    }
+                }
+            }
+        }
+        if self.keep_after_run && matches!(result, RenameResult::Close) { RenameResult::Open } else { result }
     }
 
     /// Renames in two phases (via temporary names) so chains and swaps work.

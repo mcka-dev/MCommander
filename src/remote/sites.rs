@@ -55,6 +55,10 @@ pub fn from_ini(ini: &Ini) -> Vec<Site> {
         p.user = sec.get("user").unwrap_or("").to_string();
         p.remote_dir = sec.get("dir").unwrap_or("").to_string();
         p.passive = sec.get("passive") != Some("0");
+        p.transfer_mode = super::TransferMode::from_code(sec.get("transfermode").unwrap_or("I"));
+        if let Some(masks) = sec.get("ascii") {
+            p.ascii_masks = masks.into();
+        }
         if let Some(seconds) = sec.get("timeout").and_then(|v| v.parse::<u16>().ok()) {
             p.timeout_seconds = seconds.clamp(1, 3600);
         }
@@ -76,6 +80,8 @@ pub fn to_ini(ini: &mut Ini, sites: &[Site]) {
         ini.set(&sec, "dir", &p.remote_dir);
         ini.set(&sec, "passive", p.passive as i32);
         ini.set(&sec, "timeout", p.timeout_seconds);
+        ini.set(&sec, "transfermode", p.transfer_mode.code());
+        ini.set(&sec, "ascii", &p.ascii_masks);
         ini.set(&sec, "keyfile", p.key_file.as_ref().map(|k| k.to_string_lossy().into_owned()).unwrap_or_default());
         ini.set(&sec, "savepw", s.save_password as i32);
     }
@@ -118,6 +124,8 @@ pub fn import_tc(ini: &Ini) -> Vec<Site> {
         }
         p.remote_dir = sec.get("directory").unwrap_or("").to_string();
         p.passive = sec.get("pasvmode") != Some("0");
+        p.transfer_mode = super::TransferMode::from_code(ini.get_or("General", "TransferMode", "I"));
+        p.ascii_masks = ini.get_or("General", "Ascii", &p.ascii_masks).to_owned();
         p.password = None;
         out.push(Site::new(name, p));
     }
@@ -185,6 +193,27 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn ftp_text_mode_and_custom_masks_persist_and_keep_sftp_binary() {
+        let tc = Ini::parse("[General]\nTransferMode=X\nAscii=*.rs *.txt\n[Connections]\n1=site\n[site]\nhost=localhost\n");
+        let sites = import_tc(&tc);
+        let mut ini = Ini::default();
+        to_ini(&mut ini, &sites);
+        let mut params = from_ini(&ini).remove(0).params;
+        assert!(params.ascii_transfer("/a/Мой файл.RS"));
+        assert!(!params.ascii_transfer("/a/other.png"));
+        params.ascii_masks.clear();
+        assert!(!params.ascii_transfer("/a/Мой файл.RS"));
+        params.ascii_masks = "*.rs".into();
+        params.protocol = Protocol::Sftp;
+        assert!(!params.ascii_transfer("/a/Мой файл.RS"));
+        params.protocol = Protocol::Ftps;
+        params.transfer_mode = super::super::TransferMode::Ascii;
+        assert!(params.ascii_transfer("/a/other.png"));
+        params.transfer_mode = super::super::TransferMode::Binary;
+        assert!(!params.ascii_transfer("/a/Мой файл.RS"));
+    }
 
     #[test]
     fn sites_round_trip_through_ini() {

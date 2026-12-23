@@ -272,6 +272,47 @@ fn preview_requires_an_explicit_shell_handler() {
     assert!(!try_preview(Path::new("missing.mc-unknown-77461")));
 }
 
+#[test]
+#[ignore = "registers a temporary per-user Shell preview association and launches a local fixture"]
+fn registered_shell_preview_runs_the_handler_with_the_unicode_path() {
+    use windows::Win32::System::Registry::{HKEY_CURRENT_USER, REG_SZ, RegDeleteTreeW, RegSetKeyValueW};
+    let temp = tempfile::tempdir().unwrap();
+    let suffix: String = temp.path().file_name().unwrap().to_string_lossy().chars().filter(char::is_ascii_alphanumeric).collect();
+    let identifier = format!("mcpreview{suffix}");
+    let extension = format!(".{identifier}");
+    let association = format!("Software\\Classes\\{extension}");
+    let class = format!("Software\\Classes\\{identifier}");
+    struct Cleanup(Vec<String>);
+    impl Drop for Cleanup {
+        fn drop(&mut self) {
+            for key in &self.0 {
+                unsafe { let _ = RegDeleteTreeW(HKEY_CURRENT_USER, pcwstr(&wide(key))); }
+            }
+        }
+    }
+    let _cleanup = Cleanup(vec![association.clone(), class.clone()]);
+    let configure = |key: &str, value: &str| {
+        let data = wide(value);
+        unsafe {
+            RegSetKeyValueW(HKEY_CURRENT_USER, pcwstr(&wide(key)), PCWSTR::null(), REG_SZ.0,
+                Some(data.as_ptr().cast()), (data.len() * 2) as u32).ok().unwrap();
+        }
+    };
+    let source = temp.path().join(format!("проба с пробелами{extension}"));
+    let marker = temp.path().join("handler-copy.txt");
+    std::fs::write(&source, b"preview test data").unwrap();
+    configure(&association, &identifier);
+    let command = format!(r#"cmd.exe /d /c copy /b "%1" "{}""#, marker.display());
+    configure(&format!("{class}\\shell\\Preview\\command"), &command);
+    assert!(try_preview(&source));
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(8);
+    loop {
+        if std::fs::read(&marker).is_ok_and(|bytes| bytes == b"preview test data") { break; }
+        assert!(std::time::Instant::now() < deadline, "Preview handler did not copy the fixture.");
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+}
+
 pub fn shell_execute(verb: &str, file: &str, params: &str, dir: Option<&Path>) -> Result<(), String> {
     let verb_w = wide(verb);
     let file_w = wide(file);
@@ -1249,19 +1290,40 @@ fn right_drag_requires_right_release_and_honors_cancel() {
     }
 }
 
+fn drag_data(hwnd: HWND, paths: &[PathBuf]) -> Result<windows::Win32::System::Com::IDataObject, String> {
+    use windows::Win32::UI::Shell::Common::ITEMIDLIST;
+    use windows::Win32::UI::Shell::{BHID_DataObject, ILFree, SHCreateShellItemArrayFromIDLists, SHParseDisplayName};
+
+    if paths.windows(2).all(|pair| pair[0].parent() == pair[1].parent()) {
+        return with_shell_items(paths, |folder, children| unsafe { folder.GetUIObjectOf(hwnd, children, None) });
+    }
+    let mut ids = Vec::with_capacity(paths.len());
+    unsafe {
+        let result = (|| {
+            for path in paths {
+                let name = wide_path(path);
+                let mut id: *mut ITEMIDLIST = std::ptr::null_mut();
+                SHParseDisplayName(pcwstr(&name), None, &mut id, 0, None)?;
+                ids.push(id.cast_const());
+            }
+            SHCreateShellItemArrayFromIDLists(&ids)?.BindToHandler(None, &BHID_DataObject)
+        })();
+        for id in ids {
+            ILFree(Some(id.cast_mut()));
+        }
+        result.map_err(|error: windows::core::Error| error.message())
+    }
+}
+
 /// Drags files out of the window with OLE (to Explorer, browsers, editors).
 /// Blocks until the drop; returns the effect the target chose (1 copy, 2 move, 4 link, 0 none).
 pub fn drag_files_out(hwnd: HWND, paths: &[PathBuf], right: bool) -> Result<u32, String> {
-    use windows::Win32::System::Com::IDataObject;
     use windows::Win32::System::Ole::{DROPEFFECT, IDropSource};
     use windows::Win32::UI::Shell::SHDoDragDrop;
-    with_shell_items(paths, |folder, children| unsafe {
-        let data: IDataObject = folder.GetUIObjectOf(hwnd, children, None)?;
-        // Copy | move | link: the drop target picks, as with Explorer.
-        let source: Option<IDropSource> = right.then(|| RightDrag.into());
-        let effect = SHDoDragDrop(Some(hwnd), &data, source.as_ref(), DROPEFFECT(1 | 2 | 4))?;
-        Ok(effect.0)
-    })
+    let data = drag_data(hwnd, paths)?;
+    let source: Option<IDropSource> = right.then(|| RightDrag.into());
+    unsafe { SHDoDragDrop(Some(hwnd), &data, source.as_ref(), DROPEFFECT(1 | 2 | 4)) }
+        .map(|effect| effect.0).map_err(|error| error.message())
 }
 
 /// Shows the Explorer context menu for items that share one parent folder.
@@ -1394,6 +1456,52 @@ fn shell_menu_flags(extended: bool) -> u32 {
     CMF_NORMAL | CMF_EXPLORE | if extended { CMF_EXTENDEDVERBS } else { 0 }
 }
 
+const FILE_ACTION: usize = 0x8000;
+
+fn append_file_actions(menu: HMENU, labels: &[&str]) -> windows::core::Result<()> {
+    use windows::Win32::UI::WindowsAndMessaging::{AppendMenuW, MF_SEPARATOR, MF_STRING};
+    if !labels.is_empty() {
+        unsafe {
+            AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null())?;
+            for (index, label) in labels.iter().enumerate() {
+                let label = wide(&label.replace('&', "&&"));
+                AppendMenuW(menu, MF_STRING, FILE_ACTION + index, pcwstr(&label))?;
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn association_actions_extend_the_native_shell_menu_without_reusing_ids() {
+    use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoUninitialize};
+    use windows::Win32::UI::WindowsAndMessaging::{CreatePopupMenu, GetMenuItemCount, GetMenuItemID, GetMenuStringW, MF_BYCOMMAND};
+    use windows::core::Owned;
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("Файл с пробелами.txt");
+    std::fs::write(&path, "text").unwrap();
+    unsafe {
+        CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok().unwrap();
+        let result = with_shell_items(&[path], |folder, ids| {
+            let item: IContextMenu = folder.GetUIObjectOf(HWND::default(), ids, None)?;
+            let menu = Owned::new(CreatePopupMenu()?);
+            item.QueryContextMenu(*menu, 0, 1, SHELL_MENU_LAST, shell_menu_flags(false)).ok()?;
+            let old_count = GetMenuItemCount(Some(*menu));
+            assert!(old_count > 0);
+            append_file_actions(*menu, &["Сравнить & открыть", "Проверить"])?;
+            assert_eq!(GetMenuItemCount(Some(*menu)), old_count + 3);
+            assert_eq!(GetMenuItemID(*menu, old_count + 1), FILE_ACTION as u32);
+            assert_eq!(GetMenuItemID(*menu, old_count + 2), FILE_ACTION as u32 + 1);
+            let mut label = [0; 128];
+            let length = GetMenuStringW(*menu, FILE_ACTION as u32, Some(&mut label), MF_BYCOMMAND) as usize;
+            assert_eq!(String::from_utf16_lossy(&label[..length]), "Сравнить && открыть");
+            Ok(())
+        });
+        CoUninitialize();
+        result.unwrap();
+    }
+}
+
 /// Fills a popup menu from `cm`, tracks it at `client_pt` (or the mouse) and
 /// runs the chosen command.
 unsafe fn track_shell_menu(
@@ -1405,11 +1513,10 @@ unsafe fn track_shell_menu(
         CMIC_MASK_PTINVOKE, CMINVOKECOMMANDINFO, CMINVOKECOMMANDINFOEX,
     };
     use windows::Win32::UI::WindowsAndMessaging::{
-        AppendMenuW, CreatePopupMenu, GetCursorPos, MF_SEPARATOR, MF_STRING, SetForegroundWindow, TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenuEx,
+        CreatePopupMenu, GetCursorPos, SetForegroundWindow, TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenuEx,
     };
     use windows::core::{Owned, PCSTR};
     const CMIC_MASK_UNICODE: u32 = 0x4000;
-    const FILE_ACTION: usize = 0x8000;
     unsafe {
         let menu = Owned::new(CreatePopupMenu()?);
         let new = if let MenuSupplement::Directory(new) = supplement {
@@ -1418,12 +1525,8 @@ unsafe fn track_shell_menu(
             cm.QueryContextMenu(*menu, 0, 1, SHELL_MENU_LAST, flags).ok()?;
             None
         };
-        if let MenuSupplement::FileActions(labels) = supplement && !labels.is_empty() {
-            AppendMenuW(*menu, MF_SEPARATOR, 0, PCWSTR::null())?;
-            for (index, label) in labels.iter().enumerate() {
-                let label = wide(label);
-                AppendMenuW(*menu, MF_STRING, FILE_ACTION + index, pcwstr(&label))?;
-            }
+        if let MenuSupplement::FileActions(labels) = supplement {
+            append_file_actions(*menu, labels)?;
         }
         let mut pt = POINT::default();
         match client_pt {
@@ -1624,7 +1727,64 @@ mod tests {
         })
         .unwrap();
         assert!(ok, "shell data object should offer CF_HDROP");
+        let sub = dir.path().join("Другая папка");
+        std::fs::create_dir(&sub).unwrap();
+        let other = sub.join("file.txt");
+        std::fs::write(&other, b"other").unwrap();
+        let data = drag_data(HWND::default(), &[files[0].clone(), other]).unwrap();
+        let fmt = FORMATETC {
+            cfFormat: CF_HDROP.0,
+            ptd: std::ptr::null_mut(),
+            dwAspect: DVASPECT_CONTENT.0,
+            lindex: -1,
+            tymed: TYMED_HGLOBAL.0 as u32,
+        };
+        unsafe { data.QueryGetData(&fmt).ok().unwrap() };
         assert!(with_shell_items(&[], |_, _| Ok(())).is_err());
+    }
+
+    #[test]
+    fn explorer_drop_target_copies_files_from_more_than_one_folder() {
+        use windows::Win32::Foundation::POINTL;
+        use windows::Win32::System::Ole::{DROPEFFECT, IDropTarget, OleInitialize, OleUninitialize};
+        use windows::Win32::System::SystemServices::{MK_CONTROL, MK_LBUTTON};
+
+        let temp = tempfile::tempdir().unwrap();
+        let dirs = ["one", "two", "назначение"].map(|name| temp.path().join(name));
+        for dir in &dirs {
+            std::fs::create_dir(dir).unwrap();
+        }
+        let paths = [dirs[0].join("первый файл.txt"), dirs[1].join("second.txt")];
+        for (i, path) in paths.iter().enumerate() {
+            std::fs::write(path, [i as u8; 12]).unwrap();
+        }
+        unsafe {
+            OleInitialize(None).unwrap();
+            let result = (|| {
+                let hwnd = HWND::default();
+                let data = drag_data(hwnd, &paths)?;
+                with_shell_items(&dirs[2..], |folder, ids| {
+                    let target: IDropTarget = folder.GetUIObjectOf(hwnd, ids, None)?;
+                    let mut effect = DROPEFFECT(DROPEFFECT_COPY | DROPEFFECT_MOVE | DROPEFFECT_LINK);
+                    target.DragEnter(&data, MK_CONTROL | MK_LBUTTON, POINTL::default(), &mut effect)?;
+                    assert_eq!(effect.0, DROPEFFECT_COPY);
+                    target.Drop(&data, MK_CONTROL, POINTL::default(), &mut effect)?;
+                    assert_eq!(effect.0, DROPEFFECT_COPY);
+                    Ok(())
+                })
+            })();
+            OleUninitialize();
+            result.unwrap();
+        }
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(8);
+        for (i, path) in paths.iter().enumerate() {
+            let copy = dirs[2].join(path.file_name().unwrap());
+            while !std::fs::read(&copy).is_ok_and(|bytes| bytes == [i as u8; 12]) {
+                assert!(std::time::Instant::now() < deadline, "Expected copied fixture {}", copy.display());
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            assert!(path.is_file());
+        }
     }
 
     #[test]

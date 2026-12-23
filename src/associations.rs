@@ -118,10 +118,38 @@ pub(crate) fn icon<'a>(rules: &'a [Rule], entry: &FileEntry, mut matches: impl F
     }).map(|rule| rule.icon.trim())
 }
 
-pub(crate) fn menu<'a>(rules: &'a [Rule], paths: &[std::path::PathBuf]) -> &'a [Verb] {
-    rules.iter().find(|rule| !rule.verbs.is_empty() && !paths.is_empty() && paths.iter().all(|path| {
+pub(crate) fn menu<'a>(rules: &'a [Rule], paths: &[std::path::PathBuf], all_matching: bool) -> Vec<&'a Verb> {
+    if paths.is_empty() {
+        return Vec::new();
+    }
+    let mut matching = rules.iter().filter(|rule| paths.iter().all(|path| {
         path.file_name().is_some_and(|name| rule.matches_path(&name.to_string_lossy(), Some(path)))
-    })).map_or(&[], |rule| rule.verbs.as_slice())
+    }));
+    let valid_verbs = |rule: &'a Rule| rule.verbs.iter().filter(|verb| {
+        !verb.title.trim().is_empty() && !verb.command.trim().is_empty()
+    });
+    if all_matching {
+        matching.flat_map(valid_verbs).collect()
+    } else {
+        matching.next().into_iter().flat_map(valid_verbs).collect()
+    }
+}
+
+/// Group only associations that requested one invocation for a list of files.
+pub(crate) fn open_groups<'a>(rules: &'a [Rule], paths: &[std::path::PathBuf]) -> Vec<(Option<&'a str>, Vec<std::path::PathBuf>)> {
+    let mut groups: Vec<(Option<&str>, Vec<_>)> = Vec::new();
+    for path in paths {
+        let name = path.file_name().unwrap_or_default().to_string_lossy();
+        let command = open_command(rules, &name, Some(path));
+        if command.is_some_and(|command| !command.starts_with('*') && command.contains("%2"))
+            && let Some((_, files)) = groups.iter_mut().find(|(value, _)| *value == command)
+        {
+            files.push(path.clone());
+        } else {
+            groups.push((command, vec![path.clone()]));
+        }
+    }
+    groups
 }
 
 pub(crate) fn launch(command: &str, path: &Path) -> std::io::Result<()> {
@@ -242,12 +270,30 @@ mod tests {
         entry.is_dir = false;
         assert_eq!(icon(&rules, &entry, |_| false), Some("note.ico"));
         let paths = [r"C:\One A.txt".into(), r"C:\Two.md".into()];
-        let common = menu(&rules, &paths);
+        let common = menu(&rules, &paths, false);
         assert_eq!(common[0].title, "For both");
+        let text_only = &paths[..1];
+        assert_eq!(menu(&rules, text_only, false).len(), 1);
+        assert_eq!(menu(&rules, text_only, true).iter().map(|verb| verb.title.as_str()).collect::<Vec<_>>(),
+            ["For text", "For both"]);
         assert_eq!(invocation(&common[0].command, &paths).1, r#""C:\One A.txt" "C:\Two.md""#);
         let mut saved = Ini::default();
         write(&mut saved, &rules);
         assert_eq!(open_command(&read(&saved, &[]), "note.txt", None), Some("first.exe %1"));
+    }
+
+    #[test]
+    fn opening_selection_passes_percent_two_once_and_preserves_per_file_rules() {
+        let ini = Ini::parse("[Association0]\nMask=*.log\nOpen=viewer.exe %2\n[Association1]\nMask=*.txt\nOpen=editor.exe %1\n");
+        let rules = read(&ini, &[]);
+        let paths = ["first.log", "others.txt", "second log.log", "another.txt", "process.exe"].map(std::path::PathBuf::from);
+        let groups = open_groups(&rules, &paths);
+        assert_eq!(groups, vec![
+            (Some("viewer.exe %2"), vec![paths[0].clone(), paths[2].clone()]),
+            (Some("editor.exe %1"), vec![paths[1].clone()]),
+            (Some("editor.exe %1"), vec![paths[3].clone()]),
+            (None, vec![paths[4].clone()]),
+        ]);
     }
 
     #[test]
@@ -265,8 +311,8 @@ mod tests {
         assert_eq!(open_command(&rules, "first.txt", Some(&first)), Some("first.exe"));
         assert_eq!(choose(&rules, "first.txt", Some(&first), false, "fallback.exe"), "edit.exe");
         assert_eq!(open_command(&rules, "second.txt", Some(&second)), Some("fallback.exe"));
-        assert_eq!(menu(&rules, std::slice::from_ref(&first))[0].title, "Matches");
-        assert_eq!(menu(&rules, &[first.clone(), second])[0].title, "Both");
+        assert_eq!(menu(&rules, std::slice::from_ref(&first), false)[0].title, "Matches");
+        assert_eq!(menu(&rules, &[first.clone(), second], false)[0].title, "Both");
         refresh_presets(&mut rules, &[]);
         assert_eq!(open_command(&rules, "first.txt", Some(&first)), Some("fallback.exe"));
     }

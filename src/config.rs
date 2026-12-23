@@ -142,6 +142,9 @@ pub struct Config {
     pub view_external_by_default: bool,
     pub view_selected: bool,
     pub(crate) associations: Vec<crate::associations::Rule>,
+    pub(crate) association_extra_actions: bool,
+    pub(crate) tool_profiles: Ini,
+    pub(crate) language: crate::language::Language,
     pub(crate) file_colors: Vec<crate::file_colors::Rule>,
     pub terminal: String,
     pub font_family: String,
@@ -216,6 +219,9 @@ impl Default for Config {
             view_external_by_default: false,
             view_selected: false,
             associations: Vec::new(),
+            association_extra_actions: false,
+            tool_profiles: Ini::default(),
+            language: crate::language::Language::default(),
             file_colors: Vec::new(),
             terminal: "cmd.exe".into(),
             font_family: crate::fonts::DEFAULT_UI_FONT.into(),
@@ -425,7 +431,13 @@ impl Config {
             viewer: s("Viewer", &d.viewer),
             view_external_by_default: b("ViewExternalByDefault", d.view_external_by_default),
             view_selected: b("ViewSelected", false),
+            language: ini.get("Configuration", "LanguageFile").filter(|p| !p.is_empty())
+                .and_then(|p| crate::language::Language::read(Path::new(p)).ok()).unwrap_or_default(),
             associations: crate::associations::read(ini, &search_presets),
+            association_extra_actions: ini.get("Configuration", "AssociationExtraActions") == Some("1"),
+            tool_profiles: Ini { sections: ini.sections.iter().filter(|section| {
+                section.name.starts_with("RenameProfile:") || section.name.starts_with("SyncProfile:")
+            }).cloned().collect() },
             file_colors: crate::file_colors::read(ini, &search_presets),
             terminal: s("Terminal", &d.terminal),
             font_family: ini.get("Configuration", "FontFamily").filter(|name| !name.is_empty()).unwrap_or(&d.font_family).to_string(),
@@ -475,7 +487,7 @@ impl Config {
     }
 
     pub fn to_ini(&self) -> Ini {
-        let mut ini = Ini::default();
+        let mut ini = self.tool_profiles.clone();
         let c = "Configuration";
         ini.set(c, "Theme", match self.theme {
             ThemeMode::Light => "light",
@@ -570,9 +582,11 @@ impl Config {
         if self.site_file.is_none() {
             crate::remote::sites::to_ini(&mut ini, &self.sites);
         }
+        ini.set("Configuration", "LanguageFile", self.language.file.as_deref().map(Path::to_string_lossy).unwrap_or_default());
         ini.set("Configuration", "Viewer", &self.viewer);
         ini.set("Configuration", "ViewExternalByDefault", self.view_external_by_default as u8);
         ini.set("Configuration", "ViewSelected", self.view_selected as u8);
+        ini.set("Configuration", "AssociationExtraActions", self.association_extra_actions as u8);
         crate::associations::write(&mut ini, &self.associations);
         crate::file_colors::write(&mut ini, &self.file_colors);
         crate::shortcuts::write(&mut ini, &self.shortcuts);

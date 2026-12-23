@@ -361,10 +361,11 @@ impl Worker {
         }
         let local: Vec<PathBuf> = req.sources.iter().filter_map(|s| if let Source::Fs(p) = s { Some(p.clone()) } else { None }).collect();
         let remote_src = remote_sources(&req.sources);
+        let use_mode = !self.verify && !matches!(req.kind, OpKind::CopyReplace);
         match dest {
-            Dest::Dir(dir) => self.download(&req.sources, &dir, &req.mask, is_move, None),
+            Dest::Dir(dir) => self.download(&req.sources, &dir, &req.mask, is_move, None, use_mode),
             Dest::Archive { .. } => Err("Files on a server cannot be copied into an archive directly; download them first.".into()),
-            Dest::Remote { conn, dir } if remote_src.is_empty() => self.upload(&conn, &local, &dir, &req.mask, is_move, None),
+            Dest::Remote { conn, dir } if remote_src.is_empty() => self.upload(&conn, &local, &dir, &req.mask, is_move, None, use_mode),
             Dest::Remote { conn, dir } => {
                 if !local.is_empty() {
                     return Err("Select either local files or files on the server, not both.".into());
@@ -383,13 +384,13 @@ impl Worker {
         let filter = Some(Filtered { rules, entries, directories });
         match request.dest.as_ref() {
             Some(Dest::Dir(dir)) if request.sources.iter().all(|source| matches!(source, Source::Remote { .. })) => {
-                self.download(&request.sources, dir, &request.mask, moving, filter)
+                self.download(&request.sources, dir, &request.mask, moving, filter, !self.verify)
             }
             Some(Dest::Remote { conn, dir }) if request.sources.iter().all(|source| matches!(source, Source::Fs(_))) => {
                 let paths: Vec<_> = request.sources.iter().filter_map(|source| match source {
                     Source::Fs(path) => Some(path.clone()), _ => None,
                 }).collect();
-                self.upload(conn, &paths, dir, &request.mask, moving, filter)
+                self.upload(conn, &paths, dir, &request.mask, moving, filter, !self.verify)
             }
             Some(Dest::Remote { conn, dir }) if request.sources.iter().all(|source| matches!(source, Source::Remote { .. })) => {
                 self.server_to_server(&request.sources, conn, dir, &request.mask, moving, filter)
@@ -473,7 +474,7 @@ impl Worker {
 
     // ---- download ------------------------------------------------------------------
 
-    fn download(&mut self, sources: &[Source], dir: &Path, mask: &str, is_move: bool, filtered: Option<Filtered<'_>>) -> R<()> {
+    fn download(&mut self, sources: &[Source], dir: &Path, mask: &str, is_move: bool, filtered: Option<Filtered<'_>>, use_mode: bool) -> R<()> {
         let Some((conn, ..)) = remote_sources(sources).first().copied() else { return Ok(()) };
         let conn = conn.clone();
         let mut sess = self.open_download_session(&conn)?;
@@ -500,7 +501,8 @@ impl Worker {
                 }
                 continue;
             }
-            if !self.download_file(&mut sess, &conn, item, target, filtered.is_some(), !is_move)? {
+            let ascii = use_mode && conn.params.ascii_transfer(&item.src);
+            if !self.download_file(&mut sess, &conn, item, target, filtered.is_some(), !is_move && !ascii, ascii)? {
                 failed.insert(item.top);
             } else if filtered.is_some() {
                 self.finish_filtered_remote_file(&mut sess, item, sources, is_move);
@@ -522,7 +524,7 @@ impl Worker {
     }
 
     fn download_file(&mut self, sess: &mut JobSession, conn: &Connection, item: &Item, target: PathBuf, check_size: bool,
-        can_resume: bool) -> R<bool> {
+        can_resume: bool, ascii: bool) -> R<bool> {
         let mut target = target;
         let partial = target.symlink_metadata().ok().filter(|info| {
             can_resume && info.is_file() && !crate::safe_output::is_reparse(info) && info.len() > 0 && info.len() < item.size
@@ -563,10 +565,12 @@ impl Worker {
             let mut file = tempfile::NamedTempFile::new_in(parent)?;
             if let Some(partial) = &resume {
                 self.resume_into(fs, item, &target, partial, file.as_file_mut(), &mut progress)?;
+            } else if ascii {
+                fs.download_ascii(&item.src, file.as_file_mut(), &mut progress)?;
             } else {
                 fs.download(&item.src, file.as_file_mut(), &mut progress)?;
             }
-            if (resume.is_some() || check_size) && file.as_file().metadata()?.len() != item.size {
+            if (resume.is_some() || check_size && !ascii) && file.as_file().metadata()?.len() != item.size {
                 return Err(std::io::Error::other("Downloaded data differs from the listed file size."));
             }
             if let Some(t) = item.modified {
@@ -686,7 +690,7 @@ impl Worker {
     }
 
     fn upload(&mut self, conn: &Arc<Connection>, sources: &[PathBuf], dir: &str, mask: &str, is_move: bool,
-        filtered: Option<Filtered<'_>>) -> R<()> {
+        filtered: Option<Filtered<'_>>, use_mode: bool) -> R<()> {
         let mut plan = self.plan_local(sources, mask, filtered.is_some() || is_move)?;
         let mut manifest = Vec::new();
         if is_move && filtered.is_none() {
@@ -770,7 +774,8 @@ impl Worker {
             } else {
                 None
             };
-            if !self.upload_file(&mut sess, conn, &mut cache, item, &parent, name)? {
+            let ascii = use_mode && conn.params.ascii_transfer(&item.rel);
+            if !self.upload_file(&mut sess, conn, &mut cache, item, &parent, name, ascii)? {
                 failed.insert(item.top);
             } else if filtered.is_some() && !self.cancelled() {
                 let path = Path::new(&item.src);
@@ -861,6 +866,7 @@ impl Worker {
         item: &Item,
         parent: &str,
         mut name: String,
+        ascii: bool,
     ) -> R<bool> {
         let existing = match destination(sess, parent, &name, "") {
             Ok(entry) => entry,
@@ -879,7 +885,7 @@ impl Worker {
                 self.skip_file(item.size);
                 return Ok(false);
             }
-            let can_resume = !e.is_link && e.size > 0 && e.size < item.size;
+            let can_resume = !ascii && !e.is_link && e.size > 0 && e.size < item.size;
             match self.ask_conflict(Conflict {
                 target: shown, src_size: item.size, src_time: item.modified, dst_size: e.size, dst_time: e.modified,
                 local_files: None, allow_append: false, allow_rename_existing: false, allow_resume: can_resume,
@@ -916,7 +922,10 @@ impl Worker {
             let stage = RemoteStage::create(sess, parent)?;
             let sent = {
                 let mut progress = self.file_progress(base);
-                sess.call_once(|fs| fs.upload(&stage.data, &mut file, &mut progress))
+                sess.call_once(|fs| {
+                    if ascii { fs.upload_ascii(&stage.data, &mut file, &mut progress) }
+                    else { fs.upload(&stage.data, &mut file, &mut progress) }
+                })
             };
             let result = sent.and_then(|()| {
                 if self.cancelled() {
@@ -1108,7 +1117,7 @@ impl Worker {
                 continue;
             }
             let staged = Item { src: tmp.to_string_lossy().into_owned(), rel: item.rel.clone(), is_dir: false, is_link: false, size: item.size, modified: item.modified, top: item.top };
-            let ok = self.upload_file(&mut dst, dest, &mut cache, &staged, &parent, name);
+            let ok = self.upload_file(&mut dst, dest, &mut cache, &staged, &parent, name, false);
             let _ = std::fs::remove_file(&tmp);
             if !ok? {
                 failed.insert(item.top);
@@ -1459,22 +1468,59 @@ mod tests {
     }
 
     #[test]
-    fn resumed_ftp_and_sftp_download_validates_overlap_before_replacing_the_partial_copy() {
+    fn ftp_auto_transfers_text_and_binary_in_the_same_job() {
+        let server = tempfile::tempdir().unwrap();
+        let local = tempfile::tempdir().unwrap();
+        let trust = trust_in(local.path());
+        let mut params = ConnParams::new(Protocol::Ftp, "127.0.0.1");
+        params.port = servers::ftp(server.path(), None);
+        params.transfer_mode = remote::TransferMode::Auto;
+        let conn = Connection::new(params.clone(), "text and binary".into(), trust.clone(), remote::connect(&params, &trust).unwrap());
+        std::fs::write(local.path().join("notes.txt"), b"one\ntwo\r\nthree").unwrap();
+        std::fs::write(local.path().join("payload.bin"), b"\n\r\0").unwrap();
+        let sent = run(OpRequest {
+            kind: OpKind::Copy, sources: ["notes.txt", "payload.bin"].map(|name| Source::Fs(local.path().join(name))).to_vec(),
+            dest: Some(Dest::Remote { conn: conn.clone(), dir: "/".into() }), mask: "*.*".into(),
+        });
+        assert!(sent.errors.is_empty(), "{:?}", sent.errors);
+        assert_eq!(std::fs::read(server.path().join("notes.txt")).unwrap(), b"one\r\ntwo\r\nthree");
+        assert_eq!(std::fs::read(server.path().join("payload.bin")).unwrap(), b"\n\r\0");
+        std::fs::write(server.path().join("notes.txt"), b"line 1\nline 2").unwrap();
+        let dest = local.path().join("downloads");
+        let received = run(OpRequest {
+            kind: OpKind::Copy,
+            sources: vec![remote_src(&conn, "/notes.txt", false), remote_src(&conn, "/payload.bin", false)],
+            dest: Some(Dest::Dir(dest.clone())), mask: "*.*".into(),
+        });
+        assert!(received.errors.is_empty(), "{:?}", received.errors);
+        assert_eq!(std::fs::read(dest.join("notes.txt")).unwrap(), b"line 1\r\nline 2");
+        assert_eq!(std::fs::read(dest.join("payload.bin")).unwrap(), b"\n\r\0");
+    }
+
+    #[test]
+    fn resumed_ftp_ftps_and_sftp_preserve_partial_data_on_mismatch() {
         let server = tempfile::tempdir().unwrap();
         let local = tempfile::tempdir().unwrap();
         let data: Vec<u8> = (0..256 * 1024).map(|offset| ((offset * 31 + offset / 113) % 251) as u8).collect();
         std::fs::write(server.path().join("payload.bin"), &data).unwrap();
-        let trust = trust_in(local.path());
+        let tls = servers::self_signed(local.path());
+        let mut trust = trust_in(local.path());
+        trust.accepted.push(remote::trust::cert_fingerprint(&tls.der));
         let ftp = servers::ftp(server.path(), None);
+        let ftps = servers::ftp(server.path(), Some(&tls));
         let sftp = servers::sftp(server.path(), "u", "p");
         trust.store.save_host_key("127.0.0.1", sftp.port, &sftp.host_key.to_openssh().unwrap()).unwrap();
-        for (protocol, port) in [(Protocol::Ftp, ftp), (Protocol::Sftp, sftp.port)] {
+        for (protocol, port) in [(Protocol::Ftp, ftp), (Protocol::Ftps, ftps), (Protocol::Sftp, sftp.port)] {
+            std::fs::write(server.path().join("payload.bin"), &data).unwrap();
             let mut params = ConnParams::new(protocol, "127.0.0.1");
             params.port = port;
             if protocol == Protocol::Sftp {
                 params.user = "u".into();
                 params.password = Some(Secret("p".into()));
                 params.key_file = Some(local.path().join("no-key"));
+            } else if protocol == Protocol::Ftps {
+                params.user = "test".into();
+                params.password = Some(Secret("test".into()));
             }
             let conn = Connection::new(params.clone(), "resume".into(), trust.clone(), remote::connect(&params, &trust).unwrap());
             let path = local.path().join("payload.bin");

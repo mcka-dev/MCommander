@@ -23,6 +23,7 @@ pub struct FtpFs {
     mfmt: bool,
     home: String,
     dos: bool,
+    ascii: bool,
     cancel: Option<Arc<Cancellation>>,
 }
 
@@ -110,7 +111,7 @@ impl FtpFs {
             Ok((home, dos, has("MLSD") || has("MLST"), has("MFMT")))
         };
         let (home, dos, mlsd, mfmt) = super::runtime().block_on(cancellable(cancel.as_deref(), init)).map_err(fail)?;
-        Ok(FtpFs { ftp: Some(ftp), timeout, mlsd, mfmt, home, dos, cancel })
+        Ok(FtpFs { ftp: Some(ftp), timeout, mlsd, mfmt, home, dos, ascii: false, cancel })
     }
 
     /// Server path for an internal `/a/b` path.
@@ -133,6 +134,23 @@ impl FtpFs {
     fn command<T>(&mut self, operation: impl AsyncFnOnce(&mut AsyncRustlsFtpStream) -> FtpResult<T>) -> FtpResult<T> {
         let timeout = self.timeout;
         self.run(async |ftp| ftp_wait(timeout, operation(ftp)).await)
+    }
+
+    fn ascii_transfer<T>(&mut self, transfer: impl FnOnce(&mut Self) -> io::Result<T>) -> io::Result<T> {
+        self.command(async |ftp| ftp.custom_command("TYPE A", &[Status::CommandOk]).await)
+            .map_err(io_err)?;
+        self.ascii = true;
+        let result = transfer(self);
+        self.ascii = false;
+        if result.is_err() {
+            self.ftp = None;
+            return result;
+        }
+        let reset = self.command(async |ftp| ftp.transfer_type(FileType::Binary).await).map_err(io_err);
+        if reset.is_err() {
+            self.ftp = None;
+        }
+        reset.and(result)
     }
 
     fn list_lines(&mut self, dir: &str) -> io::Result<Vec<RemoteEntry>> {
@@ -265,9 +283,14 @@ impl RemoteFs for FtpFs {
         self.download_from(path, 0, out, progress)
     }
 
+    fn download_ascii(&mut self, path: &str, out: &mut dyn Write, progress: Progress) -> io::Result<()> {
+        self.ascii_transfer(|session| session.download(path, out, progress))
+    }
+
     fn download_from(&mut self, path: &str, offset: u64, out: &mut dyn Write, progress: Progress) -> io::Result<()> {
         let path = self.native(path);
         let timeout = self.timeout;
+        let ascii = self.ascii;
         self.run(async |ftp| {
             if offset != 0 {
                 let offset = usize::try_from(offset).map_err(|error| FtpError::ConnectionError(io::Error::other(error)))?;
@@ -276,16 +299,21 @@ impl RemoteFs for FtpFs {
             let mut stream = ftp_wait(timeout, ftp.retr_as_stream(path)).await?;
             let mut buf = vec![0; 256 * 1024];
             let mut done = 0;
+            let mut text = AsciiLines::default();
             loop {
                 let n = ftp_wait(timeout, async { stream.read(&mut buf).await.map_err(FtpError::ConnectionError) }).await?;
                 if n == 0 {
                     break;
                 }
-                out.write_all(&buf[..n]).map_err(FtpError::ConnectionError)?;
+                let data = if ascii { text.convert(&buf[..n], false) } else { &buf[..n] };
+                out.write_all(data).map_err(FtpError::ConnectionError)?;
                 done += n as u64;
                 if !progress(done) {
                     return Err(FtpError::ConnectionError(super::cancellation::interrupted()));
                 }
+            }
+            if ascii {
+                out.write_all(text.convert(&[], false)).map_err(FtpError::ConnectionError)?;
             }
             ftp_wait(timeout, stream.finish()).await
         }).map_err(io_err)
@@ -295,14 +323,20 @@ impl RemoteFs for FtpFs {
         self.append_upload(path, 0, input, progress)
     }
 
+    fn upload_ascii(&mut self, path: &str, input: &mut dyn Read, progress: Progress) -> io::Result<()> {
+        self.ascii_transfer(|session| session.upload(path, input, progress))
+    }
+
     fn append_upload(&mut self, path: &str, offset: u64, input: &mut dyn Read, progress: Progress) -> io::Result<()> {
         let path = self.native(path);
         let timeout = self.timeout;
+        let ascii = self.ascii;
         self.run(async |ftp| {
             let mut stream = if offset == 0 { ftp_wait(timeout, ftp.put_with_stream(path)).await? }
                 else { ftp_wait(timeout, ftp.append_with_stream(path)).await? };
             let mut buf = vec![0; 256 * 1024];
             let mut done = 0;
+            let mut text = AsciiLines::default();
             loop {
                 let n = match input.read(&mut buf) {
                     Ok(0) => break,
@@ -310,11 +344,16 @@ impl RemoteFs for FtpFs {
                     Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
                     Err(error) => return Err(FtpError::ConnectionError(error)),
                 };
-                ftp_wait(timeout, async { stream.write_all(&buf[..n]).await.map_err(FtpError::ConnectionError) }).await?;
+                let data = if ascii { text.convert(&buf[..n], true) } else { &buf[..n] };
+                ftp_wait(timeout, async { stream.write_all(data).await.map_err(FtpError::ConnectionError) }).await?;
                 done += n as u64;
                 if !progress(done) {
                     return Err(FtpError::ConnectionError(super::cancellation::interrupted()));
                 }
+            }
+            if ascii {
+                let tail = text.convert(&[], true);
+                ftp_wait(timeout, async { stream.write_all(tail).await.map_err(FtpError::ConnectionError) }).await?;
             }
             ftp_wait(timeout, stream.finish()).await
         }).map_err(io_err)
@@ -348,6 +387,64 @@ impl RemoteFs for FtpFs {
         let command = format!("MFMT {} {}", t.format("%Y%m%d%H%M%S"), self.native(path));
         self.command(async |ftp| ftp.custom_command(command, &[Status::File]).await).map(|_| ()).map_err(io_err)
     }
+}
+
+// FTP ASCII uses CR LF for a newline and CR NUL for a literal carriage return.
+#[derive(Default)]
+struct AsciiLines {
+    pending_cr: bool,
+    buffer: Vec<u8>,
+}
+
+impl AsciiLines {
+    fn convert(&mut self, input: &[u8], sending: bool) -> &[u8] {
+        self.buffer.clear();
+        for &byte in input {
+            if self.pending_cr {
+                self.pending_cr = false;
+                match byte {
+                    b'\n' => {
+                        self.buffer.extend_from_slice(b"\r\n");
+                        continue;
+                    }
+                    0 if !sending => {
+                        self.buffer.push(b'\r');
+                        continue;
+                    }
+                    _ => self.literal_cr(sending),
+                }
+            }
+            match byte {
+                b'\r' => self.pending_cr = true,
+                b'\n' => self.buffer.extend_from_slice(b"\r\n"),
+                _ => self.buffer.push(byte),
+            }
+        }
+        if input.is_empty() && self.pending_cr {
+            self.pending_cr = false;
+            self.literal_cr(sending);
+        }
+        &self.buffer
+    }
+
+    fn literal_cr(&mut self, sending: bool) {
+        self.buffer.push(b'\r');
+        if sending {
+            self.buffer.push(0);
+        }
+    }
+}
+
+#[test]
+fn ascii_transfer_handles_boundaries_and_literal_carriage_returns() {
+    let mut send = AsciiLines::default();
+    assert_eq!(send.convert(b"a\nb\r", true), b"a\r\nb");
+    assert_eq!(send.convert(b"\nc\rd\r", true), b"\r\nc\r\0d");
+    assert_eq!(send.convert(b"", true), b"\r\0");
+
+    let mut receive = AsciiLines::default();
+    assert_eq!(receive.convert(b"a\r", false), b"a");
+    assert_eq!(receive.convert(b"\nb\r\0c\n", false), b"\r\nb\rc\r\n");
 }
 
 impl Drop for FtpFs {

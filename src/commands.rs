@@ -78,6 +78,9 @@ pub enum Cmd {
     ToggleIgnoreList,
     QuickView,
     QuickViewSeparate,
+    SetQuickView { separate: bool, enabled: bool },
+    EditPath(PanelRef),
+    DriveMenuSource,
     /// Quick search box with the filter on (Ctrl+S).
     QuickFilter,
     /// The same with the last filter brought back (Ctrl+Shift+S).
@@ -127,6 +130,8 @@ pub enum Cmd {
     View,
     ViewAlternate,
     ViewOtherViewer,
+    ViewInternal(bool),
+    ViewExternal,
     RunFileAction { command: String, paths: Vec<std::path::PathBuf> },
     DropFolder { sources: Vec<crate::ops::Source>, location: crate::vfs::Location, modifiers: Modifiers },
     Edit,
@@ -148,6 +153,10 @@ pub enum Cmd {
     TestArchive,
     Properties,
     Attributes,
+    AttributeOptions(String),
+    SyncOpen(String),
+    MultiRenamePreset(String),
+    OpenLanguageFile(String),
     OccupiedSpace,
     AllDirSizes,
     MultiRename,
@@ -272,6 +281,20 @@ pub fn tc_commands() -> &'static [TcCommand] {
             c("cm_SrcLong", 302, Full, "Full view: all file details"),
             c("cm_SrcThumbs", 269, Thumbnails, "Thumbnails view"),
             c("cm_SrcQuickView", 304, QuickView, "Quick view panel"),
+            c("cm_SrcQuickInternalOnly", 306, QuickView, "Quick view panel with the internal viewer"),
+            c("cm_SrcHideQuickView", 307, SetQuickView { separate: false, enabled: false }, "Close quick view panel"),
+            c("cm_SeparateQuickView", 2941, QuickViewSeparate, "Separate quick view"),
+            c("cm_SeparateQuickInternalOnly", 2942, QuickViewSeparate, "Separate quick view with the internal viewer"),
+            c("cm_SrcOpenDrives", 331, DriveMenuSource, "Open the active drive list"),
+            c("cm_SrcPathFocus", 332, EditPath(PanelRef::Source), "Edit source path"),
+            c("cm_LeftPathFocus", 132, EditPath(PanelRef::Left), "Edit left path"),
+            c("cm_RightPathFocus", 232, EditPath(PanelRef::Right), "Edit right path"),
+            c("cm_EditPath", 2912, EditPath(PanelRef::Source), "Edit current path"),
+            c("cm_ListInternalOnly", 1006, ViewInternal(false), "View file under cursor with the internal viewer"),
+            c("cm_ListInternalMulti", 2933, ViewInternal(true), "View selected files with the internal viewer"),
+            c("cm_ListOnly", 2934, ViewInternal(false), "View file under cursor"),
+            c("cm_ListMulti", 2935, ViewInternal(true), "View selected files"),
+            c("cm_ListExternal", 3026, ViewExternal, "Open the file with the external viewer"),
             c("cm_SrcByName", 321, SortBy(SortColumn::Name), "Sort by name"),
             c("cm_SrcByExt", 322, SortBy(SortColumn::Ext), "Sort by extension"),
             c("cm_SrcBySize", 323, SortBy(SortColumn::Size), "Sort by size"),
@@ -542,6 +565,7 @@ pub fn map_key(key: Key, m: Modifiers, kc: KeyCtx) -> Option<Cmd> {
         Key::F3 if none => View,
         Key::F3 if shift => ViewAlternate,
         Key::F3 if alt => ViewOtherViewer,
+        Key::F3 if alt_shift => ViewInternal(false),
         Key::F4 if none => Edit,
         Key::F5 if none => Copy,
         Key::F6 if none => Move,
@@ -885,6 +909,7 @@ mod tests {
         assert_eq!(map_key(Key::F6, Modifiers::SHIFT, CTX), Some(Cmd::Rename));
         assert_eq!(map_key(Key::F7, Modifiers::ALT, CTX), Some(Cmd::Search));
         assert_eq!(map_key(Key::F3, Modifiers::CTRL, CTX), Some(Cmd::SortBy(SortColumn::Name)));
+        assert_eq!(map_key(Key::F3, Modifiers::ALT | Modifiers::SHIFT, CTX), Some(Cmd::ViewInternal(false)));
         assert_eq!(map_key(Key::F, Modifiers::CTRL, CTX), Some(Cmd::FtpConnect));
         assert_eq!(map_key(Key::F, Modifiers::CTRL | Modifiers::SHIFT, CTX), Some(Cmd::FtpDisconnect));
         assert_eq!(map_key(Key::N, Modifiers::CTRL, CTX), Some(Cmd::FtpNew));

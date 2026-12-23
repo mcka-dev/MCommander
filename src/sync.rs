@@ -278,6 +278,7 @@ pub struct SyncTool {
     subdirs: bool,
     ignore_date: bool,
     by_content: bool,
+    profile_name: String,
     content_cache: Arc<Mutex<ContentCache>>,
     cancel: Arc<AtomicBool>,
     show: [bool; 4],
@@ -298,6 +299,7 @@ impl SyncTool {
             subdirs: true,
             ignore_date: false,
             by_content: false,
+            profile_name: String::new(),
             content_cache: Arc::default(),
             cancel: Arc::default(),
             show: [false, true, true, true],
@@ -310,7 +312,35 @@ impl SyncTool {
         }
     }
 
-    fn start(&mut self, ctx: &egui::Context) {
+    pub(crate) fn load_profile(&mut self, profiles: &crate::ini::Ini, section: &str, paths: bool) -> bool {
+        if profiles.section(section).is_none() {
+            return false;
+        }
+        if paths {
+            self.left = profiles.get_or(section, "Left", &self.left).to_owned();
+            self.right = profiles.get_or(section, "Right", &self.right).to_owned();
+        }
+        self.mask = profiles.get_or(section, "Mask", "*.*").into();
+        self.subdirs = profiles.get_bool(section, "Subdirectories", true);
+        self.ignore_date = profiles.get_bool(section, "IgnoreDate", false);
+        self.by_content = profiles.get_bool(section, "ByContent", false);
+        self.show = std::array::from_fn(|i| profiles.get_bool(section, &format!("Show{i}"), i != 0));
+        true
+    }
+
+    fn save_profile(&self, profiles: &mut crate::ini::Ini, section: &str) {
+        profiles.set(section, "Left", &self.left);
+        profiles.set(section, "Right", &self.right);
+        profiles.set(section, "Mask", &self.mask);
+        profiles.set(section, "Subdirectories", self.subdirs as u8);
+        profiles.set(section, "IgnoreDate", self.ignore_date as u8);
+        profiles.set(section, "ByContent", self.by_content as u8);
+        for (i, visible) in self.show.iter().enumerate() {
+            profiles.set(section, &format!("Show{i}"), *visible as u8);
+        }
+    }
+
+    pub(crate) fn start(&mut self, ctx: &egui::Context) {
         let (l, r) = (PathBuf::from(self.left.trim()), PathBuf::from(self.right.trim()));
         self.items.clear();
         self.stop();
@@ -476,7 +506,7 @@ impl SyncTool {
         });
     }
 
-    pub fn ui(&mut self, ui: &mut Ui, pal: &Palette) -> SyncResult {
+    pub fn ui(&mut self, ui: &mut Ui, pal: &Palette, profiles: &mut crate::ini::Ini) -> SyncResult {
         if let Some(plan) = &mut self.confirm {
             ui.label(plan.summary());
             ui.checkbox(&mut plan.ask_overwrites, "Confirm overwrites");
@@ -518,6 +548,11 @@ impl SyncTool {
             }
         }
         let mut changed = false;
+        match crate::dialogs::profile_control(ui, profiles, "SyncProfile:", &mut self.profile_name) {
+            Some(crate::dialogs::ProfileAction::Load(section)) => changed |= self.load_profile(profiles, &section, true),
+            Some(crate::dialogs::ProfileAction::Save(section)) => self.save_profile(profiles, &section),
+            None => {}
+        }
         egui::Grid::new("sync-grid").num_columns(2).spacing([10.0, 6.0]).show(ui, |ui| {
             ui.label("Left:");
             changed |= ui.add(crate::text_edit::field(&mut self.left, f32::INFINITY)).changed();
@@ -545,6 +580,7 @@ impl SyncTool {
             let compare = crate::dialogs::action_button(ui, "Compare", 96.0, !busy);
             if ui.add_enabled(!busy, compare).clicked() {
                 let ctx = ui.ctx().clone();
+                self.save_profile(profiles, "SyncProfile:<Last>");
                 self.start(&ctx);
             }
             if busy {
@@ -621,7 +657,7 @@ mod tests {
                 screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(780.0, 530.0))),
                 events, ..Default::default()
             }, |ui| {
-                egui::CentralPanel::default().show(ui, |ui| { tool.ui(ui, &pal); });
+                egui::CentralPanel::default().show(ui, |ui| { tool.ui(ui, &pal, &mut crate::ini::Ini::default()); });
             });
             output.textures_delta.clear();
             output

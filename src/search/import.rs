@@ -1,7 +1,7 @@
 use super::criteria::{Advanced, Criteria, Preset};
 use crate::format::{ATTR_ARCHIVE, ATTR_DIRECTORY, ATTR_HIDDEN, ATTR_READONLY, ATTR_SYSTEM};
 use crate::ini::Ini;
-use chrono::{Days, NaiveDate};
+use chrono::{Days, NaiveDate, NaiveDateTime};
 
 pub fn presets(ini: &Ini) -> (Vec<Preset>, Vec<String>) {
     let Some(section) = ini.section("Searches") else { return (Vec::new(), Vec::new()); };
@@ -38,14 +38,29 @@ fn criteria(pattern: &str, text: &str, flags: &str) -> Result<Criteria, &'static
         return Err("plug-in or newer search flags");
     }
     let mut a = Advanced::default();
-    let date = |value: &str| {
+    let date = |value: &str| -> Result<String, &'static str> {
         if value.is_empty() { return Ok(String::new()); }
         for format in ["%Y-%m-%d", "%d.%m.%Y"] {
             if let Ok(date) = NaiveDate::parse_from_str(value, format) { return Ok(date.to_string()); }
         }
-        let day = value.split('.').next().and_then(|d| d.parse::<u64>().ok()).ok_or("unsupported date")?;
-        NaiveDate::from_ymd_opt(1899, 12, 30).and_then(|base| base.checked_add_days(Days::new(day)))
-            .map(|date| date.to_string()).ok_or("unsupported date")
+        for format in ["%Y-%m-%d %H:%M:%S%.f", "%d.%m.%Y %H:%M:%S%.f", "%d.%m.%Y %H:%M", "%Y-%m-%d %H:%M"] {
+            if let Ok(date) = NaiveDateTime::parse_from_str(value, format) {
+                return Ok(date.format("%Y-%m-%d %H:%M:%S%.f").to_string());
+            }
+        }
+        let (day, fraction) = value.split_once(['.', ',']).unwrap_or((value, ""));
+        let days = day.parse().map_err(|_| "unsupported date")?;
+        let date = NaiveDate::from_ymd_opt(1899, 12, 30).and_then(|base| base.checked_add_days(Days::new(days)))
+            .ok_or("unsupported date")?;
+        if fraction.is_empty() || fraction.bytes().all(|byte| byte == b'0') {
+            return Ok(date.to_string());
+        }
+        let numerator: u128 = fraction.parse().map_err(|_| "unsupported date fraction")?;
+        let scale = 10u128.checked_pow(fraction.len() as u32).ok_or("unsupported date fraction")?;
+        let millis = numerator.checked_mul(86_400_000).ok_or("unsupported date fraction")? / scale;
+        let time = date.and_hms_opt(0, 0, 0).ok_or("unsupported date")?
+            .checked_add_signed(chrono::Duration::milliseconds(millis as i64)).ok_or("unsupported date")?;
+        Ok(time.format("%Y-%m-%d %H:%M:%S%.f").to_string())
     };
     a.from = date(field(2))?;
     a.to = date(field(3))?;
@@ -98,6 +113,23 @@ fn criteria(pattern: &str, text: &str, flags: &str) -> Result<Criteria, &'static
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn imported_date_with_time_filters_the_same_entries_in_search_and_copy() {
+        use chrono::{Local, TimeZone};
+        let ini = Ini::parse("[Searches]\nAfternoon_SearchFor=*.txt\nAfternoon_SearchFlags=0||46036.5|46036.75\n");
+        let (presets, skipped) = presets(&ini);
+        assert!(skipped.is_empty(), "{skipped:?}");
+        let rule = &presets[0];
+        let query = rule.criteria.query().unwrap();
+        let filter = super::super::EntryFilter::parse(">Afternoon", &presets).unwrap();
+        let date = NaiveDate::parse_from_str(&rule.criteria.advanced.from[..10], "%Y-%m-%d").unwrap();
+        for (hour, expected) in [(11, false), (12, true), (18, true), (19, false)] {
+            let time = Local.from_local_datetime(&date.and_hms_opt(hour, 0, 0).unwrap()).single().unwrap().into();
+            assert_eq!(query.limits.matches_values(1, 0, || Some(time)), expected);
+            assert_eq!(filter.query.limits.matches_values(1, 0, || Some(time)), expected);
+        }
+    }
 
     #[test]
     fn reads_named_unicode_searches_and_keeps_history_separate() {

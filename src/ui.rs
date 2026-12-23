@@ -191,10 +191,11 @@ fn menu_bar(app: &mut App, ui: &mut Ui) {
     egui::MenuBar::new().ui(ui, |ui| {
         ui.spacing_mut().button_padding = vec2(7.0, 2.0);
         for (index, (title, _)) in commands::main_menu().into_iter().enumerate() {
-            heading(ui, title, index);
+            heading(ui, app.cfg.language.heading(index, title), index);
         }
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            heading(ui, "Help", commands::MENU_COUNT - 1);
+            let index = commands::MENU_COUNT - 1;
+            heading(ui, app.cfg.language.heading(index, "Help"), index);
         });
     });
     app.menu_rects = rects;
@@ -272,6 +273,16 @@ fn fkey_bar(app: &mut App, ui: &mut Ui) {
     let full = ui.max_rect();
     let w = full.width() / keys.len() as f32;
     for (i, (label, cmd)) in keys.into_iter().enumerate() {
+        let label = match cmd {
+            Cmd::View => app.cfg.language.function(0, label),
+            Cmd::Edit => app.cfg.language.function(1, label),
+            Cmd::Copy => app.cfg.language.function(2, label),
+            Cmd::Move => app.cfg.language.function(3, label),
+            Cmd::MkDir => app.cfg.language.function(4, label),
+            Cmd::Delete => app.cfg.language.function(5, label),
+            Cmd::Exit => app.cfg.language.function(6, label),
+            _ => label,
+        };
         let r = Rect::from_min_size(pos2(full.left() + i as f32 * w, full.top()), vec2(w, full.height()));
         let resp = ui.allocate_rect(r, Sense::click());
         let file_action = matches!(cmd, Cmd::View | Cmd::Edit);
@@ -892,7 +903,7 @@ fn path_blank_click(app: &mut App, resp: &egui::Response, side: Side, blank: Rec
     false
 }
 
-fn start_path_edit(app: &mut App, side: Side, edit_mask: bool) {
+pub(crate) fn start_path_edit(app: &mut App, side: Side, edit_mask: bool) {
     app.quick = None;
     let mut text = app.tab(side).loc.display();
     if edit_mask {
@@ -4134,6 +4145,60 @@ mod tests {
         app.run_button(&ctx, crate::buttonbar::BarButton::command(r#"ZIPFROMLIST "нельзя.zip" "missing.txt""#), Vec::new());
         assert_eq!(app.jobs.len(), jobs);
         assert!(!dir.path().join("нельзя.zip").exists());
+    }
+
+    #[test]
+    fn p1_parameterized_commands_open_profiles_and_apply_attributes() {
+        use crate::dialogs::Dialog;
+        use std::os::windows::fs::MetadataExt;
+        let temp = tempfile::tempdir().unwrap();
+        let original = temp.path().join("start.txt");
+        std::fs::write(&original, b"profile data").unwrap();
+        let (mut app, ctx) = test_app(temp.path(), ViewMode::Brief);
+        let cursor = app.atab().index_of("start.txt").unwrap();
+        app.atab_mut().set_cursor(cursor);
+        let run = |app: &mut App, command| {
+            app.exec(&ctx, crate::buttonbar::parameterized(command).expect("parsed command"));
+        };
+
+        run(&mut app, "OPENATTRIBUTES +h -a +d2026-03-14 +t12:30");
+        let Some(Dialog::Attributes(state)) = &app.dialog else { panic!("expected attribute dialog"); };
+        assert_eq!(state.flags, [None, Some(false), Some(true), None]);
+        assert_eq!(state.time, "2026-03-14 12:30:00");
+        assert_eq!(original.metadata().unwrap().file_attributes() & crate::format::ATTR_HIDDEN, 0);
+        run(&mut app, "OPENATTRIBUTES =+a");
+        assert!(matches!(app.dialog, Some(Dialog::FileChange(_))));
+
+        app.cfg.tool_profiles.set("SyncProfile:С профилем", "Mask", "*.txt");
+        app.cfg.tool_profiles.set("SyncProfile:С профилем", "Left", temp.path().display());
+        app.cfg.tool_profiles.set("SyncProfile:С профилем", "Right", temp.path().display());
+        run(&mut app, r#"SYNCOPEN "=С профилем""#);
+        assert!(matches!(app.dialog, Some(Dialog::Sync(_))));
+
+        app.cfg.tool_profiles.set("RenameProfile:My profile", "Name", "renamed");
+        run(&mut app, r#"MULTIRENAME "==My profile""#);
+        draw_frame(&mut app, &ctx, Vec::new());
+        assert_eq!(std::fs::read(temp.path().join("renamed.txt")).unwrap(), b"profile data");
+        assert!(!original.exists());
+        assert!(app.rename_undo.is_some());
+    }
+
+    #[test]
+    fn p1_view_commands_resolve_names_and_numbers_independently_of_f3_setting() {
+        let temp = tempfile::tempdir().unwrap();
+        std::fs::write(temp.path().join("file.txt"), b"text").unwrap();
+        let (mut app, ctx) = test_app(temp.path(), ViewMode::Brief);
+        app.cfg.view_external_by_default = true;
+        let cursor = app.atab().index_of("file.txt").unwrap();
+        app.atab_mut().set_cursor(cursor);
+        app.exec(&ctx, commands::tc_command("1006").unwrap().cmd.clone());
+        assert_eq!(app.viewers.len(), 1);
+        for (command, open) in [("cm_SrcQuickView 1", true), ("304 1", true), ("304 -1", false)] {
+            app.exec(&ctx, crate::buttonbar::parameterized(command).unwrap());
+            assert_eq!(app.quick_view, open);
+        }
+        app.exec(&ctx, commands::tc_command("cm_LeftPathFocus").unwrap().cmd.clone());
+        assert_eq!(app.path_edit.as_ref().unwrap().side, Side::Left);
     }
 
     #[test]

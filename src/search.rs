@@ -4,6 +4,8 @@ mod criteria;
 mod duplicates;
 mod archive_files;
 pub(crate) use archive_files::Hit as ArchiveHit;
+#[cfg(test)]
+pub(crate) use archive_files::members as scan_archive_members;
 mod import;
 pub(crate) use import::presets as import_presets;
 mod form;
@@ -71,6 +73,10 @@ impl EntryFilter {
             }
             criteria.use_everything = false;
             criteria.depth = None;
+            if criteria.pattern.trim() == ">" {
+                criteria.pattern = "*.*".into();
+                criteria.name_regex = false;
+            }
             criteria.query()?
         } else if let Some(pattern) = spec.trim().strip_prefix('<') {
             Criteria { pattern: pattern.to_owned(), name_regex: true, ..Default::default() }.query()?

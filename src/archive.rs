@@ -3,6 +3,8 @@
 //! zst) and RAR are read, and 7z/tar archives can be created.
 
 mod shell;
+mod sevenzip_cli;
+pub(crate) mod rar_write;
 
 use crate::format::{ATTR_ARCHIVE, ATTR_DIRECTORY};
 use crate::vfs::FileEntry;
@@ -31,6 +33,7 @@ pub enum Format {
     Stream(Compression),
     Rar,
     Windows(&'static str),
+    Legacy(&'static str),
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -101,7 +104,7 @@ impl Format {
                 Compression::Zstd => "ZST", Compression::None => "Raw",
             },
             Format::Rar => "RAR",
-            Format::Windows(ext) => ext,
+            Format::Windows(ext) | Format::Legacy(ext) => ext,
         }
     }
 
@@ -142,6 +145,10 @@ pub fn format_of(name: &str) -> Option<Format> {
     } else if let Some(ext) = ["CAB", "CPIO", "XAR"].into_iter()
         .find(|ext| lower.rsplit_once('.').is_some_and(|(_, tail)| tail.eq_ignore_ascii_case(ext))) {
         Format::Windows(ext)
+    } else if ends(&[".arj"]) {
+        Format::Legacy("ARJ")
+    } else if ends(&[".lzh", ".lha"]) {
+        Format::Legacy("LZH")
     } else {
         return None;
     })
@@ -202,7 +209,7 @@ pub(crate) fn unlock(path: &Path, password: crate::remote::Secret, cancel: &Atom
         }
     };
     match index.format {
-        Format::Windows(_) | Format::Stream(_) => return Err(io::ErrorKind::Unsupported.into()),
+        Format::Windows(_) | Format::Legacy(_) | Format::Stream(_) => return Err(io::ErrorKind::Unsupported.into()),
         Format::Zip => {
             let mut reader = open_archive(&path)?;
             let mut encrypted = None;
@@ -327,6 +334,7 @@ impl ArchiveIndex {
         let mut items = Vec::new();
         match format {
             Format::Windows(_) => return Err(io::ErrorKind::Unsupported.into()),
+            Format::Legacy(_) => items = sevenzip_cli::list(&std::path::absolute(path)?)?,
             Format::Zip => {
                 let mut zip = open_archive(path)?;
                 for i in 0..zip.len() {
@@ -494,6 +502,7 @@ pub fn for_each_entry(
     let stopped = || io::Error::new(io::ErrorKind::Interrupted, "cancelled");
     match index.format {
         Format::Windows(_) => return Err(io::ErrorKind::Unsupported.into()),
+        Format::Legacy(_) => return sevenzip_cli::read(&std::path::absolute(&index.path)?, &index.items, wanted, f, cancel),
         Format::Zip => {
             let mut zip = open_archive(&index.path)?;
             for item in index.items.iter().filter(|i| !i.is_dir && wanted(&i.path)) {
@@ -1040,7 +1049,7 @@ pub(crate) fn write_pack_with(out: File, archive: &Path, add: &[AddItem], progre
     }
     match format {
         Format::Zip => write_zip(out, archive, &|_| true, add, progress, cancel, settings),
-        Format::Windows(_) | Format::Stream(_) => Err(io::Error::other("This archive format is read-only.")),
+        Format::Windows(_) | Format::Legacy(_) | Format::Stream(_) => Err(io::Error::other("This archive format is read-only.")),
         Format::Rar => Err(io::Error::other("RAR archives can only be read, not created.")),
         Format::SevenZ => {
             use sevenz_rust2::{EncoderConfiguration, EncoderMethod, encoder_options::{AesEncoderOptions, EncoderOptions, Lzma2Options}};

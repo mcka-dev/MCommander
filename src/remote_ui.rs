@@ -79,6 +79,8 @@ pub struct SiteEdit {
     pub dir: String,
     pub passive: bool,
     pub timeout_seconds: u16,
+    pub transfer_mode: remote::TransferMode,
+    pub ascii_masks: String,
     pub key_file: String,
     pub error: Option<String>,
     pub init: bool,
@@ -107,6 +109,8 @@ impl SiteEdit {
             dir: p.remote_dir.clone(),
             passive: p.passive,
             timeout_seconds: p.timeout_seconds,
+            transfer_mode: p.transfer_mode,
+            ascii_masks: p.ascii_masks.clone(),
             key_file: p.key_file.as_ref().map(|k| k.to_string_lossy().into_owned()).unwrap_or_default(),
             error: None,
             init: true,
@@ -135,6 +139,8 @@ impl SiteEdit {
         p.remote_dir = self.dir.trim().to_string();
         p.passive = self.passive;
         p.timeout_seconds = self.timeout_seconds;
+        p.transfer_mode = self.transfer_mode;
+        p.ascii_masks.clone_from(&self.ascii_masks);
         p.key_file = (p.protocol == Protocol::Sftp && !self.key_file.trim().is_empty()).then(|| PathBuf::from(self.key_file.trim()));
         let name = if self.name.trim().is_empty() { p.host.clone() } else { self.name.trim().to_string() };
         Ok(Site { name, params: p, save_password: self.save_password && !(self.anonymous && self.protocol.is_ftp()) })
@@ -801,6 +807,26 @@ fn site_form(ui: &mut egui::Ui, st: &mut SiteEdit, first: bool) -> Option<usize>
         ui.add(crate::text_edit::field(&mut st.dir, 360.0).hint_text("/ (optional)"));
         ui.end_row();
         if ftp {
+            use remote::TransferMode;
+            let name = |mode| match mode {
+                TransferMode::Binary => "Binary",
+                TransferMode::Ascii => "ASCII",
+                TransferMode::Auto => "Automatic",
+            };
+            ui.label("Transfer mode:");
+            egui::ComboBox::from_id_salt("ftp-transfer-mode")
+                .selected_text(name(st.transfer_mode))
+                .show_ui(ui, |ui| {
+                    for mode in [TransferMode::Binary, TransferMode::Ascii, TransferMode::Auto] {
+                        ui.selectable_value(&mut st.transfer_mode, mode, name(mode));
+                    }
+                });
+            ui.end_row();
+            if st.transfer_mode == TransferMode::Auto {
+                ui.label("Text file masks:");
+                ui.add(crate::text_edit::field(&mut st.ascii_masks, 360.0));
+                ui.end_row();
+            }
             ui.label("");
             ui.checkbox(&mut st.passive, "Passive mode for transfers (like a web browser)");
             ui.end_row();

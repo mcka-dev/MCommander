@@ -2,7 +2,7 @@
 
 use super::Query;
 use crate::{ini::Ini, mask::MaskSet};
-use chrono::{DateTime, Local, NaiveDate};
+use chrono::{DateTime, Local, NaiveDate, NaiveDateTime};
 use std::fs::Metadata;
 use crate::plugins::content::Comparison;
 
@@ -51,16 +51,20 @@ impl Advanced {
             };
             value().map(Some).ok_or_else(|| "Enter a non-negative file size within range.".to_string())
         };
-        let date = |s: &str| {
+        let date = |s: &str, end: bool| -> Result<Option<NaiveDateTime>, String> {
             let s = s.trim();
             if s.is_empty() {
                 return Ok(None);
             }
-            ["%Y-%m-%d", "%d.%m.%Y", "%d/%m/%Y"]
-                .iter()
-                .find_map(|fmt| NaiveDate::parse_from_str(s, fmt).ok())
+            ["%Y-%m-%d %H:%M:%S%.f", "%d.%m.%Y %H:%M:%S%.f", "%Y-%m-%d %H:%M"].iter()
+                .find_map(|fmt| NaiveDateTime::parse_from_str(s, fmt).ok())
+                .or_else(|| {
+                    let day = ["%Y-%m-%d", "%d.%m.%Y", "%d/%m/%Y"].iter()
+                        .find_map(|fmt| NaiveDate::parse_from_str(s, fmt).ok())?;
+                    if end { day.and_hms_nano_opt(23, 59, 59, 999_999_999) } else { day.and_hms_opt(0, 0, 0) }
+                })
                 .map(Some)
-                .ok_or_else(|| "Enter a valid date (YYYY-MM-DD or DD.MM.YYYY).".to_string())
+                .ok_or_else(|| "Enter a valid date or date and time (YYYY-MM-DD HH:MM:SS).".into())
         };
         let age = |value: &str| {
             let value = value.trim();
@@ -77,8 +81,8 @@ impl Advanced {
         let limits = Limits {
             min: size(&self.min_size)?,
             max: size(&self.max_size)?,
-            from: date(&self.from)?,
-            to: date(&self.to)?,
+            from: date(&self.from, false)?,
+            to: date(&self.to, true)?,
             required: self.require_attrs | if self.read_only && self.exclude_attrs & crate::format::ATTR_READONLY == 0 {
                 crate::format::ATTR_READONLY
             } else { 0 },
@@ -100,8 +104,8 @@ impl Advanced {
 pub struct Limits {
     min: Option<u64>,
     max: Option<u64>,
-    from: Option<NaiveDate>,
-    to: Option<NaiveDate>,
+    from: Option<NaiveDateTime>,
+    to: Option<NaiveDateTime>,
     required: u32,
     excluded: u32,
     older_than: Option<std::time::SystemTime>,
@@ -125,8 +129,8 @@ impl Limits {
             if self.older_than.is_some_and(|bound| modified >= bound) || self.recent_since.is_some_and(|bound| modified < bound) {
                 return false;
             }
-            let day = DateTime::<Local>::from(modified).date_naive();
-            return !self.from.is_some_and(|from| day < from) && !self.to.is_some_and(|to| day > to);
+            let time = DateTime::<Local>::from(modified).naive_local();
+            return !self.from.is_some_and(|from| time < from) && !self.to.is_some_and(|to| time > to);
         }
         true
     }
