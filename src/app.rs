@@ -1583,13 +1583,17 @@ impl App {
 
     // ---- input ---------------------------------------------------------------------
 
+    fn dismiss_main_menu(&mut self) {
+        self.menu_focus = None;
+        if self.popup.as_ref().is_some_and(|popup| popup.menu.is_some()) {
+            self.popup = None;
+        }
+    }
+
     fn handle_menu_input(&mut self, ctx: &egui::Context, raw_keys: &[win::RawKey]) -> bool {
         let open = self.popup.as_ref().and_then(|popup| popup.menu);
         if !ctx.input(|i| i.focused) {
-            self.menu_focus = None;
-            if open.is_some() {
-                self.popup = None;
-            }
+            self.dismiss_main_menu();
             return false;
         }
         if open.is_none() && !self.main_input_available() {
@@ -1660,6 +1664,10 @@ impl App {
     }
 
     fn handle_input(&mut self, ctx: &egui::Context, raw_keys: &[win::RawKey]) {
+        if win::take_title_bar_press() {
+            self.dismiss_main_menu();
+            return;
+        }
         if !self.cfg.show_cmdline && self.focus == MainFocus::CommandLine {
             self.focus = MainFocus::Panel;
         }

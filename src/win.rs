@@ -17,7 +17,7 @@ use std::sync::{Mutex, OnceLock};
 use windows::Win32::Foundation::{HANDLE, HGLOBAL, HWND, LPARAM, LRESULT, MAX_PATH, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
     BITMAP, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, DeleteObject, GetDC, GetDIBits, GetObjectW,
-    HGDIOBJ, ReleaseDC,
+    HGDIOBJ, RDW_INTERNALPAINT, RDW_UPDATENOW, RedrawWindow, ReleaseDC,
 };
 use windows::Win32::Storage::FileSystem::{
     FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_NORMAL, FILE_FLAGS_AND_ATTRIBUTES, GetDiskFreeSpaceExW, GetDriveTypeW,
@@ -39,9 +39,9 @@ use windows::Win32::UI::Shell::{
     SHGetFileInfoW, SHGFI_FLAGS, SHOP_FILEPATH, SHObjectProperties, SetWindowSubclass, ShellExecuteExW, ShellExecuteW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    DestroyIcon, FAPPCOMMAND_MASK, GetIconInfo, HICON, HMENU, ICONINFO, SW_SHOWNORMAL, TPM_BOTTOMALIGN, TPM_TOPALIGN, TRACK_POPUP_MENU_FLAGS,
+    DestroyIcon, FAPPCOMMAND_MASK, GetIconInfo, HICON, HMENU, HTCAPTION, ICONINFO, SW_SHOWNORMAL, TPM_BOTTOMALIGN, TPM_TOPALIGN, TRACK_POPUP_MENU_FLAGS,
     WM_APPCOMMAND, WM_CHAR, WM_DRAWITEM, WM_INITMENUPOPUP, WM_KEYDOWN, WM_KEYUP, WM_KILLFOCUS, WM_LBUTTONDOWN, WM_MBUTTONDOWN,
-    WM_MEASUREITEM, WM_MENUCHAR, WM_RBUTTONDOWN, WM_SYSCHAR, WM_SYSCOMMAND, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_XBUTTONDOWN,
+    WM_MEASUREITEM, WM_MENUCHAR, WM_NCLBUTTONDOWN, WM_RBUTTONDOWN, WM_SYSCHAR, WM_SYSCOMMAND, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_XBUTTONDOWN,
 };
 use windows::core::PCWSTR;
 
@@ -670,6 +670,14 @@ static BARE_ALT: AtomicBool = AtomicBool::new(false);
 static RAW_KEYS: Mutex<Vec<RawKey>> = Mutex::new(Vec::new());
 static EGUI_CTX: OnceLock<egui::Context> = OnceLock::new();
 
+thread_local! {
+    static TITLE_BAR_PRESS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+pub(crate) fn take_title_bar_press() -> bool {
+    TITLE_BAR_PRESS.replace(false)
+}
+
 /// Queues a key as if it came from the keyboard hook (scripted tests).
 pub fn push_raw_key(k: RawKey) {
     RAW_KEYS.lock().unwrap().push(k);
@@ -713,6 +721,12 @@ unsafe extern "system" fn subclass_proc(
         }
     }
     match msg {
+        WM_NCLBUTTONDOWN if wparam.0 == HTCAPTION as usize => {
+            BARE_ALT.store(false, Ordering::Relaxed);
+            TITLE_BAR_PRESS.set(true);
+            // Render before Windows enters the modal window-move loop.
+            unsafe { let _ = RedrawWindow(Some(hwnd), None, None, RDW_INTERNALPAINT | RDW_UPDATENOW); }
+        }
         WM_APPCOMMAND => {
             // Some mouse drivers send this directly instead of an XBUTTON event.
             if let Some(key) = browser_app_command(lparam) {

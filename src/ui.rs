@@ -3418,6 +3418,57 @@ mod tests {
     }
 
     #[test]
+    fn main_menu_dismisses_on_native_title_bar_press() {
+        use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
+        use windows::Win32::UI::Shell::{DefSubclassProc, SetWindowSubclass};
+        use windows::Win32::UI::WindowsAndMessaging::{
+            CreateWindowExW, DestroyWindow, HTCAPTION, HTLEFT, SendMessageW, WM_NCLBUTTONDOWN, WS_OVERLAPPEDWINDOW,
+        };
+        use windows::core::w;
+
+        unsafe extern "system" fn test_window(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM, _: usize, _: usize) -> LRESULT {
+            if msg == WM_NCLBUTTONDOWN {
+                // Acknowledge the forwarded message without entering a modal move loop.
+                return LRESULT(37);
+            }
+            unsafe { DefSubclassProc(hwnd, msg, wp, lp) }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let (mut app, ctx) = test_app(dir.path(), ViewMode::Brief);
+        let hwnd = unsafe {
+            let hwnd = CreateWindowExW(Default::default(), w!("STATIC"), w!("Menu test"), WS_OVERLAPPEDWINDOW,
+                0, 0, 400, 300, None, None, None, None).unwrap();
+            assert!(SetWindowSubclass(hwnd, Some(test_window), 1, 0).as_bool());
+            hwnd
+        };
+        crate::win::install_key_hook(hwnd, &ctx);
+        let press = |hit| {
+            let result = unsafe { SendMessageW(hwnd, WM_NCLBUTTONDOWN, Some(WPARAM(hit as usize)), None) };
+            assert_eq!(result, LRESULT(37));
+        };
+        draw_frame(&mut app, &ctx, vec![]);
+        app.menu_focus = Some(6);
+        app.open_main_menu(6);
+        draw_frame(&mut app, &ctx, vec![]);
+        assert_eq!(app.popup.as_ref().unwrap().menu, Some(6));
+
+        press(HTLEFT);
+        draw_frame(&mut app, &ctx, vec![]);
+        assert_eq!(app.popup.as_ref().unwrap().menu, Some(6));
+        press(HTCAPTION);
+        draw_frame(&mut app, &ctx, vec![]);
+        assert!(app.popup.is_none());
+        assert!(app.menu_focus.is_none());
+
+        app.exec(&ctx, Cmd::DriveMenu(Side::Right));
+        press(HTCAPTION);
+        draw_frame(&mut app, &ctx, vec![]);
+        assert!(matches!(app.popup.as_ref().unwrap().placement, PopupPlacement::Drive(Side::Right)));
+        unsafe { DestroyWindow(hwnd).unwrap(); }
+    }
+
+    #[test]
     fn delete_button_routes_right_click_to_the_recycle_bin_menu() {
         use egui::{Event, Modifiers, PointerButton};
 
