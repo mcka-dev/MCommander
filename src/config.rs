@@ -139,6 +139,7 @@ pub struct Config {
     pub popup_delay_ms: u32,
     pub editor: String,
     pub viewer: String,
+    pub view_external_by_default: bool,
     pub view_selected: bool,
     pub(crate) associations: Vec<crate::associations::Rule>,
     pub(crate) file_colors: Vec<crate::file_colors::Rule>,
@@ -212,6 +213,7 @@ impl Default for Config {
             popup_delay_ms: 500,
             editor: "notepad.exe".into(),
             viewer: String::new(),
+            view_external_by_default: false,
             view_selected: false,
             associations: Vec::new(),
             file_colors: Vec::new(),
@@ -421,6 +423,7 @@ impl Config {
             site_file: None,
             editor: s("Editor", &d.editor),
             viewer: s("Viewer", &d.viewer),
+            view_external_by_default: b("ViewExternalByDefault", d.view_external_by_default),
             view_selected: b("ViewSelected", false),
             associations: crate::associations::read(ini, &search_presets),
             file_colors: crate::file_colors::read(ini, &search_presets),
@@ -568,6 +571,7 @@ impl Config {
             crate::remote::sites::to_ini(&mut ini, &self.sites);
         }
         ini.set("Configuration", "Viewer", &self.viewer);
+        ini.set("Configuration", "ViewExternalByDefault", self.view_external_by_default as u8);
         ini.set("Configuration", "ViewSelected", self.view_selected as u8);
         crate::associations::write(&mut ini, &self.associations);
         crate::file_colors::write(&mut ini, &self.file_colors);
@@ -685,6 +689,17 @@ impl Config {
         }
         if let Some(enabled) = audit.integer(cfg, "VerifyCopy") {
             self.verify_copy = enabled != 0;
+        }
+        if let Some(viewer) = audit.text(cfg, "Viewer") {
+            self.viewer = viewer.to_owned();
+        }
+        match audit.integer(cfg, "Viewertype") {
+            Some(mode @ (0 | 1)) => {
+                self.view_external_by_default = false;
+                self.view_selected = mode == 1;
+            }
+            Some(2) => self.view_external_by_default = true,
+            _ => {}
         }
         if let Some(v) = audit.integer(cfg, "AltSearch") {
             self.quick_search = QuickSearchMode::from_i64(v);
@@ -958,6 +973,29 @@ PopupDelay=800
 "));
         assert!(!c.right_button_select);
         assert_eq!(c.popup_delay_ms, 800);
+    }
+
+    #[test]
+    fn viewer_mode_preserves_existing_settings_and_imports_total_commander_modes() {
+        let legacy = Ini::parse("[Configuration]\nViewer=old-viewer.exe %1\nViewSelected=1\n");
+        let mut cfg = Config::from_ini(&legacy);
+        assert!(!cfg.view_external_by_default);
+        assert!(cfg.view_selected);
+        assert_eq!(cfg.viewer, "old-viewer.exe %1");
+
+        let input = Ini::parse("[Configuration]\nViewer=other-viewer.exe %1\nViewertype=2\n");
+        cfg.import_tc(&input);
+        let mut saved = Config::from_ini(&cfg.to_ini());
+        assert!(saved.view_external_by_default);
+        assert!(saved.view_selected);
+        assert_eq!(saved.viewer, "other-viewer.exe %1");
+
+        for (mode, selected) in [(0, false), (1, true)] {
+            saved.import_tc(&Ini::parse(&format!("[Configuration]\nViewertype={mode}\n")));
+            assert!(!saved.view_external_by_default);
+            assert_eq!(saved.view_selected, selected);
+            assert_eq!(saved.viewer, "other-viewer.exe %1");
+        }
     }
 
     #[test]

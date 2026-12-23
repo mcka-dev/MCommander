@@ -3212,14 +3212,21 @@ impl App {
                     self.dialog = Some(Dialog::Tree(Box::new(crate::tree::TreeDialog::new(&dir, self.list_opts()))));
                 }
             }
-            View | ViewAlternate => {
+            View if self.cfg.view_external_by_default => {
+                if self.atab().cursor_entry().is_some_and(|entry| entry.is_dir) {
+                    self.view_current();
+                } else {
+                    self.view_external();
+                }
+            }
+            ViewOtherViewer if !self.cfg.view_external_by_default => self.view_external(),
+            View | ViewAlternate | ViewOtherViewer => {
                 if self.cfg.view_selected != (cmd == ViewAlternate) {
                     self.view_selected();
                 } else {
                     self.view_current();
                 }
             }
-            ViewExternal => self.view_external(),
             RunFileAction { command, paths } => self.run_file_action(&command, &paths),
             DropFolder { sources, location, modifiers } => {
                 self.drop_at_target(sources, crate::ui::DropTarget::Folder(location), modifiers);
@@ -4262,8 +4269,8 @@ impl App {
 
     pub(crate) fn launch_file_program(&mut self, path: &Path, viewer: bool) {
         let name = path.file_name().unwrap_or_default().to_string_lossy();
-        let command = self.cfg.file_program_for_path(&name, Some(path), viewer);
-        if command.trim().is_empty() || command.eq_ignore_ascii_case("none") {
+        let command = self.cfg.file_program_for_path(&name, Some(path), viewer).trim();
+        if command.is_empty() || command.eq_ignore_ascii_case("none") {
             if viewer { self.open_viewer(path.to_owned()); }
         } else if let Err(error) = crate::associations::launch(command, path) {
             self.error(format!("Could not launch the configured program: {error}"));
@@ -4306,11 +4313,20 @@ impl App {
         let side = self.active;
         let tab = self.atab();
         if tab.cursor_entry().is_none_or(|entry| entry.is_dir) { return; }
-        let index = tab.cursor;
-        if matches!(self.source_at(side, index), Some(Source::Remote { .. })) {
-            self.fetch_then(side, index, "external view");
-        } else if let Some(path) = self.materialize(side, index) {
-            self.launch_file_program(&path, true);
+        if let Some(source) = self.source_at(side, tab.cursor) {
+            self.view_external_source(source);
+        }
+    }
+
+    fn view_external_source(&mut self, source: Source) {
+        match source {
+            Source::Fs(path) => self.launch_file_program(&path, true),
+            Source::Archive { archive, inner, .. } => {
+                if let Some(path) = self.extract_for_open(&archive, &inner) {
+                    self.launch_file_program(&path, true);
+                }
+            }
+            Source::Remote { .. } => self.fetch_source(source, "external view"),
         }
     }
 
@@ -4794,7 +4810,7 @@ impl App {
             Source::Fs(path) => path.is_file(),
             Source::Archive { is_dir, .. } | Source::Remote { is_dir, .. } => !is_dir,
         });
-        if key == Cmd::View && self.cfg.view_selected {
+        if key == Cmd::View && !self.cfg.view_external_by_default && self.cfg.view_selected {
             let mut selected: Vec<_> = files.collect();
             if selected.is_empty() {
                 selected.extend(first);
@@ -4803,6 +4819,8 @@ impl App {
         } else if let Some(source) = first.or_else(|| files.next()) {
             if key == Cmd::Edit {
                 self.edit_source(source);
+            } else if self.cfg.view_external_by_default {
+                self.view_external_source(source);
             } else {
                 self.view_source(source);
             }

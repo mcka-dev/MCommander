@@ -1805,6 +1805,14 @@ fn options_fields(ui: &mut Ui, cfg: &mut Config, font_error: &mut Option<String>
         ui.end_row();
         ui.label(RichText::new("Programs").strong());
         ui.end_row();
+        let label = ui.label("Viewer (F3)").on_hover_text("Alt+F3 uses the other viewer.");
+        ui.horizontal(|ui| {
+            ui.radio_value(&mut cfg.view_external_by_default, false, "Internal Lister");
+            ui.radio_value(&mut cfg.view_external_by_default, true, "External viewer");
+            ui.add(crate::text_edit::field(&mut cfg.viewer, 176.0).hint_text("External viewer command"))
+                .labelled_by(label.id).on_hover_text("External viewer command. Leave empty to use Lister for files without a viewer association.");
+        });
+        ui.end_row();
         ui.label("Editor (F4)");
         ui.add(crate::text_edit::field(&mut cfg.editor, 320.0));
         ui.end_row();
@@ -1813,8 +1821,6 @@ fn options_fields(ui: &mut Ui, cfg: &mut Config, font_error: &mut Option<String>
         ui.end_row();
         ui.label("Additional options");
         egui::CollapsingHeader::new("File rules and logging").show(ui, |ui| {
-            ui.label("External viewer (Alt+F3)");
-            ui.add(crate::text_edit::field(&mut cfg.viewer, 320.0));
             ui.checkbox(&mut cfg.view_selected, "Browse selected files in Lister (F3)");
             egui::CollapsingHeader::new("File rules").show(ui, |ui| crate::associations::draw(ui, &mut cfg.associations, &cfg.search_presets));
             egui::CollapsingHeader::new("Colors by file type").show(ui, |ui| crate::file_colors::draw(ui, &mut cfg.file_colors, &cfg.search_presets));

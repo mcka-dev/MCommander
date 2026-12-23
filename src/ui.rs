@@ -2225,7 +2225,7 @@ fn finish_drop(app: &mut App, drag: &DragState, target: DropTarget, point: Pos2,
     }
     app.active = drag.side;
     if let DropTarget::Key(key @ (Cmd::View | Cmd::Edit)) = target {
-        let sources = if key == Cmd::View && app.cfg.view_selected && drag.names.len() > 1 {
+        let sources = if key == Cmd::View && !app.cfg.view_external_by_default && app.cfg.view_selected && drag.names.len() > 1 {
             app.sources(drag.side)
         } else {
             Vec::new()
@@ -2275,7 +2275,7 @@ fn draw_drag_overlay(app: &mut App, ui: &mut Ui) {
             ui.ctx().set_cursor_icon(CursorIcon::NotAllowed);
         } else if drag.active {
             let label = match (&app.drop_target, &drag.file) {
-                (Some(DropTarget::Key(Cmd::View)), _) if app.cfg.view_selected && drag.names.len() > 1 => "View selected files".into(),
+                (Some(DropTarget::Key(Cmd::View)), _) if !app.cfg.view_external_by_default && app.cfg.view_selected && drag.names.len() > 1 => "View selected files".into(),
                 (Some(DropTarget::Key(Cmd::View)), Some(file)) => format!("View {}", file.name()),
                 (Some(DropTarget::Key(Cmd::Edit)), Some(file)) => format!("Edit {}", file.name()),
                 _ => {
@@ -4770,6 +4770,91 @@ mod tests {
     }
 
     #[test]
+    fn options_save_the_default_viewer_for_f3_and_its_drop_target() {
+        let dir = tempfile::tempdir().unwrap();
+        let name = "Документ с пробелами.txt";
+        std::fs::write(dir.path().join(name), b"viewer input").unwrap();
+        let probe = dir.path().join("viewer-probe.bin");
+        let (mut app, ctx) = test_app(dir.path(), ViewMode::Full);
+        app.cfg.viewer = "cmd.exe /d /c copy /b /y %1 viewer-probe.bin >nul".into();
+        let index = app.atab().index_of(name).unwrap();
+        app.atab_mut().set_cursor(index);
+        let click_option = |app: &mut App, label| {
+            let render = |app: &mut App, events| render_frame(app, &ctx, egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1000.0, 960.0))), events, ..Default::default()
+            });
+            render(app, vec![]);
+            let pos = dialog_label(&render(app, vec![]), label);
+            for pressed in [true, false] {
+                render(app, pointer_button(pos, pressed, egui::Modifiers::NONE));
+            }
+        };
+        let check_external = |app: &App| {
+            assert!(app.viewers.is_empty() && app.dialog.is_none());
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+            while !std::fs::read(&probe).is_ok_and(|bytes| bytes == b"viewer input") {
+                assert!(std::time::Instant::now() < deadline, "The configured viewer did not receive {name}");
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            std::fs::remove_file(&probe).unwrap();
+        };
+
+        app.exec(&ctx, Cmd::Options);
+        click_option(&mut app, "External viewer");
+        click_option(&mut app, "OK");
+        let saved = crate::config::Config::load(app.cfg.file.clone());
+        assert!(saved.view_external_by_default);
+        assert_eq!(saved.viewer, app.cfg.viewer);
+        app.cfg = saved;
+
+        draw_frame(&mut app, &ctx, dialog_key(Key::F3));
+        check_external(&app);
+        let frame = draw_frame(&mut app, &ctx, vec![]);
+        let start = filename_pos(&app, &frame, app.active, name);
+        let button = dialog_label(&frame, "F3 View");
+        draw_frame(&mut app, &ctx, pointer_button(start, true, egui::Modifiers::NONE));
+        draw_frame(&mut app, &ctx, vec![egui::Event::PointerMoved(button)]);
+        draw_frame(&mut app, &ctx, pointer_button(button, false, egui::Modifiers::NONE));
+        check_external(&app);
+
+        draw_frame(&mut app, &ctx, modified_key(Key::F3, egui::Modifiers::ALT));
+        assert_eq!(app.viewers.len(), 1);
+        assert!(!probe.exists());
+        app.viewers.clear();
+        app.cfg.viewer = "none".into();
+        draw_frame(&mut app, &ctx, dialog_key(Key::F3));
+        assert_eq!(app.viewers.len(), 1, "A missing external command should fall back to Lister");
+    }
+
+    #[test]
+    fn default_external_viewer_receives_a_file_from_a_zip_panel() {
+        use std::{io::Write, time::{Duration, Instant}};
+
+        let local = tempfile::tempdir().unwrap();
+        let archive = local.path().join("files.zip");
+        let probe = local.path().join("viewer-probe.bin");
+        let mut zip = zip::ZipWriter::new(std::fs::File::create(&archive).unwrap());
+        zip.start_file("file.txt", zip::write::SimpleFileOptions::default()).unwrap();
+        zip.write_all(b"ZIP viewer source").unwrap();
+        drop(zip.finish().unwrap());
+
+        let (mut app, ctx) = test_app(local.path(), ViewMode::Full);
+        app.active = Side::Left;
+        app.cfg.view_external_by_default = true;
+        app.cfg.viewer = format!(r#"cmd.exe /d /c copy /b /y %1 "{}" >nul"#, probe.display());
+        app.go(Side::Left, Location::Archive { archive, inner: String::new() }, None);
+        let index = app.atab().index_of("file.txt").unwrap();
+        app.atab_mut().set_cursor(index);
+        draw_frame(&mut app, &ctx, dialog_key(Key::F3));
+        assert!(app.viewers.is_empty() && app.dialog.is_none());
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while !std::fs::read(&probe).is_ok_and(|bytes| bytes == b"ZIP viewer source") {
+            assert!(Instant::now() < deadline, "The external viewer did not receive the ZIP member");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    #[test]
     fn options_apply_and_save_the_interface_font() {
         use crate::dialogs::Dialog;
         use crate::fonts::{DEFAULT_UI_FONT, installed_families};
@@ -5070,7 +5155,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let (mut app, ctx) = test_app(dir.path(), ViewMode::Brief);
         let short = Rect::from_min_size(Pos2::ZERO, vec2(900.0, 420.0));
-        let tall = Rect::from_min_size(Pos2::ZERO, vec2(900.0, 900.0));
+        let tall = Rect::from_min_size(Pos2::ZERO, vec2(900.0, 960.0));
         let render = |app: &mut App, screen, events| {
             let mut input = egui::RawInput { screen_rect: Some(screen), events, ..Default::default() };
             input.viewports.get_mut(&egui::ViewportId::ROOT).unwrap().native_pixels_per_point = Some(1.75);
@@ -5108,6 +5193,7 @@ mod tests {
         render(&mut app, tall, vec![]);
         let frame = render(&mut app, tall, vec![]);
         assert!(label_rect(&frame, tall, "Theme").is_some());
+        assert!(label_rect(&frame, tall, "Viewer (F3)").is_some());
         assert!(label_rect(&frame, tall, "Command prompt").is_some());
         let (settings_file, _) = painted_text(&frame, tall)
             .find(|(text, _)| text.galley.text().starts_with("Settings file:")).unwrap();
