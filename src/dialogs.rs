@@ -1785,7 +1785,8 @@ fn options_fields(ui: &mut Ui, cfg: &mut Config, font_error: &mut Option<String>
         ui.end_row();
         ui.label("Mouse selection");
         ui.vertical(|ui| {
-            ui.radio_value(&mut cfg.right_button_select, true, "Right button selects, hold it for the context menu (Total Commander)");
+            ui.radio_value(&mut cfg.right_button_select, true, "Right button selects (Total Commander)")
+                .on_hover_text("Right-click to mark, or drag to mark a range. Right-click a marked item or hold the button for the menu. Ctrl+right-click toggles a mark.");
             ui.radio_value(&mut cfg.right_button_select, false, "Left button with Ctrl/Shift, right button for the context menu (Explorer)");
         });
         ui.end_row();

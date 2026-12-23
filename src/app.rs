@@ -78,21 +78,20 @@ pub struct DragState {
     pub paths: Vec<PathBuf>,
 }
 
-/// Right mouse button held on a file list (Total Commander's selection mode):
-/// a short click toggles the entry, dragging paints the same state over more
-/// entries and holding still opens the context menu.
+/// In-progress right-button selection or context-menu gesture in a file list.
 pub struct RightSelect {
     pub side: Side,
+    pub tab_id: u64,
+    pub loaded_at: Instant,
     /// Entry under the press; `None` on ".." or the empty area.
     pub start: Option<usize>,
     /// Last entry the selection state was applied to.
     pub last: Option<usize>,
     pub state: bool,
-    pub was_selected: bool,
-    pub at: Instant,
+    pub menu_on_click: bool,
+    pub hold_at: Option<f64>,
     pub pos: Pos2,
-    /// The pointer reached another entry: no context menu any more.
-    pub moved: bool,
+    pub dragged: bool,
     pub extended: bool,
 }
 
