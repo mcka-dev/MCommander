@@ -24,6 +24,136 @@ pub enum Mode {
     Image,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct Preferences {
+    pub startup: Option<Mode>,
+    pub show_images: bool,
+    pub wrap: bool,
+    pub columns: usize,
+    pub font_size: f32,
+    pub image_scale: u8,
+    pub center_images: bool,
+}
+
+impl Default for Preferences {
+    fn default() -> Self {
+        Self { startup: None, show_images: true, wrap: true, columns: 0, font_size: 13.0, image_scale: 2, center_images: true }
+    }
+}
+
+impl Preferences {
+    fn detect(self, path: &Path, bytes: &[u8]) -> Mode {
+        self.startup.unwrap_or_else(|| {
+            if self.show_images && is_image(path) { Mode::Image }
+            else if looks_binary(bytes) { Mode::Hex }
+            else { Mode::Text }
+        })
+    }
+
+    pub(crate) fn apply_arguments(&mut self, input: &str, code_page: &mut Option<u32>) -> Result<bool, String> {
+        let upper = input.to_ascii_uppercase();
+        let mut tail = upper.as_str();
+        let mut fullscreen = false;
+        while let Some(token) = tail.chars().next() {
+            tail = &tail[token.len_utf8()..];
+            match token {
+                'A' => *code_page = Some(unsafe { windows::Win32::Globalization::GetACP() }),
+                'S' => *code_page = Some(unsafe { windows::Win32::Globalization::GetOEMCP() }),
+                'F' => fullscreen = true,
+                'N' => { self.startup = None; self.show_images = false; }
+                'T' => {
+                    self.startup = Some(match tail.as_bytes().first() {
+                        Some(b'1') => Mode::Text,
+                        Some(b'3') => Mode::Hex,
+                        Some(b'4') => Mode::Image,
+                        Some(b'7') => { *code_page = Some(65001); Mode::Text }
+                        _ => return Err("Supported Lister modes are T1, T3, T4 and T7.".into()),
+                    });
+                    tail = &tail[1..];
+                }
+                'C' => {
+                    let digits = tail.bytes().take_while(u8::is_ascii_digit).count();
+                    let cp = tail[..digits].parse::<u32>().ok().filter(|cp| code_page_supported(*cp))
+                        .ok_or("Code page is missing or unsupported.")?;
+                    *code_page = Some(cp);
+                    tail = &tail[digits..];
+                }
+                _ => return Err(format!("Unsupported Lister startup option: {input}")),
+            }
+        }
+        Ok(fullscreen)
+    }
+
+    pub(crate) fn apply_ini(&mut self, ini: &crate::ini::Ini) {
+        let value = |key| ini.get_i64("Lister", key);
+        if let Some(startup) = value("Startup") {
+            self.startup = match startup & 0xF {
+                1 => Some(Mode::Text),
+                3 => Some(Mode::Hex),
+                _ => None,
+            };
+        }
+        if let Some(wrap) = value("Wrap") { self.wrap = wrap != 0; }
+        if let Some(width) = value("TextWidth") {
+            self.columns = if width <= 0 { 0 } else { width.clamp(10, 1024) as usize };
+        }
+        if let Some(images) = value("BmpStartup") { self.show_images = images != 0; }
+        if let Some(center) = value("CenterBitmap") { self.center_images = center != 0; }
+        if let Some(scale) = value("ShrinkBitmap") { self.image_scale = scale.clamp(0, 2) as u8; }
+        if let Some(size) = ini.get("Lister", "MCommanderFontSize").and_then(|v| v.parse::<f32>().ok()).filter(|v| v.is_finite()) {
+            self.font_size = size.clamp(8.0, 32.0);
+        }
+    }
+
+    pub(crate) fn write_ini(self, ini: &mut crate::ini::Ini) {
+        let startup = match self.startup {
+            Some(Mode::Text) => 1,
+            Some(Mode::Hex) => 3,
+            _ => 0,
+        };
+        ini.set("Lister", "Startup", startup);
+        ini.set("Lister", "Wrap", u8::from(self.wrap));
+        ini.set("Lister", "TextWidth", self.columns);
+        ini.set("Lister", "BmpStartup", u8::from(self.show_images));
+        ini.set("Lister", "MCommanderFontSize", self.font_size);
+        ini.set("Lister", "ShrinkBitmap", self.image_scale);
+        ini.set("Lister", "CenterBitmap", u8::from(self.center_images));
+    }
+}
+
+#[test]
+fn lister_preferences_restore_display_and_apply_standalone_overrides() {
+    let mut defaults = Preferences::default();
+    defaults.apply_ini(&crate::ini::Ini::parse(
+        "[Lister]\nStartup=35\nTextWidth=81\nWrap=0\nBmpStartup=0\nCenterBitmap=0\nShrinkBitmap=1\nMCommanderFontSize=17\n"
+    ));
+    assert_eq!(defaults.startup, Some(Mode::Hex));
+    assert_eq!(defaults.columns, 81);
+    assert_eq!(defaults.font_size, 17.0);
+    assert!(!defaults.wrap && !defaults.center_images && !defaults.show_images);
+    assert_eq!(defaults.image_scale, 1);
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("пример.txt");
+    std::fs::write(&path, [0xCF, 0xF0, 0xE8, 0xE2, 0xE5, 0xF2]).unwrap();
+    let mut code = None;
+    assert!(defaults.apply_arguments("AT1C1251F", &mut code).unwrap());
+    let mut window = ViewerWindow::open(1, path.clone(), ViewerFile::open(&path).unwrap(), &Palette::light(), None);
+    window.set_preferences(defaults, code);
+    let viewer = window.state.lock().unwrap();
+    assert_eq!(viewer.mode, Mode::Text);
+    assert_eq!(viewer.lines, ["Привет"]);
+    assert!(!viewer.wrap);
+    assert!(!viewer.encoding_changed);
+    let mut ini = crate::ini::Ini::default();
+    defaults.write_ini(&mut ini);
+    let mut restored = Preferences::default();
+    restored.apply_ini(&ini);
+    assert_eq!(restored, defaults);
+    restored.apply_arguments("N", &mut code).unwrap();
+    assert_eq!(restored.detect(Path::new("example.png"), b"a text sample"), Mode::Text);
+    assert!(restored.apply_arguments("Ю", &mut code).is_err());
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 struct TextPosition {
     line: usize,
@@ -331,7 +461,7 @@ pub(crate) fn read_aligned_page(file: &mut File, size: u64, index: u64, code_pag
 }
 
 fn search_text_pages(file: &Mutex<File>, size: u64, page: u64, cp: u32, at: usize, backwards: bool,
-    regex: &regex::Regex, cancel: &AtomicBool) -> io::Result<PageMatch> {
+    regex: &fancy_regex::Regex, cancel: &AtomicBool) -> io::Result<PageMatch> {
     let total = size.div_ceil(TEXT_PAGE_BYTES);
     if total == 0 { return Ok(None); }
     // A selection may end several pages past the start of the displayed window.
@@ -367,20 +497,19 @@ fn search_text_pages(file: &Mutex<File>, size: u64, page: u64, cp: u32, at: usiz
         }
         let at = at + prefix;
         let mut cursor = prefix;
-        let hits = std::iter::from_fn(|| {
-            if cursor >= limit { return None; }
-            let hit = regex.find_at(&text, cursor)?;
-            if hit.start() >= limit { return None; }
-            cursor = if hit.is_empty() { text.ceil_char_boundary(hit.start() + 1) } else { hit.end() };
-            Some(hit)
-        }).filter(|m| !m.is_empty() && if step == 0 {
-            (m.start() < at) == backwards
-        } else if step == total {
-            (m.start() >= at) == backwards
-        } else {
-            true
-        });
-        if let Some(hit) = if backwards { hits.last() } else { hits.into_iter().next() } {
+        let mut matched = None;
+        while cursor < limit {
+            let Some(hit) = regex.find_from_pos(&text, cursor).map_err(io::Error::other)? else { break };
+            if hit.start() >= limit { break; }
+            cursor = if hit.start() == hit.end() { text.ceil_char_boundary(hit.start() + 1) } else { hit.end() };
+            let in_range = if step == 0 { (hit.start() < at) == backwards }
+                else if step == total { (hit.start() >= at) == backwards } else { true };
+            if in_range && hit.start() != hit.end() {
+                matched = Some(hit);
+                if !backwards { break; }
+            }
+        }
+        if let Some(hit) = matched {
             return Ok(Some((index, hit.start() - prefix..hit.end() - prefix)));
         }
     }
@@ -490,6 +619,28 @@ pub struct ViewerWindow {
 }
 
 impl ViewerWindow {
+    pub(crate) fn show_root(&mut self, ui: &mut egui::Ui, pal: &Palette) -> bool {
+        let mut viewer = self.state.lock().unwrap();
+        if viewer.id != ViewportId::ROOT {
+            viewer.id = ViewportId::ROOT;
+            self.id = ViewportId::ROOT;
+            ui.ctx().send_viewport_cmd(egui::ViewportCommand::Title(format!("Lister - [{}]", viewer.path.display())));
+        }
+        viewer.pal = pal.clone();
+        if !viewer.closed { viewer.ui(ui); }
+        !viewer.closed
+    }
+
+    pub(crate) fn set_preferences(&mut self, preferences: Preferences, code_page: Option<u32>) {
+        let mut viewer = self.state.lock().unwrap();
+        viewer.preferences = preferences;
+        viewer.wrap = preferences.wrap;
+        viewer.fit = preferences.image_scale != 0;
+        viewer.set_code_page(code_page);
+        viewer.encoding_changed = false;
+        viewer.mode = preferences.detect(&viewer.path, &viewer.head);
+    }
+
     pub fn open(id: u64, path: PathBuf, file: ViewerFile, pal: &Palette, code_page: Option<u32>) -> ViewerWindow {
         let mut viewer = Viewer::new(ViewportId::from_hash_of(("lister", id)), path, file, pal.clone());
         viewer.set_code_page(code_page);
@@ -572,6 +723,7 @@ pub struct Viewer {
     sequence: Option<Vec<PathBuf>>,
     provider_sequence: Option<ProviderSequence>,
     mode: Mode,
+    preferences: Preferences,
     size: u64,
     head: Vec<u8>,
     paged: bool,
@@ -623,6 +775,7 @@ impl Viewer {
             sequence: None,
             provider_sequence: None,
             mode: Mode::Text,
+            preferences: Preferences::default(),
             size: 0,
             head: Vec::new(),
             paged: false,
@@ -702,13 +855,7 @@ impl Viewer {
         self.found = None;
         self.hex_found = None;
         self.message.clear();
-        self.mode = if is_image(&self.path) {
-            Mode::Image
-        } else if looks_binary(&self.head) {
-            Mode::Hex
-        } else {
-            Mode::Text
-        };
+        self.mode = self.preferences.detect(&self.path, &self.head);
         if self.paged { self.load_page(0); } else { self.decode_text(); }
     }
 
@@ -980,7 +1127,7 @@ impl Viewer {
         }
         let find = if self.find_regex { self.find.clone() } else { regex::escape(&find_escapes(&self.find)) };
         let find = if self.find_words { format!(r"\b(?:{find})\b") } else { find };
-        let regex = match regex::RegexBuilder::new(&find).case_insensitive(!self.find_case).build() {
+        let regex = match crate::tc_regex::build(&find, self.find_case) {
             Ok(regex) => regex,
             Err(error) => { self.message = error.to_string(); return; }
         };
@@ -1010,7 +1157,7 @@ impl Viewer {
                 line_start += line.len() + 1;
             }
             let at = line_start + start.byte;
-            let hits = || regex.find_iter(&document).filter(|m| !m.is_empty());
+            let hits = || regex.find_iter(&document).filter_map(Result::ok).filter(|m| m.start() != m.end());
             let hit = if backwards {
                 hits().take_while(|m| m.start() < at).last().or_else(|| hits().last())
             } else {
@@ -1029,7 +1176,7 @@ impl Viewer {
             let n = self.lines.len();
             (0..=n).find_map(|step| {
                 let i = if backwards { (start.line + n - step % n) % n } else { (start.line + step) % n };
-                let hits = regex.find_iter(&self.lines[i]).filter(|m| !m.is_empty() && (step != 0
+                let hits = regex.find_iter(&self.lines[i]).filter_map(Result::ok).filter(|m| m.start() != m.end() && (step != 0
                     || if backwards { m.start() < start.byte } else { m.start() >= start.byte }));
                 let hit = if backwards { hits.last() } else { hits.into_iter().next() }?;
                 Some((TextPosition { line: i, byte: hit.start() }, TextPosition { line: i, byte: hit.end() }))
@@ -1752,11 +1899,11 @@ impl Viewer {
     }
 
     fn draw_text(&mut self, ui: &mut egui::Ui, rect: Rect, pal: &Palette) {
-        let font = FontId::monospace(13.0);
+        let font = FontId::monospace(self.preferences.font_size);
         let (cw, lh) = ui.fonts_mut(|f| (f.glyph_width(&font, 'M'), f.row_height(&font)));
         let inner = rect.shrink2(vec2(6.0, 4.0));
         let cols = ((inner.width() - 14.0) / cw).floor().max(10.0) as usize;
-        self.rewrap(cols);
+        self.rewrap(if self.preferences.columns == 0 { cols } else { cols.min(self.preferences.columns) });
         let rows = (inner.height() / lh).floor().max(1.0) as usize;
         self.last_rows = rows;
         if self.paged && !ui.ctx().text_edit_focused() && !egui::Popup::is_any_open(ui.ctx()) {
@@ -1916,7 +2063,7 @@ impl Viewer {
     }
 
     fn draw_hex(&mut self, ui: &mut egui::Ui, rect: Rect, pal: &Palette) {
-        let font = FontId::monospace(13.0);
+        let font = FontId::monospace(self.preferences.font_size);
         let (cw, lh) = ui.fonts_mut(|f| (f.glyph_width(&font, 'M'), f.row_height(&font)));
         let inner = rect.shrink2(vec2(6.0, 4.0));
         let rows = (inner.height() / lh).floor().max(1.0) as usize;
@@ -2031,8 +2178,11 @@ impl Viewer {
         match self.image.as_ref().unwrap() {
             Ok((tex, [w, h])) => {
                 let (w, h) = (*w as f32, *h as f32);
-                let scale = if self.fit { (rect.width() / w).min(rect.height() / h).min(1.0) } else { 1.0 };
-                let r = Rect::from_center_size(rect.center(), vec2(w * scale, h * scale));
+                let fit_scale = (rect.width() / w).min(rect.height() / h);
+                let scale = if !self.fit { 1.0 } else if self.preferences.image_scale == 1 { fit_scale } else { fit_scale.min(1.0) };
+                let size = vec2(w * scale, h * scale);
+                let r = if self.preferences.center_images { Rect::from_center_size(rect.center(), size) }
+                    else { Rect::from_min_size(rect.min, size) };
                 // Checkerboard behind transparent images.
                 ui.painter().rect_filled(r, 0.0, if pal.dark { Color32::from_gray(40) } else { Color32::from_gray(235) });
                 ui.painter().image(tex.id(), r, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
@@ -2718,14 +2868,14 @@ mod tests {
         let path = file.path().to_owned();
         let mut viewer = Viewer::new(ViewportId::ROOT, path.clone(), ViewerFile::open(&path).unwrap(), Palette::light());
         viewer.set_code_page(Some(65001));
-        let re = regex::Regex::new(r"abc.\nend").unwrap();
+        let re = crate::tc_regex::build(r"abc.\nend", true).unwrap();
         let start = TEXT_PAGE_BYTES as usize - 3;
         for back in [false, true] {
             let found = search_text_pages(&viewer.file, viewer.size, 0, 65001, if back { start+1 } else { 0 }, back,
                 &re, &AtomicBool::new(false)).unwrap();
             assert_eq!(found, Some((0, start..start+9)));
         }
-        let re = regex::Regex::new(r"end|\x00{3}").unwrap();
+        let re = crate::tc_regex::build(r"end|\x00{3}", true).unwrap();
         let next = search_text_pages(&viewer.file, viewer.size, 0, 65001, start + 9, false, &re, &AtomicBool::new(false)).unwrap();
         assert_eq!(next, Some((1, 6..9)));
         let a = TextPosition { line: 0, byte: start };

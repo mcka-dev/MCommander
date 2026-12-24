@@ -53,6 +53,7 @@ pub enum ViewMode {
     Full,
     Brief,
     Thumbs,
+    Tree,
     Custom(usize),
 }
 
@@ -69,6 +70,51 @@ pub struct PanelConfig {
     pub active_tab: usize,
     pub sort: SortSpec,
     pub view: ViewMode,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct HistorySettings {
+    pub save: bool,
+    pub newest_first: bool,
+    pub shown: usize,
+    pub stored: usize,
+    pub thin: bool,
+    pub milliseconds: u64,
+}
+
+impl Default for HistorySettings {
+    fn default() -> Self {
+        Self { save: true, newest_first: true, shown: 26, stored: 200, thin: false, milliseconds: 5000 }
+    }
+}
+
+impl HistorySettings {
+    fn apply(&mut self, ini: &Ini) {
+        let integer = |key| ini.get_i64("Configuration", key);
+        if let Some(value) = integer("SaveHistory") { self.save = value != 0; }
+        if let Some(value) = integer("ReverseHistory") { self.newest_first = value != 0; }
+        if let Some(value) = integer("HistoryLen") { self.shown = value.clamp(1, 100) as usize; }
+        if let Some(value) = integer("HistoryLenStored") { self.stored = value.clamp(1, 200) as usize; }
+        if let Some(value) = integer("HistoryThinning") { self.thin = value != 0; }
+        if let Some(value) = integer("HistoryThinningDelta") { self.milliseconds = value.clamp(0, 3_600_000) as u64; }
+    }
+
+    fn read(ini: &Ini) -> Self {
+        let mut settings = Self::default();
+        settings.apply(ini);
+        settings
+    }
+}
+
+fn read_directory_history(ini: &Ini) -> [Vec<(String, bool)>; 2] {
+    ["LeftHistory", "RightHistory"].map(|section| {
+        let mut items: Vec<_> = ini.section(section).into_iter().flat_map(|section| &section.entries)
+            .filter_map(|(key, value)| Some((key.parse::<usize>().ok()?, value))).collect();
+        items.sort_unstable_by_key(|(index, _)| *index);
+        items.into_iter().filter(|(_, path)| !path.trim().is_empty()).take(200).map(|(index, path)| {
+            (path.to_owned(), ini.get_bool(section, &format!("Visible{index}"), true))
+        }).collect()
+    })
 }
 
 impl PanelConfig {
@@ -130,6 +176,7 @@ pub struct Config {
     pub operation_log: crate::operation_log::Settings,
     pub refresh: crate::watch::Settings,
     pub lister_code_page: Option<u32>,
+    pub(crate) lister: crate::viewer::Preferences,
     pub(crate) shortcuts: Vec<crate::shortcuts::Shortcut>,
     pub(crate) aliases: Vec<(String, String)>,
     pub space_calculates_dirs: bool,
@@ -147,6 +194,7 @@ pub struct Config {
     pub(crate) association_extra_actions: bool,
     pub(crate) tool_profiles: Ini,
     pub(crate) language: crate::language::Language,
+    pub(crate) main_menu_file: String,
     pub(crate) file_colors: Vec<crate::file_colors::Rule>,
     pub(crate) file_colors_enabled: bool,
     pub terminal: String,
@@ -178,10 +226,16 @@ pub struct Config {
     pub left: PanelConfig,
     pub right: PanelConfig,
     pub active_right: bool,
+    pub save_directories: bool,
+    pub save_panels: bool,
+    pub save_command_lines: bool,
     pub hotlist: Vec<HotlistEntry>,
     pub cmd_history: Vec<String>,
     pub select_history: Vec<String>,
     pub search_history: Vec<String>,
+    pub(crate) history_settings: HistorySettings,
+    pub(crate) directory_history: [Vec<(String, bool)>; 2],
+    pub(crate) everything_instance: String,
     pub search_presets: Vec<crate::search::Preset>,
     pub imported_from: Option<String>,
     /// Saved FTP/SFTP connections.
@@ -216,6 +270,7 @@ impl Default for Config {
             operation_log: crate::operation_log::Settings::default(),
             refresh: Default::default(),
             lister_code_page: None,
+            lister: Default::default(),
             shortcuts: Vec::new(),
             aliases: Vec::new(),
             space_calculates_dirs: true,
@@ -230,6 +285,7 @@ impl Default for Config {
             association_extra_actions: false,
             tool_profiles: Ini::default(),
             language: crate::language::Language::default(),
+            main_menu_file: String::new(),
             file_colors: Vec::new(),
             file_colors_enabled: true,
             terminal: "cmd.exe".into(),
@@ -258,8 +314,14 @@ impl Default for Config {
             active_right: false,
             hotlist: Vec::new(),
             cmd_history: Vec::new(),
+            save_directories: true,
+            save_panels: true,
+            save_command_lines: true,
             select_history: vec!["*.*".into()],
             search_history: Vec::new(),
+            history_settings: HistorySettings::default(),
+            directory_history: Default::default(),
+            everything_instance: String::new(),
             search_presets: Vec::new(),
             imported_from: None,
             sites: Vec::new(),
@@ -371,6 +433,7 @@ impl Config {
                 sort: ini.get(sec, "sort").map(sort_from_ini).unwrap_or_default(),
                 view: match ini.get_or(sec, "view", "full") {
                     "brief" => ViewMode::Brief,
+                    "tree" => ViewMode::Tree,
                     "thumbs" => ViewMode::Thumbs,
                     mode => mode.strip_prefix("custom:").and_then(|index| index.parse::<usize>().ok())
                         .filter(|&index| index < column_sets.len()).map_or(ViewMode::Full, ViewMode::Custom),
@@ -411,6 +474,8 @@ impl Config {
             (fields.next().is_none() && window.iter().all(|n| n.is_finite()) && width > 200.0 && height > 150.0)
                 .then_some(window)
         });
+        let mut lister = crate::viewer::Preferences::default();
+        lister.apply_ini(ini);
         Config {
             file: d.file.clone(),
             theme,
@@ -440,6 +505,7 @@ impl Config {
                 refresh
             },
             lister_code_page: ini.get_i64("Configuration", "ListerCodePage").and_then(|v| u32::try_from(v).ok()),
+            lister,
             shortcuts: crate::shortcuts::read(ini),
             aliases: crate::user_commands::aliases(ini),
             space_calculates_dirs: b("SpaceCalculatesDirs", d.space_calculates_dirs),
@@ -453,6 +519,7 @@ impl Config {
             view_selected: b("ViewSelected", false),
             language: ini.get("Configuration", "LanguageFile").filter(|p| !p.is_empty())
                 .and_then(|p| crate::language::Language::read(Path::new(p)).ok()).unwrap_or_default(),
+            main_menu_file: s("Mainmenu", ""),
             associations: crate::associations::read(ini, &search_presets),
             association_extra_actions: ini.get("Configuration", "AssociationExtraActions") == Some("1"),
             tool_profiles: Ini { sections: ini.sections.iter().filter(|section| {
@@ -500,11 +567,17 @@ impl Config {
             active_right: ini.get_bool("Layout", "activeright", false),
             hotlist,
             cmd_history: list("CmdHistory"),
+            save_directories: b("Savepath", d.save_directories),
+            save_panels: b("Savepanels", d.save_panels),
+            save_command_lines: b("SaveCommands", d.save_command_lines),
             select_history: {
                 let l = list("SelectHistory");
                 if l.is_empty() { d.select_history.clone() } else { l }
             },
             search_history: list("SearchHistory"),
+            history_settings: HistorySettings::read(ini),
+            directory_history: read_directory_history(ini),
+            everything_instance: s("UseEverythingInstance", ""),
             search_presets,
             imported_from: ini.get("Configuration", "ImportedFrom").map(str::to_string),
             sites: crate::remote::sites::from_ini(ini),
@@ -545,6 +618,9 @@ impl Config {
             ("ShowFKeys", self.show_fkeys),
             ("ShowStatus", self.show_status),
             ("TreeFollowsCursor", self.tree_follows_cursor),
+            ("Savepath", self.save_directories),
+            ("Savepanels", self.save_panels),
+            ("SaveCommands", self.save_command_lines),
         ];
         for (k, v) in flags {
             ini.set(c, k, v as i32);
@@ -558,6 +634,7 @@ impl Config {
         if let Some(cp) = self.lister_code_page {
             ini.set(c, "ListerCodePage", cp);
         }
+        self.lister.write_ini(&mut ini);
         ini.set(c, "FontFamily", &self.font_family);
         ini.set(c, "FontSize", self.font_size);
         if let Some(src) = &self.imported_from {
@@ -588,6 +665,7 @@ impl Config {
             ini.set(sec, "view", match p.view {
                 ViewMode::Brief => "brief".into(),
                 ViewMode::Thumbs => "thumbs".into(),
+                ViewMode::Tree => "tree".into(),
                 ViewMode::Full => "full".into(),
                 ViewMode::Custom(index) => format!("custom:{index}"),
             });
@@ -618,6 +696,20 @@ impl Config {
             crate::remote::sites::to_ini(&mut ini, &self.sites);
         }
         ini.set("Configuration", "LanguageFile", self.language.file.as_deref().map(Path::to_string_lossy).unwrap_or_default());
+        ini.set("Configuration", "Mainmenu", &self.main_menu_file);
+        ini.set("Configuration", "UseEverythingInstance", &self.everything_instance);
+        let history = &self.history_settings;
+        for (key, value) in [
+            ("SaveHistory", u64::from(history.save)), ("ReverseHistory", u64::from(history.newest_first)),
+            ("HistoryLen", history.shown as u64), ("HistoryLenStored", history.stored as u64),
+            ("HistoryThinning", u64::from(history.thin)), ("HistoryThinningDelta", history.milliseconds),
+        ] { ini.set("Configuration", key, value); }
+        for (section, paths) in ["LeftHistory", "RightHistory"].into_iter().zip(&self.directory_history) {
+            for (index, (path, visible)) in paths.iter().enumerate() {
+                ini.set(section, &index.to_string(), path);
+                ini.set(section, &format!("Visible{index}"), u8::from(*visible));
+            }
+        }
         ini.set("Configuration", "Viewer", &self.viewer);
         ini.set("Configuration", "ViewExternalByDefault", self.view_external_by_default as u8);
         ini.set("Configuration", "ViewSelected", self.view_selected as u8);
@@ -636,6 +728,10 @@ impl Config {
     }
 
     pub fn save(&self) -> std::io::Result<()> {
+        self.save_settings(false)
+    }
+
+    pub(crate) fn save_settings(&self, manual: bool) -> std::io::Result<()> {
         if let Some(path) = &self.site_file {
             let mut profile = match Ini::load_tc(path) {
                 Ok(ini) => ini,
@@ -648,6 +744,10 @@ impl Config {
             profile.save_utf16(path)?;
         }
         let mut next = self.to_ini();
+        let save_commands = manual || self.save_command_lines;
+        if !save_commands {
+            next.sections.retain(|section| !section.name.eq_ignore_ascii_case("CmdHistory"));
+        }
         let existing = match Ini::load(&self.file) {
             Ok(existing) => existing,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return next.save(&self.file),
@@ -665,7 +765,9 @@ impl Config {
                 let indexed = match name.as_str() {
                     "left" | "right" => numbered(&lower, "tab") || numbered(&lower, "locked"),
                     "hotlist" => numbered(&lower, "name") || numbered(&lower, "path") || numbered(&lower, "target"),
-                    "cmdhistory" | "selecthistory" | "searchhistory" | "ftphistory" | "ignored" => numbered(&lower, ""),
+                    "cmdhistory" => save_commands && numbered(&lower, ""),
+                    "selecthistory" | "searchhistory" | "ftphistory" | "ignored" => numbered(&lower, ""),
+                    "lefthistory" | "righthistory" => numbered(&lower, "") || numbered(&lower, "visible"),
                     "shortcuts" => crate::shortcuts::owns_key(&lower),
                     "alias" => true,
                     _ if numbered(&name, "association") && next.section(&section.name).is_some() => numbered(&lower, "verb") || numbered(&lower, "command"),
@@ -739,6 +841,20 @@ impl Config {
         }
         if let Some(enabled) = audit.integer(cfg, "VerifyCopy") {
             self.verify_copy = enabled != 0;
+        }
+        if let Some(value) = audit.integer(cfg, "Savepath") { self.save_directories = value != 0; }
+        if let Some(value) = audit.integer(cfg, "Savepanels") { self.save_panels = value != 0; }
+        if let Some(value) = audit.integer(cfg, "SaveCommands") { self.save_command_lines = value != 0; }
+        if let Some(path) = audit.text(cfg, "Mainmenu") { self.main_menu_file = path.to_owned(); }
+        if let Some(instance) = audit.text(cfg, "UseEverythingInstance") { self.everything_instance = instance.to_owned(); }
+        self.history_settings.apply(ini);
+        self.lister.apply_ini(ini);
+        let imported = read_directory_history(ini);
+        for (history, paths) in self.directory_history.iter_mut().zip(imported) {
+            for path in paths {
+                if history.len() == 200 { break; }
+                if !history.iter().any(|entry| entry.0.eq_ignore_ascii_case(&path.0)) { history.push(path); }
+            }
         }
         if let Some(flags) = audit.integer(cfg, "WatchDirs") {
             self.refresh.apply_watch_flags(flags);

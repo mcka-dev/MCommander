@@ -12,7 +12,7 @@ mod form;
 mod scope;
 mod results;
 pub use results::read_provider_results;
-use crate::vfs::Location;
+use crate::vfs::{ListOptions, Location};
 use criteria::Limits;
 pub use criteria::{Criteria, Preset};
 
@@ -39,7 +39,7 @@ pub enum SearchAction {
 #[derive(Clone, Debug, Default)]
 pub struct Query {
     pub mask: MaskSet,
-    pub name_regex: Option<regex::Regex>,
+    pub name_regex: Option<fancy_regex::Regex>,
     pub text: Option<String>,
     pub case_sensitive: bool,
     pub regex: bool,
@@ -54,7 +54,11 @@ pub struct Query {
     pub include_hidden: bool,
     /// Raw search string; when set, names are looked up through Everything (es.exe).
     pub everything: Option<String>,
-    pub(crate) content: Option<crate::plugins::content::Predicate>,
+    pub(super) everything_global: bool,
+    pub(super) everything_instance: Option<String>,
+    uncapped_everything: bool,
+    pub(crate) content: Vec<crate::plugins::content::Predicate>,
+    pub(super) content_any: bool,
 }
 
 #[derive(Debug)]
@@ -68,7 +72,7 @@ impl EntryFilter {
         let query = if let Some(name) = spec.trim().strip_prefix('>') {
             let mut criteria = presets.iter().find(|p| p.name.eq_ignore_ascii_case(name.trim()))
                 .ok_or_else(|| format!("No saved search named {}", name.trim()))?.criteria.clone();
-            if !criteria.content_field.trim().is_empty() {
+            if criteria.active_content_rules().next().is_some() {
                 return Err("This saved search uses a WDX field. Run it from Find Files.".into());
             }
             criteria.use_everything = false;
@@ -77,7 +81,9 @@ impl EntryFilter {
                 criteria.pattern = "*.*".into();
                 criteria.name_regex = false;
             }
-            criteria.query()?
+            let query = criteria.query()?;
+            if query.everything.is_some() { return Err("Everything searches cannot be used as file operation filters.".into()); }
+            query
         } else if let Some(pattern) = spec.trim().strip_prefix('<') {
             Criteria { pattern: pattern.to_owned(), name_regex: true, ..Default::default() }.query()?
         } else {
@@ -172,11 +178,25 @@ pub struct SearchHandle {
 }
 
 impl SearchHandle {
+    pub(crate) fn for_root(mut self) -> Self {
+        self.id = ViewportId::ROOT;
+        self.state.lock().unwrap().id = self.id;
+        self
+    }
+
+    pub(crate) fn show_root(&self, ui: &mut egui::Ui, pal: &Palette) -> Vec<SearchAction> {
+        let mut window = self.state.lock().unwrap();
+        window.pal = pal.clone();
+        window.ui(ui);
+        std::mem::take(&mut window.actions)
+    }
+
     pub fn new(start: Location, selected: Vec<PathBuf>, cfg: &crate::config::Config, pal: &Palette) -> SearchHandle {
         let mut w = SearchWindow::new(start, cfg.search_history.clone(), pal.clone());
         w.selected_paths = selected;
         w.presets = cfg.search_presets.clone();
         w.plugins = cfg.plugins.clone();
+        w.everything_instance.clone_from(&cfg.everything_instance);
         SearchHandle { id: w.id, state: Arc::new(Mutex::new(w)) }
     }
 
@@ -196,7 +216,11 @@ impl SearchHandle {
     pub(crate) fn replace_plugins(&self, plugins: Vec<crate::plugins::Plugin>) {
         let mut state = self.state.lock().unwrap();
         state.cancel();
-        state.plugins = plugins;
+        if state.plugins != plugins {
+            state.plugins = plugins;
+            state.content_fields = None;
+            state.loading_content_fields = None;
+        }
     }
 
     /// Keeps the window alive and returns the actions the user triggered.
@@ -252,6 +276,8 @@ enum Page { General, Advanced, Plugins, Presets }
 
 enum PatternFocus { Focus, SelectAll }
 
+type ContentFields = Vec<(String, Vec<crate::plugins::content::Field>)>;
+
 pub struct SearchWindow {
     id: ViewportId,
     pal: Palette,
@@ -263,10 +289,13 @@ pub struct SearchWindow {
     only_selected: bool,
     presets: Vec<Preset>,
     plugins: Vec<crate::plugins::Plugin>,
+    content_fields: Option<ContentFields>,
+    loading_content_fields: Option<Receiver<ContentFields>>,
     preset_name: String,
     start: String,
     saved_start: String,
     saved_depth: Option<usize>,
+    everything_instance: String,
     running: Option<Running>,
     results: Vec<PathBuf>,
     duplicate_groups: Vec<std::ops::Range<usize>>,
@@ -293,11 +322,14 @@ impl SearchWindow {
             only_selected: false,
             presets: Vec::new(),
             plugins: Vec::new(),
+            content_fields: None,
+            loading_content_fields: None,
             preset_name: String::new(),
             start: Self::start_field(&start),
             location: start,
             saved_start: String::new(),
             saved_depth: None,
+            everything_instance: String::new(),
             running: None,
             results: Vec::new(),
             duplicate_groups: Vec::new(),
@@ -371,26 +403,35 @@ impl SearchWindow {
                 return;
             }
         };
-        query.selection = self.only_selected && !self.criteria.use_everything;
+        query.selection = self.only_selected && query.everything.is_none();
         let location = self.location.clone();
         let duplicate_rules = self.criteria.advanced.duplicates;
         let file_system = !self.virtual_folder() && !matches!(location, Location::Results { origin: Some(_), .. });
-        if !self.criteria.content_field.trim().is_empty() {
+        for rule in self.criteria.active_content_rules() {
             use crate::plugins::content::{Predicate, Reference};
-            if !file_system || self.criteria.search_archives || self.criteria.use_everything {
+            if !file_system || self.criteria.search_archives || query.everything.is_some() {
                 self.status = "WDX fields require a file-system search without Search archives or Everything.".into();
                 return;
             }
-            let Some(field) = Reference::parse(&self.criteria.content_field) else {
+            let Some(field) = Reference::parse(&rule.field) else {
                 self.status = "Enter a WDX field in the form [=plugin.field.unit].".into();
                 return;
             };
-            let Some(plugin) = field.resolve(&self.plugins) else {
-                self.status = format!("Content plugin {} is unavailable.", field.plugin);
-                return;
+            let plugin = if field.builtin() {
+                if !field.builtin_field_supported() {
+                    self.status = "The built-in content field or unit is unavailable.".into();
+                    return;
+                }
+                None
+            } else {
+                let Some(plugin) = field.resolve(&self.plugins) else {
+                    self.status = format!("Content plugin {} is unavailable.", field.plugin);
+                    return;
+                };
+                Some(plugin.clone())
             };
-            query.content = Some(Predicate {
-                plugin: plugin.clone(), field, op: self.criteria.content_op, value: self.criteria.content_value.clone(),
+            query.content.push(Predicate {
+                plugin, field, op: rule.op, value: rule.value.clone(),
             });
         }
         let archive_search = self.criteria.search_archives && query.everything.is_none() && file_system;
@@ -406,21 +447,47 @@ impl SearchWindow {
         if duplicate_rules != 0 {
             query.include_dirs = false;
         }
-        let roots: Vec<PathBuf> = if query.selection {
+        if query.everything.is_some() && self.location.fs_path().is_none() {
+            self.status = "Everything requires a filesystem folder.".into();
+            return;
+        }
+        if query.everything.is_some() && !self.everything_instance.trim().is_empty() {
+            let instance = self.everything_instance.trim();
+            if instance.chars().any(|ch| ch.is_control() || matches!(ch, '"' | '\\')) {
+                self.status = "Enter a valid Everything instance name.".into();
+                return;
+            }
+            query.everything_instance = Some(instance.to_owned());
+        }
+        let roots: Vec<PathBuf> = if query.everything_global {
+            vec![PathBuf::new()]
+        } else if query.selection {
             self.selected_paths.clone()
         } else if let Location::Results { items, .. } = &location {
             query.selection = true;
             items.as_ref().clone()
         } else if self.virtual_folder() {
-            Vec::new()
-        } else if self.criteria.use_everything && self.start.trim().is_empty() {
-            if query.depth == Some(0) {
-                self.status = "Enter a folder to search the current folder only.".into();
+            match scope::provider_roots(&location, &self.start) {
+                Ok(roots) => roots,
+                Err(message) => { self.status = message; return; }
+            }
+        } else if query.everything.is_some() && self.start.trim().is_empty() {
+            if query.depth.is_some() || self.criteria.everything_prefix().is_some() {
+                self.status = "Enter a folder for a scoped Everything search.".into();
                 return;
             }
             vec![PathBuf::new()]
         } else {
-            self.start.split(';').map(str::trim).filter(|s| !s.is_empty()).map(PathBuf::from).collect()
+            let roots = scope::split_roots(&self.start);
+            if roots.iter().any(|root| root.contains("://")) {
+                self.status = "Search roots must all belong to the same filesystem or connected server.".into();
+                return;
+            }
+            if let Some(base) = location.fs_path() {
+                roots.into_iter().map(|root| crate::vfs::resolve_input_path(base, root)).collect()
+            } else {
+                roots.into_iter().map(PathBuf::from).collect()
+            }
         };
         if roots.is_empty() && !self.virtual_folder() {
             self.status = "The start directory does not exist.".into();
@@ -543,7 +610,8 @@ impl SearchWindow {
             let ctx = ui.ctx().clone();
             let dark = pal.dark;
             // winit can reset the title bar to the system theme, so assert it every frame.
-            crate::win::set_dark_title_bar_by_title("Find Files", dark);
+            let title = if self.id == ViewportId::ROOT { "Find Files (separate)" } else { "Find Files" };
+            crate::win::set_dark_title_bar_by_title(title, dark);
             if self.title_dark != Some(dark) {
                 self.title_dark = Some(dark);
                 ctx.send_viewport_cmd_to(
@@ -553,6 +621,7 @@ impl SearchWindow {
             }
             if ctx.input(|i| i.viewport().close_requested()) {
                 self.cancel();
+                if self.id == ViewportId::ROOT { return; }
                 self.hidden = true;
                 ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
                 ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
@@ -810,7 +879,8 @@ fn es_path_arg(root: &Path) -> String {
 fn es_args(root: &Path, q: &Query, search: &str, instance: Option<&str>) -> Vec<String> {
     let mut args: Vec<String> = ["-cp", "65001", "-txt", "-no-header", "-no-double-quote"].map(String::from).into();
     if let Some(name) = instance {
-        args.extend(["-instance".to_string(), name.to_string()]);
+        let name = if name.chars().any(char::is_whitespace) { format!("\"{name}\"") } else { name.to_owned() };
+        args.extend(["-instance".to_string(), name]);
     }
     // Applying a limit before local filtering would silently hide matches.
     if q.cap_results() {
@@ -886,40 +956,49 @@ fn run_everything(es: &Path, roots: &[PathBuf], q: &Query, search: &str, matcher
     let mut batch = Vec::new();
     let mut last_emit = std::time::Instant::now();
     let mut result = Ok(());
-    {
+    let mut seen = std::collections::HashSet::new();
+    for root in roots {
         let mut on_line = |text: &str| {
             scanned.fetch_add(1, Ordering::Relaxed);
             let p = PathBuf::from(text);
+            if !q.everything_global && let Some(max) = q.depth.filter(|max| *max > 0) {
+                let mut path = p.components();
+                if !root.components().all(|part| path.next().is_some_and(|value| {
+                    value.as_os_str().eq_ignore_ascii_case(part.as_os_str())
+                })) || path.next().is_none() || path.count() > max {
+                    return;
+                }
+            }
             if q.limits != Limits::default() && !p.metadata().is_ok_and(|meta| q.limits.matches(&meta)) {
                 return;
             }
             if let Some(m) = matcher && !m.accepts(&p, q.exclude_text, cancel) {
                 return;
             }
+            if roots.len() > 1 && !seen.insert(p.clone()) { return; }
             batch.push(p);
             if batch.len() >= 200 || last_emit.elapsed().as_millis() > 200 {
                 emit(std::mem::take(&mut batch));
                 last_emit = std::time::Instant::now();
             }
         };
-        for root in roots {
-            let mut code = run_es(es, &es_args(root, q, search, None), cancel, &mut on_line)?;
-            // Everything 1.5 alpha runs as an instance of its own.
-            if code == ES_NO_EVERYTHING && !cancel.load(Ordering::Relaxed) {
-                code = run_es(es, &es_args(root, q, search, Some("1.5a")), cancel, &mut on_line)?;
-            }
-            if cancel.load(Ordering::Relaxed) {
-                break;
-            }
-            match code {
-                0 | ES_NO_RESULTS => {}
-                ES_NO_EVERYTHING => result = Err("Everything is not running.".to_string()),
-                ES_UNKNOWN_SWITCH => result = Err("This es.exe is too old: version 1.1.0.35 or newer is needed (voidtools.com/downloads).".to_string()),
-                other => result = Err(format!("es.exe failed with error {other}.")),
-            }
-            if result.is_err() {
-                break;
-            }
+        let instance = q.everything_instance.as_deref();
+        let mut code = run_es(es, &es_args(root, q, search, instance), cancel, &mut on_line)?;
+        // Everything 1.5 alpha runs as an instance of its own.
+        if code == ES_NO_EVERYTHING && instance.is_none() && !cancel.load(Ordering::Relaxed) {
+            code = run_es(es, &es_args(root, q, search, Some("1.5a")), cancel, &mut on_line)?;
+        }
+        if cancel.load(Ordering::Relaxed) {
+            break;
+        }
+        match code {
+            0 | ES_NO_RESULTS => {}
+            ES_NO_EVERYTHING => result = Err("Everything is not running.".to_string()),
+            ES_UNKNOWN_SWITCH => result = Err("This es.exe is too old: version 1.1.0.35 or newer is needed (voidtools.com/downloads).".to_string()),
+            other => result = Err(format!("es.exe failed with error {other}.")),
+        }
+        if result.is_err() {
+            break;
         }
     }
     if !batch.is_empty() {
@@ -943,7 +1022,8 @@ impl Query {
     }
 
     fn cap_results(&self) -> bool {
-        self.text.is_none() && self.limits == Limits::default()
+        !self.uncapped_everything && self.text.is_none() && self.limits == Limits::default()
+            && (self.everything_global || self.depth.is_none_or(|depth| depth == 0))
     }
 
     fn accepts(&self, path: &Path, meta: &std::fs::Metadata, matcher: Option<&TextMatcher>, cancel: &AtomicBool) -> bool {
@@ -957,7 +1037,7 @@ impl Query {
 
     fn matches_name(&self, name: &str, is_dir: bool) -> bool {
         match &self.name_regex {
-            Some(regex) => regex.is_match(name),
+            Some(regex) => regex.is_match(name).unwrap_or(false),
             None => self.mask.matches(name, is_dir),
         }
     }
@@ -969,20 +1049,53 @@ pub fn run_search(roots: &[PathBuf], q: &Query, cancel: &AtomicBool, scanned: &A
     walk_search(roots, q, cancel, scanned, false, |_| {}, emit)
 }
 
+pub(crate) fn everything_folders(
+    root: &Path, instance: &str, visibility: ListOptions, cancel: &AtomicBool,
+) -> Result<Vec<PathBuf>, String> {
+    let instance = instance.trim();
+    if instance.contains(['"', '\r', '\n', '\0']) {
+        return Err("Enter a valid Everything instance name.".into());
+    }
+    let mut pattern = String::from("folder: !attrib:0x400");
+    if !visibility.show_hidden { pattern.push_str(" !attrib:h"); }
+    if !visibility.show_system { pattern.push_str(" !attrib:s"); }
+    let query = Query {
+        everything: Some(pattern),
+        everything_instance: (!instance.is_empty()).then(|| instance.to_owned()),
+        uncapped_everything: true,
+        include_dirs: true,
+        ..Default::default()
+    };
+    let mut folders = Vec::new();
+    run_search(&[root.to_owned()], &query, cancel, &AtomicU64::default(), |batch| folders.extend(batch))?;
+    Ok(folders)
+}
+
 fn walk_search(roots: &[PathBuf], q: &Query, cancel: &AtomicBool, scanned: &AtomicU64,
     office: bool, mut archive_candidate: impl FnMut(&Path), mut emit: impl FnMut(Vec<PathBuf>),
 ) -> Result<(), String> {
     use std::os::windows::fs::MetadataExt;
     let matcher = q.text_matcher()?;
-    let content = q.content.as_ref().map(|predicate| {
-        let reader = crate::plugins::content::Reader::open(&predicate.plugin).map_err(|error| error.to_string())?;
-        if !reader.fields.iter().any(|field| field.name.eq_ignore_ascii_case(&predicate.field.field)
-            && predicate.field.unit.as_ref().is_none_or(|unit| field.units.iter().any(|known| known.eq_ignore_ascii_case(unit))))
-        {
-            return Err("The configured WDX field or unit is unavailable.".to_owned());
+    use crate::plugins::content::{Comparison, Reader};
+    let mut readers = std::collections::HashMap::new();
+    let mut content = Vec::new();
+    for predicate in &q.content {
+        use std::collections::hash_map::Entry;
+        if let Some(plugin) = &predicate.plugin {
+            let reader = match readers.entry(&plugin.path) {
+                Entry::Vacant(slot) => slot.insert(Reader::open(plugin).map_err(|error| error.to_string())?),
+                Entry::Occupied(slot) => slot.into_mut(),
+            };
+            if !reader.fields.iter().any(|field| field.name.eq_ignore_ascii_case(&predicate.field.field)
+                && predicate.field.unit.as_ref().is_none_or(|unit| field.units.iter().any(|known| known.eq_ignore_ascii_case(unit))))
+            {
+                return Err("The configured WDX field or unit is unavailable.".to_owned());
+            }
         }
-        Ok((predicate, reader))
-    }).transpose()?;
+        let regex = (predicate.op == Comparison::Regex).then(|| crate::tc_regex::build(&predicate.value, true)).transpose()
+            .map_err(|error| format!("Invalid content field expression: {error}"))?;
+        content.push((predicate, regex));
+    }
     let office_matcher = if office {
         let mut adjusted = q.clone();
         adjusted.encodings = 0;
@@ -991,6 +1104,8 @@ fn walk_search(roots: &[PathBuf], q: &Query, cancel: &AtomicBool, scanned: &Atom
         None
     };
     if let Some(search) = &q.everything {
+        let global = [PathBuf::new()];
+        let roots = if q.everything_global { &global[..] } else { roots };
         if let Some(root) = roots.iter().find(|p| !p.as_os_str().is_empty() && !p.is_dir()) {
             return Err(format!("Invalid search folder: {}", root.display()));
         }
@@ -1015,10 +1130,17 @@ fn walk_search(roots: &[PathBuf], q: &Query, cancel: &AtomicBool, scanned: &Atom
         } else {
             q.accepts(path, meta, matcher.as_ref(), cancel)
         };
-        ordinary && content.as_ref().is_none_or(|(predicate, reader)| {
-            reader.get(path, &predicate.field, cancel)
-                .is_ok_and(|value| value.is_some_and(|value| predicate.op.matches(&value, &predicate.value)))
-        })
+        let mut matches = content.iter().map(|(predicate, regex)| {
+            let value = match &predicate.plugin {
+                Some(plugin) => readers[&plugin.path].get(path, &predicate.field, cancel).ok().flatten(),
+                None => predicate.field.builtin_value(path, meta),
+            };
+            value.is_some_and(|value| match regex {
+                Some(regex) => regex.is_match(&value.to_string()).unwrap_or_default(),
+                None => predicate.op.matches(&value, &predicate.value),
+            })
+        });
+        ordinary && (content.is_empty() || if q.content_any { matches.any(|matched| matched) } else { matches.all(|matched| matched) })
     };
     for root in roots {
         if cancel.load(Ordering::Relaxed) {
@@ -1090,6 +1212,7 @@ fn walk_search(roots: &[PathBuf], q: &Query, cancel: &AtomicBool, scanned: &Atom
 pub enum TextMatcher {
     Bytes { needles: Vec<Vec<u8>>, case_sensitive: bool },
     Regex(regex::bytes::Regex),
+    Compatible(fancy_regex::Regex),
     Decoded(regex::Regex, usize),
     Pattern(regex::bytes::Regex, usize),
 }
@@ -1158,8 +1281,11 @@ impl TextMatcher {
 
     pub fn new(text: &str, case_sensitive: bool, regex: bool, whole_words: bool) -> Result<TextMatcher, String> {
         if regex {
-            let pat = if case_sensitive { text.to_string() } else { format!("(?i){text}") };
-            return regex::bytes::Regex::new(&pat).map(TextMatcher::Regex).map_err(|e| e.to_string());
+            let pattern = crate::tc_regex::pattern(text);
+            return match regex::bytes::RegexBuilder::new(&pattern).case_insensitive(!case_sensitive).build() {
+                Ok(regex) => Ok(Self::Regex(regex)),
+                Err(_) => crate::tc_regex::build(text, case_sensitive).map(Self::Compatible),
+            };
         }
         if whole_words || (!case_sensitive && !text.is_ascii()) {
             let mut pattern = regex::escape(text);
@@ -1194,6 +1320,9 @@ impl TextMatcher {
         if let Self::Decoded(re, overlap) = self {
             return contains_decoded(&mut f, re, *overlap, cancel);
         }
+        if let Self::Compatible(re) = self {
+            return contains_compatible(&mut f, re, cancel);
+        }
         let overlap = match self {
             Self::Bytes { needles, .. } => needles.iter().map(Vec::len).max().unwrap_or(0),
             Self::Pattern(_, overlap) => *overlap,
@@ -1219,7 +1348,7 @@ impl TextMatcher {
 
     fn matches(&self, data: &[u8]) -> bool {
         match self {
-            TextMatcher::Decoded(..) => unreachable!("decoded text uses a separate stream"),
+            TextMatcher::Decoded(..) | TextMatcher::Compatible(_) => unreachable!("decoded text uses a separate stream"),
             TextMatcher::Regex(re) | TextMatcher::Pattern(re, _) => re.is_match(data),
             TextMatcher::Bytes { needles, case_sensitive } => {
                 let lowered;
@@ -1232,6 +1361,36 @@ impl TextMatcher {
                 needles.iter().any(|n| !n.is_empty() && hay.windows(n.len()).any(|w| w == n.as_slice()))
             }
         }
+    }
+}
+
+fn contains_compatible(file: &mut dyn Read, regex: &fancy_regex::Regex, cancel: &AtomicBool) -> std::io::Result<bool> {
+    use encoding_rs::{Encoding, UTF_8, WINDOWS_1252};
+    const LINE_LIMIT: usize = 1024 * 1024;
+    let mut buffer = vec![0; 64 * 1024];
+    let mut text = String::new();
+    let mut decoder = None;
+    loop {
+        if cancel.load(Ordering::Relaxed) { return Err(std::io::ErrorKind::Interrupted.into()); }
+        let n = file.read(&mut buffer)?;
+        let bytes = &buffer[..n];
+        let decoder = decoder.get_or_insert_with(|| {
+            let encoding = Encoding::for_bom(bytes).map(|(encoding, _)| encoding).unwrap_or_else(|| {
+                if std::str::from_utf8(bytes).is_err_and(|error| error.error_len().is_some()) { WINDOWS_1252 } else { UTF_8 }
+            });
+            encoding.new_decoder_with_bom_removal()
+        });
+        text.reserve(decoder.max_utf8_buffer_length(n).unwrap());
+        let (_, used, _) = decoder.decode_to_string(bytes, &mut text, n == 0);
+        debug_assert_eq!(used, n);
+        let end = if n == 0 { text.len() } else { text.rfind('\n').map_or(0, |index| index + 1) };
+        for line in text[..end].split_terminator(['\r', '\n']) {
+            if cancel.load(Ordering::Relaxed) { return Err(std::io::ErrorKind::Interrupted.into()); }
+            if regex.is_match(line).map_err(std::io::Error::other)? { return Ok(true); }
+        }
+        if n == 0 { return Ok(false); }
+        text.drain(..end);
+        if text.len() > LINE_LIMIT { return Err(std::io::Error::other("Line is too long for a backtracking search")); }
     }
 }
 
@@ -1298,30 +1457,76 @@ mod tests {
     #[test]
     fn search_matches_a_saved_unicode_wdx_field_in_the_requested_directory() {
         use crate::plugins::{Kind, Plugin, content::{Comparison, Predicate, Reference}, tests::build_fixture};
+        use criteria::ContentRule;
         let bin = tempfile::tempdir().unwrap();
         let dir = tempfile::tempdir().unwrap();
         let file = dir.path().join("Имя файла.txt");
         std::fs::write(&file, "").unwrap();
         std::fs::write(dir.path().join("other.bin"), "").unwrap();
         let plugin = Plugin { path: build_fixture(bin.path()), kind: Kind::Content, enabled: true };
-        let criteria = Criteria { pattern: "*.txt".into(), content_field: "[=fixture.Label.long]".into(),
-            content_op: Comparison::Contains, content_value: "пример".into(), ..Default::default() };
+        let criteria = Criteria { pattern: "*.txt".into(), content_rules: vec![
+            ContentRule { field: "[=fixture.Label.long]".into(), op: Comparison::Contains, value: "пример".into() },
+            ContentRule { field: "[=fixture.Label.long]".into(), op: Comparison::Regex, value: "^never matches$".into() },
+        ], ..Default::default() };
         let preset = Preset { name: "WDX".into(), criteria, start: None };
         let mut ini = crate::ini::Ini::default();
         preset.write(&mut ini, 0);
         assert_eq!(Preset::read(&ini), [preset.clone()]);
         let criteria = preset.criteria;
         let mut query = criteria.query().unwrap();
-        query.content = Some(Predicate { plugin, field: Reference::parse(&criteria.content_field).unwrap(),
-            op: criteria.content_op, value: criteria.content_value });
-        let mut hits = Vec::new();
-        run_search(&[dir.path().to_owned()], &query, &AtomicBool::new(false), &AtomicU64::new(0), |batch| hits.extend(batch)).unwrap();
-        assert_eq!(hits, [file]);
+        query.content = criteria.active_content_rules().map(|rule| Predicate {
+            plugin: Some(plugin.clone()), field: Reference::parse(&rule.field).unwrap(), op: rule.op, value: rule.value.clone(),
+        }).collect();
+        let find = |query: &Query| {
+            let mut hits = Vec::new();
+            run_search(&[dir.path().to_owned()], query, &AtomicBool::new(false), &AtomicU64::new(0), |batch| hits.extend(batch)).unwrap();
+            hits
+        };
+        assert!(find(&query).is_empty());
+        query.content_any = true;
+        assert_eq!(find(&query), [file]);
+
+        let mut legacy = crate::ini::Ini::default();
+        legacy.set("FindPreset0", "Name", "Legacy");
+        legacy.set("FindPreset0", "WdxField", "[=fixture.Label.long]");
+        legacy.set("FindPreset0", "WdxCompare", 2);
+        legacy.set("FindPreset0", "WdxValue", "пример");
+        assert_eq!(Preset::read(&legacy)[0].criteria.content_rules, criteria.content_rules[..1]);
     }
 
     fn results_frame(search: &mut SearchWindow, ctx: &egui::Context, events: Vec<egui::Event>) -> egui::FullOutput {
         let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(780.0, 620.0));
         search_frame(search, ctx, screen, events)
+    }
+
+    #[test]
+    fn search_mixes_builtin_and_wdx_fields_and_validates_units() {
+        use crate::plugins::{Kind, Plugin, content::Comparison, tests::build_fixture};
+        use criteria::ContentRule;
+        let bin = tempfile::tempdir().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("отчет.txt");
+        std::fs::write(&file, vec![0; 1536]).unwrap();
+        std::fs::write(dir.path().join("short.txt"), b"short").unwrap();
+        let mut search = SearchWindow::new(Location::fs(dir.path()), Vec::new(), Palette::light());
+        search.plugins.push(Plugin { path: build_fixture(bin.path()), kind: Kind::Content, enabled: true });
+        search.criteria.content_rules = vec![
+            ContentRule { field: "[=tc.size.kbytes]".into(), op: Comparison::GreaterEqual, value: "1.5".into() },
+            ContentRule { field: "[=fixture.Label.long]".into(), op: Comparison::Contains, value: "пример".into() },
+        ];
+        let ctx = egui::Context::default();
+        search.launch_search(&ctx);
+        let start = std::time::Instant::now();
+        while search.running.is_some() {
+            search.poll();
+            assert!(start.elapsed() < std::time::Duration::from_secs(5), "{}", search.status);
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert_eq!(search.results, [file]);
+        search.criteria.content_rules[0].field = "[=tc.size.unknown]".into();
+        search.launch_search(&ctx);
+        assert!(search.running.is_none());
+        assert!(search.status.contains("field or unit"), "{}", search.status);
     }
 
     fn search_frame(search: &mut SearchWindow, ctx: &egui::Context, screen: egui::Rect, events: Vec<egui::Event>) -> egui::FullOutput {
@@ -1703,6 +1908,28 @@ mod tests {
     }
 
     #[test]
+    fn everything_prefixes_override_the_checkbox_and_preserve_scope() {
+        let global = Criteria { pattern: "EV:ext:rs case:Foo".into(), name_regex: true, depth: Some(2), ..Default::default() }.query().unwrap();
+        assert_eq!(global.everything.as_deref(), Some("ext:rs case:Foo"));
+        assert!(global.everything_global && global.name_regex.is_none() && global.cap_results());
+        let limited = Criteria { pattern: "ed:ext:rs".into(), depth: Some(2), ..Default::default() }.query().unwrap();
+        assert_eq!(limited.everything.as_deref(), Some("ext:rs"));
+        assert!(!limited.everything_global && !limited.cap_results());
+        assert!(Criteria { pattern: "ed: ".into(), ..Default::default() }.query().is_err());
+    }
+
+    #[test]
+    fn backtracking_text_search_reads_utf16_and_names_use_capture_references() {
+        let matcher = TextMatcher::new(r"(эхо) \1(?=!)", true, true, false).unwrap();
+        let mut bytes = vec![0xff, 0xfe];
+        bytes.extend("первая строка\r\nэхо эхо!".encode_utf16().flat_map(u16::to_le_bytes));
+        assert!(matcher.reader_contains(&mut &bytes[..], &AtomicBool::new(false)).unwrap());
+        let query = Criteria { pattern: r"(?i)^(ab)\1\.txt$".into(), name_regex: true, ..Default::default() }.query().unwrap();
+        assert!(query.matches_name("abab.txt", false));
+        assert!(!query.matches_name("abcd.txt", false));
+    }
+
+    #[test]
     fn es_command_line() {
         let q = everything_query();
         let base = ["-cp", "65001", "-txt", "-no-header", "-no-double-quote"];
@@ -1755,6 +1982,18 @@ mod tests {
         let (lines, result) = through_es(&everything_query(), &[PathBuf::new()], "unicode");
         result.unwrap();
         assert_eq!(lines, [r"C:\fake\åäö fil.txt", r"C:\fake\Привет.txt", r"C:\fake\日本語😀.txt"]);
+    }
+
+    #[test]
+    fn es_applies_depth_before_reporting_and_quotes_explicit_instance_names() {
+        let scoped = Query { depth: Some(1), ..everything_query() };
+        let (lines, result) = through_es(&scoped, &[PathBuf::from(r"C:\fake")],
+            r"list:C:\FAKE\a.txt;C:\fake\deep\b.txt;C:\fake\deep\deeper\c.txt;C:\fakes\d.txt");
+        result.unwrap();
+        assert_eq!(lines, [r"C:\FAKE\a.txt", r"C:\fake\deep\b.txt"]);
+        let named = Query { everything_instance: Some("Projects and Work".into()), ..everything_query() };
+        assert_eq!(through_es(&named, &[PathBuf::new()], "show-instance").0, ["Projects and Work"]);
+        assert_eq!(through_es(&named, &[PathBuf::new()], "alpha-only").1.unwrap_err(), "Everything is not running.");
     }
 
     #[test]

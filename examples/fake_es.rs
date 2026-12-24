@@ -98,6 +98,8 @@ fn main() {
             std::process::exit(8);
         }
         lines.push(r"C:\fake\from 1.5a.txt".to_string());
+    } else if search == "show-instance" {
+        lines.push(instance.unwrap_or_default());
     } else if search == "hang" {
         std::thread::sleep(std::time::Duration::from_secs(60));
     } else if search.starts_with("echo:") {

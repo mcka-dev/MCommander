@@ -60,7 +60,7 @@ pub fn draw(app: &mut App, ui: &mut Ui) {
     }
     let pal = app.pal.clone();
     app.bar_areas = [Rect::NOTHING; 2];
-    app.tree_rects = [Rect::NOTHING; 2];
+    app.tree_rects = [Rect::NOTHING; 4];
     egui::Panel::top("menubar")
         .frame(egui::Frame::new().fill(pal.bar).inner_margin(egui::Margin::symmetric(2, 1)))
         .show(ui, |ui| menu_bar(app, ui));
@@ -155,6 +155,7 @@ pub fn checked(app: &App, cmd: &Cmd) -> Option<bool> {
     let tab = app.atab();
     Some(match cmd {
         Cmd::Brief => tab.view == ViewMode::Brief,
+        Cmd::PanelTree(panel) => app.tab(panel.side(app.active)).view == ViewMode::Tree,
         Cmd::Full => tab.view == ViewMode::Full,
         Cmd::Thumbnails => tab.view == ViewMode::Thumbs,
         Cmd::SortBy(c) => tab.sort.column == *c,
@@ -179,7 +180,7 @@ pub fn checked(app: &App, cmd: &Cmd) -> Option<bool> {
 }
 
 fn menu_bar(app: &mut App, ui: &mut Ui) {
-    let mut rects = Vec::new();
+    let mut rects = vec![Rect::NOTHING; app.menu_count()];
     let (fnt, color) = (font(app), app.pal.text);
     let open = app.popup.as_ref().and_then(|popup| popup.menu);
     let focused = open.or(app.menu_focus);
@@ -187,8 +188,8 @@ fn menu_bar(app: &mut App, ui: &mut Ui) {
     let show_cues = app.menu_focus.is_some() || (alt && (open.is_some() || app.main_input_available()));
     let moving = ui.input(|i| i.pointer.delta() != egui::Vec2::ZERO && !i.pointer.any_down() && !i.pointer.any_released());
     let mut target = None;
-    let mut heading = |ui: &mut Ui, title, index| {
-        let label = accel_title(title, index, &fnt, color, show_cues);
+    let mut heading = |ui: &mut Ui, title, index, mnemonic| {
+        let label = accel_title(title, mnemonic, &fnt, color, show_cues);
         let selected = focused == Some(index);
         let response = ui.add(egui::Button::new(label).selected(selected).frame_when_inactive(selected));
         if response.clicked() {
@@ -196,17 +197,28 @@ fn menu_bar(app: &mut App, ui: &mut Ui) {
         } else if open.is_some_and(|open| open != index) && response.hovered() && moving {
             target = Some((index, false));
         }
-        rects.push(response.rect);
+        rects[index] = response.rect;
     };
     egui::MenuBar::new().ui(ui, |ui| {
         ui.spacing_mut().button_padding = vec2(7.0, 2.0);
-        for (index, (title, _)) in commands::main_menu().into_iter().enumerate() {
-            heading(ui, app.cfg.language.heading(index, title), index);
+        if let Some(layout) = &app.custom_menu {
+            for (index, menu) in layout.0.iter().enumerate().filter(|(_, menu)| !menu.align_right) {
+                heading(ui, &menu.label.text, index, menu.label.mnemonic);
+            }
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                for (index, menu) in layout.0.iter().enumerate().rev().filter(|(_, menu)| menu.align_right) {
+                    heading(ui, &menu.label.text, index, menu.label.mnemonic);
+                }
+            });
+        } else {
+            for (index, (title, _)) in commands::main_menu().into_iter().enumerate() {
+                heading(ui, app.cfg.language.heading(index, title), index, "fmcnwosh".chars().nth(index));
+            }
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let index = commands::MENU_COUNT - 1;
+                heading(ui, app.cfg.language.heading(index, "Help"), index, Some('h'));
+            });
         }
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            let index = commands::MENU_COUNT - 1;
-            heading(ui, app.cfg.language.heading(index, "Help"), index);
-        });
     });
     app.menu_rects = rects;
     if let Some((index, clicked)) = target {
@@ -222,13 +234,12 @@ fn menu_bar(app: &mut App, ui: &mut Ui) {
 }
 
 /// Menu title with its Alt accelerator underlined, like Windows menus ("Sho_w").
-fn accel_title(title: &str, menu_index: usize, font: &FontId, color: Color32, show_cues: bool) -> egui::text::LayoutJob {
+fn accel_title(title: &str, mnemonic: Option<char>, font: &FontId, color: Color32, show_cues: bool) -> egui::text::LayoutJob {
     use egui::text::{LayoutJob, TextFormat};
-    let accel = "fmcnwosh".chars().nth(menu_index).unwrap_or(' ');
     let plain = TextFormat { font_id: font.clone(), color, ..Default::default() };
     let underlined = TextFormat { underline: Stroke::new(1.0, color), ..plain.clone() };
     let mut job = LayoutJob::default();
-    match title.char_indices().find(|(_, c)| show_cues && c.to_ascii_lowercase() == accel) {
+    match title.char_indices().find(|(_, c)| show_cues && Some(c.to_ascii_lowercase()) == mnemonic) {
         Some((i, c)) => {
             job.append(&title[..i], 0.0, plain.clone());
             job.append(&title[i..i + c.len_utf8()], 0.0, underlined);
@@ -481,6 +492,8 @@ fn draw_half(app: &mut App, ui: &mut Ui, rect: Rect, side: Side) {
     ui.painter().rect_stroke(body, 0.0, Stroke::new(1.0, pal.border), StrokeKind::Outside);
     if app.quick_view && side != app.active {
         quick_view(app, ui, body);
+    } else if app.tab(side).view == ViewMode::Tree {
+        crate::septree::draw(app, ui, body, 2 + side.index(), side);
     } else {
         file_list(app, ui, body, side);
     }
@@ -1296,7 +1309,7 @@ fn file_list(app: &mut App, ui: &mut Ui, body: Rect, side: Side) {
     let trows = cells_in(rect.height(), cell.y);
     let mut tcols = cells_in(rect.width(), cell.x);
     let vscroll = match view {
-        ViewMode::Full | ViewMode::Custom(_) => n > rows,
+        ViewMode::Full | ViewMode::Custom(_) | ViewMode::Tree => n > rows,
         ViewMode::Thumbs => n.div_ceil(tcols) > trows,
         ViewMode::Brief => false,
     };
@@ -1337,7 +1350,7 @@ fn file_list(app: &mut App, ui: &mut Ui, body: Rect, side: Side) {
         (0.0, 0.0, 0)
     };
     let max_top = match view {
-        ViewMode::Full | ViewMode::Custom(_) => n.saturating_sub(rows),
+        ViewMode::Full | ViewMode::Custom(_) | ViewMode::Tree => n.saturating_sub(rows),
         ViewMode::Brief => n.div_ceil(rows).saturating_sub(ncols_vis) * rows,
         ViewMode::Thumbs => n.div_ceil(tcols).saturating_sub(trows) * tcols,
     };
@@ -1353,7 +1366,7 @@ fn file_list(app: &mut App, ui: &mut Ui, body: Rect, side: Side) {
         tab.grid_cols = if view == ViewMode::Thumbs { tcols } else { ncols_vis };
         if tab.follow_cursor {
             match view {
-                ViewMode::Full | ViewMode::Custom(_) => {
+                ViewMode::Full | ViewMode::Custom(_) | ViewMode::Tree => {
                     if tab.cursor < tab.top {
                         tab.top = tab.cursor;
                     } else if tab.cursor >= tab.top + rows {
@@ -1391,7 +1404,7 @@ fn file_list(app: &mut App, ui: &mut Ui, body: Rect, side: Side) {
         if lines != 0 {
             let tab = app.tab_mut(side);
             let step = match view {
-                ViewMode::Full | ViewMode::Custom(_) => lines.unsigned_abs(),
+                ViewMode::Full | ViewMode::Custom(_) | ViewMode::Tree => lines.unsigned_abs(),
                 ViewMode::Brief => lines.unsigned_abs() * rows,
                 // One grid row per wheel notch (three "lines").
                 ViewMode::Thumbs => lines.unsigned_abs().div_ceil(3) * tcols,
@@ -1407,7 +1420,7 @@ fn file_list(app: &mut App, ui: &mut Ui, body: Rect, side: Side) {
         }
         let row = ((p.y - list_rect.top()) / rh).floor() as usize;
         let i = match view {
-            ViewMode::Full | ViewMode::Custom(_) => top + row,
+            ViewMode::Full | ViewMode::Custom(_) | ViewMode::Tree => top + row,
             ViewMode::Brief => {
                 let col = ((p.x - list_rect.left()) / col_w).floor() as usize;
                 if row >= rows || col >= ncols_vis {
@@ -1546,7 +1559,7 @@ fn file_list(app: &mut App, ui: &mut Ui, body: Rect, side: Side) {
     let cols = columns(app, list_rect.width(), side);
     let loc = app.tab(side).loc.clone();
     let visible_count = match view {
-        ViewMode::Full | ViewMode::Custom(_) => rows + 1,
+        ViewMode::Full | ViewMode::Custom(_) | ViewMode::Tree => rows + 1,
         ViewMode::Brief => rows * ncols_vis,
         ViewMode::Thumbs => tcols * (trows + 1),
     };
@@ -1579,7 +1592,7 @@ fn file_list(app: &mut App, ui: &mut Ui, body: Rect, side: Side) {
             continue;
         }
         let (row_rect, name_w) = match view {
-            ViewMode::Full | ViewMode::Custom(_) => {
+            ViewMode::Full | ViewMode::Custom(_) | ViewMode::Tree => {
                 let y = list_rect.top() + (i - top) as f32 * rh;
                 let name_width = if custom.is_some() { custom_name_width } else { cols[0] + cols[1] };
                 (Rect::from_min_size(pos2(list_rect.left(), y), vec2(list_rect.width(), rh)), name_width)
@@ -1664,13 +1677,13 @@ fn file_list(app: &mut App, ui: &mut Ui, body: Rect, side: Side) {
     // Inline rename editor.
     if let Some(r) = app.rename.as_mut().filter(|r| r.side == side) {
         let page_size = match view {
-            ViewMode::Full | ViewMode::Custom(_) => rows,
+            ViewMode::Full | ViewMode::Custom(_) | ViewMode::Tree => rows,
             ViewMode::Brief => rows * ncols_vis,
             ViewMode::Thumbs => trows * tcols,
         };
         if (top..top + page_size).contains(&r.index) {
             let row_rect = match view {
-                ViewMode::Full | ViewMode::Custom(_) => {
+                ViewMode::Full | ViewMode::Custom(_) | ViewMode::Tree => {
                     let width = if custom.is_some() { custom_name_width } else { cols[0] + cols[1] };
                     Rect::from_min_size(pos2(list_rect.left() + 21.0, list_rect.top() + (r.index - top) as f32 * rh - 1.0), vec2(width.min(list_rect.width()) - 22.0, rh + 2.0))
                 }
@@ -1733,7 +1746,7 @@ fn file_list(app: &mut App, ui: &mut Ui, body: Rect, side: Side) {
     // `unit` = entries per scroll step (a row, a column or a grid row).
     let vtrack = Rect::from_min_max(pos2(list_rect.right(), rect.top()), pos2(rect.right(), list_rect.bottom()));
     match view {
-        ViewMode::Full | ViewMode::Custom(_) if vscroll => scrollbar(app, ui, vtrack, side, n, rows, true, 1),
+        ViewMode::Full | ViewMode::Custom(_) | ViewMode::Tree if vscroll => scrollbar(app, ui, vtrack, side, n, rows, true, 1),
         ViewMode::Thumbs if vscroll => scrollbar(app, ui, vtrack, side, n.div_ceil(tcols), trows, true, tcols),
         ViewMode::Brief if hscroll => {
             let track = Rect::from_min_max(pos2(rect.left(), list_rect.bottom()), rect.max);
@@ -1844,7 +1857,7 @@ fn right_button_select(app: &mut App, ui: &Ui, side: Side, list_rect: Rect, inde
             _ => (p.y < list_rect.top(), p.y > list_rect.bottom()),
         };
         let step = match tab.view {
-            ViewMode::Full | ViewMode::Custom(_) => 1,
+            ViewMode::Full | ViewMode::Custom(_) | ViewMode::Tree => 1,
             ViewMode::Brief => tab.page_rows.max(1),
             ViewMode::Thumbs => tab.grid_cols.max(1),
         };
@@ -2464,6 +2477,19 @@ fn handle_external_drop(app: &mut App, ui: &mut Ui) {
 // ---- popup menu (hotlist, history, drives, context) --------------------------------------
 
 pub fn draw_popup(app: &mut App, ctx: &egui::Context) {
+    if app.custom_menu.is_some() && app.popup.as_ref().is_some_and(|popup| popup.menu.is_some()) {
+        let command = ctx.input(|input| input.events.iter().find_map(|event| match event {
+            egui::Event::Key { key, modifiers, pressed: true, repeat: false, .. } if modifiers.is_none() => app.custom_menu_mnemonic(*key),
+            _ => None,
+        }));
+        if let Some(command) = command {
+            app.popup = None;
+            app.menu_focus = None;
+            app.pending.push(command);
+            return;
+        }
+    }
+    let menu_count = app.menu_count();
     let Some(popup) = &mut app.popup else { return };
     let mut layout = crate::menu::Layout::new(ctx);
     let n = popup.items.len();
@@ -2482,10 +2508,18 @@ pub fn draw_popup(app: &mut App, ctx: &egui::Context) {
     });
     // Main menus: Left/Right move to the neighbouring menu.
     if let (Some(m), true) = (popup.menu, left || right) {
-        let n = crate::commands::MENU_COUNT;
-        let next = if right { (m + 1) % n } else { (m + n - 1) % n };
+        let command = if left && !popup.menu_route.is_empty() {
+            let mut up = popup.menu_route.clone();
+            up.pop();
+            Cmd::CustomMenuBranch(m, up)
+        } else if right && let Some(command @ Cmd::CustomMenuBranch(..)) = popup.items.get(popup.sel).and_then(|row| row.cmd.clone()) {
+            command
+        } else {
+            let next = if right { (m + 1) % menu_count } else { (m + menu_count - 1) % menu_count };
+            Cmd::MenuOpen(next)
+        };
         app.popup = None;
-        app.pending.push(Cmd::MenuOpen(next));
+        app.pending.push(command);
         return;
     }
     let selectable = |i: usize, items: &[crate::app::PopupItem]| items[i].cmd.is_some();
@@ -3480,6 +3514,152 @@ mod tests {
 
     fn draw_frame(app: &mut App, ctx: &egui::Context, events: Vec<egui::Event>) -> egui::FullOutput {
         render_frame(app, ctx, egui::RawInput { events, ..Default::default() })
+    }
+
+    #[test]
+    fn save_on_exit_preferences_preserve_previous_state_until_manual_save() {
+        let temp = tempfile::tempdir().unwrap();
+        let folder = temp.path().join("новая папка");
+        std::fs::create_dir(&folder).unwrap();
+        let (mut app, ctx) = test_app(temp.path(), ViewMode::Brief);
+        app.cfg.cmd_history.push("echo previous".into());
+        app.save_config();
+
+        app.go(Side::Right, Location::fs(&folder), None);
+        app.tab_mut(Side::Right).view = ViewMode::Thumbs;
+        app.cfg.cmd_history = vec!["echo current".into()];
+        app.cfg.save_directories = false;
+        app.cfg.save_panels = false;
+        app.cfg.save_command_lines = false;
+        app.save_config();
+        let before = crate::config::Config::load(app.cfg.file.clone());
+        assert_eq!(before.right.tabs, [temp.path().to_string_lossy()]);
+        assert_eq!(before.right.view, ViewMode::Full);
+        assert_eq!(before.cmd_history, ["echo previous"]);
+        assert!(!before.save_directories && !before.save_panels && !before.save_command_lines);
+
+        app.cfg.save_panels = true;
+        app.save_config();
+        let updated = crate::config::Config::load(app.cfg.file.clone());
+        assert_eq!(updated.right.tabs, before.right.tabs);
+        assert_eq!(updated.right.view, ViewMode::Thumbs);
+        assert_eq!(updated.cmd_history, before.cmd_history);
+
+        app.exec(&ctx, Cmd::SaveSettings);
+        let manual = crate::config::Config::load(app.cfg.file.clone());
+        assert!(crate::septree::same(std::path::Path::new(&manual.right.tabs[0]), &folder));
+        assert_eq!(manual.cmd_history, ["echo current"]);
+    }
+
+    #[test]
+    fn standalone_tools_draw_in_the_root_window_without_the_main_menu() {
+        use crate::app::Standalone;
+        let dir = tempfile::tempdir().unwrap();
+        let folder = dir.path().to_string_lossy().into_owned();
+        let left = dir.path().join("left.txt");
+        let right = dir.path().join("right.txt");
+        std::fs::write(&left, "left").unwrap();
+        std::fs::write(&right, "right").unwrap();
+        let one = Some(left.to_string_lossy().into_owned());
+        let two = Some(right.to_string_lossy().into_owned());
+        for (tool, paths, label) in [
+            (Standalone::Compare, [one.clone(), two], "Compare"),
+            (Standalone::Find, [Some(folder.clone()), None], "Start search"),
+            (Standalone::Lister, [one, None], "1 Text"),
+            (Standalone::Sync, [Some(folder.clone()), Some(folder.clone())], "Compare"),
+        ] {
+            let (mut app, ctx) = test_app(dir.path(), ViewMode::Full);
+            app.start_standalone(&ctx, tool, paths, "");
+            draw_frame(&mut app, &ctx, vec![]);
+            let frame = draw_frame(&mut app, &ctx, vec![]);
+            assert!(app.menu_rects.is_empty());
+            dialog_label(&frame, label);
+            assert_eq!(frame.viewport_output.len(), 1);
+        }
+    }
+
+    #[test]
+    fn custom_main_menu_opens_nested_commands_with_alt_and_arrow_keys() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut app, ctx) = test_app(dir.path(), ViewMode::Brief);
+        app.atab_mut().view = ViewMode::Brief;
+        let path = dir.path().join("custom.mnu");
+        let source = b"POPUP \"&Tools\"\nPOPUP \"&View\"\nMENUITEM \"&Full\", 302\nMENUITEM \"Unknown\", cm_UnknownFutureCommand\nEND_POPUP\nEND_POPUP\nHELP_BREAK\nPOPUP \"&Help\"\nEND_POPUP\n";
+        std::fs::write(&path, source).unwrap();
+        app.cfg.main_menu_file = "custom.mnu".into();
+        app.custom_menu = crate::main_menu_file::Layout::from_setting(&app.cfg.main_menu_file, &app.cfg.file).unwrap();
+        let frame = draw_frame(&mut app, &ctx, vec![]);
+        dialog_label(&frame, "Tools");
+        let alt_t = egui::Event::Key { key: Key::T, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::ALT };
+        draw_frame(&mut app, &ctx, vec![alt_t]);
+        assert_eq!(app.popup.as_ref().unwrap().menu, Some(0));
+        draw_frame(&mut app, &ctx, dialog_key(Key::ArrowRight));
+        let popup = app.popup.as_ref().unwrap();
+        assert_eq!(popup.menu_route, [0]);
+        assert!(popup.items[1].cmd.is_none());
+        draw_frame(&mut app, &ctx, dialog_key(Key::F));
+        assert_eq!(app.atab().view, ViewMode::Full);
+        app.save_config();
+        let restored = crate::config::Config::load(app.cfg.file.clone());
+        assert_eq!(restored.main_menu_file, "custom.mnu");
+        assert_eq!(std::fs::read(&path).unwrap(), source);
+    }
+
+    #[test]
+    fn panel_tree_follows_the_other_drive_and_enter_opens_only_the_other_panel() {
+        use crate::commands::PanelRef;
+        let dir = tempfile::tempdir().unwrap();
+        let folder = dir.path().join("folder");
+        std::fs::create_dir(&folder).unwrap();
+        let (mut app, ctx) = test_app(dir.path(), ViewMode::Brief);
+        app.active = Side::Left;
+        app.exec(&ctx, Cmd::PanelTree(PanelRef::Source));
+        draw_frame(&mut app, &ctx, vec![]);
+        let index = 2 + Side::Left.index();
+        assert_eq!(app.focused_tree(), Some((index, Side::Left)));
+        assert!(app.tree_rects[index].is_positive());
+        assert!(app.trees[index].current.as_deref().is_some_and(|path| crate::septree::same(path, dir.path())));
+        app.trees[index].cursor = Some(folder.clone());
+        draw_frame(&mut app, &ctx, dialog_key(Key::Enter));
+        assert_eq!(app.tab(Side::Right).loc.fs_path(), Some(folder.as_path()));
+        assert_eq!(app.tab(Side::Left).loc.fs_path(), Some(dir.path()));
+        assert_eq!(app.active, Side::Left);
+        app.exec(&ctx, Cmd::Full);
+        assert!(app.focused_tree().is_none());
+    }
+
+    #[test]
+    fn directory_history_keeps_brief_visits_for_the_full_list_and_restores_them_from_ini() {
+        let dir = tempfile::tempdir().unwrap();
+        let brief = dir.path().join("brief");
+        let used = dir.path().join("used");
+        std::fs::create_dir(&brief).unwrap();
+        std::fs::create_dir(&used).unwrap();
+        let (mut app, ctx) = test_app(dir.path(), ViewMode::Brief);
+        app.cfg.history_settings.thin = true;
+        app.cfg.history_settings.milliseconds = 0;
+        app.go(Side::Right, Location::fs(&brief), None);
+        app.go(Side::Right, Location::fs(&used), None);
+        app.atab_mut().history_used();
+        app.go(Side::Right, Location::fs(dir.path()), None);
+
+        app.exec(&ctx, Cmd::HistoryMenu);
+        let visible = |app: &App, suffix: &str| app.popup.as_ref().unwrap().items.iter().any(|row| row.label.ends_with(suffix));
+        assert!(visible(&app, "used\\"));
+        assert!(!visible(&app, "brief\\"));
+        app.exec(&ctx, Cmd::HistoryMenuAll);
+        assert!(visible(&app, "brief\\"));
+
+        app.cfg.directory_history = app.snapshot_directory_history(&app.cfg.history_settings);
+        app.save_config();
+        let restored = crate::config::Config::load(app.cfg.file.clone());
+        assert_eq!(restored.directory_history, app.cfg.directory_history);
+        let opts = crate::app::Options { config: restored.file.clone(), left: None, right: None, steps: Default::default() };
+        let mut restored = App::new(&eframe::CreationContext::_new_kittest(ctx.clone()), restored, opts);
+        restored.exec(&ctx, Cmd::HistoryMenu);
+        assert!(visible(&restored, "used\\") && !visible(&restored, "brief\\"));
+        restored.exec(&ctx, Cmd::HistoryMenuAll);
+        assert!(visible(&restored, "brief\\"));
     }
 
     #[test]

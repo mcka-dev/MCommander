@@ -520,9 +520,14 @@ pub fn draw(app: &mut App, ui: &mut Ui, rect: Rect, t: usize, side: Side) {
     let pal = app.pal.clone();
     let rh = crate::ui::row_height(app);
     let fnt = FontId::proportional(app.cfg.font_size);
-    let roots = app.tree_roots();
+    let replaced_panel = t >= 2;
+    let destination = if replaced_panel { side.other() } else { side };
+    let mut roots = app.tree_roots();
     let focused = app.focused_tree() == Some((t, side));
-    let dir = app.tab(side).loc.host_dir().filter(|_| !matches!(app.tab(side).loc, Location::Results { .. }));
+    let dir = app.tab(destination).loc.host_dir().filter(|_| !matches!(app.tab(destination).loc, Location::Results { .. }));
+    if replaced_panel && let Some(path) = &dir {
+        roots.retain(|root| within(path, &root.path));
+    }
     let (visibility, brackets) = (app.list_opts(), app.cfg.dir_brackets);
     let dragging = app.drag.as_ref().is_some_and(|d| d.active);
 
@@ -631,11 +636,11 @@ pub fn draw(app: &mut App, ui: &mut Ui, rect: Rect, t: usize, side: Side) {
                 } else {
                     tree.cursor = Some(row.path.clone());
                     tree.open_at = None;
-                    open = Some(row.path.clone());
+                    if !replaced_panel { open = Some(row.path.clone()); }
                 }
             }
             if resp.double_clicked() && !on_expander {
-                tree.toggle(&row.path);
+                if replaced_panel { open = Some(row.path.clone()); } else { tree.toggle(&row.path); }
             }
             if resp.secondary_clicked() {
                 tree.cursor = Some(row.path.clone());
@@ -729,14 +734,14 @@ pub fn draw(app: &mut App, ui: &mut Ui, rect: Rect, t: usize, side: Side) {
 
     if focus {
         app.active = side;
-        app.focus = crate::app::MainFocus::Tree;
+        app.focus = if replaced_panel { crate::app::MainFocus::Panel } else { crate::app::MainFocus::Tree };
         app.quick = None;
         if app.rename.is_some() {
             app.finish_rename(true);
         }
     }
     if let Some(p) = open {
-        app.tree_open(side, &p);
+        app.tree_open(destination, &p);
     }
     if let Some((path, start)) = drag {
         // Drag a folder to a panel, another tree folder or out to Explorer.

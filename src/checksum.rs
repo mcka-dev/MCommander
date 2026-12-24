@@ -12,18 +12,35 @@ pub(crate) enum Algorithm {
     Crc32,
     Md5,
     Sha1,
+    Sha224,
     Sha256,
+    Sha384,
+    Sha512,
+    Sha3_224,
+    Sha3_256,
+    Sha3_384,
+    Sha3_512,
+    Blake3,
 }
 
 impl Algorithm {
-    pub(crate) const ALL: [Self; 4] = [Self::Crc32, Self::Md5, Self::Sha1, Self::Sha256];
+    pub(crate) const ALL: [Self; 12] = [Self::Crc32, Self::Md5, Self::Sha1, Self::Sha224, Self::Sha256,
+        Self::Sha384, Self::Sha512, Self::Sha3_224, Self::Sha3_256, Self::Sha3_384, Self::Sha3_512, Self::Blake3];
 
     pub(crate) fn label(self) -> &'static str {
         match self {
             Self::Crc32 => "CRC32",
             Self::Md5 => "MD5",
             Self::Sha1 => "SHA-1",
+            Self::Sha224 => "SHA-224",
             Self::Sha256 => "SHA-256",
+            Self::Sha384 => "SHA-384",
+            Self::Sha512 => "SHA-512",
+            Self::Sha3_224 => "SHA3-224",
+            Self::Sha3_256 => "SHA3-256",
+            Self::Sha3_384 => "SHA3-384",
+            Self::Sha3_512 => "SHA3-512",
+            Self::Blake3 => "BLAKE3",
         }
     }
 
@@ -32,7 +49,15 @@ impl Algorithm {
             Self::Crc32 => "sfv",
             Self::Md5 => "md5",
             Self::Sha1 => "sha1",
+            Self::Sha224 => "sha224",
             Self::Sha256 => "sha256",
+            Self::Sha384 => "sha384",
+            Self::Sha512 => "sha512",
+            Self::Sha3_224 => "sha3_224",
+            Self::Sha3_256 => "sha3_256",
+            Self::Sha3_384 => "sha3_384",
+            Self::Sha3_512 => "sha3_512",
+            Self::Blake3 => "blake3",
         }
     }
 
@@ -41,7 +66,15 @@ impl Algorithm {
             Self::Crc32 => "CRC32 (",
             Self::Md5 => "MD5 (",
             Self::Sha1 => "SHA1 (",
+            Self::Sha224 => "SHA224 (",
             Self::Sha256 => "SHA256 (",
+            Self::Sha384 => "SHA384 (",
+            Self::Sha512 => "SHA512 (",
+            Self::Sha3_224 => "SHA3-224 (",
+            Self::Sha3_256 => "SHA3-256 (",
+            Self::Sha3_384 => "SHA3-384 (",
+            Self::Sha3_512 => "SHA3-512 (",
+            Self::Blake3 => "BLAKE3 (",
         }
     }
 
@@ -50,20 +83,28 @@ impl Algorithm {
             Self::Crc32 => 8,
             Self::Md5 => 32,
             Self::Sha1 => 40,
-            Self::Sha256 => 64,
+            Self::Sha224 | Self::Sha3_224 => 56,
+            Self::Sha256 | Self::Sha3_256 | Self::Blake3 => 64,
+            Self::Sha384 | Self::Sha3_384 => 96,
+            Self::Sha512 | Self::Sha3_512 => 128,
         };
         value.len() == digits && value.bytes().all(|b| b.is_ascii_hexdigit())
     }
 
     pub(crate) fn from_manifest(path: &Path) -> Option<Self> {
         if let Some(ext) = path.extension()
-            && let Some(algorithm) = Self::ALL.into_iter().find(|algorithm| ext.eq_ignore_ascii_case(algorithm.extension()))
+            && let Some(algorithm) = Self::ALL.into_iter().find(|algorithm| {
+                ext.eq_ignore_ascii_case(algorithm.extension()) || (algorithm.extension().contains('_')
+                    && ext.eq_ignore_ascii_case(&algorithm.extension().replace('_', "-")))
+            })
         {
             return Some(algorithm);
         }
         let name = path.file_name()?;
-        [("MD5SUMS", Self::Md5), ("md5sum.txt", Self::Md5), ("SHA1SUMS", Self::Sha1), ("SHA256SUMS", Self::Sha256)]
-            .into_iter().find_map(|(candidate, algorithm)| name.eq_ignore_ascii_case(candidate).then_some(algorithm))
+        if name.eq_ignore_ascii_case("md5sum.txt") { return Some(Self::Md5); }
+        if path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("b3")) { return Some(Self::Blake3); }
+        Self::ALL.into_iter().find(|algorithm| algorithm != &Self::Crc32
+            && name.eq_ignore_ascii_case(&format!("{}sums", algorithm.extension())))
     }
 
     pub(crate) fn manifest_line(self, name: &str, hash: &str) -> String {
@@ -120,6 +161,16 @@ impl Report {
 }
 
 pub(crate) fn hash_file(algorithm: Algorithm, path: &Path, cancel: Option<&AtomicBool>) -> io::Result<String> {
+    fn digest_sha2<D: Digest>(path: &Path, cancel: Option<&AtomicBool>) -> io::Result<String> {
+        let mut hash = D::new();
+        read_chunks(path, cancel, |bytes| hash.update(bytes))?;
+        Ok(digest_to_hex(&hash.finalize()))
+    }
+    fn digest_sha3<D: sha3::Digest>(path: &Path, cancel: Option<&AtomicBool>) -> io::Result<String> {
+        let mut hash = D::new();
+        read_chunks(path, cancel, |bytes| hash.update(bytes))?;
+        Ok(digest_to_hex(&hash.finalize()))
+    }
     match algorithm {
         Algorithm::Crc32 => {
             let mut hash = crc32fast::Hasher::new();
@@ -141,12 +192,26 @@ pub(crate) fn hash_file(algorithm: Algorithm, path: &Path, cancel: Option<&Atomi
             }
             Ok(hex)
         }
-        Algorithm::Sha256 => {
-            let mut hash = Sha256::new();
-            read_chunks(path, cancel, |bytes| hash.update(bytes))?;
-            Ok(format!("{:x}", hash.finalize()))
+        Algorithm::Sha224 => digest_sha2::<sha2::Sha224>(path, cancel),
+        Algorithm::Sha256 => digest_sha2::<Sha256>(path, cancel),
+        Algorithm::Sha384 => digest_sha2::<sha2::Sha384>(path, cancel),
+        Algorithm::Sha512 => digest_sha2::<sha2::Sha512>(path, cancel),
+        Algorithm::Sha3_224 => digest_sha3::<sha3::Sha3_224>(path, cancel),
+        Algorithm::Sha3_256 => digest_sha3::<sha3::Sha3_256>(path, cancel),
+        Algorithm::Sha3_384 => digest_sha3::<sha3::Sha3_384>(path, cancel),
+        Algorithm::Sha3_512 => digest_sha3::<sha3::Sha3_512>(path, cancel),
+        Algorithm::Blake3 => {
+            let mut hash = blake3::Hasher::new();
+            read_chunks(path, cancel, |bytes| { hash.update(bytes); })?;
+            Ok(hash.finalize().to_hex().to_string())
         }
     }
+}
+
+fn digest_to_hex(bytes: &[u8]) -> String {
+    let mut hex = String::with_capacity(bytes.len() * 2);
+    for byte in bytes { write!(hex, "{byte:02x}").unwrap(); }
+    hex
 }
 
 pub(crate) fn output_path(dir: &Path, files: &[PathBuf], algorithm: Algorithm) -> PathBuf {
@@ -157,11 +222,115 @@ pub(crate) fn output_path(dir: &Path, files: &[PathBuf], algorithm: Algorithm) -
     dir.join(name)
 }
 
-pub(crate) fn create_manifest(
-    dir: &Path, files: &[PathBuf], out: &Path, algorithm: Algorithm, replace: bool, cancel: &AtomicBool,
-) -> io::Result<usize> {
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum Group {
+    #[default]
+    Together,
+    ByFile,
+    ByDirectory,
+}
+
+#[derive(Default)]
+pub(crate) struct CreateOptions {
+    pub output: String,
+    pub group: Group,
+    pub unix: bool,
+    pub bom: bool,
+}
+
+pub(crate) fn create_manifests(
+    dir: &Path, inputs: &[PathBuf], algorithm: Algorithm, options: &CreateOptions, replace: bool, cancel: &AtomicBool,
+) -> io::Result<(usize, usize)> {
+    use std::collections::{BTreeMap, HashSet};
+    let mut files = Vec::new();
+    let mut pending = inputs.to_vec();
+    let mut seen = HashSet::new();
+    while let Some(path) = pending.pop() {
+        if cancel.load(Ordering::Relaxed) { return Err(io::ErrorKind::Interrupted.into()); }
+        if !seen.insert(path.clone()) { continue; }
+        let metadata = path.symlink_metadata().map_err(|error| io::Error::other(format!("{}: {error}", path.display())))?;
+        if crate::safe_output::is_reparse(&metadata) {
+            return Err(io::Error::other(format!("Cannot checksum a link: {}", path.display())));
+        }
+        if metadata.is_file() { files.push(path); }
+        else if metadata.is_dir() {
+            for entry in path.read_dir()? { pending.push(entry?.path()); }
+        }
+    }
+    files.sort();
+    if files.is_empty() { return Err(io::Error::other("No files to checksum")); }
+    let mut plan = BTreeMap::<PathBuf, Vec<PathBuf>>::new();
+    let typed = options.output.trim().trim_matches('"');
+    match options.group {
+        Group::Together => {
+            let output = if typed.is_empty() { output_path(dir, inputs, algorithm) } else { dir.join(typed) };
+            plan.insert(output, files);
+        }
+        Group::ByFile => {
+            let template = if typed.is_empty() { format!("*.*.{}", algorithm.extension()) } else { typed.to_owned() };
+            let relative = Path::new(&template);
+            let name = relative.file_name().and_then(|name| name.to_str()).unwrap_or_default();
+            if !name.contains('*') { return Err(io::Error::other("Use * or *.* in the output filename")); }
+            let (pattern, extension) = name.strip_prefix("*.*.").map(|ext| (true, ext))
+                .or_else(|| name.strip_prefix("*.").map(|ext| (false, ext)))
+                .filter(|(_, ext)| !ext.is_empty() && !ext.contains(['*', '?']))
+                .ok_or_else(|| io::Error::other("Use *.extension or *.*.extension"))?;
+            for file in files {
+                let part = if pattern { file.file_name() } else { file.file_stem() }.unwrap_or_default();
+                let mut output_name = part.to_os_string();
+                output_name.push(format!(".{extension}"));
+                let parent = relative.parent().filter(|path| !path.as_os_str().is_empty())
+                    .map_or_else(|| file.parent().unwrap().to_path_buf(), |path| dir.join(path));
+                if plan.insert(parent.join(output_name), vec![file]).is_some() {
+                    return Err(io::Error::other("The output template generates duplicate names"));
+                }
+            }
+        }
+        Group::ByDirectory => {
+            for file in files {
+                let parent = file.parent().unwrap();
+                let output = output_path(parent, &[], algorithm);
+                plan.entry(output).or_default().push(file);
+            }
+        }
+    }
+    let mut outputs = HashSet::new();
+    let mut prepared = Vec::with_capacity(plan.len());
+    let replace = replace && options.group == Group::Together;
+    for (out, files) in plan {
+        let parent = out.parent().ok_or_else(|| io::Error::other("The output needs a parent folder"))?.canonicalize()?;
+        let leaf = out.file_name().ok_or_else(|| io::Error::other("Enter an output filename"))?;
+        let out = parent.join(leaf);
+        if !outputs.insert(out.to_string_lossy().to_lowercase()) {
+            return Err(io::Error::other("The output template generates duplicate names"));
+        }
+        if !replace && !out.symlink_metadata().is_err_and(|e| e.kind() == io::ErrorKind::NotFound) {
+            return Err(io::Error::other(format!("Output already exists or is inaccessible: {}", out.display())));
+        }
+        let canonical = files.iter().map(|file| file.canonicalize()).collect::<io::Result<Vec<_>>>()?;
+        let (temp, count) = stage_manifest(&parent, &canonical, &out, algorithm, options, cancel)?;
+        prepared.push((temp, out, count));
+    }
+    if cancel.load(Ordering::Relaxed) { return Err(io::ErrorKind::Interrupted.into()); }
+    let total = prepared.len();
+    let mut hashes = 0;
+    for (index, (temp, out, count)) in prepared.into_iter().enumerate() {
+        let result = if replace { crate::safe_output::replace(&temp, &out) }
+            else { temp.persist_noclobber(&out).map_err(|error| error.error) };
+        result.map_err(|error| io::Error::other(format!("Wrote {index} of {total} manifest(s). {}: {error}", out.display())))?;
+        hashes += count;
+    }
+    Ok((hashes, total))
+}
+
+fn stage_manifest(
+    dir: &Path, files: &[PathBuf], out: &Path, algorithm: Algorithm, options: &CreateOptions, cancel: &AtomicBool,
+) -> io::Result<(tempfile::TempPath, usize)> {
     use std::io::Write;
     let (mut file, temp) = crate::archive::temp_output(dir)?;
+    if options.bom || files.iter().filter_map(|path| path.strip_prefix(dir).ok()).any(|name| !name.to_string_lossy().is_ascii()) {
+        file.write_all(b"\xef\xbb\xbf")?;
+    }
     let out_canonical = out.canonicalize().ok();
     let mut count = 0;
     for path in files {
@@ -171,7 +340,12 @@ pub(crate) fn create_manifest(
         let relative = path.strip_prefix(dir).map_err(|_| io::Error::other(format!("Outside the checksum folder: {}", path.display())))?;
         let hash = hash_file(algorithm, path, Some(cancel))
             .map_err(|e| if e.kind() == io::ErrorKind::Interrupted { e } else { io::Error::other(format!("{}: {e}", path.display())) })?;
-        writeln!(file, "{}\r", algorithm.manifest_line(&relative.to_string_lossy(), &hash))?;
+        let name = relative.to_str().ok_or_else(|| io::Error::other(format!("Unsupported file name: {}", path.display())))?;
+        let name = if options.unix { std::borrow::Cow::Owned(name.replace('\\', "/")) } else { std::borrow::Cow::Borrowed(name) };
+        let line = algorithm.manifest_line(&name, &hash);
+        if options.unix && let Some(suffix) = line.strip_prefix(".\\") { writeln!(file, "./{suffix}")?; }
+        else if options.unix { writeln!(file, "{line}")?; }
+        else { writeln!(file, "{line}\r")?; }
         count += 1;
     }
     if count == 0 {
@@ -179,15 +353,7 @@ pub(crate) fn create_manifest(
     }
     file.sync_all()?;
     drop(file);
-    if cancel.load(Ordering::Relaxed) {
-        return Err(io::ErrorKind::Interrupted.into());
-    }
-    if replace {
-        crate::safe_output::replace(&temp, out)?;
-    } else {
-        temp.persist_noclobber(out).map_err(|e| e.error)?;
-    }
-    Ok(count)
+    Ok((temp, count))
 }
 
 fn read_chunks(path: &Path, cancel: Option<&AtomicBool>, mut update: impl FnMut(&[u8])) -> io::Result<()> {
@@ -220,18 +386,49 @@ fn manifest_replacement_requires_complete_input_and_explicit_consent() {
     fs::write(&target, b"original").unwrap();
     let cancel = AtomicBool::new(false);
     let inputs = [input.clone(), target.clone()];
+    let options = CreateOptions { output: target.to_string_lossy().into_owned(), ..Default::default() };
+    let create = |files: &[PathBuf], replace| create_manifests(dir.path(), files, Algorithm::Crc32, &options, replace, &cancel);
     let locked = fs::OpenOptions::new().read(true).share_mode(3).open(&target).unwrap();
-    assert!(create_manifest(dir.path(), &inputs, &target, Algorithm::Crc32, true, &cancel).is_err());
+    assert!(create(&inputs, true).is_err());
     drop(locked);
-    assert!(create_manifest(dir.path(), &[input, missing], &target, Algorithm::Crc32, true, &cancel).is_err());
-    assert!(create_manifest(dir.path(), &inputs, &target, Algorithm::Crc32, false, &cancel).is_err());
+    assert!(create(&[input, missing], true).is_err());
+    assert!(create(&inputs, false).is_err());
     cancel.store(true, Ordering::Relaxed);
-    assert_eq!(create_manifest(dir.path(), &inputs, &target, Algorithm::Crc32, true, &cancel).unwrap_err().kind(), io::ErrorKind::Interrupted);
+    assert_eq!(create(&inputs, true).unwrap_err().kind(), io::ErrorKind::Interrupted);
     assert_eq!(fs::read(&target).unwrap(), b"original");
     assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 2);
     cancel.store(false, Ordering::Relaxed);
-    assert_eq!(create_manifest(dir.path(), &inputs, &target, Algorithm::Crc32, true, &cancel).unwrap(), 1);
+    assert_eq!(create(&inputs, true).unwrap(), (1, 1));
     assert!(fs::read_to_string(&target).unwrap().starts_with("input "));
+}
+
+#[test]
+fn checksum_grouping_and_unicode_manifests_round_trip_with_unix_paths() {
+    let dir = tempfile::tempdir().unwrap();
+    let folder = dir.path().join("Данные");
+    fs::create_dir(&folder).unwrap();
+    let file = folder.join("имя.txt");
+    fs::write(&file, b"abc").unwrap();
+    let cancel = AtomicBool::new(false);
+    let inputs = [folder.clone()];
+    let options = CreateOptions { output: "all.sha3_256".into(), unix: true, ..Default::default() };
+    assert_eq!(create_manifests(dir.path(), &inputs, Algorithm::Sha3_256, &options, false, &cancel).unwrap(), (1, 1));
+    let output = dir.path().join("all.sha3_256");
+    let raw = fs::read_to_string(&output).unwrap();
+    assert_eq!(raw, "\u{feff}3a985da74fe225b2045c172d6bd390bd855f086e3e9d525b46bfe24511431532 *Данные/имя.txt\n");
+    assert_eq!(verify(&[(output, Algorithm::Sha3_256)], &cancel).unwrap().ok, 1);
+
+    let files = [file.clone()];
+    let options = CreateOptions { output: "*.*.blake3".into(), group: Group::ByFile, ..Default::default() };
+    assert_eq!(create_manifests(dir.path(), &files, Algorithm::Blake3, &options, false, &cancel).unwrap(), (1, 1));
+    let output = folder.join("имя.txt.blake3");
+    assert_eq!(Algorithm::from_manifest(&output), Some(Algorithm::Blake3));
+    assert_eq!(verify(&[(output, Algorithm::Blake3)], &cancel).unwrap().ok, 1);
+    assert_eq!(hash_file(Algorithm::Blake3, &file, None).unwrap(), "6437b3ac38465133ffb63b75273a8db548c558465d79db03fd359c6cd5bd9d85");
+
+    let options = CreateOptions { group: Group::ByDirectory, ..Default::default() };
+    assert_eq!(create_manifests(dir.path(), &files, Algorithm::Sha512, &options, false, &cancel).unwrap(), (1, 1));
+    assert!(folder.join("Данные.sha512").is_file());
 }
 
 fn parse_line(algorithm: Algorithm, line: &str) -> Option<(&str, &str)> {

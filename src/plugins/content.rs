@@ -64,6 +64,14 @@ pub(crate) struct Reference {
 }
 
 impl Reference {
+    const SIZE_UNITS: &[&str] = &["bytes", "kbytes", "Mbytes", "Gbytes"];
+    pub(crate) const BUILTIN_FIELDS: &[(&str, &[&str])] = &[
+        ("name", &[]), ("ext", &[]), ("fullname", &[]), ("path", &[]),
+        ("size", Self::SIZE_UNITS),
+        ("writedate", &[]), ("creationdate", &[]), ("accessdate", &[]),
+        ("attributes", &[]), ("hidden", &[]), ("system", &[]), ("readonly", &[]), ("archive", &[]),
+    ];
+
     pub(crate) fn parse(text: &str) -> Option<Self> {
         let text = text.trim();
         let inner = text.strip_prefix("[=")?.strip_suffix(']')?;
@@ -88,6 +96,43 @@ impl Reference {
                 && module.name().eq_ignore_ascii_case(&self.plugin)
         })
     }
+
+    pub(crate) fn builtin(&self) -> bool {
+        self.plugin.eq_ignore_ascii_case("tc")
+    }
+
+    pub(crate) fn builtin_field_supported(&self) -> bool {
+        Self::BUILTIN_FIELDS.iter().any(|(name, units)| name.eq_ignore_ascii_case(&self.field)
+            && self.unit.as_ref().is_none_or(|unit| units.iter().any(|known| known.eq_ignore_ascii_case(unit))))
+    }
+
+    pub(crate) fn builtin_value(&self, path: &Path, metadata: &std::fs::Metadata) -> Option<Value> {
+        use crate::format::{ATTR_ARCHIVE, ATTR_HIDDEN, ATTR_READONLY, ATTR_SYSTEM};
+        use std::os::windows::fs::MetadataExt;
+        let text = |value: &std::ffi::OsStr| Value::Text(value.to_string_lossy().into_owned());
+        let flag = |mask| Some(Value::Boolean(metadata.file_attributes() & mask != 0));
+        match self.field.to_ascii_lowercase().as_str() {
+            "name" => path.file_stem().map(text),
+            "ext" => Some(Value::Text(path.extension().unwrap_or_default().to_string_lossy().into_owned())),
+            "fullname" => path.file_name().map(text),
+            "path" => path.parent().map(|parent| text(parent.as_os_str())),
+            "size" if metadata.is_file() => {
+                let unit = self.unit.as_deref().unwrap_or("bytes");
+                let index = Self::SIZE_UNITS.iter().position(|known| known.eq_ignore_ascii_case(unit))?;
+                if index == 0 { i64::try_from(metadata.len()).ok().map(Value::Number) }
+                else { Some(Value::Float(metadata.len() as f64 / (1024_u64.pow(index as u32)) as f64)) }
+            }
+            "writedate" => metadata.modified().ok().map(|time| Value::Text(crate::format::datetime_secs(time))),
+            "creationdate" => metadata.created().ok().map(|time| Value::Text(crate::format::datetime_secs(time))),
+            "accessdate" => metadata.accessed().ok().map(|time| Value::Text(crate::format::datetime_secs(time))),
+            "attributes" => Some(Value::Text(crate::format::attr_string(metadata.file_attributes()))),
+            "hidden" => flag(ATTR_HIDDEN),
+            "system" => flag(ATTR_SYSTEM),
+            "readonly" => flag(ATTR_READONLY),
+            "archive" => flag(ATTR_ARCHIVE),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -98,15 +143,25 @@ pub(crate) enum Comparison {
     Contains,
     Greater,
     Less,
+    EqualCase,
+    NotEqualCase,
+    GreaterEqual,
+    LessEqual,
+    NotContains,
+    ContainsCase,
+    NotContainsCase,
+    Regex,
 }
 
 impl Comparison {
-    pub(crate) const ALL: [Self; 5] = [
+    pub(crate) const ALL: [Self; 13] = [
         Self::Equal,
         Self::NotEqual,
         Self::Contains,
         Self::Greater,
         Self::Less,
+        Self::EqualCase, Self::NotEqualCase, Self::GreaterEqual, Self::LessEqual,
+        Self::NotContains, Self::ContainsCase, Self::NotContainsCase, Self::Regex,
     ];
 
     pub(crate) fn label(self) -> &'static str {
@@ -116,6 +171,14 @@ impl Comparison {
             Self::Contains => "Contains",
             Self::Greater => "Greater than",
             Self::Less => "Less than",
+            Self::EqualCase => "Equals (case sensitive)",
+            Self::NotEqualCase => "Does not equal (case sensitive)",
+            Self::GreaterEqual => "Greater than or equal",
+            Self::LessEqual => "Less than or equal",
+            Self::NotContains => "Does not contain",
+            Self::ContainsCase => "Contains (case sensitive)",
+            Self::NotContainsCase => "Does not contain (case sensitive)",
+            Self::Regex => "Regular expression",
         }
     }
 
@@ -146,13 +209,21 @@ impl Comparison {
                 .contains(&expected.to_lowercase()),
             Self::Greater => ordering == Some(Greater),
             Self::Less => ordering == Some(Less),
+            Self::EqualCase => value.to_string() == expected,
+            Self::NotEqualCase => value.to_string() != expected,
+            Self::GreaterEqual => matches!(ordering, Some(Greater | Equal)),
+            Self::LessEqual => matches!(ordering, Some(Less | Equal)),
+            Self::NotContains => !value.to_string().to_lowercase().contains(&expected.to_lowercase()),
+            Self::ContainsCase => value.to_string().contains(expected),
+            Self::NotContainsCase => !value.to_string().contains(expected),
+            Self::Regex => false, // Search prepares and evaluates the expression once per rule.
         }
     }
 }
 
 #[derive(Clone, Debug)]
 pub(crate) struct Predicate {
-    pub plugin: Plugin,
+    pub plugin: Option<Plugin>,
     pub field: Reference,
     pub op: Comparison,
     pub value: String,

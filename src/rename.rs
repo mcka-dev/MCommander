@@ -262,26 +262,6 @@ fn apply_case(s: &str, mode: CaseMode) -> String {
     }
 }
 
-/// `$2_$1` -> `${2}_${1}`: the regex crate would otherwise read `$2_` as a
-/// group named "2_".
-fn braced_groups(replacement: &str) -> String {
-    let mut out = String::new();
-    let mut chars = replacement.chars().peekable();
-    while let Some(c) = chars.next() {
-        if c == '$' && chars.peek().is_some_and(char::is_ascii_digit) {
-            out.push_str("${");
-            while let Some(d) = chars.peek().copied().filter(char::is_ascii_digit) {
-                out.push(d);
-                chars.next();
-            }
-            out.push('}');
-        } else {
-            out.push(c);
-        }
-    }
-    out
-}
-
 /// Computes the new name for one entry.
 fn new_name_with_content(path: &Path, e: &FileEntry, index: usize, rules: &Rules,
     mut content: impl FnMut(crate::plugins::content::Reference) -> Result<String, String>) -> Result<String, String> {
@@ -290,9 +270,9 @@ fn new_name_with_content(path: &Path, e: &FileEntry, index: usize, rules: &Rules
     let mut full = if ext.is_empty() { name } else { format!("{name}.{ext}") };
     if !rules.search.is_empty() {
         if rules.regex {
-            let pattern = if rules.case_sensitive { rules.search.clone() } else { format!("(?i){}", rules.search) };
-            let re = regex::Regex::new(&pattern).map_err(|e| format!("Invalid regular expression: {e}"))?;
-            full = re.replace_all(&full, braced_groups(&rules.replace).as_str()).into_owned();
+            let re = crate::tc_regex::build(&rules.search, rules.case_sensitive).map_err(|e| format!("Invalid regular expression: {e}"))?;
+            full = re.try_replacen(&full, 0, |captures: &fancy_regex::Captures<'_>| crate::tc_regex::replacement(&rules.replace, captures))
+                .map_err(|error| error.to_string())?.into_owned();
         } else if rules.case_sensitive {
             full = full.replace(&rules.search, &rules.replace);
         } else {

@@ -11,7 +11,7 @@ impl SearchWindow {
             ui.selectable_value(&mut self.page, Page::General, "General");
             let advanced = if self.criteria.advanced.active() { "Advanced *" } else { "Advanced" };
             ui.selectable_value(&mut self.page, Page::Advanced, advanced);
-            let plugins = if self.criteria.content_field.trim().is_empty() { "Plugins" } else { "Plugins *" };
+            let plugins = if self.criteria.active_content_rules().next().is_none() { "Plugins" } else { "Plugins *" };
             ui.selectable_value(&mut self.page, Page::Plugins, plugins);
             ui.selectable_value(&mut self.page, Page::Presets, "Load/Save");
         });
@@ -23,24 +23,89 @@ impl SearchWindow {
             Page::General => return self.general(ui),
             Page::Advanced => advanced(ui, &mut self.criteria.advanced),
             Page::Plugins => {
-                use crate::plugins::content::Comparison;
+                use crate::plugins::content::{Comparison, Reference};
+                self.load_content_fields(ui.ctx());
+                let fields = self.content_fields.as_deref().unwrap_or(&[]);
+                let loading = self.loading_content_fields.is_some();
                 let criteria = &mut self.criteria;
-                ui.horizontal(|ui| {
-                    ui.label("Content field");
-                    ui.add(field(&mut criteria.content_field, 320.0).hint_text("[=plugin.field.unit]"));
-                });
-                ui.horizontal(|ui| {
-                    ComboBox::from_id_salt("wdx-compare").selected_text(criteria.content_op.label()).show_ui(ui, |ui| {
-                        for op in Comparison::ALL {
-                            ui.selectable_value(&mut criteria.content_op, op, op.label());
+                ui.checkbox(&mut criteria.content_enabled, "Search in plugins");
+                ui.add_enabled_ui(criteria.content_enabled, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.selectable_value(&mut criteria.content_any, false, "AND (all match)");
+                        ui.selectable_value(&mut criteria.content_any, true, "OR (any match)");
+                    });
+                    let mut remove = None;
+                    let mut reorder = None;
+                    let count = criteria.content_rules.len();
+                    egui::ScrollArea::vertical().max_height(190.0).show(ui, |ui| {
+                        for (index, rule) in criteria.content_rules.iter_mut().enumerate() {
+                            ui.horizontal_wrapped(|ui| {
+                                ui.add(field(&mut rule.field, 176.0).hint_text("[=plugin.field.unit]"));
+                                ui.menu_button("Fields", |ui| {
+                                    ui.menu_button("tc", |ui| {
+                                        for &(name, units) in Reference::BUILTIN_FIELDS {
+                                            content_field_choice(ui, rule, "tc", name, units);
+                                        }
+                                    });
+                                    for (plugin, fields) in fields {
+                                        ui.menu_button(plugin, |ui| {
+                                            for field in fields {
+                                                content_field_choice(ui, rule, plugin, &field.name, &field.units);
+                                            }
+                                        });
+                                    }
+                                    if loading { ui.spinner(); }
+                                });
+                                ComboBox::from_id_salt(("wdx-compare", index)).selected_text(rule.op.label()).show_ui(ui, |ui| {
+                                    for op in Comparison::ALL { ui.selectable_value(&mut rule.op, op, op.label()); }
+                                });
+                                ui.add(field(&mut rule.value, 152.0).hint_text("Value"));
+                                if ui.add_enabled(index > 0, egui::Button::new("↑")).on_hover_text("Move rule up").clicked() { reorder = Some((index - 1, index)); }
+                                if ui.add_enabled(index + 1 < count, egui::Button::new("↓")).on_hover_text("Move rule down").clicked() { reorder = Some((index, index + 1)); }
+                                if ui.button("Remove").clicked() { remove = Some(index); }
+                            });
                         }
                     });
-                    ui.add(field(&mut criteria.content_value, 320.0).hint_text("Value"));
+                    if let Some((a, b)) = reorder { criteria.content_rules.swap(a, b); }
+                    if let Some(index) = remove { criteria.content_rules.remove(index); }
+                    if ui.add_enabled(criteria.content_rules.len() < 64, egui::Button::new("Add rule")).clicked() {
+                        criteria.content_rules.push(Default::default());
+                    }
                 });
             }
             Page::Presets => self.presets(ui),
         }
         false
+    }
+
+    fn load_content_fields(&mut self, ctx: &egui::Context) {
+        use crate::plugins::{Kind, content::Reader};
+        use std::sync::mpsc::TryRecvError;
+        if let Some(rx) = &self.loading_content_fields {
+            match rx.try_recv() {
+                Ok(fields) => self.content_fields = Some(fields),
+                Err(TryRecvError::Disconnected) => self.content_fields = Some(Vec::new()),
+                Err(TryRecvError::Empty) => return,
+            }
+            self.loading_content_fields = None;
+        }
+        if self.content_fields.is_some() { return; }
+        let plugins: Vec<_> = self.plugins.iter().filter(|plugin| plugin.enabled && plugin.kind == Kind::Content).cloned().collect();
+        if plugins.is_empty() {
+            self.content_fields = Some(Vec::new());
+            return;
+        }
+        let (send, receive) = std::sync::mpsc::channel();
+        let context = ctx.clone();
+        let viewport = self.id;
+        std::thread::spawn(move || {
+            let fields = plugins.into_iter().filter_map(|plugin| {
+                Reader::open(&plugin).ok().map(|reader| (plugin.name().to_owned(), reader.fields.clone()))
+            }).collect();
+            let _ = send.send(fields);
+            context.request_repaint_of(viewport);
+        });
+        self.loading_content_fields = Some(receive);
     }
 
     fn general(&mut self, ui: &mut Ui) -> bool {
@@ -63,7 +128,7 @@ impl SearchWindow {
         ui.horizontal(|ui| {
             label(ui, "Search for:");
             let history_width = if self.history.is_empty() { 0.0 } else { 38.0 };
-            let hint = if c.use_everything {
+            let hint = if c.everything().is_some() {
                 "Everything syntax: ext:rs, case:Foo"
             } else if c.name_regex {
                 r"File name expression, e.g. ^report-\d+\.txt$"
@@ -99,7 +164,7 @@ impl SearchWindow {
         ui.horizontal(|ui| {
             label(ui, "Search in:");
             let hint = if c.use_everything { "(empty = everywhere)" } else { "Separate folders with ;" };
-            if self.location.fs_path().is_some() {
+            if self.location.fs_path().is_some() || matches!(self.location, super::Location::Remote { .. } | super::Location::Archive { .. }) {
                 ui.add_enabled(!self.only_selected, field(&mut self.start, f32::INFINITY).hint_text(hint))
                     .on_hover_text("Separate multiple folders with a semicolon.");
             } else {
@@ -127,7 +192,7 @@ impl SearchWindow {
             ComboBox::from_id_salt("find-depth").width(152.0).selected_text(label).show_ui(ui, |ui| {
                 ui.selectable_value(&mut c.depth, None, "All levels");
                 ui.selectable_value(&mut c.depth, Some(0), "Current folder only");
-                if !c.use_everything {
+                if !c.everything().is_some_and(|(_, global)| global) {
                     for n in 1..=10 {
                         let label = if n == 1 { "1 level".into() } else { format!("{n} levels") };
                         ui.selectable_value(&mut c.depth, Some(n), label);
@@ -225,7 +290,7 @@ impl SearchWindow {
             self.criteria.pattern = current_pattern;
         }
         self.criteria.use_everything = everything;
-        if !self.virtual_folder() && let Some(start) = &self.presets[i].start {
+        if let Some(start) = &self.presets[i].start {
             self.start.clone_from(start);
         }
         self.page = Page::General;
@@ -293,6 +358,31 @@ impl SearchWindow {
         if let Some(i) = load {
             self.load_preset(i);
         }
+    }
+}
+
+fn content_field_choice(
+    ui: &mut Ui, rule: &mut super::criteria::ContentRule, plugin: &str, name: &str, units: &[impl AsRef<str>],
+) {
+    let mut button = |ui: &mut Ui, label: &str, unit: Option<&str>| {
+        if ui.button(label).clicked() {
+            rule.field = match unit {
+                Some(unit) => format!("[={plugin}.{name}.{unit}]"),
+                None => format!("[={plugin}.{name}]"),
+            };
+            ui.close_kind(egui::UiKind::Menu);
+        }
+    };
+    if units.is_empty() {
+        button(ui, name, None);
+    } else {
+        ui.menu_button(name, |ui| {
+            button(ui, "Default", None);
+            for unit in units {
+                let unit = unit.as_ref();
+                button(ui, unit, Some(unit));
+            }
+        });
     }
 }
 

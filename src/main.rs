@@ -26,6 +26,7 @@ mod ini;
 mod language;
 mod mask;
 mod menu;
+mod main_menu_file;
 mod mime_file;
 mod operation_log;
 mod ops;
@@ -47,6 +48,7 @@ mod shortcuts;
 mod sync;
 mod system_info;
 mod tab_file;
+mod tc_regex;
 mod text_edit;
 mod theme;
 mod thumbs;
@@ -83,6 +85,7 @@ fn usage() -> &'static str {
      /P=L or /P=R   select the active panel\n\
      /T             open paths in new tabs\n\
      /S             interpret left and right as source and target\n\
+     /S=C|F|L|S    start Compare, Find Files, Lister or Synchronize directly\n\
      /M=0|1|2       set light, system or dark mode\n\
      --size=WxH     initial window size\n\
      --keys=K1,K2   scripted input for tests (Down, Ctrl+F3, Text:abc, Wait:300,\n\
@@ -178,6 +181,7 @@ struct Startup {
     theme: Option<config::ThemeMode>,
     ftp_file: Option<PathBuf>,
     delay: u64,
+    tool: Option<(app::Standalone, String)>,
 }
 
 fn parse_args(args: impl IntoIterator<Item = String>) -> Result<(Options, Startup), String> {
@@ -208,6 +212,18 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> Result<(Options, Startu
             start.tabs = true;
         } else if lower == "/s" {
             start.source_target = true;
+        } else if lower.starts_with("/s=") {
+            let (kind, arguments) = arg[3..].split_once(':').unwrap_or((&arg[3..], ""));
+            let tool = match kind.to_ascii_lowercase().as_str() {
+                "c" => app::Standalone::Compare,
+                "f" => app::Standalone::Find,
+                "l" => app::Standalone::Lister,
+                "s" => app::Standalone::Sync,
+                _ => return Err(format!("Unsupported standalone tool: {kind}")),
+            };
+            if start.tool.replace((tool, arguments.to_owned())).is_some() {
+                return Err("Supply only one standalone tool.".into());
+            }
         } else if lower == "/p=l" || lower == "/p=r" {
             start.side = Some(if lower.ends_with('l') { Side::Left } else { Side::Right });
         } else if let Some(value) = lower.strip_prefix("/m=") {
@@ -298,8 +314,9 @@ fn main() -> eframe::Result {
     let saved = cfg.window.filter(|_| size.is_none());
     let center = saved.is_none();
     let maximized = cfg.maximized && size.is_none();
+    let title = start.tool.as_ref().map_or_else(app::main_window_title, |(tool, _)| tool.title().to_owned());
     let mut viewport = egui::ViewportBuilder::default()
-        .with_title(format!("MCommander (x64) {}", env!("CARGO_PKG_VERSION")))
+        .with_title(title)
         .with_app_id("MCommander")
         .with_inner_size(size.or(saved.map(|[_, _, w, h]| [w, h])).unwrap_or([1100.0, 820.0]))
         .with_min_inner_size([640.0, 420.0]);
@@ -323,6 +340,10 @@ fn main() -> eframe::Result {
             }
             let _ = CTX.set(cc.egui_ctx.clone());
             let mut app = app::App::new(cc, cfg, opts);
+            if let Some((tool, arguments)) = start.tool {
+                app.start_standalone(&cc.egui_ctx, tool, paths, &arguments);
+                return Ok(Box::new(app));
+            }
             let first = if start.source_target { active } else { Side::Left };
             for (side, path) in [first, first.other()].into_iter().zip(paths) {
                 if let Some(path) = path {
@@ -359,6 +380,20 @@ mod tests {
         assert_eq!(start.delay, 5);
         assert!(parse_args(["/D=-1".to_owned()]).is_err());
         assert!(parse_args(["/unexpected=bad".to_owned()]).is_err());
+    }
+
+    #[test]
+    fn parses_standalone_modes_and_preserves_profile_names() {
+        for (switch, expected) in [("/S=C", app::Standalone::Compare), ("/s=f", app::Standalone::Find),
+            ("/S=L", app::Standalone::Lister), ("/S=S", app::Standalone::Sync)] {
+            let (options, startup) = parse_args([switch, r"C:\Folder with spaces"].map(str::to_owned)).unwrap();
+            assert_eq!(startup.tool, Some((expected, String::new())));
+            assert_eq!(options.left.as_deref(), Some(r"C:\Folder with spaces"));
+        }
+        let (_, startup) = parse_args(["/S=F:L==Last Week".to_owned()]).unwrap();
+        assert_eq!(startup.tool, Some((app::Standalone::Find, "L==Last Week".into())));
+        assert!(parse_args(["/S=L".into(), "/S=S".into()]).is_err());
+        assert_eq!(commands::tc_command("545").unwrap().cmd, commands::Cmd::SearchStandalone);
     }
 
     #[test]

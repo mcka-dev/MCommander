@@ -6,6 +6,50 @@ use std::io::{self, Seek};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
+pub(super) fn split_roots(input: &str) -> Vec<&str> {
+    let mut quoted = false;
+    input.split(|c| {
+        if c == '"' { quoted = !quoted; }
+        c == ';' && !quoted
+    }).map(|value| value.trim().trim_matches('"')).filter(|value| !value.is_empty()).collect()
+}
+
+pub(super) fn provider_roots(location: &Location, input: &str) -> Result<Vec<PathBuf>, String> {
+    let invalid = |value: &str| format!("Search folder does not belong to the current connection or archive: {value}");
+    let mut roots = Vec::new();
+    for value in split_roots(input) {
+        let root = match location {
+            Location::Remote { conn, path } => {
+                let prefix = conn.url_prefix();
+                let value = if value.contains("://") {
+                    value.strip_prefix(&prefix).filter(|tail| tail.starts_with('/') || tail.is_empty()).ok_or_else(|| invalid(value))?
+                } else if value.contains([':', '\\']) {
+                    return Err(invalid(value));
+                } else {
+                    value
+                };
+                remote::normalize(if value.is_empty() { "/" } else { value }, path)
+            }
+            Location::Archive { archive, inner } => {
+                let path = Path::new(value);
+                let name = if path.is_absolute() {
+                    path.strip_prefix(archive).map_err(|_| invalid(value))?.to_string_lossy().replace('\\', "/")
+                } else if value.contains("://") || value.contains(':') {
+                    return Err(invalid(value));
+                } else {
+                    remote::normalize(&value.replace('\\', "/"), &format!("/{inner}"))
+                };
+                name.trim_matches('/').to_owned()
+            }
+            _ => unreachable!(),
+        };
+        let root = PathBuf::from(root);
+        if !roots.contains(&root) { roots.push(root); }
+    }
+    if roots.is_empty() { return Err("Enter at least one folder to search.".into()); }
+    Ok(roots)
+}
+
 pub(super) fn run(
     location: &Location, roots: &[PathBuf], query: &Query, cancel: &AtomicBool,
     scanned: &AtomicU64, mut emit: impl FnMut(Vec<PathBuf>),
@@ -23,11 +67,13 @@ pub(super) fn run(
         return Err("Everything requires a filesystem folder.".into());
     }
     let mut batch = Vec::new();
+    let mut seen = HashSet::new();
     let mut search = Search {
         query, cancel, scanned,
         selected: roots.iter().filter_map(|p| p.to_str()).collect(),
         matcher: query.text_matcher()?,
         report: &mut |path| {
+            if !query.selection && roots.len() > 1 && !seen.insert(path.clone()) { return; }
             batch.push(path);
             if batch.len() >= 128 {
                 emit(std::mem::take(&mut batch));
@@ -35,8 +81,17 @@ pub(super) fn run(
         },
     };
     let result = match location {
-        Location::Remote { conn, path } => remote::JobSession::open(conn).and_then(|mut session| search.server(&mut session, path)),
-        Location::Archive { archive, inner } => search.archive(archive, inner),
+        Location::Remote { conn, path } => remote::JobSession::open(conn).and_then(|mut session| {
+            if query.selection || roots.is_empty() { return search.server(&mut session, path); }
+            roots.iter().take_while(|_| !cancel.load(Ordering::Relaxed))
+                .try_for_each(|root| search.server(&mut session, &root.to_string_lossy()))
+        }),
+        Location::Archive { archive, inner } => (|| {
+            if query.selection || roots.is_empty() { return search.archive(archive, inner); }
+            let index = archive::ArchiveIndex::open(archive)?;
+            roots.iter().take_while(|_| !cancel.load(Ordering::Relaxed))
+                .try_for_each(|root| search.archive_index(&index, &root.to_string_lossy()))
+        })(),
         _ => unreachable!(),
     };
     if !batch.is_empty() {
@@ -212,7 +267,7 @@ mod tests {
         let start = std::time::Instant::now();
         while w.running.is_some() {
             w.poll();
-            assert!(start.elapsed().as_secs() < 15, "{}", w.status);
+            assert!(start.elapsed().as_secs() < 15, "{}: {}", w.start, w.status);
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
         assert!(w.status.starts_with("Done"), "{}", w.status);
@@ -276,6 +331,25 @@ mod tests {
         let index = crate::archive::ArchiveIndex::open(file.path()).unwrap();
         assert!(index.children("docs").iter().any(|e| e.name == "документ.txt"));
         assert_eq!(found.member, hit.member);
+    }
+
+    #[test]
+    fn archive_roots_are_editable_and_reject_mixed_providers() {
+        let d = fixture();
+        let archive = d.path().join("test.zip");
+        let add = archive::expand_sources(&[d.path().join("hello.txt"), d.path().join("sub dir")], "nested").unwrap();
+        archive::rebuild(&archive, &|_| true, &add, &mut |_, _| true, &AtomicBool::new(false)).unwrap();
+        let location = Location::Archive { archive, inner: "nested".into() };
+        let mut w = window(location.clone());
+        w.criteria.include_dirs = false;
+        w.start = format!("{};\"sub dir\"", location.display());
+        search(&mut w);
+        w.results.sort();
+        assert_eq!(w.results, [PathBuf::from("nested/hello.txt"), PathBuf::from("nested/sub dir/inner.txt")]);
+        w.start = format!("{};ftp://somehost/path", location.display());
+        w.launch_search(&egui::Context::default());
+        assert!(w.running.is_none() && w.status.contains("does not belong"));
+        assert_eq!(super::split_roots(r#"C:\a; "C:\a;b""#), [r"C:\a", r"C:\a;b"]);
     }
 
     #[test]
@@ -376,6 +450,14 @@ mod tests {
             w.criteria.text = "inner".into();
             search(&mut w);
             assert_eq!(w.results, [PathBuf::from("/sub dir/inner.txt")]);
+            w.only_selected = false;
+            w.criteria.use_text = false;
+            w.criteria.include_dirs = false;
+            w.criteria.depth = None;
+            w.start = format!("{}/;\"/sub dir\"", w.location.remote().unwrap().0.url_prefix());
+            search(&mut w);
+            w.results.sort();
+            assert_eq!(w.results, [PathBuf::from("/hello.txt"), PathBuf::from("/sub dir/inner.txt")]);
         }
     }
 }

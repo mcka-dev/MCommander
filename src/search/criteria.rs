@@ -137,6 +137,19 @@ impl Limits {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ContentRule {
+    pub field: String,
+    pub op: Comparison,
+    pub value: String,
+}
+
+impl Default for ContentRule {
+    fn default() -> Self {
+        Self { field: String::new(), op: Comparison::default(), value: String::new() }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Criteria {
     pub pattern: String,
     pub name_regex: bool,
@@ -155,9 +168,9 @@ pub struct Criteria {
     pub hex_text: bool,
     pub encodings: u8,
     pub advanced: Advanced,
-    pub(crate) content_field: String,
-    pub(crate) content_op: Comparison,
-    pub(crate) content_value: String,
+    pub(crate) content_rules: Vec<ContentRule>,
+    pub(crate) content_enabled: bool,
+    pub(crate) content_any: bool,
 }
 
 impl Default for Criteria {
@@ -180,14 +193,29 @@ impl Default for Criteria {
             hex_text: false,
             encodings: 0,
             advanced: Advanced::default(),
-            content_field: String::new(),
-            content_op: Comparison::default(),
-            content_value: String::new(),
+            content_rules: vec![ContentRule::default()],
+            content_enabled: true,
+            content_any: false,
         }
     }
 }
 
 impl Criteria {
+    pub(crate) fn active_content_rules(&self) -> impl Iterator<Item = &ContentRule> {
+        self.content_rules.iter().filter(|rule| self.content_enabled && !rule.field.trim().is_empty())
+    }
+
+    pub(super) fn everything_prefix(&self) -> Option<(&str, bool)> {
+        let (prefix, text) = self.pattern.trim().split_once(':')?;
+        if prefix.eq_ignore_ascii_case("ev") { return Some((text, true)); }
+        if prefix.eq_ignore_ascii_case("ed") { return Some((text, false)); }
+        None
+    }
+
+    pub(super) fn everything(&self) -> Option<(&str, bool)> {
+        self.everything_prefix().or_else(|| self.use_everything.then_some((self.pattern.trim(), false)))
+    }
+
     pub fn files_only(&self) -> bool {
         self.use_text || !self.advanced.min_size.trim().is_empty() || !self.advanced.max_size.trim().is_empty()
     }
@@ -196,24 +224,23 @@ impl Criteria {
         if self.pattern.contains(['\r', '\n']) || (self.use_text && self.text.contains(['\r', '\n'])) {
             return Err("Enter a single line for each search field.".into());
         }
-        if self.use_everything && self.pattern.trim().is_empty() {
+        let everything = self.everything();
+        if everything.is_some_and(|(text, _)| text.trim().is_empty()) {
             return Err("Type something to search for.".into());
         }
         if self.use_text && self.text.is_empty() {
             return Err("Enter the text to find or clear Find text.".into());
         }
-        let name_regex = if self.name_regex && !self.use_everything {
+        let name_regex = if self.name_regex && everything.is_none() {
             Some(
-                regex::RegexBuilder::new(&self.pattern)
-                    .case_insensitive(true)
-                    .build()
+                crate::tc_regex::build(&self.pattern, false)
                     .map_err(|e| format!("Invalid file name expression: {e}"))?,
             )
         } else {
             None
         };
         Ok(Query {
-            mask: if name_regex.is_some() || self.use_everything { MaskSet::default() } else { MaskSet::parse_loose(&self.pattern) },
+            mask: if name_regex.is_some() || everything.is_some() { MaskSet::default() } else { MaskSet::parse_loose(&self.pattern) },
             name_regex,
             selection: false,
             text: self.use_text.then(|| self.text.clone()),
@@ -226,9 +253,13 @@ impl Criteria {
             depth: self.depth,
             include_dirs: self.include_dirs && !self.files_only(),
             include_hidden: self.include_hidden,
-            everything: self.use_everything.then(|| self.pattern.clone()),
+            everything: everything.map(|(text, _)| text.to_owned()),
+            everything_global: everything.is_some_and(|(_, global)| global),
+            everything_instance: None,
+            uncapped_everything: false,
             limits: self.advanced.limits()?,
-            content: None,
+            content: Vec::new(),
+            content_any: self.content_any,
         })
     }
 }
@@ -282,10 +313,13 @@ impl Preset {
         ini.set(sec, "ExcludeAttrs", a.exclude_attrs);
         ini.set(sec, "Duplicates", a.duplicates);
         ini.set(sec, "Encodings", c.encodings);
-        if !c.content_field.is_empty() {
-            ini.set(sec, "WdxField", &c.content_field);
-            ini.set(sec, "WdxCompare", c.content_op as u8);
-            ini.set(sec, "WdxValue", format!("\"{}\"", c.content_value));
+        ini.set(sec, "WdxEnabled", u8::from(c.content_enabled));
+        ini.set(sec, "WdxAny", u8::from(c.content_any));
+        for (index, rule) in c.content_rules.iter().filter(|rule| !rule.field.trim().is_empty()).enumerate() {
+            let suffix = if index == 0 { String::new() } else { index.to_string() };
+            ini.set(sec, &format!("WdxField{suffix}"), &rule.field);
+            ini.set(sec, &format!("WdxCompare{suffix}"), rule.op as u8);
+            ini.set(sec, &format!("WdxValue{suffix}"), format!("\"{}\"", rule.value));
         }
     }
 
@@ -296,6 +330,15 @@ impl Preset {
                 let get = |key| ini.get_or(sec, key, "").to_string();
                 let flag = |key| ini.get_bool(sec, key, false);
                 let unquote = |value: &str| value.strip_prefix('"').and_then(|s| s.strip_suffix('"')).unwrap_or(value).to_string();
+                let mut rules: Vec<_> = (0..64).map_while(|index| {
+                    let suffix = if index == 0 { String::new() } else { index.to_string() };
+                    let field = ini.get(sec, &format!("WdxField{suffix}"))?.to_owned();
+                    let op = ini.get_or(sec, &format!("WdxCompare{suffix}"), "").parse::<usize>().ok()
+                        .and_then(|index| Comparison::ALL.get(index)).copied().unwrap_or_default();
+                    let value = unquote(ini.get_or(sec, &format!("WdxValue{suffix}"), ""));
+                    Some(ContentRule { field, op, value })
+                }).collect();
+                if rules.is_empty() { rules.push(ContentRule::default()); }
                 Some(Self {
                     name: ini.get(sec, "Name")?.to_owned(),
                     start: ini.get(sec, "Start").map(str::to_owned),
@@ -316,9 +359,9 @@ impl Preset {
                         exclude_text: flag("ExcludeText"),
                         hex_text: flag("HexText"),
                         encodings: get("Encodings").parse().unwrap_or(0),
-                        content_field: get("WdxField"),
-                        content_op: get("WdxCompare").parse::<usize>().ok().and_then(|index| Comparison::ALL.get(index)).copied().unwrap_or_default(),
-                        content_value: unquote(&get("WdxValue")),
+                        content_rules: rules,
+                        content_enabled: ini.get_bool(sec, "WdxEnabled", true),
+                        content_any: flag("WdxAny"),
                         advanced: Advanced {
                             min_size: get("MinSize"),
                             max_size: get("MaxSize"),

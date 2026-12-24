@@ -37,7 +37,7 @@ pub enum ConfirmAction {
     SaveSite(Box<crate::remote::sites::Site>),
     /// Upload an edited temporary copy back to its server directory.
     Upload(PathBuf, std::sync::Arc<crate::remote::Connection>, String, bool),
-    ReplaceChecksum { dir: PathBuf, files: Vec<PathBuf>, out: PathBuf, algorithm: Algorithm },
+    ReplaceChecksum { dir: PathBuf, files: Vec<PathBuf>, options: crate::checksum::CreateOptions, algorithm: Algorithm },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -104,12 +104,12 @@ impl FileChange {
         Dialog::FileChange(Self { title, result, cancel, category })
     }
 
-    fn checksums(ctx: &Context, dir: PathBuf, files: Vec<PathBuf>, out: PathBuf, algorithm: Algorithm, replace: bool) -> Dialog {
+    fn checksums(ctx: &Context, dir: PathBuf, files: Vec<PathBuf>, options: crate::checksum::CreateOptions, algorithm: Algorithm, replace: bool) -> Dialog {
         Self::start(ctx, "Create checksum files", crate::operation_log::ARCHIVES, move |cancel| {
-            match crate::checksum::create_manifest(&dir, &files, &out, algorithm, replace, cancel) {
-                Ok(count) => (format!("Wrote {count} checksum(s) to {}", out.display()), false, false),
+            match crate::checksum::create_manifests(&dir, &files, algorithm, &options, replace, cancel) {
+                Ok((count, outputs)) => (format!("Wrote {count} checksum(s) to {outputs} manifest(s)."), false, false),
                 Err(e) if e.kind() == std::io::ErrorKind::Interrupted => ("Cancelled. No checksum file was replaced.".into(), false, true),
-                Err(e) => (format!("{}: {e}", out.display()), true, false),
+                Err(e) => (e.to_string(), true, false),
             }
         })
     }
@@ -146,7 +146,7 @@ pub enum Dialog {
         retry: crate::app::FolderRetry,
         result: Option<Receiver<crate::win::admin_listing::Result>>,
     },
-    CreateChecksums { dir: PathBuf, files: Vec<PathBuf>, algorithm: Algorithm },
+    CreateChecksums { dir: PathBuf, files: Vec<PathBuf>, algorithm: Algorithm, options: crate::checksum::CreateOptions },
     ChecksumVerification(ChecksumDialog),
     FileChange(FileChange),
     FileParts { source: PathBuf, dest: String, size: Option<String> },
@@ -179,7 +179,7 @@ pub enum Dialog {
     RemoteProperties(Box<crate::remote_properties::RemotePropertiesDialog>),
     Occupied { what: String, result: Option<crate::vfs::OccupiedSpace> },
     Hotlist { entries: Vec<HotlistEntry>, sel: usize, reveal: bool },
-    Options { config: Box<Config>, font_error: Option<String> },
+    Options { config: Box<Config>, font_error: Option<String>, page: OptionsPage },
     Shortcuts(crate::shortcuts::Editor),
     CustomColumns(crate::custom_columns::Editor),
     Plugins(crate::plugins::Editor),
@@ -749,30 +749,45 @@ pub fn draw(app: &mut App, ctx: &Context) {
             });
             !(r || esc)
         }
-        Dialog::CreateChecksums { dir, files, algorithm } => {
+        Dialog::CreateChecksums { dir, files, algorithm, options } => {
+            use crate::checksum::Group;
             let width = (ctx.content_rect().width() - 48.0).clamp(240.0, 480.0);
             let (choice, esc) = modal(ctx, "dlg-checksum-create", "Create checksum files", &pal, width, |ui| {
-                ui.label(format!("Selected files: {}", files.len()));
+                ui.label(format!("Selected files and folders: {}", files.len()));
                 ui.horizontal_wrapped(|ui| {
                     for option in Algorithm::ALL {
                         ui.radio_value(algorithm, option, format!("{} (.{})", option.label(), option.extension()));
                     }
                 });
+                ui.horizontal_wrapped(|ui| {
+                    ui.radio_value(&mut options.group, Group::Together, "One manifest");
+                    ui.radio_value(&mut options.group, Group::ByFile, "Per file");
+                    ui.radio_value(&mut options.group, Group::ByDirectory, "Per directory");
+                });
+                let hint = if options.group == Group::ByFile { "Filename pattern such as *.*.sha256" } else { "Manifest path (optional)" };
+                ui.add_enabled(options.group != Group::ByDirectory,
+                    crate::text_edit::field(&mut options.output, f32::INFINITY).hint_text(hint));
+                ui.checkbox(&mut options.unix, "Unix line endings and paths");
+                ui.checkbox(&mut options.bom, "Write UTF-8 byte order mark");
                 buttons(ui, &["Create", "Cancel"], Some(0))
             });
             match (choice, esc) {
                 (Some(0), false) => {
-                    let out = crate::checksum::output_path(dir, files, *algorithm);
+                    let options = std::mem::take(options);
+                    let typed = options.output.trim().trim_matches('"');
+                    let out = if typed.is_empty() { crate::checksum::output_path(dir, files, *algorithm) } else { dir.join(typed) };
                     let (dir, files, algorithm) = (std::mem::take(dir), std::mem::take(files), *algorithm);
-                    app.dialog = Some(match out.symlink_metadata() {
+                    app.dialog = Some(if options.group != Group::Together {
+                        FileChange::checksums(ctx, dir, files, options, algorithm, false)
+                    } else { match out.symlink_metadata() {
                         Ok(_) => Dialog::Confirm {
                             title: "Replace checksum file".into(),
                             text: format!("Replace the existing checksum file at {}?", out.display()),
-                            action: ConfirmAction::ReplaceChecksum { dir, files, out, algorithm },
+                            action: ConfirmAction::ReplaceChecksum { dir, files, options, algorithm },
                         },
-                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => FileChange::checksums(ctx, dir, files, out, algorithm, false),
+                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => FileChange::checksums(ctx, dir, files, options, algorithm, false),
                         Err(e) => Dialog::Message { title: "Create checksum files".into(), text: format!("{}: {e}", out.display()), error: true },
-                    });
+                    } });
                     false
                 }
                 (Some(_), _) | (_, true) => false,
@@ -1070,8 +1085,8 @@ pub fn draw(app: &mut App, ctx: &Context) {
                         ConfirmAction::Upload(local, conn, dir, new) => {
                             app.upload_edited(local.clone(), conn.clone(), dir.clone(), *new);
                         }
-                        ConfirmAction::ReplaceChecksum { dir, files, out, algorithm } => {
-                            app.dialog = Some(FileChange::checksums(ctx, std::mem::take(dir), std::mem::take(files), std::mem::take(out), *algorithm, true));
+                        ConfirmAction::ReplaceChecksum { dir, files, options, algorithm } => {
+                            app.dialog = Some(FileChange::checksums(ctx, std::mem::take(dir), std::mem::take(files), std::mem::take(options), *algorithm, true));
                         }
                     }
                     false
@@ -1548,38 +1563,64 @@ pub fn draw(app: &mut App, ctx: &Context) {
                 _ => true,
             }
         }
-        Dialog::Options { config, font_error } => {
-            let (r, esc) = modal_layout(ctx, "dlg-options", "Options", &pal, 560.0, |ui| options_ui(ui, &pal, config, font_error));
+        Dialog::Options { config, font_error, page } => {
+            let (r, esc) = modal_layout(ctx, "dlg-options", "Options", &pal, 560.0, |ui| options_ui(ui, &pal, config, font_error, page));
             match (r, esc) {
-                (Some(0), _) if config.font_family != app.cfg.font_family && !fonts::set_ui_family(ctx, &config.font_family) => {
-                    *font_error = Some(format!("Could not load {}. Select another font family.", config.font_family));
+                (Some(2), false) => {
+                    config.directory_history = app.snapshot_directory_history(&config.history_settings);
+                    app.cfg.directory_history.clone_from(&config.directory_history);
+                    match app.cfg.save() {
+                        Ok(()) => app.toast("Directory history saved."),
+                        Err(error) => *font_error = Some(error.to_string()),
+                    }
+                    true
+                }
+                (Some(3), false) => {
+                    config.directory_history = Default::default();
+                    app.cfg.directory_history = Default::default();
+                    match app.cfg.save() {
+                        Ok(()) => app.toast("Saved directory history deleted."),
+                        Err(error) => *font_error = Some(error.to_string()),
+                    }
                     true
                 }
                 (Some(0), _) => {
                     let new = (**config).clone();
-                    let size_changed = new.font_size != app.cfg.font_size;
-                    let list_changed = new.show_hidden != app.cfg.show_hidden || new.show_system != app.cfg.show_system;
-                    let ignore_changed = new.ignore_enabled != app.cfg.ignore_enabled || new.ignore_text != app.cfg.ignore_text;
-                    let tree_changed = new.separate_tree != app.cfg.separate_tree;
-                    let refresh_changed = new.refresh != app.cfg.refresh;
-                    app.cfg = new;
-                    if refresh_changed {
-                        app.update_watches();
+                    let menu = if new.main_menu_file != app.cfg.main_menu_file {
+                        crate::main_menu_file::Layout::from_setting(&new.main_menu_file, &new.file).map(Some)
+                    } else { Ok(None) };
+                    if let Err(error) = &menu {
+                        *font_error = Some(format!("Cannot load the main menu: {error}"));
+                        true
+                    } else if new.font_family != app.cfg.font_family && !fonts::set_ui_family(ctx, &new.font_family) {
+                        *font_error = Some(format!("Could not load {}. Select another font family.", new.font_family));
+                        true
+                    } else {
+                        if let Ok(Some(layout)) = menu { app.custom_menu = layout; }
+                        let size_changed = new.font_size != app.cfg.font_size;
+                        let list_changed = new.show_hidden != app.cfg.show_hidden || new.show_system != app.cfg.show_system;
+                        let ignore_changed = new.ignore_enabled != app.cfg.ignore_enabled || new.ignore_text != app.cfg.ignore_text;
+                        let tree_changed = new.separate_tree != app.cfg.separate_tree;
+                        let refresh_changed = new.refresh != app.cfg.refresh;
+                        app.cfg = new;
+                        if refresh_changed {
+                            app.update_watches();
+                        }
+                        if tree_changed {
+                            app.set_separate_tree(app.cfg.separate_tree);
+                        }
+                        if size_changed {
+                            crate::app::setup_font_style(ctx, app.cfg.font_size);
+                        }
+                        app.reapply_theme();
+                        if ignore_changed {
+                            app.update_ignore_list();
+                        } else if list_changed {
+                            app.refresh_visibility();
+                        }
+                        app.save_config();
+                        false
                     }
-                    if tree_changed {
-                        app.set_separate_tree(app.cfg.separate_tree);
-                    }
-                    if size_changed {
-                        crate::app::setup_font_style(ctx, app.cfg.font_size);
-                    }
-                    app.reapply_theme();
-                    if ignore_changed {
-                        app.update_ignore_list();
-                    } else if list_changed {
-                        app.refresh_visibility();
-                    }
-                    app.save_config();
-                    false
                 }
                 (Some(_), _) | (_, true) => false,
                 _ => true,
@@ -1627,15 +1668,25 @@ pub fn draw(app: &mut App, ctx: &Context) {
             }
         }
         Dialog::Tree(tree) => {
-            let (r, esc) = modal(ctx, "dlg-tree", "Change directory (tree)", &pal, 460.0, |ui| tree.ui(ui, &pal, &mut app.icons));
-            match r {
-                crate::tree::TreeResult::Go(p) => {
-                    let side = app.active;
-                    app.go(side, crate::vfs::Location::fs(p), None);
-                    false
+            if let Some(printing) = &mut tree.printing {
+                if !printing.draw(ctx, &pal, app.hwnd) { tree.printing = None; }
+                true
+            } else {
+                let (r, esc) = modal(ctx, "dlg-tree", "Change directory (tree)", &pal, 460.0, |ui| tree.ui(ui, &pal, &mut app.icons));
+                match r {
+                    crate::tree::TreeResult::Go(p) => {
+                        let side = app.active;
+                        app.go(side, crate::vfs::Location::fs(p), None);
+                        false
+                    }
+                    crate::tree::TreeResult::Close => false,
+                    crate::tree::TreeResult::Print(document) => {
+                        tree.printing = Some(Box::new(crate::printing::State::text(document)));
+                        ctx.request_repaint();
+                        true
+                    }
+                    crate::tree::TreeResult::Open => !esc,
                 }
-                crate::tree::TreeResult::Close => false,
-                crate::tree::TreeResult::Open => !esc,
             }
         }
         Dialog::About => {
@@ -2109,13 +2160,79 @@ fn hotlist_editor(
     result
 }
 
-fn options_ui(ui: &mut Ui, pal: &Palette, cfg: &mut Config, font_error: &mut Option<String>) -> Option<usize> {
-    scroll_above_actions(ui, pal, "options-fields", |ui| {
-        options_fields(ui, cfg, font_error);
-        ui.add_space(4.0);
-        ui.label(RichText::new(format!("Settings file: {}", cfg.file.display())).weak().small());
-    });
-    buttons(ui, &["OK", "Cancel"], Some(0))
+#[derive(Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) enum OptionsPage {
+    #[default]
+    General,
+    Lister,
+    History,
+}
+
+fn options_ui(ui: &mut Ui, pal: &Palette, cfg: &mut Config, font_error: &mut Option<String>, page: &mut OptionsPage) -> Option<usize> {
+    let mut history_action = None;
+    match page {
+        OptionsPage::General => scroll_above_actions(ui, pal, "options-fields", |ui| {
+            options_fields(ui, cfg, font_error);
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                if ui.small_button("Lister display").clicked() { *page = OptionsPage::Lister; }
+                if ui.small_button("Session and history").clicked() { *page = OptionsPage::History; }
+                ui.add(egui::Label::new(RichText::new(format!("Settings file: {}", cfg.file.display())).weak().small()).truncate());
+            });
+        }),
+        OptionsPage::Lister => scroll_above_actions(ui, pal, "options-lister", |ui| {
+            use crate::viewer::Mode;
+            if ui.button("Back to general options").clicked() { *page = OptionsPage::General; }
+            ui.label(RichText::new("Lister display").strong());
+            ui.horizontal(|ui| {
+                ui.label("Display at startup");
+                ui.radio_value(&mut cfg.lister.startup, None, "Autodetect");
+                ui.radio_value(&mut cfg.lister.startup, Some(Mode::Text), "Text");
+                ui.radio_value(&mut cfg.lister.startup, Some(Mode::Hex), "Hex");
+            });
+            ui.checkbox(&mut cfg.lister.wrap, "Wrap text");
+            ui.horizontal(|ui| {
+                ui.label("Maximum line width (0 = window)");
+                ui.add(egui::DragValue::new(&mut cfg.lister.columns).range(0..=1024));
+                ui.label("Font size");
+                ui.add(egui::DragValue::new(&mut cfg.lister.font_size).range(8.0..=32.0));
+            });
+            ui.checkbox(&mut cfg.lister.show_images, "Display images automatically");
+            ui.checkbox(&mut cfg.lister.center_images, "Center images");
+            ui.horizontal(|ui| {
+                ui.label("Image scale");
+                ui.radio_value(&mut cfg.lister.image_scale, 0, "Original size");
+                ui.radio_value(&mut cfg.lister.image_scale, 1, "Fit to window");
+                ui.radio_value(&mut cfg.lister.image_scale, 2, "Shrink only");
+            });
+        }),
+        OptionsPage::History => scroll_above_actions(ui, pal, "options-history", |ui| {
+            if ui.button("Back to general options").clicked() { *page = OptionsPage::General; }
+            ui.label(RichText::new("Save on exit").strong());
+            ui.checkbox(&mut cfg.save_directories, "Directories and folder tabs");
+            ui.checkbox(&mut cfg.save_panels, "Panel views and sort order");
+            ui.checkbox(&mut cfg.save_command_lines, "Command line history");
+            ui.separator();
+            ui.label(RichText::new("Directory history").strong());
+            ui.checkbox(&mut cfg.history_settings.save, "Save directory history on exit");
+            ui.checkbox(&mut cfg.history_settings.newest_first, "Most recent first");
+            ui.checkbox(&mut cfg.history_settings.thin, "Hide brief visits");
+            ui.horizontal_wrapped(|ui| {
+                ui.label("Minimum time (ms)");
+                ui.add(egui::DragValue::new(&mut cfg.history_settings.milliseconds).range(0..=3_600_000));
+                ui.label("Maximum to show");
+                ui.add(egui::DragValue::new(&mut cfg.history_settings.shown).range(1..=100));
+                ui.label("Maximum to save");
+                ui.add(egui::DragValue::new(&mut cfg.history_settings.stored).range(1..=200));
+            });
+            history_action = ui.horizontal(|ui| {
+                let save = ui.button("Save history now").clicked();
+                let delete = ui.button("Clear saved history").clicked();
+                if save { Some(2) } else if delete { Some(3) } else { None }
+            }).inner;
+        }),
+    }
+    history_action.or_else(|| buttons(ui, &["OK", "Cancel"], Some(0)))
 }
 
 fn options_fields(ui: &mut Ui, cfg: &mut Config, font_error: &mut Option<String>) {
@@ -2147,6 +2264,12 @@ fn options_fields(ui: &mut Ui, cfg: &mut Config, font_error: &mut Option<String>
             cfg.font_family.clone_from(name);
             *font_error = None;
         }
+        ui.end_row();
+        ui.label("Main menu file");
+        ui.add(crate::text_edit::field(&mut cfg.main_menu_file, 252.0).hint_text("Default menu"));
+        ui.end_row();
+        ui.label("Everything instance");
+        ui.add(crate::text_edit::field(&mut cfg.everything_instance, 252.0).hint_text("Default instance"));
         ui.end_row();
         if let Some(error) = font_error.as_deref() {
             ui.label("");

@@ -48,6 +48,7 @@ pub enum Cmd {
     HistoryBack,
     HistoryForward,
     HistoryMenu,
+    HistoryMenuAll,
     PlacesMenu(Side),
     OpenPlace(Side, crate::win::places::Place),
     DriveMenu(Side),
@@ -184,6 +185,8 @@ pub enum Cmd {
     AllDirSizes,
     MultiRename,
     Search,
+    SearchStandalone,
+    PanelTree(PanelRef),
     CompareContent,
     Checksum,
     VerifyChecksums,
@@ -265,6 +268,7 @@ pub enum Cmd {
     SetPanelSplit(u8),
     /// Open main menu number n (0 = Files ... 7 = Help) as a keyboard menu.
     MenuOpen(usize),
+    CustomMenuBranch(usize, Vec<usize>),
 }
 
 /// Which panel a command means: a fixed side, or the source (active) or
@@ -306,6 +310,9 @@ pub fn tc_commands() -> &'static [TcCommand] {
         let mut entries = vec![
             c("cm_SrcShort", 301, Brief, "Brief view: only file names"),
             c("cm_SrcLong", 302, Full, "Full view: all file details"),
+            c("cm_SrcTree", 303, PanelTree(PanelRef::Source), "Directory tree in the active panel"),
+            c("cm_LeftTree", 103, PanelTree(PanelRef::Left), "Directory tree in the left panel"),
+            c("cm_RightTree", 203, PanelTree(PanelRef::Right), "Directory tree in the right panel"),
             c("cm_SrcThumbs", 269, Thumbnails, "Thumbnails view"),
             c("cm_SrcQuickView", 304, QuickView, "Quick view panel"),
             c("cm_VerticalPanels", 305, ToggleStackedPanels, "Show panels above each other"),
@@ -348,6 +355,7 @@ pub fn tc_commands() -> &'static [TcCommand] {
             c("cm_FocusSrcTree", 4009, FocusTree(PanelRef::Source), "Focus the source separate tree"),
             c("cm_FocusTrgTree", 4010, FocusTree(PanelRef::Target), "Focus the target separate tree"),
             c("cm_SearchFor", 501, Search, "Find files"),
+            c("cm_SearchStandalone", 545, SearchStandalone, "Find files in a separate process"),
             c("cm_SetAttrib", 502, Attributes, "Change attributes"),
             c("cm_GetFileSpace", 503, OccupiedSpace, "Calculate occupied space"),
             c("cm_PackFiles", 508, Pack, "Pack files"),
@@ -612,6 +620,7 @@ pub fn map_key(key: Key, m: Modifiers, kc: KeyCtx) -> Option<Cmd> {
         Key::BrowserBack if none => HistoryBack,
         Key::BrowserForward if none => HistoryForward,
         Key::ArrowDown if alt => HistoryMenu,
+        Key::ArrowDown if alt_shift => HistoryMenuAll,
         Key::Insert if none => Select,
         Key::Space if none => SelectSpace,
         Key::Delete if none => Delete,
@@ -628,6 +637,7 @@ pub fn map_key(key: Key, m: Modifiers, kc: KeyCtx) -> Option<Cmd> {
         Key::F7 if none => MkDir,
         Key::F7 if shift => MkDirOther,
         Key::F8 if none => Delete,
+        Key::F8 if ctrl => PanelTree(PanelRef::Source),
         Key::F2 if shift => CompareDirs,
         Key::F4 if shift => EditNew,
         Key::F5 if shift => CopySame,
@@ -642,6 +652,7 @@ pub fn map_key(key: Key, m: Modifiers, kc: KeyCtx) -> Option<Cmd> {
         Key::F5 if alt => Pack,
         Key::F6 | Key::F9 if alt => Unpack,
         Key::F9 if alt_shift => TestArchive,
+        Key::F7 if alt_shift => SearchStandalone,
         Key::F7 if alt => Search,
         Key::F8 if alt => CmdHistory,
         Key::F10 if alt => CdTree,
@@ -760,6 +771,7 @@ pub fn main_menu() -> Vec<(&'static str, Vec<MenuItem>)> {
             vec![
                 item("CD Tree...", "Alt+F10", CdTree),
                 item("Search...", "Alt+F7", Search),
+                item("Search in Separate Process...", "Alt+Shift+F7", SearchStandalone),
                 item("Synchronize Dirs...", "", SyncDirs),
                 item("Background Transfer Manager…", "", OpenTransferQueue),
                 item("Directory Hotlist", "Ctrl+D", Hotlist),
@@ -795,6 +807,7 @@ pub fn main_menu() -> Vec<(&'static str, Vec<MenuItem>)> {
             vec![
                 item("Brief", "Ctrl+F1", Brief),
                 item("Full", "Ctrl+F2", Full),
+                item("Tree", "Ctrl+F8", PanelTree(PanelRef::Source)),
                 item("Thumbnails", "Ctrl+Shift+F1", Thumbnails),
                 item("Quick View Panel", "Ctrl+Q", QuickView),
                 item("Vertical Alignment", "", ToggleStackedPanels),
@@ -912,6 +925,8 @@ pub const KEYBOARD_HELP: &[(&str, &str)] = &[
     ("Alt+F5 / Alt+F9", "Pack / unpack"),
     ("Alt+Shift+F5", "Move to archive"),
     ("Alt+F7", "Find files"),
+    ("Alt+Shift+F7", "Find files in a separate process"),
+    ("Alt+Shift+Down", "Show the complete directory history"),
     ("Alt+F8, Ctrl+Down", "Command line history"),
     ("Alt+F10", "Directory tree of the current drive"),
     ("Alt+Left / Right / Down", "Directory history back / forward / list"),
@@ -934,6 +949,7 @@ pub const KEYBOARD_HELP: &[(&str, &str)] = &[
     ("Ctrl+Left / Ctrl+Right", "Open directory in left / right panel"),
     ("Ctrl+F1 / Ctrl+F2", "Brief / full view"),
     ("Ctrl+Shift+F1", "Thumbnails view"),
+    ("Ctrl+F8", "Directory tree"),
     ("Ctrl+F3..F7", "Sort by name / extension / time / size / unsorted"),
     ("Ctrl+F10 / F11 / F12", "All files / programs / custom filter"),
     ("Ctrl+A", "Select all"),
@@ -984,6 +1000,8 @@ mod tests {
         assert_eq!(map_key(Key::F5, Modifiers::NONE, CTX), Some(Cmd::Copy));
         assert_eq!(map_key(Key::F6, Modifiers::SHIFT, CTX), Some(Cmd::Rename));
         assert_eq!(map_key(Key::F7, Modifiers::ALT, CTX), Some(Cmd::Search));
+        assert_eq!(map_key(Key::F7, Modifiers::ALT | Modifiers::SHIFT, CTX), Some(Cmd::SearchStandalone));
+        assert_eq!(map_key(Key::F8, Modifiers::CTRL, CTX), Some(Cmd::PanelTree(PanelRef::Source)));
         assert_eq!(map_key(Key::F3, Modifiers::CTRL, CTX), Some(Cmd::SortBy(SortColumn::Name)));
         assert_eq!(map_key(Key::F3, Modifiers::ALT | Modifiers::SHIFT, CTX), Some(Cmd::ViewInternal(false)));
         assert_eq!(map_key(Key::F, Modifiers::CTRL, CTX), Some(Cmd::FtpConnect));

@@ -134,6 +134,7 @@ pub struct PopupMenu {
     pub opened: Instant,
     /// Set when the popup shows a main menu (Left/Right switch menus).
     pub menu: Option<usize>,
+    pub(crate) menu_route: Vec<usize>,
 }
 
 pub struct Toast {
@@ -238,6 +239,8 @@ pub enum JobAfter {
 pub struct App {
     pub cfg: Config,
     pub pal: Palette,
+    standalone: Option<Standalone>,
+    pub(crate) custom_menu: Option<crate::main_menu_file::Layout>,
     pub panels: [Panel; 2],
     pub active: Side,
     pub zips: ArchiveCache,
@@ -335,11 +338,29 @@ pub struct App {
     /// Entry to put the cursor on after the next re-read of a panel.
     pub refresh_focus: Option<(Side, String)>,
     /// Separate folder trees (the first one is also the single tree).
-    pub trees: [crate::septree::DirTree; 2],
-    pub tree_rects: [egui::Rect; 2],
+    pub trees: [crate::septree::DirTree; 4],
+    pub tree_rects: [egui::Rect; 4],
     pub tree_actions: Vec<TreeAction>,
     /// The folder a tree dialog (rename, new folder) works on.
     pub tree_target: Option<PathBuf>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum Standalone { Compare, Find, Lister, Sync }
+
+impl Standalone {
+    pub(crate) fn title(self) -> &'static str {
+        match self {
+            Self::Compare => "Compare by Content",
+            Self::Find => "Find Files (separate)",
+            Self::Lister => "Lister",
+            Self::Sync => "Synchronize directories",
+        }
+    }
+}
+
+pub(crate) fn main_window_title() -> String {
+    format!("MCommander (x64) {}", env!("CARGO_PKG_VERSION"))
 }
 
 pub struct Options {
@@ -471,9 +492,11 @@ impl App {
             job_after: HashMap::new(),
             refresh_focus: None,
             trees: Default::default(),
-            tree_rects: [egui::Rect::NOTHING; 2],
+            tree_rects: [egui::Rect::NOTHING; 4],
             tree_actions: Vec::new(),
             tree_target: None,
+            standalone: None,
+            custom_menu: crate::main_menu_file::Layout::from_setting(&cfg.main_menu_file, &cfg.file).ok().flatten(),
             cfg,
         };
         let lo = app.list_opts();
@@ -498,6 +521,9 @@ impl App {
                 }
             }
             app.remember_drive(side);
+            let saved = std::mem::take(&mut app.cfg.directory_history[side.index()]);
+            app.tab_mut(side).restore_history(&saved);
+            app.cfg.directory_history[side.index()] = saved;
         }
         app.update_watches();
         app.load_bars();
@@ -514,6 +540,69 @@ impl App {
     }
 
     // ---- small accessors --------------------------------------------------
+
+    pub(crate) fn start_standalone(&mut self, ctx: &egui::Context, tool: Standalone, paths: [Option<String>; 2], options: &str) {
+        self.standalone = Some(tool);
+        let make = || -> Result<_, String> {
+            let cwd = std::env::current_dir().map_err(|error| error.to_string())?;
+            let [left, right] = paths.each_ref().map(|path| path.as_ref().map(|text| vfs::resolve_input_path(&cwd, text)));
+            match tool {
+                Standalone::Compare => {
+                    let (Some(left), Some(right)) = (left, right) else { return Err("Supply two files to compare.".into()); };
+                    if !options.is_empty() { return Err("Compare does not accept additional startup options.".into()); }
+                    self.dialog = Some(Dialog::Compare(Box::new(crate::compare_view::CompareView::new(ctx, [left, right]))));
+                }
+                Standalone::Find => {
+                    if right.is_some() { return Err("Supply one starting path for Find Files.".into()); }
+                    if paths[0].as_ref().is_some_and(|text| text.contains("://")) {
+                        return Err("Open Find Files from the connected panel to search a remote server.".into());
+                    }
+                    let path = left.or_else(|| self.atab().loc.host_dir()).unwrap_or(cwd);
+                    let start = if let Some((archive, inner)) = vfs::split_archive_path(&path) {
+                        Location::Archive { archive, inner }
+                    } else { Location::fs(path) };
+                    let search = crate::search::SearchHandle::new(start, Vec::new(), &self.cfg, &self.pal).for_root();
+                    if !options.is_empty() {
+                        let preset = options.strip_prefix(['L', 'l']).ok_or("Use Lname or L=name to open a saved search.")?;
+                        if !search.select_preset(preset, ctx) { return Err(format!("Unknown search preset: {preset}")); }
+                    }
+                    self.search = Some(search);
+                }
+                Standalone::Lister => {
+                    let Some(path) = left else { return Err("Supply a file to open in Lister.".into()); };
+                    if right.is_some() { return Err("Supply only one file to open in Lister.".into()); }
+                    let mut display = self.cfg.lister;
+                    let mut code_page = self.cfg.lister_code_page;
+                    let fullscreen = display.apply_arguments(options, &mut code_page)?;
+                    self.open_viewer(path);
+                    if let Some(viewer) = self.viewers.last_mut() {
+                        viewer.set_preferences(display, code_page);
+                        if fullscreen { ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(true)); }
+                    }
+                }
+                Standalone::Sync => {
+                    let (immediate, name) = options.strip_prefix('=').map_or((false, options), |name| (true, name));
+                    if (left.is_none() || right.is_none()) && name.is_empty() { return Err("Supply two folders or a saved synchronization profile.".into()); }
+                    let mut sync = crate::sync::SyncTool::new(left.as_deref().unwrap_or(&cwd), right.as_deref().unwrap_or(&cwd));
+                    sync.ignored = self.ignored.clone();
+                    let section = if name.is_empty() { "SyncProfile:<Last>".into() } else { format!("SyncProfile:{name}") };
+                    if !sync.load_profile(&self.cfg.tool_profiles, &section, !name.is_empty()) && !name.is_empty() {
+                        return Err(format!("Unknown synchronization profile: {name}"));
+                    }
+                    if immediate { sync.start(ctx); }
+                    self.dialog = Some(Dialog::Sync(Box::new(sync)));
+                }
+            }
+            Ok(())
+        };
+        let mut make = make;
+        if let Err(message) = make() { self.error(message); }
+    }
+
+    fn promote_standalone_find(&mut self, ctx: &egui::Context) {
+        self.standalone = None;
+        ctx.send_viewport_cmd(egui::ViewportCommand::Title(main_window_title()));
+    }
 
     pub fn list_opts(&self) -> ListOptions {
         ListOptions { show_hidden: self.cfg.show_hidden, show_system: self.cfg.show_system, show_parent_in_root: false }
@@ -1105,7 +1194,9 @@ impl App {
         }
         let id = self.next_viewer;
         self.next_viewer += 1;
-        self.viewers.push(crate::viewer::ViewerWindow::open(id, path, file, &self.pal, self.cfg.lister_code_page));
+        let mut viewer = crate::viewer::ViewerWindow::open(id, path, file, &self.pal, self.cfg.lister_code_page);
+        viewer.set_preferences(self.cfg.lister, self.cfg.lister_code_page);
+        self.viewers.push(viewer);
     }
 
     pub(crate) fn viewer_open_error(&mut self, path: PathBuf, error: std::io::Error, target: Option<egui::ViewportId>) {
@@ -1265,6 +1356,7 @@ impl App {
     }
 
     fn start_job_with_control(&mut self, req: OpRequest, control: Option<Arc<crate::transfer_queue::Control>>) -> u64 {
+        self.atab_mut().history_used();
         if !matches!(req.kind, OpKind::CreateDir(_) | OpKind::Rename(..)) {
             for side in [Side::Left, Side::Right] {
                 self.tab_mut(side).save_selection();
@@ -1762,16 +1854,16 @@ impl App {
             Event::Key { key, modifiers, pressed: true, .. } => {
                 if let Some(index) = focus {
                     if modifiers.is_none() {
-                        let count = crate::commands::MENU_COUNT;
+                        let count = self.menu_count();
                         match key {
                             Key::ArrowLeft => focus = Some((index + count - 1) % count),
                             Key::ArrowRight => focus = Some((index + 1) % count),
                             Key::ArrowUp | Key::ArrowDown | Key::Enter => show = Some(index),
                             Key::Escape => focus = None,
-                            _ => show = letter_of(*key).and_then(crate::commands::menu_accelerator),
+                            _ => show = letter_of(*key).and_then(|letter| self.menu_accelerator(letter)),
                         }
                     } else if modifiers.alt && !modifiers.ctrl && !modifiers.shift {
-                        show = letter_of(*key).and_then(crate::commands::menu_accelerator);
+                        show = letter_of(*key).and_then(|letter| self.menu_accelerator(letter));
                     }
                 }
                 false
@@ -2018,7 +2110,7 @@ impl App {
                     }
                     // Alt+letter opens the main menus (unless Alt+letters is the quick search key).
                     if m.alt && !m.ctrl && !m.shift && qs_mode != QuickSearchMode::Alt && !quick_open {
-                        if let Some(i) = letter_of(key).and_then(crate::commands::menu_accelerator) {
+                        if let Some(i) = letter_of(key).and_then(|letter| self.menu_accelerator(letter)) {
                             cmds.push(Cmd::MenuOpen(i));
                             eat_alt_text = letter_of(key);
                             return false;
@@ -2979,10 +3071,29 @@ impl App {
     }
 
     pub fn save_config(&mut self) {
+        self.save_settings(false);
+    }
+
+    fn save_settings(&mut self, manual: bool) {
+        if let Some(tool) = self.standalone {
+            let mut shared = Config::load(self.cfg.file.clone());
+            match tool {
+                Standalone::Find => {
+                    shared.search_history.clone_from(&self.cfg.search_history);
+                    shared.search_presets.clone_from(&self.cfg.search_presets);
+                }
+                Standalone::Lister => shared.lister_code_page = self.cfg.lister_code_page,
+                Standalone::Sync => shared.tool_profiles.clone_from(&self.cfg.tool_profiles),
+                Standalone::Compare => return,
+            }
+            let _ = shared.save();
+            return;
+        }
         let cfg = &mut self.cfg;
         for (side, pc) in [(Side::Left, &mut cfg.left), (Side::Right, &mut cfg.right)] {
             let panel = &self.panels[side.index()];
-            pc.tabs = panel
+            if manual || cfg.save_directories {
+                pc.tabs = panel
                 .tabs
                 .iter()
                 .map(|t| match &t.loc {
@@ -2994,21 +3105,26 @@ impl App {
                     other => other.host_dir().map(|p| p.to_string_lossy().into_owned()).unwrap_or_else(|| "C:\\".into()),
                 })
                 .collect();
-            // Only filesystem tabs are restored at their original location.
-            pc.locked_tabs = panel.tabs.iter().enumerate()
-                .filter(|(_, t)| t.loc.fs_path().is_some())
-                .filter_map(|(i, t)| t.locked_name.clone().map(|name| (i, name)))
-                .collect();
-            pc.active_tab = panel.active;
-            pc.sort = panel.tab().sort;
-            pc.view = panel.tab().view;
+                // Only filesystem tabs are restored at their original location.
+                pc.locked_tabs = panel.tabs.iter().enumerate()
+                    .filter(|(_, t)| t.loc.fs_path().is_some())
+                    .filter_map(|(i, t)| t.locked_name.clone().map(|name| (i, name)))
+                    .collect();
+                pc.active_tab = panel.active;
+            }
+            if manual || cfg.save_panels {
+                pc.sort = panel.tab().sort;
+                pc.view = panel.tab().view;
+            }
         }
-        cfg.active_right = self.active == Side::Right;
+        if manual || cfg.save_panels {
+            cfg.active_right = self.active == Side::Right;
+        }
         if let Some(r) = self.window_rect {
             cfg.window = Some([r.min.x, r.min.y, r.width(), r.height()]);
         }
         cfg.maximized = self.maximized;
-        if let Err(e) = cfg.save() {
+        if let Err(e) = cfg.save_settings(manual) {
             self.toast = Some(Toast { text: format!("Could not save settings: {e}"), at: Instant::now(), error: true });
         }
     }
@@ -3168,7 +3284,7 @@ impl App {
             }
             HistoryBack => self.history_step(side, -1),
             HistoryForward => self.history_step(side, 1),
-            HistoryMenu => self.open_history_menu(side),
+            HistoryMenu | HistoryMenuAll => self.open_history_menu(side, cmd == HistoryMenuAll),
             PlacesMenu(s) => self.open_places_menu(s),
             OpenPlace(s, place) => {
                 use win::places::Place;
@@ -3231,6 +3347,11 @@ impl App {
                     _ => ViewMode::Full,
                 };
                 self.atab_mut().follow_cursor = true;
+            }
+            PanelTree(panel) => {
+                let target = panel.side(side);
+                self.tab_mut(target).view = ViewMode::Tree;
+                if target == side { self.focus = MainFocus::Panel; }
             }
             SortParameter(command, parameter) => {
                 let numbered = matches!(*command, SortColumnNumber(_));
@@ -3509,7 +3630,9 @@ impl App {
             }
             CdTree => {
                 if let Some(dir) = self.atab().loc.host_dir() {
-                    self.dialog = Some(Dialog::Tree(Box::new(crate::tree::TreeDialog::new(&dir, self.list_opts()))));
+                    let mut tree = crate::tree::TreeDialog::new(&dir, self.list_opts());
+                    tree.everything_instance.clone_from(&self.cfg.everything_instance);
+                    self.dialog = Some(Dialog::Tree(Box::new(tree)));
                 }
             }
             ViewInternal(selected) => if selected { self.view_selected(); } else { self.view_current(); },
@@ -3772,6 +3895,21 @@ impl App {
                     self.search = Some(crate::search::SearchHandle::new(start, selected, &self.cfg, &self.pal));
                 }
             }
+            SearchStandalone => {
+                let loc = &self.atab().loc;
+                let path = match loc {
+                    Location::Archive { .. } => loc.display(),
+                    _ => match loc.fs_path() {
+                        Some(path) => path.to_string_lossy().into_owned(),
+                        None => { self.error("Open a filesystem folder or archive for a separate search."); return; }
+                    },
+                };
+                if let Err(error) = std::env::current_exe().and_then(|exe| std::process::Command::new(exe)
+                    .arg("/S=F").arg(format!("/I={}", self.cfg.file.display())).arg(path).spawn())
+                {
+                    self.error(format!("Could not start a separate search: {error}"));
+                }
+            }
             CompareContent => self.compare_content(),
             Checksum => self.checksum(),
             VerifyChecksums => self.verify_checksums(),
@@ -3908,7 +4046,7 @@ impl App {
             }
             FocusCmdLine => self.focus_command_line(ctx),
             FocusPanel => self.focus = MainFocus::Panel,
-            Options => self.dialog = Some(Dialog::Options { config: Box::new(self.cfg.clone()), font_error: None }),
+            Options => self.dialog = Some(Dialog::Options { config: Box::new(self.cfg.clone()), font_error: None, page: Default::default() }),
             ConfigureShortcuts => self.dialog = Some(Dialog::Shortcuts(crate::shortcuts::Editor::new(self.cfg.shortcuts.clone()))),
             ConfigureColumns => self.dialog = Some(Dialog::CustomColumns(crate::custom_columns::Editor::new(self.cfg.column_sets.clone()))),
             ConfigurePlugins => {
@@ -3945,7 +4083,21 @@ impl App {
             ImportTc => match crate::config::find_tc_ini() {
                 Some(path) => match crate::ini::Ini::load_tc_profile(&path) {
                     Ok((ini, missing)) => {
+                        let previous_menu = self.cfg.main_menu_file.clone();
                         let (skipped_searches, audit) = self.cfg.import_tc_audit(&ini);
+                        if self.cfg.main_menu_file != previous_menu {
+                            match crate::main_menu_file::Layout::from_setting(&self.cfg.main_menu_file, &path) {
+                                Ok(menu) => {
+                                    self.custom_menu = menu;
+                                    if !self.cfg.main_menu_file.trim().is_empty() {
+                                        self.cfg.main_menu_file = path.parent().unwrap_or_else(|| Path::new(".")).join(
+                                            vfs::expand_env(self.cfg.main_menu_file.trim().trim_matches('"')),
+                                        ).to_string_lossy().into_owned();
+                                    }
+                                }
+                                Err(_) => self.cfg.main_menu_file = previous_menu,
+                            }
+                        }
                         if let Some(search) = &self.search {
                             search.replace_history(ctx, self.cfg.search_history.clone());
                         }
@@ -3983,7 +4135,7 @@ impl App {
                 None => self.error("No Total Commander configuration (wincmd.ini) was found."),
             },
             SaveSettings => {
-                self.save_config();
+                self.save_settings(true);
                 self.toast(format!("Settings saved to {}", self.cfg.file.display()));
             }
             About => self.dialog = Some(Dialog::About),
@@ -3998,8 +4150,11 @@ impl App {
             UserCommand { name, params } => self.run_user_command(ctx, &name, &params, Vec::new()),
             StartSubmenu(entries) => {
                 let mut items = crate::user_commands::popup_entries(entries);
-                items.push(PopupItem::separator());
-                items.push(PopupItem::new("Back to Start", "", MenuOpen(6)));
+                let start_menu = self.custom_menu.as_ref().map_or(Some(6), |menu| menu.0.iter().position(|item| item.starter));
+                if let Some(index) = start_menu {
+                    items.push(PopupItem::separator());
+                    items.push(PopupItem::new("Back to Start", "", MenuOpen(index)));
+                }
                 self.open_popup(items);
             }
             EditUserCommands => self.edit_user_commands(),
@@ -4209,10 +4364,11 @@ impl App {
                 self.save_config();
             }
             MenuOpen(i) => {
-                let i = i % crate::commands::MENU_COUNT;
+                let i = i % self.menu_count();
                 self.menu_focus = Some(i);
                 self.open_main_menu(i);
             }
+            CustomMenuBranch(index, route) => self.open_custom_menu(index, route),
             FtpConnect => self.dialog = Some(Dialog::Sites { sel: 0 }),
             FtpNew => self.dialog = Some(Dialog::QuickConnect { text: self.cfg.ftp_history.first().cloned().unwrap_or_default(), error: None, init: true }),
             FtpDisconnect => self.disconnect(side),
@@ -4287,7 +4443,7 @@ impl App {
         let rows = tab.page_rows.max(1) as isize;
         match tab.view {
             ViewMode::Brief | ViewMode::Thumbs => rows * tab.grid_cols.max(1) as isize,
-            ViewMode::Full | ViewMode::Custom(_) => (rows - 1).max(1),
+            ViewMode::Full | ViewMode::Custom(_) | ViewMode::Tree => (rows - 1).max(1),
         }
     }
 
@@ -4768,10 +4924,9 @@ impl App {
     fn checksum(&mut self) {
         let side = self.active;
         let Some(dir) = self.atab().loc.fs_path().map(Path::to_path_buf) else { return };
-        let files: Vec<PathBuf> = self.sources(side).into_iter().filter_map(|s| if let Source::Fs(p) = s { Some(p) } else { None })
-            .filter(|p| !p.metadata().is_ok_and(|meta| meta.is_dir())).collect();
+        let files: Vec<PathBuf> = self.sources(side).into_iter().filter_map(|s| if let Source::Fs(p) = s { Some(p) } else { None }).collect();
         if !files.is_empty() {
-            self.dialog = Some(Dialog::CreateChecksums { dir, files, algorithm: Algorithm::Sha256 });
+            self.dialog = Some(Dialog::CreateChecksums { dir, files, algorithm: Algorithm::Sha256, options: Default::default() });
         }
     }
 
@@ -4785,7 +4940,7 @@ impl App {
             Some(paths) if !paths.is_empty() => {
                 self.dialog = Some(Dialog::verify_checksums(paths, self.ctx_clone()));
             }
-            _ => self.error("Select one or more CRC32 (.sfv), MD5, SHA-1 or SHA-256 checksum files."),
+            _ => self.error("Select one or more SFV, MD5, SHA-1, SHA-2, SHA-3 or BLAKE3 checksum files."),
         }
     }
 
@@ -4815,7 +4970,10 @@ impl App {
             let id = self.next_viewer;
             self.next_viewer += 1;
             match crate::viewer::ViewerWindow::open_provider_sequence(&self.ctx_clone(), id, files, &self.pal, self.cfg.lister_code_page) {
-                Ok(window) => self.viewers.push(window),
+                Ok(mut window) => {
+                    window.set_preferences(self.cfg.lister, self.cfg.lister_code_page);
+                    self.viewers.push(window);
+                }
                 Err(error) => self.error(error.to_string()),
             }
             return;
@@ -5065,13 +5223,71 @@ impl App {
             return;
         }
         self.quick = None;
-        self.popup = Some(PopupMenu { placement, items, sel, reveal_selection: true, opened: Instant::now(), menu: None });
+        self.popup = Some(PopupMenu { placement, items, sel, reveal_selection: true, opened: Instant::now(), menu: None, menu_route: Vec::new() });
     }
 
     /// Shows a main menu as a keyboard-navigable popup under its title.
+    pub(crate) fn menu_count(&self) -> usize {
+        self.custom_menu.as_ref().map_or(crate::commands::MENU_COUNT, |menu| menu.0.len())
+    }
+
+    fn menu_accelerator(&self, letter: char) -> Option<usize> {
+        match &self.custom_menu {
+            Some(menu) => menu.0.iter().position(|entry| entry.label.mnemonic == Some(letter.to_ascii_lowercase())),
+            None => crate::commands::menu_accelerator(letter),
+        }
+    }
+
+    pub(crate) fn custom_menu_mnemonic(&self, key: Key) -> Option<Cmd> {
+        let letter = letter_of(key)?.to_ascii_lowercase();
+        let popup = self.popup.as_ref()?;
+        let rows = self.custom_menu.as_ref()?.rows(popup.menu?, &popup.menu_route)?;
+        rows.iter().zip(&popup.items).find_map(|(row, item)| {
+            (row.label()?.mnemonic == Some(letter)).then(|| item.cmd.clone()).flatten()
+        })
+    }
+
+    fn open_custom_menu(&mut self, index: usize, route: Vec<usize>) {
+        use crate::main_menu_file::Row;
+        let Some(layout) = &self.custom_menu else { return };
+        let Some(menu) = layout.0.get(index) else { return };
+        let Some(rows) = layout.rows(index, &route) else { return };
+        let start = menu.starter;
+        let mut items: Vec<_> = rows.iter().enumerate().map(|(position, row)| match row {
+            Row::Separator => PopupItem::separator(),
+            Row::Popup(label, _) => {
+                let mut next = route.clone();
+                next.push(position);
+                PopupItem::new(&label.text, "›", Cmd::CustomMenuBranch(index, next))
+            }
+            Row::Item(label, command) => {
+                let cmd = crate::commands::tc_command(command).map(|mapped| mapped.cmd.clone()).or_else(|| {
+                    command.get(..3).filter(|prefix| prefix.eq_ignore_ascii_case("em_")).map(|_| Cmd::Run(command.clone()))
+                });
+                let checked = cmd.as_ref().is_some_and(|command| crate::ui::checked(self, command) == Some(true));
+                PopupItem { label: label.text.clone(), detail: label.shortcut.clone(), cmd, checked }
+            }
+        }).collect();
+        if start {
+            items.extend(crate::user_commands::popup_entries(self.user_menu()));
+            items.push(PopupItem::new("Edit user commands and Start menu...", "", Cmd::EditUserCommands));
+        }
+        let position = self.menu_rects.get(index).map(|rect| rect.left_bottom()).unwrap_or(egui::pos2(4.0, 22.0));
+        self.popup = None;
+        self.open_popup_at(items, position);
+        if let Some(popup) = &mut self.popup {
+            popup.menu = Some(index);
+            popup.menu_route = route;
+        }
+    }
+
     pub(crate) fn open_main_menu(&mut self, index: usize) {
         if self.menu_focus.is_some() {
             self.menu_focus = Some(index);
+        }
+        if self.custom_menu.is_some() {
+            self.open_custom_menu(index, Vec::new());
+            return;
         }
         let mut menus = crate::commands::main_menu();
         let items = if index < menus.len() { menus.swap_remove(index).1 } else { crate::commands::help_menu() };
@@ -5185,13 +5401,16 @@ impl App {
         }
     }
 
-    fn open_history_menu(&mut self, side: Side) {
+    fn open_history_menu(&mut self, side: Side, all: bool) {
         let tab = self.tab(side);
-        let items: Vec<PopupItem> = tab
+        let settings = &self.cfg.history_settings;
+        let mut items: Vec<PopupItem> = tab
             .history
             .iter()
             .enumerate()
             .rev()
+            .filter(|(index, _)| all || tab.history_visible(*index, settings))
+            .take(if all { usize::MAX } else { settings.shown })
             .map(|(i, l)| PopupItem {
                 label: l.display(),
                 checked: i == tab.hist_pos,
@@ -5202,7 +5421,22 @@ impl App {
                 },
             })
             .collect();
-        self.open_popup(items);
+        if !settings.newest_first { items.reverse(); }
+        let selected = items.iter().position(|item| item.checked).unwrap_or(0);
+        let anchor = self.ctx_clone().pointer_latest_pos().unwrap_or(Pos2::new(30.0, 100.0));
+        self.open_popup_with_placement(items, PopupPlacement::Point(anchor), selected);
+    }
+
+    pub(crate) fn snapshot_directory_history(&self, settings: &crate::config::HistorySettings) -> [Vec<(String, bool)>; 2] {
+        [Side::Left, Side::Right].map(|side| {
+            let tab = self.tab(side);
+            let mut seen = std::collections::HashSet::new();
+            tab.history.iter().take(tab.hist_pos + 1).enumerate().rev()
+                .filter_map(|(index, location)| location.logical_fs_path().map(|path| (index, path.to_string_lossy().into_owned())))
+                .filter(|(_, path)| seen.insert(path.to_lowercase()))
+                .take(settings.stored)
+                .map(|(index, path)| (path, tab.history_visible(index, settings))).collect()
+        })
     }
 
     fn open_drive_menu(&mut self, side: Side) {
@@ -5258,6 +5492,9 @@ impl App {
 
     /// The separate tree that has the keyboard, and the panel it follows.
     pub fn focused_tree(&self) -> Option<(usize, Side)> {
+        if self.focus == MainFocus::Panel && self.atab().view == ViewMode::Tree {
+            return Some((2 + self.active.index(), self.active));
+        }
         if self.focus != MainFocus::Tree {
             return None;
         }
@@ -5326,7 +5563,7 @@ impl App {
 
     /// The tree folder under a screen position, if a tree is there.
     pub fn tree_folder_at(&self, p: Pos2) -> Option<PathBuf> {
-        (0..2).find(|&t| self.tree_rects[t].contains(p)).and_then(|t| self.trees[t].path_at(p))
+        (0..self.tree_rects.len()).find(|&t| self.tree_rects[t].contains(p)).and_then(|t| self.trees[t].path_at(p))
     }
 
     /// Paths of what is being dragged.
@@ -5453,7 +5690,8 @@ impl App {
     pub fn tree_action(&mut self, ctx: &egui::Context, action: TreeAction) {
         use TreeAction as A;
         let Some((t, side)) = self.focused_tree() else { return };
-        let follows = self.cfg.tree_follows_cursor;
+        let follows = t < 2 && self.cfg.tree_follows_cursor;
+        let destination = if t < 2 { side } else { side.other() };
         let tree = &mut self.trees[t];
         let n = tree.rows().len();
         let cur = tree.cursor_index();
@@ -5508,13 +5746,13 @@ impl App {
             A::Open => {
                 tree.open_at = None;
                 if let Some(p) = path {
-                    self.tree_open(side, &p);
+                    self.tree_open(destination, &p);
                 }
                 return;
             }
             A::Reload => {
                 tree.reload();
-                self.refresh(side);
+                self.refresh(destination);
                 return;
             }
             A::QuickText(text) => {
@@ -5892,7 +6130,14 @@ impl eframe::App for App {
         }
         self.poll_background(&ctx);
         self.process_startup_paths();
-        self.handle_input(&ctx, &win::take_raw_keys());
+        let raw_keys = win::take_raw_keys();
+        if self.standalone.is_none() {
+            self.handle_input(&ctx, &raw_keys);
+        } else if ctx.input(|input| input.viewport().close_requested())
+            && let Some(Dialog::Compare(compare)) = &mut self.dialog && !compare.close_requested()
+        {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+        }
         for side in [Side::Left, Side::Right] {
             let selecting = self.right_sel.as_ref().is_some_and(|gesture| gesture.side == side && gesture.tab_id == self.tab(side).id);
             let tab = self.tab_mut(side);
@@ -5903,7 +6148,7 @@ impl eframe::App for App {
         }
         self.bar_hits.clear();
         self.drop_target = None;
-        crate::ui::draw(self, ui);
+        if self.standalone.is_none() { crate::ui::draw(self, ui); }
         if self.separate_preview.is_some() {
             let name = crate::ui::refresh_quick_preview(self, &ctx);
             if !self.separate_preview.as_ref().unwrap().show(&ctx, name.as_deref().unwrap_or("Quick View"), self.preview.as_mut()) {
@@ -5916,7 +6161,8 @@ impl eframe::App for App {
         crate::ui::draw_popup(self, &ctx);
         // Viewer windows.
         let pal = self.pal.clone();
-        self.viewers.retain_mut(|v| v.show(&ctx, &pal));
+        let root_lister = self.standalone == Some(Standalone::Lister);
+        self.viewers.retain_mut(|v| if root_lister { v.show_root(ui, &pal) } else { v.show(&ctx, &pal) });
         if let Some(code_page) = self.viewers.iter().filter_map(|v| v.take_encoding_change()).last() {
             self.cfg.lister_code_page = code_page;
             self.save_config();
@@ -5929,11 +6175,13 @@ impl eframe::App for App {
         }
         // Search window.
         if let Some(s) = self.search.take() {
-            for action in s.show(&ctx, &pal) {
+            let root_find = self.standalone == Some(Standalone::Find);
+            let actions = if root_find { s.show_root(ui, &pal) } else { s.show(&ctx, &pal) };
+            for action in actions {
                 use crate::search::SearchAction as A;
                 match action {
                     A::None => {}
-                    A::Close => s.hide(&ctx),
+                    A::Close => if root_find { ctx.send_viewport_cmd(egui::ViewportCommand::Close); } else { s.hide(&ctx); },
                     A::PresetsChanged(presets) => {
                         self.cfg.search_presets = presets;
                         crate::associations::refresh_presets(&mut self.cfg.associations, &self.cfg.search_presets);
@@ -5941,6 +6189,7 @@ impl eframe::App for App {
                         self.save_config();
                     }
                     A::GoTo(dir, name, new_tab) => {
+                        if root_find { self.promote_standalone_find(&ctx); }
                         if new_tab {
                             self.open_new_tab(self.active, dir, Some(&name), true, None);
                         } else {
@@ -5949,6 +6198,7 @@ impl eframe::App for App {
                         ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
                     }
                     A::Feed(location, new_tab, marks) => {
+                        if root_find { self.promote_standalone_find(&ctx); }
                         if new_tab {
                             self.open_new_tab(self.active, location.clone(), None, true, None);
                         } else {
@@ -5961,9 +6211,10 @@ impl eframe::App for App {
                             }
                         }
                         ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
-                        s.hide(&ctx);
+                        if !root_find { s.hide(&ctx); }
                     }
                     A::GoToNested(hit, new_tab) => {
+                        if root_find { self.promote_standalone_find(&ctx); }
                         let tx = self.bg_tx.clone();
                         let side = self.active;
                         ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
@@ -6007,7 +6258,10 @@ impl eframe::App for App {
                 self.cfg.search_history = history;
                 self.save_config();
             }
-            self.search = Some(s);
+            if !root_find || self.standalone.is_some() { self.search = Some(s); }
+        }
+        if self.standalone.is_some() && self.dialog.is_none() && self.search.is_none() && self.viewers.is_empty() && self.jobs.is_empty() {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
         }
         self.poll_button_chains(&ctx);
         for action in std::mem::take(&mut self.tree_actions) {
@@ -6021,7 +6275,7 @@ impl eframe::App for App {
         if self.focus != MainFocus::CommandLine {
             ctx.memory_mut(|m| m.surrender_focus(egui::Id::unique("cmdline")));
         }
-        win::PANEL_KEYS.store(self.file_keys_active(&ctx), Ordering::Relaxed);
+        win::PANEL_KEYS.store(self.standalone.is_none() && self.file_keys_active(&ctx), Ordering::Relaxed);
         if !self.steps.is_empty() {
             // Keep frames coming while a test script runs.
             ctx.request_repaint_after(self.step_at.saturating_duration_since(Instant::now()).max(Duration::from_millis(15)));
@@ -6030,6 +6284,9 @@ impl eframe::App for App {
             self.size_cancel.store(true, Ordering::Relaxed);
             for scan in &self.dir_size_scans {
                 scan.cancel.cancel();
+            }
+            if self.standalone.is_none() && self.cfg.history_settings.save {
+                self.cfg.directory_history = self.snapshot_directory_history(&self.cfg.history_settings);
             }
             self.save_config();
         }

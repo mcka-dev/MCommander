@@ -1772,10 +1772,14 @@ impl Worker {
             if self.cancelled() { return Err(CANCELLED.into()); }
             copy.validate()?;
         }
+        for deletion in &plan.deletions {
+            if self.cancelled() { return Err(CANCELLED.into()); }
+            deletion.validate()?;
+        }
         let bytes = plan.copies.iter().fold(0u64, |total, copy| total.saturating_add(copy.size));
         self.update(|p| {
             p.counting = false;
-            p.files_total = plan.copies.len() as u64;
+            p.files_total = (plan.copies.len() + plan.deletions.len()) as u64;
             p.bytes_total = bytes;
         });
         for copy in &plan.copies {
@@ -1790,6 +1794,18 @@ impl Worker {
                 self.copy_item(&copy.from, &copy.to)?;
             } else {
                 self.copy_file(&copy.from, &copy.to, copy.size, false, Publication::Replace)?;
+            }
+        }
+        for deletion in &plan.deletions {
+            if self.cancelled() { return Err(CANCELLED.into()); }
+            deletion.validate()?;
+            self.update(|p| p.current = deletion.path.to_string_lossy().into_owned());
+            let result = Action::Delete(&deletion.path, true).perform(self.owner, false).map_err(|error| {
+                if error.kind() == std::io::ErrorKind::Interrupted { CANCELLED.into() }
+                else { format!("{}: {error}", deletion.path.display()) }
+            });
+            if self.item_done(result)? {
+                self.update(|p| p.files_done += 1);
             }
         }
         Ok(())

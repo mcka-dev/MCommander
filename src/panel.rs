@@ -295,6 +295,8 @@ pub struct Tab {
     pub(crate) ignored: Arc<crate::ignore_list::IgnoreList>,
     pub history: Vec<Location>,
     pub hist_pos: usize,
+    visits: HashMap<Location, (std::time::Duration, bool)>,
+    visited_at: Instant,
     pub error: Option<String>,
     saved_selection: Vec<EntryKey>,
     pub zip: Option<Arc<ArchiveIndex>>,
@@ -337,6 +339,8 @@ impl Tab {
             branch_cancel: None,
             ignored: Arc::default(),
             hist_pos: 0,
+            visits: HashMap::new(),
+            visited_at: Instant::now(),
             error: None,
             saved_selection: Vec::new(),
             zip: None,
@@ -563,13 +567,16 @@ impl Tab {
                 self.error = None;
                 if loc != self.loc {
                     self.search_text.clear();
+                    let record = !self.history.is_empty();
+                    if record { self.finish_visit(); }
                     self.history.truncate(self.hist_pos + 1);
                     if self.history.last() != Some(&loc) {
                         self.history.push(loc.clone());
                     }
-                    if self.history.len() > 100 {
+                    if self.history.len() > 200 {
                         self.history.remove(0);
                     }
+                    if record { self.visits.retain(|location, _| self.history.contains(location)); }
                     self.hist_pos = self.history.len() - 1;
                 }
                 self.loc = loc;
@@ -861,6 +868,7 @@ impl Tab {
     }
 
     pub fn finish_history(&mut self, pos: usize, loc: Location, listing: Listing, focus: Option<&str>) -> Result<(), ListingError> {
+        if listing.is_ok() && loc != self.loc { self.finish_visit(); }
         let hist = std::mem::take(&mut self.history);
         let result = self.finish_go(loc, listing, focus, None);
         self.history = hist;
@@ -868,6 +876,40 @@ impl Tab {
         self.history[pos].clone_from(&self.loc);
         self.hist_pos = pos;
         Ok(())
+    }
+
+    fn finish_visit(&mut self) {
+        let duration = self.visited_at.elapsed();
+        self.visited_at = Instant::now();
+        let entry = self.visits.entry(self.loc.clone()).or_default();
+        entry.0 = entry.0.max(duration);
+    }
+
+    pub(crate) fn history_used(&mut self) {
+        self.visits.entry(self.loc.clone()).or_default().1 = true;
+    }
+
+    pub(crate) fn history_visible(&self, index: usize, settings: &crate::config::HistorySettings) -> bool {
+        if !settings.thin || index == self.hist_pos { return true; }
+        self.visits.get(&self.history[index]).is_some_and(|(stay, used)| {
+            *used || (settings.milliseconds > 0 && stay.as_millis() >= u128::from(settings.milliseconds))
+        })
+    }
+
+    pub(crate) fn restore_history(&mut self, paths: &[(String, bool)]) {
+        let mut history = Vec::new();
+        for (path, visible) in paths.iter().rev() {
+            let path = std::path::Path::new(path);
+            if !path.is_absolute() { continue; }
+            let location = Location::fs(path);
+            if location == self.loc || self.history.contains(&location) || history.contains(&location) { continue; }
+            if *visible { self.visits.entry(location.clone()).or_default().1 = true; }
+            history.push(location);
+        }
+        let added = history.len();
+        history.append(&mut self.history);
+        self.history = history;
+        self.hist_pos += added;
     }
 
     pub fn caption(&self) -> String {

@@ -28,6 +28,7 @@ pub enum Action {
     None,
     ToRight,
     ToLeft,
+    DeleteRight,
 }
 
 #[derive(Clone, Debug)]
@@ -101,13 +102,63 @@ pub(crate) struct SyncPlan {
     pub copies: Vec<SyncCopy>,
     pub ask_overwrites: bool,
     directions: [(usize, u64); 2],
+    pub deletions: Vec<SyncDeletion>,
 }
 
 impl SyncPlan {
     pub fn summary(&self) -> String {
         let [(lr, lb), (rl, rb)] = self.directions;
-        format!("Left to right: {lr} file(s), {}\nRight to left: {rl} file(s), {}", crate::format::human(lb), crate::format::human(rb))
+        let mut text = format!("Left to right: {lr} file(s), {}\nRight to left: {rl} file(s), {}", crate::format::human(lb), crate::format::human(rb));
+        if !self.deletions.is_empty() {
+            text.push_str(&format!("\nMove {} right-only file(s) to the Recycle Bin.", self.deletions.len()));
+        }
+        text
     }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct SyncDeletion {
+    pub path: PathBuf,
+    left: PathBuf,
+    right: PathBuf,
+    relative: String,
+    expected: FileInfo,
+}
+
+impl SyncDeletion {
+    pub fn validate(&self) -> Result<(), String> {
+        validate_mirror_roots(&self.left, &self.right)?;
+        let changed = || format!("File changed since comparison: {}", self.path.display());
+        let missing = crate::archive::safe_join(&self.left, &self.relative).ok_or_else(changed)?;
+        if !missing.symlink_metadata().is_err_and(|e| e.kind() == io::ErrorKind::NotFound)
+            || crate::archive::safe_join(&self.right, &self.relative).as_ref() != Some(&self.path)
+        {
+            return Err(changed());
+        }
+        let meta = self.path.symlink_metadata().map_err(|_| changed())?;
+        if !meta.is_file() || crate::safe_output::is_reparse(&meta) || (meta.len(), meta.modified().ok()) != self.expected {
+            return Err(changed());
+        }
+        Ok(())
+    }
+}
+
+fn validate_mirror_roots(left: &Path, right: &Path) -> Result<(), String> {
+    for path in [left, right] {
+        if !path.is_absolute() || path.ancestors().any(|ancestor| {
+            ancestor.symlink_metadata().map_or(true, |meta| !meta.is_dir() || crate::safe_output::is_reparse(&meta))
+        }) {
+            return Err(format!("Asymmetric synchronization requires a direct directory path: {}", path.display()));
+        }
+    }
+    let canonical = |path: &Path| path.canonicalize().map(|value| PathBuf::from(value.to_string_lossy().to_lowercase()))
+        .map_err(|e| format!("{}: {e}", path.display()));
+    let left = canonical(left)?;
+    let right = canonical(right)?;
+    if left.starts_with(&right) || right.starts_with(&left) {
+        return Err("Asymmetric synchronization requires two disjoint directories.".into());
+    }
+    Ok(())
 }
 
 type ContentCache = HashMap<(PathBuf, PathBuf), (FileInfo, FileInfo, bool)>;
@@ -278,6 +329,7 @@ pub struct SyncTool {
     subdirs: bool,
     ignore_date: bool,
     by_content: bool,
+    asymmetric: bool,
     profile_name: String,
     content_cache: Arc<Mutex<ContentCache>>,
     cancel: Arc<AtomicBool>,
@@ -287,6 +339,7 @@ pub struct SyncTool {
     running: Option<Receiver<Result<Vec<Item>, String>>>,
     status: String,
     confirm: Option<SyncPlan>,
+    confirm_deletions: bool,
     pub(crate) ignored: Arc<crate::ignore_list::IgnoreList>,
 }
 
@@ -299,6 +352,7 @@ impl SyncTool {
             subdirs: true,
             ignore_date: false,
             by_content: false,
+            asymmetric: false,
             profile_name: String::new(),
             content_cache: Arc::default(),
             cancel: Arc::default(),
@@ -308,6 +362,7 @@ impl SyncTool {
             running: None,
             status: "Press Compare to start.".into(),
             confirm: None,
+            confirm_deletions: false,
             ignored: Arc::default(),
         }
     }
@@ -324,6 +379,7 @@ impl SyncTool {
         self.subdirs = profiles.get_bool(section, "Subdirectories", true);
         self.ignore_date = profiles.get_bool(section, "IgnoreDate", false);
         self.by_content = profiles.get_bool(section, "ByContent", false);
+        self.asymmetric = profiles.get_bool(section, "Asymmetric", false);
         self.show = std::array::from_fn(|i| profiles.get_bool(section, &format!("Show{i}"), i != 0));
         true
     }
@@ -335,6 +391,7 @@ impl SyncTool {
         profiles.set(section, "Subdirectories", self.subdirs as u8);
         profiles.set(section, "IgnoreDate", self.ignore_date as u8);
         profiles.set(section, "ByContent", self.by_content as u8);
+        profiles.set(section, "Asymmetric", self.asymmetric as u8);
         for (i, visible) in self.show.iter().enumerate() {
             profiles.set(section, &format!("Show{i}"), *visible as u8);
         }
@@ -351,9 +408,23 @@ impl SyncTool {
         let (tx, rx) = channel();
         self.cancel = Arc::default();
         let state = CompareState { cache: self.by_content.then(|| self.content_cache.clone()), cancel: self.cancel.clone(), ignored: self.ignored.clone() };
-        let (subdirs, ignore, mask, ctx) = (self.subdirs, self.ignore_date, MaskSet::parse(&self.mask), ctx.clone());
+        let (subdirs, ignore, asymmetric, mask, ctx) = (self.subdirs, self.ignore_date, self.asymmetric, MaskSet::parse(&self.mask), ctx.clone());
         std::thread::spawn(move || {
-            let _ = tx.send(compare_with(&l, &r, subdirs, &mask, ignore, &state));
+            let result = (|| {
+                if asymmetric { validate_mirror_roots(&l, &r)?; }
+                let mut items = compare_with(&l, &r, subdirs, &mask, ignore, &state)?;
+                if asymmetric {
+                    for item in &mut items {
+                        item.action = match item.state {
+                            State::Equal => Action::None,
+                            State::RightOnly => Action::DeleteRight,
+                            _ => Action::ToRight,
+                        };
+                    }
+                }
+                Ok(items)
+            })();
+            let _ = tx.send(result);
             ctx.request_repaint();
         });
         self.running = Some(rx);
@@ -388,9 +459,14 @@ impl SyncTool {
     fn plan(&self, rows: &[usize]) -> SyncPlan {
         let (left, right) = (Path::new(self.left.trim()), Path::new(self.right.trim()));
         let mut directions = [(0, 0u64); 2];
-        let copies = self.transfers(rows).map(|item| {
+        let mut deletions = Vec::new();
+        let copies = self.transfers(rows).filter_map(|item| {
             let l = left.join(item.left_rel.as_deref().unwrap_or(&item.rel));
             let r = right.join(item.right_rel.as_deref().unwrap_or(&item.rel));
+            if item.action == Action::DeleteRight {
+                deletions.push(SyncDeletion { path: r, left: left.into(), right: right.into(), relative: item.rel.clone(), expected: item.right.unwrap() });
+                return None;
+            }
             let (index, from, to, source, target, from_root, to_root) = if item.action == Action::ToRight {
                 (0, l, r, item.left.unwrap(), item.right, left, right)
             } else {
@@ -398,9 +474,9 @@ impl SyncTool {
             };
             directions[index].0 += 1;
             directions[index].1 = directions[index].1.saturating_add(source.0);
-            SyncCopy { from, to, source, target, size: source.0, from_root: from_root.into(), to_root: to_root.into() }
+            Some(SyncCopy { from, to, source, target, size: source.0, from_root: from_root.into(), to_root: to_root.into() })
         }).collect();
-        SyncPlan { copies, directions, ask_overwrites: true }
+        SyncPlan { copies, directions, ask_overwrites: true, deletions }
     }
 
     fn results(&mut self, ui: &mut Ui, pal: &Palette, rows: &[usize]) {
@@ -453,6 +529,7 @@ impl SyncTool {
                         let (symbol, color) = match item.action {
                             Action::ToRight => ("→", pal.accent),
                             Action::ToLeft => ("←", Color::GREEN),
+                            Action::DeleteRight => ("×", pal.error),
                             Action::None if item.state == State::Equal => ("=", pal.text_dim),
                             Action::None => ("≠", pal.error),
                         };
@@ -461,13 +538,15 @@ impl SyncTool {
                         let fill = if response.hovered() { pal.pressed } else { pal.bar };
                         painter.rect(arrow, 3.0, fill, Stroke::new(1.0, pal.border), egui::StrokeKind::Inside);
                         painter.text(arrow.center(), Align2::CENTER_CENTER, symbol, FontId::proportional(14.0), color);
-                        if response.on_hover_text("Click to change the direction").clicked() {
+                        if response.on_hover_text(if self.asymmetric { "Click to include or skip this action" } else { "Click to change the direction" }).clicked() {
                             item.action = match (item.action, item.left.is_some(), item.right.is_some()) {
+                                (Action::None, false, true) if self.asymmetric => Action::DeleteRight,
+                                (Action::ToRight | Action::DeleteRight, _, _) if self.asymmetric => Action::None,
                                 (Action::None, true, _) => Action::ToRight,
                                 (Action::None, false, _) => Action::ToLeft,
                                 (Action::ToRight, _, true) => Action::ToLeft,
                                 (Action::ToRight, _, false) => Action::None,
-                                (Action::ToLeft, _, _) => Action::None,
+                                (Action::ToLeft | Action::DeleteRight, _, _) => Action::None,
                             };
                         }
                     }
@@ -510,8 +589,15 @@ impl SyncTool {
         if let Some(plan) = &mut self.confirm {
             ui.label(plan.summary());
             ui.checkbox(&mut plan.ask_overwrites, "Confirm overwrites");
+            if !plan.deletions.is_empty() {
+                ui.checkbox(&mut self.confirm_deletions, "Include the listed deletions");
+            }
             match crate::dialogs::buttons(ui, &["OK", "Cancel"], Some(1)) {
-                Some(0) => return SyncResult::Start(self.confirm.take().unwrap()),
+                Some(0) => {
+                    let mut plan = self.confirm.take().unwrap();
+                    if !self.confirm_deletions { plan.deletions.clear(); }
+                    if !plan.copies.is_empty() || !plan.deletions.is_empty() { return SyncResult::Start(plan); }
+                }
                 Some(1) => self.confirm = None,
                 _ => {}
             }
@@ -566,6 +652,7 @@ impl SyncTool {
                 changed |= ui.checkbox(&mut self.subdirs, "Subdirectories").changed();
                 changed |= ui.checkbox(&mut self.ignore_date, "Ignore date (size only)").changed();
                 changed |= ui.checkbox(&mut self.by_content, "By content").changed();
+                changed |= ui.checkbox(&mut self.asymmetric, "Asymmetric").on_hover_text("Mirror the left folder to the right folder").changed();
             });
             ui.end_row();
         });
@@ -600,20 +687,27 @@ impl SyncTool {
         ui.label(RichText::new(&self.status).weak());
         let rows = self.visible_rows();
         self.results(ui, pal, &rows);
-        let (mut to_right, mut to_left) = (0usize, 0usize);
+        let (mut to_right, mut to_left, mut deletes) = (0usize, 0usize, 0usize);
         for item in self.transfers(&rows) {
-            if item.action == Action::ToRight { to_right += 1 } else { to_left += 1 }
+            match item.action {
+                Action::ToRight => to_right += 1,
+                Action::ToLeft => to_left += 1,
+                Action::DeleteRight => deletes += 1,
+                Action::None => {}
+            }
         }
         let mut result = SyncResult::Open;
         ui.add_space(8.0);
         ui.horizontal(|ui| {
-            ui.label(format!("{to_right} file(s) to copy right, {to_left} to copy left"));
+            ui.label(if self.asymmetric { format!("{to_right} file(s) to copy right, {deletes} to delete on right") }
+                else { format!("{to_right} file(s) to copy right, {to_left} to copy left") });
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if ui.add(egui::Button::new("Close").min_size(egui::vec2(84.0, 24.0))).clicked() {
                     result = SyncResult::Close;
                 }
-                let go = ui.add_enabled(to_left + to_right > 0 && self.running.is_none(), egui::Button::new("Synchronize").min_size(egui::vec2(110.0, 24.0)));
+                let go = ui.add_enabled(to_left + to_right + deletes > 0 && self.running.is_none(), egui::Button::new("Synchronize").min_size(egui::vec2(110.0, 24.0)));
                 if go.clicked() {
+                    self.confirm_deletions = false;
                     self.confirm = Some(self.plan(&rows));
                 }
             });
@@ -641,6 +735,40 @@ impl Color {
 mod tests {
     use super::*;
     use std::time::Duration;
+
+    #[test]
+    fn asymmetric_plan_checks_visibility_missing_source_and_changed_target() {
+        let dir = tempfile::tempdir().unwrap();
+        let left = dir.path().join("left");
+        let right = dir.path().join("right");
+        std::fs::create_dir(&left).unwrap();
+        std::fs::create_dir(&right).unwrap();
+        std::fs::write(left.join("left-only.txt"), b"new").unwrap();
+        let remove = right.join("right-only.txt");
+        std::fs::write(&remove, b"old").unwrap();
+        std::fs::write(right.join("excluded.bin"), b"keep").unwrap();
+        let mut tool = SyncTool::new(&left, &right);
+        tool.asymmetric = true;
+        tool.mask = "*.txt".into();
+        tool.start(&egui::Context::default());
+        tool.items = tool.running.take().unwrap().recv_timeout(Duration::from_secs(5)).unwrap().unwrap();
+
+        let plan = tool.plan(&tool.visible_rows());
+        assert_eq!(plan.copies.len(), 1);
+        assert_eq!(plan.deletions.len(), 1);
+        let deletion = &plan.deletions[0];
+        assert_eq!(deletion.path, remove);
+        deletion.validate().unwrap();
+        tool.show[3] = false;
+        assert!(tool.plan(&tool.visible_rows()).deletions.is_empty());
+        std::fs::write(left.join("right-only.txt"), b"appeared during confirmation").unwrap();
+        assert!(deletion.validate().is_err());
+        std::fs::remove_file(left.join("right-only.txt")).unwrap();
+        std::fs::write(&remove, b"changed on the right").unwrap();
+        assert!(deletion.validate().is_err());
+        assert!(validate_mirror_roots(dir.path(), &right).is_err());
+        assert_eq!(std::fs::read(right.join("excluded.bin")).unwrap(), b"keep");
+    }
 
     #[test]
     fn sync_results_resize_paths_and_scroll_to_the_direction_buttons() {
