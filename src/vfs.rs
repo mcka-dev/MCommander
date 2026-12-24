@@ -13,9 +13,9 @@ use std::time::SystemTime;
 pub enum Location {
     /// A directory on a local or UNC file system.
     Fs(PathBuf),
-    /// A WSL directory reached through a symbolic link. Win32 uses `target`;
-    /// the visible path and parent follow the route taken in the panel.
-    WslAlias { path: PathBuf, target: PathBuf, parent: Arc<Location> },
+    /// A directory reached through a link that Win32 cannot list by its original path.
+    /// The target supplies files, and the original path and parent identify the route back.
+    FsAlias { path: PathBuf, target: PathBuf, parent: Arc<Location> },
     /// A directory inside an archive. `inner` uses `/`, no leading or trailing slash.
     Archive { archive: PathBuf, inner: String },
     /// A flat list of search results.
@@ -50,7 +50,8 @@ impl Location {
     /// Path shown in the panel header and command-line prompt, e.g. `d:\Work\`.
     pub fn display(&self) -> String {
         match self {
-            Location::Fs(p) | Location::WslAlias { path: p, .. } => with_trailing_sep(&p.to_string_lossy()),
+            Location::Fs(p) => with_trailing_sep(&p.to_string_lossy()),
+            Location::FsAlias { path, target, .. } => with_trailing_sep(&alias_display_path(path, target).to_string_lossy()),
             Location::Archive { archive, inner } => {
                 let mut s = archive.to_string_lossy().into_owned();
                 s.push('\\');
@@ -74,10 +75,8 @@ impl Location {
     /// Short caption for folder tabs.
     pub fn caption(&self) -> String {
         match self {
-            Location::Fs(p) | Location::WslAlias { path: p, .. } => match p.file_name() {
-                Some(n) => n.to_string_lossy().into_owned(),
-                None => p.to_string_lossy().trim_end_matches('\\').to_string(),
-            },
+            Location::Fs(p) => folder_caption(p),
+            Location::FsAlias { path, target, .. } => folder_caption(alias_display_path(path, target)),
             Location::Archive { archive, inner } => match inner.rsplit('/').next() {
                 Some(n) if !n.is_empty() => n.to_string(),
                 _ => archive
@@ -96,15 +95,15 @@ impl Location {
 
     pub fn fs_path(&self) -> Option<&Path> {
         match self {
-            Location::Fs(p) | Location::WslAlias { target: p, .. } => Some(p),
+            Location::Fs(p) | Location::FsAlias { target: p, .. } => Some(p),
             _ => None,
         }
     }
 
-    /// Path entered by the user, including WSL links along the route.
+    /// Path entered by the user, including directory links along the route.
     pub fn logical_fs_path(&self) -> Option<&Path> {
         match self {
-            Location::Fs(path) | Location::WslAlias { path, .. } => Some(path),
+            Location::Fs(path) | Location::FsAlias { path, .. } => Some(path),
             _ => None,
         }
     }
@@ -112,16 +111,16 @@ impl Location {
     /// Path accepted by file operations that take an editable destination.
     pub fn transfer_path(&self) -> String {
         match self {
-            Location::WslAlias { target, .. } => with_trailing_sep(&target.to_string_lossy()),
+            Location::FsAlias { target, .. } => with_trailing_sep(&target.to_string_lossy()),
             _ => self.display(),
         }
     }
 
     /// Looks up a displayed alias segment for navigation or its context menu.
-    pub fn wsl_alias_at(&self, path: &Path) -> Option<&Location> {
+    pub fn fs_alias_at(&self, path: &Path) -> Option<&Location> {
         let mut current = self;
-        while let Location::WslAlias { path: alias, parent, .. } = current {
-            if alias == path {
+        while let Location::FsAlias { path: alias, target, parent } = current {
+            if alias == path || alias_display_path(alias, target) == path {
                 return Some(current);
             }
             current = parent;
@@ -129,10 +128,18 @@ impl Location {
         None
     }
 
-    fn wsl_alias_child(&self, name: &str, target: PathBuf) -> Location {
+    fn fs_alias_child(&self, name: &str, target: PathBuf) -> Location {
         let Some(path) = self.logical_fs_path() else { return Location::fs(target) };
         let path = path.join(name);
-        Location::WslAlias { path, target, parent: Arc::new(self.clone()) }
+        Location::FsAlias { path, target, parent: Arc::new(self.clone()) }
+    }
+
+    pub(crate) fn with_fs_target(&self, target: PathBuf) -> Option<Location> {
+        match self {
+            Location::Fs(path) => Some(Location::FsAlias { path: path.clone(), target, parent: Arc::new(self.parent()?.0) }),
+            Location::FsAlias { path, parent, .. } => Some(Location::FsAlias { path: path.clone(), target, parent: parent.clone() }),
+            _ => None,
+        }
     }
 
     /// Rebuilds the logical parent chain when Win32 cannot open a saved WSL path.
@@ -153,10 +160,10 @@ impl Location {
                 loc = loc.child_dir(name);
             } else {
                 let WslLink::Directory(target) = crate::win::wsl::resolve_links(dir).remove(name)? else { return None };
-                loc = loc.wsl_alias_child(name, target);
+                loc = loc.fs_alias_child(name, target);
             }
         }
-        matches!(loc, Location::WslAlias { .. }).then_some(loc)
+        matches!(loc, Location::FsAlias { .. }).then_some(loc)
     }
 
     pub fn is_windows_network(&self) -> bool {
@@ -167,7 +174,7 @@ impl Location {
     /// containing the archive), used for the command line and free space.
     pub fn host_dir(&self) -> Option<PathBuf> {
         match self {
-            Location::Fs(p) | Location::WslAlias { target: p, .. } => Some(p.clone()),
+            Location::Fs(p) | Location::FsAlias { target: p, .. } => Some(p.clone()),
             Location::Archive { archive, .. } => archive.parent().map(Path::to_path_buf),
             Location::Results { .. } | Location::Shell { .. } | Location::Network(_) | Location::Remote { .. } => None,
         }
@@ -184,7 +191,7 @@ impl Location {
     /// Drive letter (upper case) when the location is on a lettered drive.
     pub fn drive_letter(&self) -> Option<char> {
         let p = match self {
-            Location::Fs(p) => p.as_path(),
+            Location::Fs(p) | Location::FsAlias { target: p, .. } => p.as_path(),
             Location::Archive { archive, .. } => archive.as_path(),
             _ => return None,
         };
@@ -211,7 +218,7 @@ impl Location {
                 let name = p.file_name()?.to_string_lossy().into_owned();
                 Some((Location::Fs(normalize_dir(parent)), name))
             }
-            Location::WslAlias { path, parent, .. } => {
+            Location::FsAlias { path, parent, .. } => {
                 let name = path.file_name()?.to_string_lossy().into_owned();
                 Some((parent.as_ref().clone(), name))
             }
@@ -242,7 +249,9 @@ impl Location {
     pub fn root(&self) -> Location {
         match self {
             Location::Fs(p) => Location::Fs(root_of(p)),
-            Location::WslAlias { parent, .. } => parent.root(),
+            Location::FsAlias { target, parent, .. } => {
+                if self.drive_letter().is_some() { Location::Fs(root_of(target)) } else { parent.root() }
+            }
             Location::Archive { archive, .. } => Location::Fs(root_of(archive)),
             Location::Results { .. } => self.clone(),
             Location::Shell { parent, .. } => parent.as_ref().map_or_else(|| self.clone(), |p| p.root()),
@@ -256,7 +265,7 @@ impl Location {
             return None;
         }
         if let Some(WslLink::Directory(path)) = entry.wsl_link.as_deref() {
-            return Some(self.wsl_alias_child(&entry.name, path.clone()));
+            return Some(self.fs_alias_child(&entry.name, path.clone()));
         }
         if let Some(target) = entry.navigation() {
             return Some(target.clone());
@@ -270,7 +279,7 @@ impl Location {
     pub fn child_dir(&self, name: &str) -> Location {
         match self {
             Location::Fs(p) => Location::Fs(p.join(name)),
-            Location::WslAlias { target, .. } => self.wsl_alias_child(name, target.join(name)),
+            Location::FsAlias { target, .. } => self.fs_alias_child(name, target.join(name)),
             Location::Archive { archive, inner } => Location::Archive {
                 archive: archive.clone(),
                 inner: if inner.is_empty() { name.to_string() } else { format!("{inner}/{name}") },
@@ -346,6 +355,15 @@ pub fn unc_parts(path: &str) -> Option<(&str, &str)> {
     let rest = path.strip_prefix(r"\\")?.trim_matches('\\');
     let (host, child) = rest.split_once('\\').unwrap_or((rest, ""));
     (!host.is_empty() && !matches!(host, "?" | "." | "..")).then_some((host, child))
+}
+
+fn alias_display_path<'a>(path: &'a Path, target: &'a Path) -> &'a Path {
+    // Keep WSL's virtual route visible. Windows junctions display the resolved directory.
+    if path.to_str().and_then(unc_parts).is_some() { path } else { target }
+}
+
+fn folder_caption(path: &Path) -> String {
+    path.file_name().unwrap_or(path.as_os_str()).to_string_lossy().trim_end_matches('\\').to_owned()
 }
 
 fn with_trailing_sep(s: &str) -> String {
@@ -1021,7 +1039,7 @@ mod tests {
         assert_eq!(child.display(), r"\\wsl.localhost\Ubuntu\bin\sub\");
         assert_eq!(child.fs_path(), Some(target.join("sub").as_path()));
         assert_eq!(child.parent(), Some((alias.clone(), "sub".into())));
-        assert_eq!(child.wsl_alias_at(Path::new(r"\\wsl.localhost\Ubuntu\bin")), Some(&alias));
+        assert_eq!(child.fs_alias_at(Path::new(r"\\wsl.localhost\Ubuntu\bin")), Some(&alias));
     }
 
     fn e(name: &str, is_dir: bool, size: u64) -> FileEntry {

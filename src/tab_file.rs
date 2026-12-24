@@ -42,7 +42,7 @@ pub(crate) fn write(ini: &mut Ini, section: &str, tabs: &[Tab], active: usize) {
     let mut selected = 0;
     for (i, tab) in tabs.iter().enumerate() {
         let path = match &tab.loc {
-            Location::Fs(path) | Location::WslAlias { path, .. } => path.to_string_lossy().into_owned(),
+            Location::Fs(path) | Location::FsAlias { path, .. } => path.to_string_lossy().into_owned(),
             Location::Archive { .. } | Location::Shell { .. } | Location::Network(_) => tab.loc.display(),
             _ => continue,
         };

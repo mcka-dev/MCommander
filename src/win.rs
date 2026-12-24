@@ -31,6 +31,7 @@ use windows::Win32::System::DataExchange::{
 use windows::Win32::System::Memory::{GHND, GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock};
 use windows::Win32::System::Ole::{CF_HDROP, CF_UNICODETEXT};
 use windows::Win32::System::SystemServices::{APPCOMMAND_BROWSER_BACKWARD, APPCOMMAND_BROWSER_FORWARD};
+use windows::Win32::System::WindowsProgramming::DRIVE_FIXED;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetActiveWindow, GetKeyState, VK_ADD, VK_APPS, VK_BROWSER_BACK, VK_BROWSER_FORWARD, VK_CONTROL, VK_DELETE, VK_DIVIDE, VK_F10, VK_MENU, VK_MULTIPLY, VK_SHIFT, VK_SUBTRACT,
 };
@@ -102,6 +103,27 @@ pub fn drives() -> Vec<DriveInfo> {
             DriveInfo { letter, kind }
         })
         .collect()
+}
+
+/// Windows compatibility junctions deny enumeration at the old name.
+pub(crate) fn compatibility_junction_target(path: &Path) -> Option<PathBuf> {
+    use crate::format::{ATTR_DIRECTORY, ATTR_HIDDEN, ATTR_REPARSE, ATTR_SYSTEM};
+    use std::os::windows::fs::MetadataExt;
+    use std::path::{Component, Prefix};
+
+    fn on_fixed_drive(path: &Path) -> bool {
+        let Some(Component::Prefix(prefix)) = path.components().next() else { return false };
+        let (Prefix::Disk(letter) | Prefix::VerbatimDisk(letter)) = prefix.kind() else { return false };
+        let root = [letter as u16, b':' as u16, b'\\' as u16, 0];
+        path.is_absolute() && unsafe { GetDriveTypeW(pcwstr(&root)) } == DRIVE_FIXED
+    }
+
+    const ATTRS: u32 = ATTR_DIRECTORY | ATTR_HIDDEN | ATTR_REPARSE | ATTR_SYSTEM;
+    if !on_fixed_drive(path) || path.symlink_metadata().ok()?.file_attributes() & ATTRS != ATTRS {
+        return None;
+    }
+    let target = path.read_link().ok()?;
+    on_fixed_drive(&target).then(|| crate::vfs::normalize_dir(&target))
 }
 
 /// Returns the UNC path of an existing Windows drive mapping.

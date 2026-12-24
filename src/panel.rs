@@ -125,10 +125,18 @@ pub fn read_fs(path: &std::path::Path, branch: bool, opts: ListOptions) -> Listi
     }
 }
 
-/// A saved WSL path can contain links that the Windows file API cannot follow.
-pub fn read_fs_resolving_alias(path: &std::path::Path, branch: bool, opts: ListOptions) -> (Listing, Option<Location>) {
+/// A directory alias can require listing its target through a different path.
+pub fn read_fs_resolving_alias(loc: &Location, branch: bool, opts: ListOptions) -> (Listing, Option<Location>) {
+    let path = loc.fs_path().expect("directory listing requires a filesystem location");
     let listing = read_fs(path, branch, opts);
-    if listing.as_ref().is_err_and(|error| error.denied.is_none())
+    if listing.as_ref().is_err_and(|error| error.denied.is_some())
+        && let Some(target) = crate::win::compatibility_junction_target(path)
+        && let Ok(entries) = read_fs(&target, branch, opts)
+        && let Some(alias) = loc.with_fs_target(target)
+    {
+        return (Ok(entries), Some(alias));
+    }
+    if matches!(loc, Location::Fs(_)) && listing.as_ref().is_err_and(|error| error.denied.is_none())
         && let Some(alias) = Location::resolve_wsl_alias(path)
         && let Some(target) = alias.fs_path()
     {
@@ -368,7 +376,7 @@ impl Tab {
 
     fn read(&self, loc: &Location, branch: bool, opts: ListOptions, zips: &mut ArchiveCache) -> Listing {
         match loc {
-            Location::Fs(p) | Location::WslAlias { target: p, .. } => read_fs(p, branch, opts),
+            Location::Fs(p) | Location::FsAlias { target: p, .. } => read_fs(p, branch, opts),
             Location::Archive { archive, inner } => {
                 let idx = zips.get(archive)?;
                 Ok((vfs::list_archive(&idx, inner), Some(idx)))
@@ -379,6 +387,16 @@ impl Tab {
             Location::Network(host) => read_network(host.as_deref(), &[]),
             Location::Remote { conn, path } => read_remote(conn, path, opts),
         }
+    }
+
+    fn read_navigation(&self, loc: Location, opts: ListOptions, zips: &mut ArchiveCache) -> (Location, Listing) {
+        let branch = self.branch && loc == self.loc;
+        if loc.fs_path().is_some() {
+            let (listing, resolved) = read_fs_resolving_alias(&loc, branch, opts);
+            return (resolved.unwrap_or(loc), listing);
+        }
+        let listing = self.read(&loc, branch, opts, zips);
+        (loc, listing)
     }
 
     fn apply(&mut self, mut entries: Vec<FileEntry>) {
@@ -522,9 +540,13 @@ impl Tab {
     }
 
     pub fn go_filtered(&mut self, loc: Location, focus: Option<&str>, opts: ListOptions, zips: &mut ArchiveCache, filter: Option<&FileFilter>) -> Result<(), ListingError> {
-        let branch = self.branch && loc == self.loc;
-        let listing = self.read(&loc, branch, opts, zips);
+        let replaces_current = loc == self.loc;
+        let (loc, listing) = self.read_navigation(loc, opts, zips);
         self.loading = None;
+        if replaces_current && loc != self.loc {
+            self.loc = loc.clone();
+            self.history[self.hist_pos] = loc.clone();
+        }
         self.finish_go(loc, listing, focus, filter)
     }
 
@@ -833,7 +855,7 @@ impl Tab {
         let Some(loc) = self.history.get(pos).cloned() else { return Ok(()) };
         // Focus the directory we came from when it is a child of the target.
         let focus = self.loc.parent().filter(|(p, _)| *p == loc).map(|(_, n)| n);
-        let listing = self.read(&loc, self.branch && loc == self.loc, opts, zips);
+        let (loc, listing) = self.read_navigation(loc, opts, zips);
         self.loading = None;
         self.finish_history(pos, loc, listing, focus.as_deref())
     }
@@ -843,6 +865,7 @@ impl Tab {
         let result = self.finish_go(loc, listing, focus, None);
         self.history = hist;
         result?;
+        self.history[pos].clone_from(&self.loc);
         self.hist_pos = pos;
         Ok(())
     }

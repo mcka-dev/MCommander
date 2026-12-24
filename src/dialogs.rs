@@ -1788,7 +1788,7 @@ fn finish_input(app: &mut App, ctx: &Context, kind: InputKind, value: String, op
                 Err(e) => { app.error(e); return; }
             };
             match app.tab(side).loc.clone() {
-                crate::vfs::Location::Fs(dir) | crate::vfs::Location::WslAlias { target: dir, .. } => {
+                crate::vfs::Location::Fs(dir) | crate::vfs::Location::FsAlias { target: dir, .. } => {
                     let mut paths = names.iter().map(|name| crate::vfs::resolve_input_path(&dir, name));
                     if names.len() == 1 {
                         app.create_folder(side, paths.next().unwrap(), None);

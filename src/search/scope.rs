@@ -11,7 +11,7 @@ pub(super) fn run(
     scanned: &AtomicU64, mut emit: impl FnMut(Vec<PathBuf>),
 ) -> Result<(), String> {
     match location {
-        Location::Fs(_) | Location::WslAlias { .. } | Location::Results { origin: None, .. } => {
+        Location::Fs(_) | Location::FsAlias { .. } | Location::Results { origin: None, .. } => {
             return run_search(roots, query, cancel, scanned, emit);
         }
         Location::Network(_) | Location::Shell { .. } | Location::Results { origin: Some(_), .. } => {

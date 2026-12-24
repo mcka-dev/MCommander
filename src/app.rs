@@ -643,12 +643,11 @@ impl App {
             let mut resolved = None;
             let listing = match &loc {
                 Location::Remote { conn, path } => crate::panel::read_remote(conn, path, opts),
-                Location::Fs(path) => {
-                    let (listing, alias) = crate::panel::read_fs_resolving_alias(path, branch, opts);
+                Location::Fs(_) | Location::FsAlias { .. } => {
+                    let (listing, alias) = crate::panel::read_fs_resolving_alias(&loc, branch, opts);
                     resolved = alias;
                     listing
                 }
-                Location::WslAlias { target: path, .. } => crate::panel::read_fs(path, branch, opts),
                 Location::Shell { .. } => crate::panel::read_shell(&loc, opts),
                 Location::Results { origin: Some(origin), items, .. } => crate::search::read_provider_results(origin, items, opts),
                 Location::Network(host) => {
@@ -685,9 +684,7 @@ impl App {
             tab.loading = None;
             let loc = if let Some(alias) = resolved {
                 // Replace a saved path in place so Back cannot land on a second copy.
-                if let ListingTarget::History(pos) = target {
-                    tab.history[pos] = alias.clone();
-                } else if !matches!(target, ListingTarget::NewTab { .. }) && tab.loc == loc {
+                if !matches!(target, ListingTarget::History(_) | ListingTarget::NewTab { .. }) && tab.loc == loc {
                     tab.loc = alias.clone();
                     tab.history[tab.hist_pos] = alias.clone();
                 }
@@ -1061,7 +1058,7 @@ impl App {
             return;
         }
         match &loc {
-            Location::Fs(dir) | Location::WslAlias { target: dir, .. } => {
+            Location::Fs(dir) | Location::FsAlias { target: dir, .. } => {
                 let path = dir.join(&entry.name);
                 if !force_archive && self.open_associated(&entry.name, &path) { return; }
                 if force_archive || crate::archive::is_archive_name(&entry.name) {
@@ -1237,7 +1234,7 @@ impl App {
             return Some(Source::Fs(path.clone()));
         }
         match &tab.loc {
-            Location::Fs(dir) | Location::WslAlias { target: dir, .. } => Some(Source::Fs(dir.join(&entry.name))),
+            Location::Fs(dir) | Location::FsAlias { target: dir, .. } => Some(Source::Fs(dir.join(&entry.name))),
             Location::Archive { archive, .. } => Some(Source::Archive {
                 archive: archive.clone(), inner: tab.loc.inner_path(&entry.name)?, is_dir: entry.is_dir,
             }),
@@ -2484,6 +2481,10 @@ impl App {
             if arg.is_empty() {
                 return;
             }
+            if matches!(self.atab().loc, Location::FsAlias { .. }) && matches!(arg.trim_matches('"'), ".." | "..\\" | "../") {
+                self.go_parent(side);
+                return;
+            }
             let target = vfs::resolve_input_path(&cwd, arg);
             if directory_candidate(&target) {
                 self.go(side, Location::fs(target), None);
@@ -2885,7 +2886,7 @@ impl App {
     }
 
     fn open_typed_path(&mut self, side: Side, target: PathBuf, filter: Option<FileFilter>) -> bool {
-        if let Some(alias) = self.tab(side).loc.wsl_alias_at(&target).cloned() {
+        if let Some(alias) = self.tab(side).loc.fs_alias_at(&target).cloned() {
             self.go_filtered(side, alias, None, filter);
             return self.dialog.is_none();
         }
@@ -2985,7 +2986,7 @@ impl App {
                 .tabs
                 .iter()
                 .map(|t| match &t.loc {
-                    Location::Fs(p) | Location::WslAlias { path: p, .. } => p.to_string_lossy().into_owned(),
+                    Location::Fs(p) | Location::FsAlias { path: p, .. } => p.to_string_lossy().into_owned(),
                     // Server connections aren't restored; keep the last local folder.
                     Location::Remote { .. } | Location::Network(_) | Location::Shell { .. } => Panel::last_local(t)
                         .and_then(|l| l.logical_fs_path().map(|p| p.to_string_lossy().into_owned()))
@@ -3828,7 +3829,7 @@ impl App {
             }
             ClipPaste => {
                 let dest = match &self.atab().loc {
-                    Location::Fs(d) | Location::WslAlias { target: d, .. } => Dest::Dir(d.clone()),
+                    Location::Fs(d) | Location::FsAlias { target: d, .. } => Dest::Dir(d.clone()),
                     Location::Archive { archive, inner } => Dest::Archive { archive: archive.clone(), inner: inner.clone() },
                     Location::Remote { conn, path } => Dest::Remote { conn: conn.clone(), dir: path.clone() },
                     _ => return,
@@ -4706,14 +4707,17 @@ impl App {
         self.clear_directory_comparison();
         if hide_same && self.panels.iter().any(|panel| {
             let tab = panel.tab();
-            tab.branch || tab.loading.is_some() || !matches!(tab.loc, Location::Fs(_) | Location::WslAlias { .. }
+            tab.branch || tab.loading.is_some() || !matches!(tab.loc, Location::Fs(_) | Location::FsAlias { .. }
                 | Location::Remote { .. } | Location::Archive { .. })
         }) {
             self.toast("Open two directories before comparing.");
             return;
         }
         // Remote and archive filenames may differ only in case.
-        let case_sensitive = hide_same && self.panels.iter().any(|panel| !matches!(panel.tab().loc, Location::Fs(_)));
+        let case_sensitive = hide_same && self.panels.iter().any(|panel| {
+            let loc = &panel.tab().loc;
+            !matches!(loc, Location::Fs(_)) && !matches!(loc, Location::FsAlias { .. } if loc.drive_letter().is_some())
+        });
         let name_key = |name: &str| if case_sensitive { name.to_owned() } else { name.to_lowercase() };
         let map = |tab: &Tab| {
             tab.entries.iter().filter(|entry| !entry.is_dir)

@@ -834,7 +834,7 @@ fn path_text(app: &mut App, ui: &mut Ui, rect: Rect, text_rect: Rect, side: Side
             && let Some(part) = jump.as_ref()
         {
             let path = normalize_dir(std::path::Path::new(part));
-            drop_location = current.wsl_alias_at(&path).cloned().unwrap_or_else(|| Location::fs(path));
+            drop_location = current.fs_alias_at(&path).cloned().unwrap_or_else(|| Location::fs(path));
             let anchor = Rect::from_min_max(pos2(x, rect.top()), pos2(x + w, rect.bottom())).intersect(text_rect);
             drop_folders::arm(ui, &drop_location, anchor);
         }
@@ -857,7 +857,7 @@ fn path_text(app: &mut App, ui: &mut Ui, rect: Rect, text_rect: Rect, side: Side
     {
         let dir = target.as_deref().map_or_else(|| current_dir.to_path_buf(), |path| {
             let path = normalize_dir(std::path::Path::new(path));
-            app.tab(side).loc.wsl_alias_at(&path).and_then(Location::fs_path).map_or(path, std::path::Path::to_path_buf)
+            app.tab(side).loc.fs_alias_at(&path).and_then(Location::fs_path).map_or(path, std::path::Path::to_path_buf)
         });
         app.active = side;
         app.quick = None;
@@ -6789,6 +6789,81 @@ mod tests {
     }
 
     #[test]
+    fn windows_compatibility_junction_opens_its_target_from_the_panel_and_typed_path() {
+        let windows = std::path::PathBuf::from(std::env::var_os("SystemRoot").unwrap());
+        let root = windows.parent().unwrap();
+        let alias = root.join("Documents and Settings");
+        let target = root.join("Users");
+        if alias.symlink_metadata().is_err() {
+            return; // Windows can localize or omit the compatibility junction.
+        }
+        let Err(error) = alias.read_dir() else { return };
+        assert_eq!(error.kind(), std::io::ErrorKind::PermissionDenied);
+
+        let workspace = tempfile::tempdir().unwrap();
+        let (mut app, ctx) = test_app(workspace.path(), ViewMode::Full);
+        app.cfg.show_hidden = true;
+        app.cfg.show_system = true;
+        app.go(Side::Right, Location::fs(root), None);
+        let row = app.atab().index_of("Documents and Settings").unwrap();
+        app.atab_mut().set_cursor(row);
+        draw_frame(&mut app, &ctx, dialog_key(Key::Enter));
+        assert_eq!(app.atab().loc.fs_path(), Some(target.as_path()));
+        assert_eq!(app.tab(Side::Left).loc.fs_path(), Some(workspace.path()));
+        assert!(app.dialog.is_none());
+
+        app.exec(&ctx, Cmd::HistoryBack);
+        assert_eq!(app.atab().loc.fs_path(), Some(root));
+        assert_eq!(app.atab().cursor_entry().unwrap().name, "Documents and Settings");
+        app.exec(&ctx, Cmd::HistoryForward);
+        assert_eq!(app.atab().loc.fs_path(), Some(target.as_path()));
+
+        let public = app.atab().index_of("Public").unwrap();
+        app.open_entry(Side::Right, public, false);
+        assert_eq!(app.atab().loc.fs_path(), Some(target.join("Public").as_path()));
+        app.exec(&ctx, Cmd::Parent);
+        assert_eq!(app.atab().cursor_entry().unwrap().name, "Public");
+        app.atab_mut().set_cursor(0); // [..]
+        draw_frame(&mut app, &ctx, dialog_key(Key::Enter));
+        assert_eq!(app.atab().loc.fs_path(), Some(root));
+        assert_eq!(app.atab().cursor_entry().unwrap().name, "Documents and Settings");
+
+        let users = app.atab().index_of("Users").unwrap();
+        app.open_entry(Side::Right, users, false);
+        app.exec(&ctx, Cmd::Parent);
+        assert_eq!(app.atab().cursor_entry().unwrap().name, "Users");
+
+        assert!(app.goto_typed_path(Side::Left, &alias.to_string_lossy()));
+        assert_eq!(app.tab(Side::Left).loc.fs_path(), Some(target.as_path()));
+        app.run_command_line("cd ..", false);
+        assert_eq!(app.atab().loc.fs_path(), Some(root));
+        assert_eq!(app.atab().cursor_entry().unwrap().name, "Documents and Settings");
+    }
+
+    #[test]
+    fn windows_protected_folder_still_reports_access_denied() {
+        use crate::dialogs::Dialog;
+
+        let windows = std::path::PathBuf::from(std::env::var_os("SystemRoot").unwrap());
+        let root = windows.parent().unwrap();
+        let folder = root.join("System Volume Information");
+        if !folder.read_dir().is_err_and(|error| error.kind() == std::io::ErrorKind::PermissionDenied) {
+            return;
+        }
+
+        let workspace = tempfile::tempdir().unwrap();
+        let (mut app, _) = test_app(workspace.path(), ViewMode::Full);
+        assert!(!app.goto_typed_path(Side::Right, &folder.to_string_lossy()));
+        assert_eq!(app.tab(Side::Right).loc.fs_path(), Some(workspace.path()));
+        if crate::win::admin_listing::can_retry(&folder) {
+            let Some(Dialog::AdminFolder { retry, .. }) = &app.dialog else { panic!("Expected folder retry") };
+            assert_eq!(retry.path, folder);
+        } else {
+            assert!(matches!(app.dialog, Some(Dialog::Message { error: true, .. })));
+        }
+    }
+
+    #[test]
     fn file_list_opens_a_folder_on_double_click() {
         let dir = tempfile::tempdir().unwrap();
         let folder = dir.path().join("folder");
@@ -7607,7 +7682,7 @@ mod tests {
         let (mut app, ctx) = test_app(dir.path(), ViewMode::Full);
         let saved = r"\\wsl.localhost\Ubuntu\bin";
         let requested = Location::fs(saved);
-        let alias = Location::WslAlias {
+        let alias = Location::FsAlias {
             path: saved.into(), target: r"\\wsl.localhost\Ubuntu\usr\bin".into(),
             parent: std::sync::Arc::new(Location::fs(r"\\wsl.localhost\Ubuntu\")),
         };
