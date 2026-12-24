@@ -4613,6 +4613,71 @@ mod tests {
     }
 
     #[test]
+    fn drive_dropdown_opens_the_other_panels_current_folder_instead_of_drive_history() {
+        let temp = tempfile::tempdir().unwrap();
+        let remembered = temp.path().join("remembered");
+        let peer = temp.path().join("Текущая папка");
+        for dir in [&remembered, &peer] {
+            std::fs::create_dir(dir).unwrap();
+        }
+        let (mut app, ctx) = test_app(temp.path(), ViewMode::Brief);
+        let local = Location::fs(&peer);
+        let letter = local.drive_letter().unwrap();
+        let other_letter = if letter == 'Z' { 'Y' } else { 'Z' };
+        app.drives = [letter, other_letter].map(|letter| crate::win::DriveInfo {
+            letter, kind: crate::win::DriveKind::Fixed,
+        }).into();
+        app.go(Side::Right, local.clone(), None);
+        app.tab_mut(Side::Left).loc = Location::fs(format!("{other_letter}:\\"));
+        app.panels[Side::Left.index()].drive_dirs.insert(letter, remembered);
+
+        draw_frame(&mut app, &ctx, vec![]);
+        let combo = egui::Id::unique(("drivecombo", Side::Left.index()));
+        let anchor = ctx.read_response(combo).unwrap();
+        for pressed in [true, false] {
+            draw_frame(&mut app, &ctx, pointer_button(anchor.rect.center(), pressed, egui::Modifiers::NONE));
+        }
+        draw_frame(&mut app, &ctx, vec![]);
+        let frame = draw_frame(&mut app, &ctx, vec![]);
+        let bounds = ctx.read_response(egui::Popup::default_response_id(&anchor)).unwrap().rect;
+        let prefix = format!("{}:", letter.to_ascii_lowercase());
+        let (row, _) = painted_text(&frame, bounds).find(|(text, _)| text.galley.text().starts_with(&prefix)).unwrap();
+        let pos = row.pos + row.galley.size() * 0.5;
+        for pressed in [true, false] {
+            draw_frame(&mut app, &ctx, pointer_button(pos, pressed, egui::Modifiers::NONE));
+        }
+
+        assert!(app.popup.is_none());
+        assert_eq!(app.active, Side::Left);
+        assert_eq!(app.tab(Side::Left).loc, local);
+        assert_eq!(app.tab(Side::Right).loc, local);
+    }
+
+    #[test]
+    fn drive_selection_keeps_the_other_panel_in_place_and_restores_unmatched_drive_history() {
+        let temp = tempfile::tempdir().unwrap();
+        let child = temp.path().join("child");
+        std::fs::create_dir(&child).unwrap();
+        let (mut app, ctx) = test_app(temp.path(), ViewMode::Brief);
+        let local = Location::fs(temp.path());
+        let letter = local.drive_letter().unwrap();
+        app.go(Side::Right, Location::fs(&child), None);
+        app.sync_change_dir = true;
+        app.exec(&ctx, Cmd::GotoDrive(Side::Right, letter.to_ascii_lowercase()));
+        assert_eq!(app.tab(Side::Right).loc, local);
+        assert_eq!(app.tab(Side::Left).loc, local);
+
+        app.sync_change_dir = false;
+        let other_letter = if letter == 'Z' { 'Y' } else { 'Z' };
+        let other = Location::fs(format!("{other_letter}:\\"));
+        app.tab_mut(Side::Left).loc = other.clone();
+        app.panels[Side::Right.index()].drive_dirs.insert(letter, child.clone());
+        app.exec(&ctx, Cmd::GotoDrive(Side::Right, letter));
+        assert_eq!(app.tab(Side::Right).loc, Location::fs(child));
+        assert_eq!(app.tab(Side::Left).loc, other);
+    }
+
+    #[test]
     fn drive_shortcuts_switch_open_lists_and_select_each_panels_current_drive() {
         let dir = tempfile::tempdir().unwrap();
         let (mut app, ctx) = test_app(dir.path(), ViewMode::Brief);

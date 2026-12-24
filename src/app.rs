@@ -1003,14 +1003,22 @@ impl App {
     }
 
     pub fn goto_drive(&mut self, side: Side, letter: char) {
-        let dir = self.panels[side.index()]
-            .drive_dirs
-            .get(&letter)
-            .filter(|d| d.is_dir())
-            .cloned()
-            .unwrap_or_else(|| PathBuf::from(format!("{letter}:\\")));
-        let target = if dir.is_dir() { dir } else { PathBuf::from(format!("{letter}:\\")) };
-        self.go(side, Location::fs(target), None);
+        let letter = letter.to_ascii_uppercase();
+        let peer = &self.tab(side.other()).loc;
+        if peer.drive_letter() == Some(letter)
+            && let Some(path) = peer.fs_path()
+        {
+            // Matching the peer's folder only navigates the requested panel.
+            self.go_filtered_inner(side, Location::fs(path), None, None);
+        } else {
+            let target = self.panels[side.index()]
+                .drive_dirs
+                .get(&letter)
+                .filter(|dir| dir.is_dir())
+                .cloned()
+                .unwrap_or_else(|| PathBuf::from(format!("{letter}:\\")));
+            self.go(side, Location::fs(target), None);
+        }
         self.active = side;
     }
 
