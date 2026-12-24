@@ -107,6 +107,7 @@ enum CopyFormat {
 enum Action {
     Open,
     SaveAs,
+    Print,
     Reload,
     NextFile(isize),
     Close,
@@ -584,6 +585,7 @@ pub struct Viewer {
     code_page: Option<u32>,
     input: Option<ViewerInput>,
     saving: Option<SaveCopy>,
+    printing: Option<Box<crate::printing::State>>,
     encoding_changed: bool,
     top_source: Option<(usize, usize)>,
     wrap: bool,
@@ -634,6 +636,7 @@ impl Viewer {
             code_page: None,
             input: None,
             saving: None,
+            printing: None,
             encoding_changed: false,
             top_source: None,
             wrap: true,
@@ -1348,6 +1351,18 @@ impl Viewer {
         match action {
             Action::Open => self.pick_file(ctx, false),
             Action::SaveAs => self.pick_file(ctx, true),
+            Action::Print if self.mode == Mode::Text && !self.provider_loading() => {
+                let name = self.path.file_name().unwrap_or_default().to_string_lossy();
+                let (title, lines) = if let Some(selection) = self.selected_text() {
+                    (format!("{name} (selection)"), selection.lines().map(str::to_owned).collect())
+                } else if self.paged {
+                    (format!("{name} (current Lister page)"), self.lines.clone())
+                } else {
+                    (name.into_owned(), self.lines.clone())
+                };
+                self.printing = Some(Box::new(crate::printing::State::text(crate::printing::Document::new(title, lines))));
+            }
+            Action::Print => {}
             Action::Reload => {
                 if let Some(sequence) = &self.provider_sequence {
                     self.load_provider(ctx, sequence.index);
@@ -1448,7 +1463,7 @@ impl Viewer {
         let pal = &self.pal.clone();
         {
             let ctx = ui.ctx().clone();
-            let copy = if self.input.is_some() || self.find_focus || ctx.text_edit_focused() || egui::Popup::is_any_open(&ctx) {
+            let copy = if self.input.is_some() || self.printing.is_some() || self.find_focus || ctx.text_edit_focused() || egui::Popup::is_any_open(&ctx) {
                 None
             } else {
                 ctx.input(|i| {
@@ -1498,7 +1513,11 @@ impl Viewer {
                     Mode::Image => self.draw_image(ui, rect, pal),
                 }
             });
-            if self.input.is_some() {
+            if let Some(print) = self.printing.as_mut() {
+                if !print.draw(&ctx, pal, None) {
+                    self.printing = None;
+                }
+            } else if self.input.is_some() {
                 self.input_dialog(&ctx);
             } else if let Some(format) = copy {
                 self.action(&ctx, Action::Copy(format));
@@ -1507,7 +1526,7 @@ impl Viewer {
     }
 
     fn handle_keys(&mut self, ctx: &egui::Context) {
-        if self.input.is_some() || self.find_focus || egui::Popup::is_any_open(ctx) {
+        if self.input.is_some() || self.printing.is_some() || self.find_focus || egui::Popup::is_any_open(ctx) {
             return;
         }
         let typing = ctx.text_edit_focused();
@@ -1534,6 +1553,8 @@ impl Viewer {
             Action::Close
         } else if ctrl && pressed(Key::O) {
             Action::Open
+        } else if ctrl && pressed(Key::P) {
+            Action::Print
         } else if plain && pressed(Key::Num1) {
             Action::Mode(Mode::Text)
         } else if plain && pressed(Key::Num3) {
@@ -1577,7 +1598,8 @@ impl Viewer {
             ui.menu_button("File", |ui| {
                 action = command(ui, "Open…", "Ctrl+O", true, Action::Open)
                     .or(command(ui, "Save as…", "", self.saving.is_none() && !self.provider_loading(), Action::SaveAs))
-                    .or(command(ui, "Reload file", "F2", true, Action::Reload));
+                    .or(command(ui, "Reload file", "F2", true, Action::Reload))
+                    .or(command(ui, "Print…", "Ctrl+P", self.mode == Mode::Text && !self.provider_loading(), Action::Print));
                 ui.separator();
                 action = action
                     .or(command(ui, "Previous file", "P", true, Action::NextFile(-1)))
@@ -2189,6 +2211,29 @@ mod tests {
         assert!(viewer.input.is_none());
         assert!(!viewer.closed);
         assert_eq!(viewer.code_page, Some(866));
+    }
+
+    #[test]
+    fn p3_lister_print_shortcut_applies_to_text_and_preserves_selection() {
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("lister.txt");
+        std::fs::write(&path, "first\nsecond line").unwrap();
+        let mut viewer = Viewer::new(ViewportId::ROOT, path.clone(), ViewerFile::open(&path).unwrap(), Palette::light());
+        let ctx = egui::Context::default();
+        viewer.sel = Some((TextPosition { line: 1, byte: 0 }, TextPosition { line: 1, byte: 6 }));
+        let mut output = ctx.run_ui(egui::RawInput {
+            events: vec![egui::Event::ModifiersChanged(egui::Modifiers::CTRL),
+                egui::Event::Key { key: Key::P, physical_key: Some(Key::P),
+                    pressed: true, repeat: false, modifiers: egui::Modifiers::CTRL }],
+            ..Default::default()
+        }, |ui| viewer.handle_keys(ui.ctx()));
+        output.textures_delta.clear();
+        assert!(viewer.printing.is_some());
+        assert_eq!(viewer.selected_text().as_deref(), Some("second"));
+        viewer.printing = None;
+        viewer.mode = Mode::Hex;
+        viewer.action(&ctx, Action::Print);
+        assert!(viewer.printing.is_none());
     }
 
     #[test]

@@ -6959,6 +6959,52 @@ mod tests {
     }
 
     #[test]
+    fn p3_files_and_system_commands_route_to_their_dialogs() {
+        let temp = tempfile::tempdir().unwrap();
+        let file = "file.txt";
+        std::fs::write(temp.path().join(file), b"content").unwrap();
+        let (mut app, ctx) = test_app(temp.path(), ViewMode::Brief);
+        app.go(Side::Left, Location::fs(temp.path()), Some(file));
+        app.active = Side::Left;
+        type TestDialog = crate::dialogs::Dialog;
+        app.exec(&ctx, commands::tc_command("562").unwrap().cmd.clone());
+        assert!(matches!(app.dialog, Some(TestDialog::MimeFile { encode: true, .. })));
+        app.exec(&ctx, commands::tc_command("563").unwrap().cmd.clone());
+        assert!(matches!(app.dialog, Some(TestDialog::MimeFile { encode: false, .. })));
+        app.exec(&ctx, commands::tc_command("2027").unwrap().cmd.clone());
+        assert!(matches!(app.dialog, Some(TestDialog::Print(_))));
+        app.exec(&ctx, commands::tc_command("2028").unwrap().cmd.clone());
+        assert!(matches!(app.dialog, Some(TestDialog::Print(_))));
+        app.exec(&ctx, commands::tc_command("504").unwrap().cmd.clone());
+        assert!(matches!(app.dialog, Some(TestDialog::PrintFiles(ref paths)) if paths == &[temp.path().join(file)]));
+        app.exec(&ctx, commands::tc_command("506").unwrap().cmd.clone());
+        assert!(matches!(app.dialog, Some(TestDialog::SystemInformation(_))));
+    }
+
+    #[test]
+    fn p3_manual_update_dialog_cancels_and_displays_an_offline_error() {
+        let temp = tempfile::tempdir().unwrap();
+        let (mut app, ctx) = test_app(temp.path(), ViewMode::Brief);
+        let fixture = |app: &mut App| {
+            let (sender, receiver) = std::sync::mpsc::channel();
+            app.update_check = Some(crate::update::Check { receiver, show_result: false, notify: true });
+            app.exec(&ctx, commands::tc_command("650").unwrap().cmd.clone());
+            draw_frame(app, &ctx, Vec::new());
+            sender
+        };
+        let sender = fixture(&mut app);
+        draw_frame(&mut app, &ctx, dialog_key(Key::Escape));
+        assert!(app.dialog.is_none());
+        sender.send(Err("offline".into())).unwrap();
+        draw_frame(&mut app, &ctx, Vec::new());
+        assert!(app.dialog.is_none() && app.update_check.is_none());
+        let sender = fixture(&mut app);
+        sender.send(Err("offline".into())).unwrap();
+        draw_frame(&mut app, &ctx, Vec::new());
+        assert!(matches!(app.dialog, Some(crate::dialogs::Dialog::UpdateResult(Some(Err(ref error)))) if error == "offline"));
+    }
+
+    #[test]
     fn p2_stacked_panels_persist_independent_dividers_and_use_panel_hit_areas() {
         let temp = tempfile::tempdir().unwrap();
         let (mut app, ctx) = test_app(temp.path(), ViewMode::Brief);

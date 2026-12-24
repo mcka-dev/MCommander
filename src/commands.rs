@@ -151,6 +151,12 @@ pub enum Cmd {
     VolumeLabel,
     SystemAssociations,
     SplitFile,
+    EncodeMime,
+    DecodeMime,
+    PrintDirectory { recursive: bool },
+    PrintFileContents,
+    SystemInformation,
+    CheckForUpdates,
     CombineFiles,
     SaveSelectionDialog { ansi: bool },
     LoadSelectionDialog,
@@ -385,6 +391,13 @@ pub fn tc_commands() -> &'static [TcCommand] {
             c("cm_Config", 490, Options, "Options"),
             c("cm_ButtonConfig", 498, ConfigureBar(crate::buttonbar::BarKind::Main), "Change button bar"),
             c("cm_HelpIndex", 610, HelpIndex, "Help"),
+            c("cm_SysInfo", 506, SystemInformation, "System information"),
+            c("cm_PrintDir", 2027, PrintDirectory { recursive: false }, "Print the selected file list"),
+            c("cm_PrintDirSub", 2028, PrintDirectory { recursive: true }, "Print the selected file list with subfolders"),
+            c("cm_PrintFile", 504, PrintFileContents, "Print file contents"),
+            c("cm_Encode", 562, EncodeMime, "Encode a MIME Base64 file"),
+            c("cm_Decode", 563, DecodeMime, "Decode a MIME Base64 file"),
+            c("cm_CheckForUpdates", 650, CheckForUpdates, "Check for MCommander updates"),
             c("cm_Keyboard", 620, KeyboardHelp, "Keyboard help"),
             c("cm_About", 690, About, "About MCommander"),
             c("cm_List", 903, View, "View file"),
@@ -701,8 +714,14 @@ pub fn main_menu() -> Vec<(&'static str, Vec<MenuItem>)> {
                 item("Associate With...", "", SystemAssociations),
                 item("Split File...", "", SplitFile),
                 item("Combine Files...", "", CombineFiles),
+                item("Encode MIME Base64...", "", EncodeMime),
+                item("Decode MIME Base64...", "", DecodeMime),
                 item("Create Checksum File(s)...", "", Checksum),
                 item("Verify Checksums (from checksum files)", "", VerifyChecksums),
+                SEP,
+                item("Print File List...", "", PrintDirectory { recursive: false }),
+                item("Print File List With Subfolders...", "", PrintDirectory { recursive: true }),
+                item("Print File Contents...", "", PrintFileContents),
                 SEP,
                 item("Quit", "Alt+F4", Exit),
             ],
@@ -746,6 +765,7 @@ pub fn main_menu() -> Vec<(&'static str, Vec<MenuItem>)> {
                 SEP,
                 item("Open Command Prompt Window", "", OpenTerminal),
                 item("Open Explorer Here", "", OpenExplorer),
+                item("System Information...", "", SystemInformation),
                 SEP,
                 item("Branch View (With Subdirs)", "Ctrl+B", BranchView),
                 item("Only Selected", "", ShowOnlySelected),
@@ -868,7 +888,8 @@ pub fn shortcut_of(cmd: &Cmd) -> Option<&'static str> {
 
 pub fn help_menu() -> Vec<MenuItem> {
     use Cmd::*;
-    vec![item("Keyboard", "", KeyboardHelp), item("Help Index", "F1", HelpIndex), SEP, item("About MCommander...", "", About)]
+    vec![item("Keyboard", "", KeyboardHelp), item("Help Index", "F1", HelpIndex), item("Check for Updates...", "", CheckForUpdates),
+        SEP, item("About MCommander...", "", About)]
 }
 
 /// Text for the F1 keyboard reference dialog.

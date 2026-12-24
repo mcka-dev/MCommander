@@ -290,6 +290,8 @@ pub struct App {
     pub bg_tx: Sender<BgMsg>,
     bg_rx: Receiver<BgMsg>,
     watcher: DirWatcher,
+    pub(crate) update_check: Option<crate::update::Check>,
+    next_update_check: Instant,
     pub hwnd: Option<windows::Win32::Foundation::HWND>,
     pub toast: Option<Toast>,
     pub quick_view: bool,
@@ -431,6 +433,8 @@ impl App {
             drive_requested: HashMap::new(),
             bg_tx,
             bg_rx,
+            update_check: None,
+            next_update_check: Instant::now() + crate::update::INITIAL_DELAY,
             watcher: DirWatcher::new(ctx.clone()),
             hwnd,
             toast: None,
@@ -3559,7 +3563,47 @@ impl App {
                     self.error("Select a local writable volume.");
                 }
             }
-            SplitFile | CombineFiles => {
+            PrintDirectory { recursive } => {
+                let tab = self.tab(side);
+                if matches!(tab.loc, Location::Archive { .. }) {
+                    self.error("Open a folder outside the archive to print a file list.");
+                    return;
+                }
+                let targets = tab.targets();
+                if targets.is_empty() {
+                    self.error("Select the files or folders to print.");
+                    return;
+                }
+                if recursive {
+                    let Some(path) = tab.loc.fs_path() else {
+                        self.error("Printing subfolders requires a Windows file system path.");
+                        return;
+                    };
+                    let selected = targets.iter().filter_map(|&index| tab.loc.child_path(&tab.entries[index])).collect();
+                    self.dialog = Some(Dialog::Print(Box::new(crate::printing::State::folder(
+                        path.to_owned(), selected, self.list_opts(), tab.view.detailed(), self.ignored.clone(),
+                    ))));
+                } else {
+                    let rows = targets.iter().map(|&index| {
+                        let entry = &tab.entries[index];
+                        crate::printing::list_row(entry.name_shown(), entry.is_dir, entry.size, entry.modified, tab.view.detailed())
+                    }).collect();
+                    let document = crate::printing::Document::new(tab.loc.display(), rows);
+                    self.dialog = Some(Dialog::Print(Box::new(crate::printing::State::text(document))));
+                }
+            }
+            PrintFileContents => {
+                let paths: Vec<_> = self.sources(side).into_iter().filter_map(|source| match source {
+                    Source::Fs(path) if path.is_file() => Some(path),
+                    _ => None,
+                }).collect();
+                if paths.is_empty() {
+                    self.error("Select one or more files with a Windows path.");
+                } else {
+                    self.dialog = Some(Dialog::PrintFiles(paths));
+                }
+            }
+            EncodeMime | DecodeMime | SplitFile | CombineFiles => {
                 let sources = self.sources(side);
                 let [Source::Fs(source)] = sources.as_slice() else {
                     self.error("Select one local file.");
@@ -3570,9 +3614,16 @@ impl App {
                     return;
                 }
                 let dest = self.tab(side.other()).loc.fs_path().unwrap_or_else(|| source.parent().unwrap_or(Path::new(".")));
-                self.dialog = Some(Dialog::FileParts {
-                    source: source.clone(), dest: dest.to_string_lossy().into(),
-                    size: (cmd == SplitFile).then(|| "64 MiB".to_owned()),
+                self.dialog = Some(if matches!(cmd, EncodeMime | DecodeMime) {
+                    Dialog::MimeFile {
+                        source: source.clone(), dest: dest.to_string_lossy().into(),
+                        encode: cmd == EncodeMime, lines: String::new(), bytes: String::new(),
+                    }
+                } else {
+                    Dialog::FileParts {
+                        source: source.clone(), dest: dest.to_string_lossy().into(),
+                        size: (cmd == SplitFile).then(|| "64 MiB".to_owned()),
+                    }
                 });
             }
             CreateShortcuts => {
@@ -3927,6 +3978,8 @@ impl App {
                 self.toast(format!("Settings saved to {}", self.cfg.file.display()));
             }
             About => self.dialog = Some(Dialog::About),
+            SystemInformation => self.dialog = Some(Dialog::SystemInformation(Box::new(crate::system_info::State::start(ctx)))),
+            CheckForUpdates => self.open_update_check(ctx),
             KeyboardHelp => self.dialog = Some(Dialog::Keyboard),
             HelpIndex => crate::dialogs::open_help(self),
             Exit => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
@@ -5079,6 +5132,39 @@ impl App {
             PopupItem::new(label, "", Cmd::OpenPlace(side, place))
         }).collect();
         self.open_popup_with_placement(items, PopupPlacement::Places(side), 0);
+    }
+
+    pub(crate) fn open_update_check(&mut self, ctx: &egui::Context) {
+        if let Some(check) = self.update_check.as_mut() {
+            check.show_result = true;
+        } else {
+            self.update_check = Some(crate::update::Check::start(ctx, true));
+        }
+        self.next_update_check = Instant::now() + crate::update::INTERVAL;
+        self.dialog = Some(Dialog::UpdateResult(None));
+    }
+
+    pub(crate) fn poll_update(&mut self, ctx: &egui::Context) {
+        let now = Instant::now();
+        if self.update_check.is_none() && crate::update::due(self.next_update_check, self.cfg.check_for_updates, now) {
+            self.update_check = Some(crate::update::Check::start(ctx, false));
+            self.next_update_check = now + crate::update::INTERVAL;
+        }
+        if self.cfg.check_for_updates {
+            ctx.request_repaint_after(self.next_update_check.saturating_duration_since(now));
+        }
+        let Some(check) = self.update_check.as_ref() else { return; };
+        let manual = check.show_result && matches!(self.dialog, Some(Dialog::UpdateResult(None)));
+        if !manual && self.dialog.is_some() {
+            return;
+        }
+        if let crate::update::Poll::Result(result) = check.poll() {
+            let notify = check.notify && self.cfg.check_for_updates;
+            self.update_check = None;
+            if manual || (notify && result.as_ref().is_ok_and(|release| release.newer)) {
+                self.dialog = Some(Dialog::UpdateResult(Some(result)));
+            }
+        }
     }
 
     fn open_history_menu(&mut self, side: Side) {

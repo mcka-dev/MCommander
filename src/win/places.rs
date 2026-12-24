@@ -96,7 +96,7 @@ pub fn wsl_distributions() -> Vec<String> {
     distributions
 }
 
-fn registry_text(key: HKEY, subkey: PCWSTR, value: PCWSTR) -> Option<String> {
+pub(crate) fn registry_text(key: HKEY, subkey: PCWSTR, value: PCWSTR) -> Option<String> {
     let mut buffer = [0u16; 256];
     let mut bytes = std::mem::size_of_val(&buffer) as u32;
     let status = unsafe {

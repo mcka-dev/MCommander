@@ -126,6 +126,7 @@ pub struct Config {
     pub use_recycle_bin: bool,
     pub confirm_delete: bool,
     pub verify_copy: bool,
+    pub check_for_updates: bool,
     pub operation_log: crate::operation_log::Settings,
     pub refresh: crate::watch::Settings,
     pub lister_code_page: Option<u32>,
@@ -211,6 +212,7 @@ impl Default for Config {
             use_recycle_bin: true,
             confirm_delete: true,
             verify_copy: false,
+            check_for_updates: false,
             operation_log: crate::operation_log::Settings::default(),
             refresh: Default::default(),
             lister_code_page: None,
@@ -426,6 +428,7 @@ impl Config {
             use_recycle_bin: b("UseRecycleBin", d.use_recycle_bin),
             confirm_delete: b("ConfirmDelete", d.confirm_delete),
             verify_copy: b("VerifyCopy", d.verify_copy),
+            check_for_updates: b("MCommanderCheckForUpdates", false),
             operation_log: crate::operation_log::Settings::read(ini),
             refresh: {
                 let mut refresh = d.refresh.clone();
@@ -529,6 +532,7 @@ impl Config {
             ("UseRecycleBin", self.use_recycle_bin),
             ("ConfirmDelete", self.confirm_delete),
             ("VerifyCopy", self.verify_copy),
+            ("MCommanderCheckForUpdates", self.check_for_updates),
             ("RefreshOnActivate", self.refresh.on_activate),
             ("RefreshSlowPaths", self.refresh.slow_paths),
             ("SpaceCalculatesDirs", self.space_calculates_dirs),

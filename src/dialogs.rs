@@ -150,6 +150,11 @@ pub enum Dialog {
     ChecksumVerification(ChecksumDialog),
     FileChange(FileChange),
     FileParts { source: PathBuf, dest: String, size: Option<String> },
+    MimeFile { source: PathBuf, dest: String, encode: bool, lines: String, bytes: String },
+    Print(Box<crate::printing::State>),
+    PrintFiles(Vec<PathBuf>),
+    SystemInformation(Box<crate::system_info::State>),
+    UpdateResult(Option<Result<crate::update::Release, String>>),
     SystemAssociations { extension: String, program: String, kind: String },
     DeleteCheck(DeleteCheck),
     ArchiveEdit(crate::archive_edit::Edit),
@@ -634,6 +639,7 @@ pub(crate) fn open_help(app: &mut App) {
 }
 
 pub fn draw(app: &mut App, ctx: &Context) {
+    app.poll_update(ctx);
     if app.dialog.is_some() && ctx.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::F1)) {
         open_help(app);
     }
@@ -817,6 +823,102 @@ pub fn draw(app: &mut App, ctx: &Context) {
                 }
             }
             keep
+        }
+        Dialog::SystemInformation(state) => state.draw(ctx, &pal),
+        Dialog::Print(state) => state.draw(ctx, &pal, app.hwnd),
+        Dialog::PrintFiles(paths) => {
+            let (action, escape) = modal(ctx, "print-file-contents", "Print file contents", &pal, 510.0, |ui| {
+                ui.label("Use the registered Windows print action for these files.");
+                for path in paths.iter().take(6) { ui.label(path.display().to_string()); }
+                if paths.len() > 6 { ui.label(format!("{} more file(s)", paths.len() - 6)); }
+                buttons(ui, &["Print", "Cancel"], Some(1))
+            });
+            if action == Some(0) && !escape {
+                let paths = std::mem::take(paths);
+                app.dialog = Some(FileChange::start(ctx, "Print file contents", 0, move |cancel| {
+                    let mut errors = Vec::new();
+                    let mut dispatched = 0;
+                    for path in paths {
+                        if cancel.load(Ordering::Relaxed) { break; }
+                        match crate::printing::print_file(&path) {
+                            Ok(()) => dispatched += 1,
+                            Err(error) => errors.push(format!("{}: {error}", path.display())),
+                        }
+                    }
+                    let mut message = format!("Sent {dispatched} file(s) to their print handlers.");
+                    if !errors.is_empty() {
+                        message.push('\n');
+                        message.push_str(&errors.join("\n"));
+                    }
+                    (message, !errors.is_empty(), cancel.load(Ordering::Relaxed))
+                }));
+            }
+            action.is_none() && !escape
+        }
+        Dialog::UpdateResult(result) => {
+            let waiting = result.is_none();
+            let (close, escape) = modal(ctx, "check-for-updates", "Check for Updates", &pal, 490.0, |ui| {
+                ui.label(format!("Installed version: {}", env!("CARGO_PKG_VERSION")));
+                match result {
+                    None => { ui.spinner(); ui.label("Checking GitHub for a stable release…"); }
+                    Some(Ok(release)) => {
+                        let message = if release.newer { "A newer version is available" } else { "You have the latest stable version or newer" };
+                        ui.label(format!("{message}. Latest stable version: {}", release.version));
+                        ui.hyperlink_to("View release notes and download", &release.url);
+                    }
+                    Some(Err(error)) => {
+                        ui.label("Unable to check for updates.");
+                        ui.label(error.as_str());
+                        ui.hyperlink_to("Open releases on GitHub", crate::update::RELEASES);
+                    }
+                }
+                buttons(ui, &[if waiting { "Cancel" } else { "Close" }], Some(0)).is_some()
+            });
+            if (close || escape) && waiting && let Some(check) = app.update_check.as_mut() {
+                check.cancel_notification();
+            }
+            !(close || escape)
+        }
+        Dialog::MimeFile { source, dest, encode, lines, bytes } => {
+            let title = if *encode { "Encode MIME Base64" } else { "Decode MIME Base64" };
+            let (action, escape) = modal(ctx, "mime-file", title, &pal, 510.0, |ui| {
+                ui.label(source.file_name().unwrap_or_default().to_string_lossy());
+                ui.label("Destination folder");
+                ui.add(crate::text_edit::field(dest, 440.0));
+                if *encode {
+                    ui.horizontal(|ui| {
+                        ui.label("Lines per part");
+                        ui.add(crate::text_edit::field(lines, 90.0));
+                        ui.label("or bytes per part");
+                        ui.add(crate::text_edit::field(bytes, 110.0));
+                    });
+                    ui.label("Leave both fields empty to create one file.");
+                }
+                buttons(ui, &["OK", "Cancel"], Some(0))
+            });
+            if action == Some(0) && !escape {
+                let source = source.clone();
+                let base = source.parent().unwrap_or(std::path::Path::new("."));
+                let dest = crate::vfs::resolve_input_path(base, dest.trim());
+                let encode = *encode;
+                let limit = match crate::mime_file::lines_per_part(lines, bytes) {
+                    Ok(limit) => limit,
+                    Err(error) => { app.error(error.to_string()); return; }
+                };
+                app.dialog = Some(FileChange::start(ctx, title, crate::operation_log::TRANSFER, move |cancel| {
+                    let result = if encode {
+                        crate::mime_file::encode(&source, &dest, limit, cancel).map(|count| format!("Created {count} Base64 file(s)."))
+                    } else {
+                        crate::mime_file::decode(&source, &dest, cancel).map(|path| format!("Decoded {}.", path.display()))
+                    };
+                    match result {
+                        Ok(message) => (message, false, false),
+                        Err(error) if error.kind() == std::io::ErrorKind::Interrupted => ("Cancelled.".into(), false, true),
+                        Err(error) => (error.to_string(), true, false),
+                    }
+                }));
+            }
+            action.is_none() && !escape
         }
         Dialog::SystemAssociations { extension, program, kind } => {
             let (action, escape) = modal(ctx, "system-associations", "Associate with", &pal, 440.0, |ui| {
@@ -2130,6 +2232,7 @@ fn options_fields(ui: &mut Ui, cfg: &mut Config, font_error: &mut Option<String>
         ui.end_row();
         ui.label("Additional options");
         egui::CollapsingHeader::new("File rules, refresh and logging").show(ui, |ui| {
+            ui.checkbox(&mut cfg.check_for_updates, "Check GitHub for stable updates once a day");
             egui::CollapsingHeader::new("Auto-refresh").show(ui, |ui| {
                 ui.checkbox(&mut cfg.refresh.on_activate, "When switching back to MCommander");
                 ui.add_enabled_ui(cfg.refresh.on_activate, |ui| {

@@ -290,6 +290,17 @@ fn preview_requires_an_explicit_shell_handler() {
 #[test]
 #[ignore = "registers a temporary per-user Shell preview association and launches a local fixture"]
 fn registered_shell_preview_runs_the_handler_with_the_unicode_path() {
+    check_registered_verb("Preview", |path| assert!(try_preview(path)));
+}
+
+#[test]
+#[ignore = "registers a temporary print verb that copies only a local test fixture"]
+fn p3_live_registered_print_handler_receives_the_unicode_path() {
+    check_registered_verb("print", |path| crate::printing::print_file(path).unwrap());
+}
+
+#[cfg(test)]
+fn check_registered_verb(verb: &str, invoke: impl FnOnce(&Path)) {
     use windows::Win32::System::Registry::{HKEY_CURRENT_USER, REG_SZ, RegDeleteTreeW, RegSetKeyValueW};
     let temp = tempfile::tempdir().unwrap();
     let suffix: String = temp.path().file_name().unwrap().to_string_lossy().chars().filter(char::is_ascii_alphanumeric).collect();
@@ -318,12 +329,12 @@ fn registered_shell_preview_runs_the_handler_with_the_unicode_path() {
     std::fs::write(&source, b"preview test data").unwrap();
     configure(&association, &identifier);
     let command = format!(r#"cmd.exe /d /c copy /b "%1" "{}""#, marker.display());
-    configure(&format!("{class}\\shell\\Preview\\command"), &command);
-    assert!(try_preview(&source));
+    configure(&format!("{class}\\shell\\{verb}\\command"), &command);
+    invoke(&source);
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(8);
     loop {
         if std::fs::read(&marker).is_ok_and(|bytes| bytes == b"preview test data") { break; }
-        assert!(std::time::Instant::now() < deadline, "Preview handler did not copy the fixture.");
+        assert!(std::time::Instant::now() < deadline, "The {verb} handler did not copy the fixture.");
         std::thread::sleep(std::time::Duration::from_millis(20));
     }
 }
