@@ -250,6 +250,8 @@ impl SearchHandle {
 #[derive(Clone, Copy, PartialEq)]
 enum Page { General, Advanced, Plugins, Presets }
 
+enum PatternFocus { Focus, SelectAll }
+
 pub struct SearchWindow {
     id: ViewportId,
     pal: Palette,
@@ -273,7 +275,7 @@ pub struct SearchWindow {
     selected: usize,
     status: String,
     history: Vec<String>,
-    focus_pattern: bool,
+    focus_pattern: Option<PatternFocus>,
     title_dark: Option<bool>,
     hidden: bool,
     feed_when_done: bool,
@@ -304,7 +306,7 @@ impl SearchWindow {
             selected: 0,
             status: String::new(),
             history,
-            focus_pattern: true,
+            focus_pattern: Some(PatternFocus::SelectAll),
             title_dark: None,
             hidden: false,
             feed_when_done: false,
@@ -339,9 +341,9 @@ impl SearchWindow {
             }
             self.location = location;
             self.selected_paths = selected;
-            self.focus_pattern = true;
-            self.page = Page::General;
         }
+        self.focus_pattern = Some(PatternFocus::SelectAll);
+        self.page = Page::General;
     }
 
     fn start_search(&mut self, ctx: &egui::Context) {
@@ -1328,6 +1330,33 @@ mod tests {
         frame
     }
 
+    #[test]
+    fn find_files_selects_the_entire_pattern_on_open_and_reopen() {
+        let ctx = egui::Context::default();
+        let location = Location::fs(r"C:\");
+        let config = crate::config::Config {
+            search_history: vec!["файл 📄.txt".into()], ..Default::default()
+        };
+        let handle = SearchHandle::new(location.clone(), Vec::new(), &config, &Palette::light());
+        let edit = |window: &mut SearchWindow, text: &str| {
+            results_frame(window, &ctx, vec![egui::Event::Text(text.into())]);
+        };
+        {
+            let mut window = handle.state.lock().unwrap();
+            results_frame(&mut window, &ctx, Vec::new());
+            edit(&mut window, "новый");
+            assert_eq!(window.criteria.pattern, "новый");
+            edit(&mut window, ".txt");
+            assert_eq!(window.criteria.pattern, "новый.txt");
+        }
+        handle.hide(&ctx);
+        handle.reveal(&ctx, location, Vec::new());
+        let mut window = handle.state.lock().unwrap();
+        results_frame(&mut window, &ctx, Vec::new());
+        edit(&mut window, "*.md");
+        assert_eq!(window.criteria.pattern, "*.md");
+    }
+
     fn scroll_rect(frame: &egui::FullOutput, color: egui::Color32) -> Option<egui::Rect> {
         frame.shapes.iter().filter_map(|clipped| match &clipped.shape {
             egui::Shape::Rect(shape) if shape.fill == color
@@ -1344,7 +1373,7 @@ mod tests {
         ctx.set_visuals(pal.visuals());
         crate::app::setup_font_style(&ctx, 14.0);
         let mut search = SearchWindow::new(Location::fs(r"C:\results"), Vec::new(), pal.clone());
-        search.focus_pattern = false;
+        search.focus_pattern = None;
         let long_path = "long-folder\\".repeat(16);
         search.results = (0..262).map(|i| PathBuf::from(format!(r"C:\{long_path}{i}.txt"))).collect();
         // Prime the viewport before sending pointer events.

@@ -1,5 +1,5 @@
 use super::{
-    Page, Preset, SearchAction, SearchWindow,
+    Page, PatternFocus, Preset, SearchAction, SearchWindow,
     criteria::{Advanced, UNITS},
 };
 use crate::text_edit::field;
@@ -70,12 +70,14 @@ impl SearchWindow {
             } else {
                 "*.txt *.md | *.bak   (no wildcards = part of name)"
             };
-            let resp = ui.add(field(&mut c.pattern, (ui.available_width() - history_width).max(64.0)).hint_text(hint));
-            changed |= resp.changed();
-            if self.focus_pattern {
-                resp.request_focus();
-                self.focus_pattern = false;
+            let id = ui.make_persistent_id("find-pattern");
+            match self.focus_pattern.take() {
+                Some(PatternFocus::SelectAll) => crate::dialogs::focus_select(ui, id, 0, c.pattern.chars().count()),
+                Some(PatternFocus::Focus) => ui.memory_mut(|memory| memory.request_focus(id)),
+                None => {}
             }
+            let resp = ui.add(field(&mut c.pattern, (ui.available_width() - history_width).max(64.0)).id(id).hint_text(hint));
+            changed |= resp.changed();
             enter = resp.lost_focus() && crate::dialogs::default_enter(ui);
             if !self.history.is_empty() {
                 ComboBox::from_id_salt("recent-masks")
@@ -178,7 +180,7 @@ impl SearchWindow {
         });
         if toggle {
             self.switch_scope(false);
-            self.focus_pattern = true;
+            self.focus_pattern.get_or_insert(PatternFocus::Focus);
         }
         if enter && self.running.is_none() {
             self.start_search(&ctx);
@@ -227,7 +229,7 @@ impl SearchWindow {
             self.start.clone_from(start);
         }
         self.page = Page::General;
-        self.focus_pattern = true;
+        self.focus_pattern.get_or_insert(PatternFocus::Focus);
     }
 
     fn presets(&mut self, ui: &mut Ui) {
