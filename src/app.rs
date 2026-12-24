@@ -3985,6 +3985,7 @@ impl App {
             Exit => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
             Run(line) => self.run_command_line(&line, false),
             RunButton { button, dropped } => self.run_button(ctx, *button, dropped),
+            RunButtonAsAdministrator(button) => self.run_button_as_admin(ctx, *button),
             UserCommand { name, params } => self.run_user_command(ctx, &name, &params, Vec::new()),
             StartSubmenu(entries) => {
                 let mut items = crate::user_commands::popup_entries(entries);
@@ -4160,6 +4161,11 @@ impl App {
                     self.set_bar(kind, bar);
                 }
             }
+            CopyBarButton { kind, index, cut } => {
+                let owner = self.hwnd;
+                self.copy_bar_button(kind, index, cut, |text| win::set_clipboard_text(owner, text));
+            }
+            PasteBarButton { kind, after, button } => self.paste_bar_button(kind, after, *button),
             ToggleBar(kind) => {
                 let flag = match kind {
                     crate::buttonbar::BarKind::Main => &mut self.cfg.show_toolbar,

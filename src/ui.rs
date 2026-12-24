@@ -7251,6 +7251,93 @@ mod tests {
     }
 
     #[test]
+    fn toolbar_context_menu_runs_program_actions_and_navigates_to_the_start_path() {
+        use crate::buttonbar::{BarButton, BarKind, ButtonBar};
+        use egui::{Event, Modifiers, PointerButton};
+        let temp = tempfile::tempdir().unwrap();
+        let working = temp.path().join("Рабочая папка");
+        std::fs::create_dir(&working).unwrap();
+        let (mut app, ctx) = test_app(temp.path(), ViewMode::Brief);
+        app.active = Side::Left;
+        app.cfg.show_toolbar = true;
+        app.cfg.show_middle_bar = true;
+        let button = BarButton {
+            cmd: "notepad.exe -flag".into(),
+            params: "?%P".into(),
+            path: working.to_string_lossy().into_owned(),
+            tip: "Tool title|Second line".into(),
+            ..Default::default()
+        };
+        for kind in [BarKind::Main, BarKind::Vertical] {
+            assert!(app.set_bar(kind, ButtonBar { buttons: vec![button.clone()] }));
+            draw_frame(&mut app, &ctx, vec![]);
+            let pos = app.bar_hits.iter().find(|(bar, _, _)| *bar == kind).unwrap().2.center();
+            for pressed in [true, false] {
+                draw_frame(&mut app, &ctx, vec![Event::PointerMoved(pos), Event::PointerButton {
+                    pos, button: PointerButton::Secondary, pressed, modifiers: Modifiers::NONE,
+                }]);
+            }
+            let items = app.popup.take().unwrap().items;
+            let command = |label: &str| items.iter().find(|item| item.label == label).unwrap().cmd.clone().unwrap();
+            let labels: Vec<_> = items.iter().filter(|item| !item.label.is_empty() && item.label != "Paste")
+                .map(|item| item.label.as_str()).collect();
+            assert_eq!(labels, ["Tool title", "As Administrator", "Change...", "Delete",
+                &format!("cd {}", working.display()), "Cut", "Copy",
+                &format!("Change {}...", kind.title()), &format!("Hide {}", kind.title())]);
+            for (label, admin) in [("Tool title", false), ("As Administrator", true)] {
+                app.exec(&ctx, command(label));
+                let Some(crate::dialogs::Dialog::RunParams(run)) = app.dialog.take() else {
+                    panic!("expected the existing parameter dialog");
+                };
+                assert_eq!(run.admin, admin);
+                assert_eq!(run.program, "notepad.exe");
+                assert!(run.args.starts_with("-flag"));
+                assert_eq!(run.dir.as_deref(), Some(working.as_path()));
+            }
+            app.exec(&ctx, command(&format!("cd {}", working.display())));
+            assert_eq!(app.atab().loc.fs_path(), Some(working.as_path()));
+        }
+        let internal = BarButton::command("cm_RereadSource");
+        assert!(app.set_bar(BarKind::Main, ButtonBar { buttons: vec![internal] }));
+        let items = app.bar_menu_items(BarKind::Main, Some(0), None);
+        assert!(items.iter().all(|item| item.label != "As Administrator" && !item.label.starts_with("cd ")));
+    }
+
+    #[test]
+    fn toolbar_cut_copy_and_paste_persist_and_keep_the_original_on_failure() {
+        use crate::buttonbar::{BarButton, BarKind, ButtonBar};
+        let temp = tempfile::tempdir().unwrap();
+        let (mut app, ctx) = test_app(temp.path(), ViewMode::Brief);
+        let source = BarButton { tip: "Копия".into(), ..BarButton::command("cm_RereadSource") };
+        let target = BarButton::command("cm_SrcLong");
+        let main = BarKind::Main;
+        let vertical = BarKind::Vertical;
+        assert!(app.set_bar(main, ButtonBar { buttons: vec![source.clone()] }));
+        assert!(app.set_bar(vertical, ButtonBar { buttons: vec![target.clone()] }));
+        app.copy_bar_button(main, 0, true, |_| Err("Clipboard is busy".into()));
+        assert!(app.dialog.take().is_some());
+        assert_eq!(ButtonBar::load(&app.bar_file(main)).unwrap().buttons, [source.clone()]);
+
+        let mut clipboard = String::new();
+        app.copy_bar_button(main, 0, false, |text| { clipboard = text.into(); Ok(()) });
+        assert_eq!(app.bars[main.index()].buttons, [source.clone()]);
+        let paste = BarButton::from_clipboard_text(&clipboard).unwrap();
+        let items = app.bar_menu_items(vertical, Some(0), Some(paste));
+        let cmd = items.into_iter().find(|item| item.label == "Paste").unwrap().cmd.unwrap();
+        app.exec(&ctx, cmd);
+        assert_eq!(ButtonBar::load(&app.bar_file(vertical)).unwrap().buttons, [target, source.clone()]);
+
+        app.active_bar_files[main.index()] = Some(temp.path().to_owned());
+        app.copy_bar_button(main, 0, true, |text| { assert_eq!(text, clipboard); Ok(()) });
+        assert!(app.dialog.take().is_some());
+        assert_eq!(app.bars[main.index()].buttons, [source]);
+        app.active_bar_files[main.index()] = None;
+        app.copy_bar_button(main, 0, true, |text| { assert_eq!(text, clipboard); Ok(()) });
+        assert!(app.bars[main.index()].buttons.is_empty());
+        assert!(ButtonBar::load(&app.bar_file(main)).unwrap().buttons.is_empty());
+    }
+
+    #[test]
     fn divider_menu_applies_and_saves_split_and_updates_vertical_bar_action() {
         use egui::{Event, Modifiers, PointerButton};
 

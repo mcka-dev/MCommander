@@ -5,7 +5,12 @@
 use crate::commands::{self, Cmd};
 use crate::ini::Ini;
 use crate::paint_icons::Icon;
+use std::io::Write;
 use std::path::{Path, PathBuf};
+
+const CLIPBOARD_HEADER: &str = "TOTALCMD#BAR#DATA";
+pub(crate) const MAX_CLIPBOARD_UNITS: usize = 64 * 1024;
+pub(crate) const MAX_BUTTONS: usize = 2000;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BarKind {
@@ -75,6 +80,45 @@ impl BarButton {
 
     pub fn action(&self) -> Action {
         parse_action(&self.cmd)
+    }
+
+    pub(crate) fn clipboard_text(&self) -> Option<String> {
+        let fields = [&self.cmd, &self.params, &self.icon, &self.tip, &self.path];
+        if fields.iter().any(|text| text.contains(['\r', '\n', '\0'])) {
+            return None;
+        }
+        let window = if self.iconic == 0 { String::new() } else { self.iconic.to_string() };
+        let number = commands::tc_command(self.cmd.trim()).filter(|command| command.id > 0)
+            .map_or_else(|| "-1".to_owned(), |command| command.id.to_string());
+        let text = [CLIPBOARD_HEADER, &self.cmd, &self.params, &self.icon, &self.tip, &self.path, &window, &number].join("\r\n");
+        (text.encode_utf16().count() <= MAX_CLIPBOARD_UNITS).then_some(text)
+    }
+
+    pub(crate) fn from_clipboard_text(text: &str) -> Option<Self> {
+        let mut lines = text.trim_end_matches('\0').lines();
+        if lines.next()?.trim_start_matches('\u{feff}') != CLIPBOARD_HEADER {
+            return None;
+        }
+        let cmd = lines.next()?.to_owned();
+        let params = lines.next()?.to_owned();
+        let icon = lines.next()?.to_owned();
+        let tip = lines.next().unwrap_or_default().to_owned();
+        let path = lines.next().unwrap_or_default().to_owned();
+        let iconic = match lines.next().unwrap_or_default().trim() {
+            "" => 0,
+            value => value.parse().ok()?,
+        };
+        let number = lines.next().unwrap_or_default().trim().parse::<u32>().ok();
+        let cmd = if cmd.trim().is_empty() {
+            number.filter(|id| *id != 0).and_then(|id| commands::tc_command(&id.to_string()))
+                .map_or(cmd, |command| command.name.to_owned())
+        } else {
+            cmd
+        };
+        let button = Self { cmd, params, path, icon, tip, iconic };
+        (!button.is_spacer() && !lines.any(|line| !line.trim().is_empty())
+            && [&button.cmd, &button.params, &button.path, &button.icon, &button.tip]
+                .iter().all(|text| !text.contains('\0'))).then_some(button)
     }
 
     /// Tooltip text: the configured one (`|` = new line, `||` = `|`) or a
@@ -460,7 +504,7 @@ pub struct ButtonBar {
 impl ButtonBar {
     pub fn from_ini(ini: &Ini) -> ButtonBar {
         let sec = "Buttonbar";
-        let count = ini.get_i64(sec, "Buttoncount").unwrap_or(0).clamp(0, 2000) as usize;
+        let count = ini.get_i64(sec, "Buttoncount").unwrap_or(0).clamp(0, MAX_BUTTONS as i64) as usize;
         let get = |k: &str, i: usize| ini.get(sec, &format!("{k}{i}")).unwrap_or("").to_string();
         let buttons = (1..=count)
             .map(|i| BarButton {
@@ -501,13 +545,16 @@ impl ButtonBar {
     /// Writes the bar as UTF-16 with a byte order mark, which Total Commander
     /// reads too.
     pub fn save(&self, path: &Path) -> std::io::Result<()> {
-        if let Some(dir) = path.parent() {
-            std::fs::create_dir_all(dir)?;
-        }
+        let dir = path.parent().filter(|dir| !dir.as_os_str().is_empty()).unwrap_or(Path::new("."));
+        std::fs::create_dir_all(dir)?;
         let text = self.to_ini().to_string().replace('\n', "\r\n");
         let mut bytes = vec![0xFF, 0xFE];
         bytes.extend(text.encode_utf16().flat_map(u16::to_le_bytes));
-        std::fs::write(path, bytes)
+        let (mut output, staged) = crate::archive::temp_output(dir)?;
+        output.write_all(&bytes)?;
+        output.sync_all()?;
+        drop(output);
+        crate::safe_output::replace(&staged, path)
     }
 
     /// The bar under the menu when none has been configured.
@@ -651,6 +698,29 @@ mod tests {
             bar.buttons[5].action(),
             Action::Internal(vec![Step::Cd(r"c:\a,b".into()), Step::Cmd(Cmd::SelectAll), Step::Wait(200), Step::Unknown("cm_NoSuchThing".into())])
         );
+    }
+
+    #[test]
+    fn button_clipboard_round_trips_total_commander_format() {
+        let button = BarButton {
+            cmd: r#""D:\Программы с пробелами\tool.exe" --verbose"#.into(),
+            params: "%P%N".into(),
+            path: r"D:\Рабочая папка".into(),
+            icon: r"D:\Значки\tools.dll,2".into(),
+            tip: "Текст|подсказки".into(),
+            iconic: -1,
+        };
+        let text = button.clipboard_text().unwrap();
+        assert_eq!(text.split("\r\n").count(), 8);
+        assert!(text.starts_with("TOTALCMD#BAR#DATA\r\n"));
+        assert_eq!(BarButton::from_clipboard_text(&text), Some(button.clone()));
+        assert_eq!(BarButton::from_clipboard_text(&text.replace("\r\n", "\n")), Some(button));
+        let by_number = "TOTALCMD#BAR#DATA\r\n\r\n\r\n\r\nRefresh\r\n\r\n\r\n540";
+        assert_eq!(BarButton::from_clipboard_text(by_number).unwrap().action(),
+            Action::Internal(vec![Step::Cmd(Cmd::Reread)]));
+        assert!(BarButton::from_clipboard_text("other clipboard text").is_none());
+        let oversized = BarButton { tip: "x".repeat(MAX_CLIPBOARD_UNITS), ..BarButton::command("notepad.exe") };
+        assert!(oversized.clipboard_text().is_none());
     }
 
     #[test]

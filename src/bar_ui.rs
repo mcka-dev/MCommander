@@ -89,13 +89,15 @@ impl App {
         self.bar_icons.clear();
     }
 
-    pub fn set_bar(&mut self, kind: BarKind, bar: ButtonBar) {
+    pub fn set_bar(&mut self, kind: BarKind, bar: ButtonBar) -> bool {
         let file = self.bar_file(kind);
+        if let Err(error) = bar.save(&file) {
+            self.error(format!("Could not save {}: {error}", file.display()));
+            return false;
+        }
         self.bars[kind.index()] = bar;
         self.bar_icons.clear();
-        if let Err(e) = self.bars[kind.index()].save(&file) {
-            self.error(format!("Could not save {}: {e}", file.display()));
-        }
+        true
     }
 
     /// Copies Total Commander's button bars; returns which were found.
@@ -106,9 +108,12 @@ impl App {
             let Some(file) = file else { continue };
             if let Ok(mut bar) = ButtonBar::load(&file) {
                 bar.resolve_commander_path(&tc_dir);
-                self.active_bar_files[kind.index()] = None;
-                self.set_bar(kind, bar);
-                done.push(kind.title());
+                let previous = self.active_bar_files[kind.index()].take();
+                if self.set_bar(kind, bar) {
+                    done.push(kind.title());
+                } else {
+                    self.active_bar_files[kind.index()] = previous;
+                }
             }
         }
         done
@@ -158,7 +163,19 @@ impl App {
     }
 
     pub(crate) fn run_button_with_alias(&mut self, ctx: &egui::Context, b: BarButton, dropped: Vec<PathBuf>, alias: Option<&str>) {
-        match b.action() {
+        self.dispatch_button(ctx, b, dropped, alias, false);
+    }
+
+    pub(crate) fn run_button_as_admin(&mut self, ctx: &egui::Context, button: BarButton) {
+        self.dispatch_button(ctx, button, Vec::new(), None, true);
+    }
+
+    fn dispatch_button(&mut self, ctx: &egui::Context, b: BarButton, dropped: Vec<PathBuf>, alias: Option<&str>, force_admin: bool) {
+        let action = b.action();
+        if force_admin && !matches!(action, Action::Program { .. }) {
+            return;
+        }
+        match action {
             Action::Nothing => {}
             Action::SubBar(path) => self.open_sub_bar(&path),
             Action::Internal(steps) => {
@@ -204,7 +221,7 @@ impl App {
                     (names.join(" "), None, false)
                 };
                 let args = [args.trim(), extra.trim()].iter().filter(|s| !s.is_empty()).copied().collect::<Vec<_>>().join(" ");
-                let run = PendingRun { program, args, dir, show, admin, list_file, focus: true };
+                let run = PendingRun { program, args, dir, show, admin: admin || force_admin, list_file, focus: true };
                 if ask {
                     self.dialog = Some(crate::dialogs::Dialog::RunParams(Box::new(run)));
                 } else {
@@ -396,21 +413,98 @@ impl App {
             bar.buttons.insert(pos, BarButton { cmd, icon: path, tip: name, ..Default::default() });
             pos += 1;
         }
-        self.set_bar(kind, bar);
-        self.toast(format!("Added {} button(s) to the {}", files.len(), kind.title()));
+        if self.set_bar(kind, bar) {
+            self.toast(format!("Added {} button(s) to the {}", files.len(), kind.title()));
+        }
         true
     }
 
-    fn bar_menu(&mut self, kind: BarKind, index: Option<usize>, at: Pos2) {
+    pub(crate) fn copy_bar_button(&mut self, kind: BarKind, index: usize, cut: bool, write: impl FnOnce(&str) -> Result<(), String>) {
+        let Some(button) = self.bars[kind.index()].buttons.get(index) else { return };
+        let Some(text) = button.clipboard_text() else {
+            self.error("The button contains fields that cannot be copied as button data.");
+            return;
+        };
+        if let Err(error) = write(&text) {
+            self.error(format!("Could not copy the button: {error}"));
+            return;
+        }
+        if cut {
+            let mut bar = self.bars[kind.index()].clone();
+            bar.buttons.remove(index);
+            self.set_bar(kind, bar);
+        }
+    }
+
+    pub(crate) fn paste_bar_button(&mut self, kind: BarKind, after: Option<usize>, button: BarButton) {
+        let mut bar = self.bars[kind.index()].clone();
+        if bar.buttons.len() >= crate::buttonbar::MAX_BUTTONS {
+            self.error("The button bar is full.");
+            return;
+        }
+        let index = after.filter(|&index| index < bar.buttons.len()).map_or(bar.buttons.len(), |index| index + 1);
+        bar.buttons.insert(index, button);
+        self.set_bar(kind, bar);
+    }
+
+    fn bar_program_dir(&self, button: &BarButton, program: &str) -> Option<String> {
+        let start = crate::vfs::expand_env(button.path.trim().trim_matches('"'));
+        if !start.is_empty() {
+            return Some(start);
+        }
+        // BAR files also store unquoted executable paths when parameters are separate.
+        let command = crate::vfs::expand_env(button.cmd.trim().trim_start_matches('*').trim());
+        let candidate = Path::new(&command);
+        let program = Path::new(program);
+        let executable_extension = |path: &Path| path.extension().and_then(|ext| ext.to_str()).is_some_and(|ext| {
+            ["exe", "com", "cmd", "bat", "lnk", "msi", "ps1"].iter().any(|known| ext.eq_ignore_ascii_case(known))
+        });
+        let full_command = !command.contains('"') && !executable_extension(program)
+            && (candidate.is_absolute() || program.parent().is_some_and(|dir| !dir.as_os_str().is_empty()))
+            && executable_extension(candidate);
+        let path = if full_command { candidate } else { program };
+        let parent = path.parent().filter(|dir| !dir.as_os_str().is_empty())?;
+        if parent.is_absolute() {
+            Some(parent.to_string_lossy().into_owned())
+        } else {
+            self.atab().loc.host_dir().map(|base| base.join(parent).to_string_lossy().into_owned())
+        }
+    }
+
+    pub(crate) fn bar_menu_items(&self, kind: BarKind, index: Option<usize>, paste: Option<BarButton>) -> Vec<PopupItem> {
         let mut items = Vec::new();
-        if let Some(i) = index {
+        if let Some((i, button)) = index.and_then(|i| self.bars[kind.index()].buttons.get(i).map(|button| (i, button))) {
+            let action = button.action();
+            let (_, enabled) = button_state(self, button);
+            if enabled && action != Action::Nothing {
+                items.push(PopupItem::new(button.label(), "", Cmd::RunButton { button: Box::new(button.clone()), dropped: Vec::new() }));
+                if matches!(action, Action::Program { .. }) {
+                    items.push(PopupItem::new("As Administrator", "", Cmd::RunButtonAsAdministrator(Box::new(button.clone()))));
+                }
+                items.push(PopupItem::separator());
+            }
             items.push(PopupItem::new("Change...", "", Cmd::EditBarButton(kind, i)));
             items.push(PopupItem::new("Delete", "", Cmd::DeleteBarButton(kind, i)));
+            if let Action::Program { program, .. } = &action
+                && let Some(path) = self.bar_program_dir(button, program)
+            {
+                items.push(PopupItem::new(format!("cd {path}"), "", Cmd::GotoPath(path)));
+            }
             items.push(PopupItem::separator());
+            items.push(PopupItem::new("Cut", "", Cmd::CopyBarButton { kind, index: i, cut: true }));
+            items.push(PopupItem::new("Copy", "", Cmd::CopyBarButton { kind, index: i, cut: false }));
         } else if kind == BarKind::Vertical {
             items.extend((20..=80).step_by(10).map(|left| {
                 PopupItem::new(format!("{left}/{}", 100 - left), "", Cmd::SetPanelSplit(left))
             }));
+        }
+        if let Some(button) = paste {
+            if index.is_none() && !items.is_empty() {
+                items.push(PopupItem::separator());
+            }
+            items.push(PopupItem::new("Paste", "", Cmd::PasteBarButton { kind, after: index, button: Box::new(button) }));
+        }
+        if !items.is_empty() {
             items.push(PopupItem::separator());
         }
         let (what, visible) = match kind {
@@ -420,7 +514,14 @@ impl App {
         let action = if visible { "Hide" } else { "Show" };
         items.push(PopupItem::new(format!("Change {what}..."), "", Cmd::ConfigureBar(kind)));
         items.push(PopupItem::new(format!("{action} {what}"), "", Cmd::ToggleBar(kind)));
-        self.open_popup_at(items, at);
+        items
+    }
+
+    fn bar_menu(&mut self, kind: BarKind, index: Option<usize>, at: Pos2) {
+        let paste = crate::win::clipboard_text_up_to(crate::buttonbar::MAX_CLIPBOARD_UNITS)
+            .as_deref().and_then(BarButton::from_clipboard_text);
+        self.bar_anchor = Some(at);
+        self.open_popup_at(self.bar_menu_items(kind, index, paste), at);
     }
 }
 

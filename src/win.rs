@@ -15,7 +15,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock};
 
-use windows::Win32::Foundation::{HANDLE, HGLOBAL, HWND, LPARAM, LRESULT, MAX_PATH, POINT, RECT, WPARAM};
+use windows::Win32::Foundation::{GlobalFree, HANDLE, HGLOBAL, HWND, LPARAM, LRESULT, MAX_PATH, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
     BITMAP, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, DeleteObject, GetDC, GetDIBits, GetObjectW,
     HGDIOBJ, RDW_INTERNALPAINT, RDW_UPDATENOW, RedrawWindow, ReleaseDC,
@@ -32,7 +32,7 @@ use windows::Win32::System::Memory::{GHND, GlobalAlloc, GlobalLock, GlobalSize, 
 use windows::Win32::System::Ole::{CF_HDROP, CF_UNICODETEXT};
 use windows::Win32::System::SystemServices::{APPCOMMAND_BROWSER_BACKWARD, APPCOMMAND_BROWSER_FORWARD};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetKeyState, VK_ADD, VK_APPS, VK_BROWSER_BACK, VK_BROWSER_FORWARD, VK_CONTROL, VK_DELETE, VK_DIVIDE, VK_F10, VK_MENU, VK_MULTIPLY, VK_SHIFT, VK_SUBTRACT,
+    GetActiveWindow, GetKeyState, VK_ADD, VK_APPS, VK_BROWSER_BACK, VK_BROWSER_FORWARD, VK_CONTROL, VK_DELETE, VK_DIVIDE, VK_F10, VK_MENU, VK_MULTIPLY, VK_SHIFT, VK_SUBTRACT,
 };
 use windows::Win32::UI::Shell::{
     DROPFILES, DefSubclassProc, DragQueryFileW, HDROP, IContextMenu, SEE_MASK_FLAG_NO_UI, SEE_MASK_NOASYNC, SEE_MASK_NOCLOSEPROCESS,
@@ -621,11 +621,15 @@ pub fn clipboard_has_text() -> bool {
 }
 
 pub fn clipboard_text() -> Option<String> {
+    clipboard_text_up_to(usize::MAX)
+}
+
+pub(crate) fn clipboard_text_up_to(max_units: usize) -> Option<String> {
     unsafe {
         OpenClipboard(None).ok()?;
         let result = (|| {
             let handle = HGLOBAL(GetClipboardData(CF_UNICODETEXT.0 as u32).ok()?.0);
-            let units = GlobalSize(handle) / size_of::<u16>();
+            let units = (GlobalSize(handle) / size_of::<u16>()).min(max_units.saturating_add(1));
             let ptr = GlobalLock(handle).cast::<u16>();
             if ptr.is_null() {
                 return None;
@@ -645,11 +649,33 @@ unsafe fn global_from_bytes(bytes: &[u8]) -> Option<HGLOBAL> {
         let h = GlobalAlloc(GHND, bytes.len()).ok()?;
         let p = GlobalLock(h) as *mut u8;
         if p.is_null() {
+            let _ = GlobalFree(Some(h));
             return None;
         }
         std::ptr::copy_nonoverlapping(bytes.as_ptr(), p, bytes.len());
         let _ = GlobalUnlock(h);
         Some(h)
+    }
+}
+
+pub(crate) fn set_clipboard_text(owner: Option<HWND>, text: &str) -> Result<(), String> {
+    let owner = owner.unwrap_or_else(|| unsafe { GetActiveWindow() });
+    if owner.0.is_null() {
+        return Err("The clipboard needs an active window.".into());
+    }
+    let bytes: Vec<_> = text.encode_utf16().chain([0]).flat_map(u16::to_le_bytes).collect();
+    unsafe {
+        let memory = global_from_bytes(&bytes).ok_or("Could not allocate clipboard data.")?;
+        let result = OpenClipboard(Some(owner)).and_then(|()| {
+            let stored = EmptyClipboard()
+                .and_then(|()| SetClipboardData(CF_UNICODETEXT.0 as u32, Some(HANDLE(memory.0))));
+            let _ = CloseClipboard();
+            stored
+        });
+        if result.is_err() {
+            let _ = GlobalFree(Some(memory));
+        }
+        result.map(|_| ()).map_err(|error| error.to_string())
     }
 }
 

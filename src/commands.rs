@@ -230,6 +230,7 @@ pub enum Cmd {
     Run(String),
     /// Run a button bar button; `dropped` are files dragged onto it.
     RunButton { button: Box<crate::buttonbar::BarButton>, dropped: Vec<std::path::PathBuf> },
+    RunButtonAsAdministrator(Box<crate::buttonbar::BarButton>),
     UserCommand { name: String, params: String },
     StartSubmenu(Vec<crate::user_commands::MenuEntry>),
     EditUserCommands,
@@ -256,6 +257,8 @@ pub enum Cmd {
     ConfigureBar(crate::buttonbar::BarKind),
     EditBarButton(crate::buttonbar::BarKind, usize),
     DeleteBarButton(crate::buttonbar::BarKind, usize),
+    CopyBarButton { kind: crate::buttonbar::BarKind, index: usize, cut: bool },
+    PasteBarButton { kind: crate::buttonbar::BarKind, after: Option<usize>, button: Box<crate::buttonbar::BarButton> },
     /// Show or hide a button bar.
     ToggleBar(crate::buttonbar::BarKind),
     /// Set the left file panel's share of the available width, in percent.
