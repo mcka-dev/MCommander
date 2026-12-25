@@ -509,11 +509,13 @@ impl Worker {
             }
         }
         // Directory times last: writing files into them updates them.
-        for item in plan.iter().filter(|i| i.is_dir) {
+        for item in plan.iter().filter(|i| self.copy_policy.preserve_folder_times && i.is_dir && !failed.contains(&i.top)) {
             if let Some(t) = item.modified {
                 let path = if filtered.is_some() { archive::safe_join(dir, &item.rel) } else { Some(local_target(dir, &item.rel)) };
                 if let Some(path) = path {
-                    let _ = set_dir_mtime(&path, t);
+                    if let Err(error) = set_dir_mtime(&path, t) {
+                        self.error(format!("Could not restore the folder time for {}: {error}", path.display()));
+                    }
                 }
             }
         }

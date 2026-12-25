@@ -282,6 +282,7 @@ pub struct Tab {
     pub(crate) directory_sort: vfs::DirectorySort,
     pub stored_sort: Option<(SortSpec, Vec<SortSpec>)>,
     pub view: ViewMode,
+    pub(crate) mode: crate::view_modes::TabMode,
     pub filter: FileFilter,
     /// Quick search filter (Ctrl+S): only matching names are shown.
     pub search_text: String,
@@ -332,6 +333,7 @@ impl Tab {
             directory_sort: Default::default(),
             stored_sort: None,
             view,
+            mode: Default::default(),
             filter: FileFilter::All,
             search_text: String::new(),
             only_selected: false,
@@ -384,8 +386,10 @@ impl Tab {
     }
 
     pub(crate) fn with_layout(&self, location: Location) -> Tab {
-        let mut tab = Tab::new(location, self.sort, self.view);
-        tab.secondary.clone_from(&self.secondary);
+        let (sort, view, secondary) = self.saved_layout();
+        let mut tab = Tab::new(location, sort, view);
+        tab.secondary.extend_from_slice(secondary);
+        tab.mode.manual = self.mode.manual;
         tab.directory_sort = self.directory_sort;
         tab
     }

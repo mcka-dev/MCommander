@@ -34,8 +34,34 @@ pub(crate) fn supports_automatic(line: &str) -> bool {
 /// Completes the directory argument of an internal cd command.
 pub(crate) fn directories(base: &Path, line: &str, automatic: bool) -> Vec<(String, String)> {
     let Some((command, path, quoted)) = argument(line) else { return Vec::new() };
-    let split = path.rfind(['\\', '/']).map_or(0, |i| i + 1);
-    let (parent, prefix) = path.split_at(split);
+    matching_paths(base, path, automatic).map(|path| {
+        let completed = if quoted || path.contains(char::is_whitespace) {
+            format!("{command}\"{path}\"")
+        } else {
+            format!("{command}{path}")
+        };
+        (path, completed)
+    }).collect()
+}
+
+pub(crate) fn path_field(base: &Path, path: &str, automatic: bool) -> Vec<(String, String)> {
+    let path = path.trim().trim_matches('"');
+    matching_paths(base, path, automatic).map(|path| (path.clone(), path)).collect()
+}
+
+fn matching_paths<'a>(base: &Path, path: &'a str, automatic: bool) -> impl Iterator<Item = String> + 'a {
+    let mut parent = "";
+    let mut matches = Vec::new();
+    if !path.contains(['"', '*', '?', '|']) && !(automatic && path.ends_with(['\\', '/'])) {
+        let split = path.rfind(['\\', '/']).map_or(0, |i| i + 1);
+        let (directory, prefix) = path.split_at(split);
+        parent = directory;
+        matches = matching_entries(base, parent, prefix, automatic);
+    }
+    matches.into_iter().take(MAX_SUGGESTIONS).map(move |(_, name)| format!("{parent}{name}\\"))
+}
+
+fn matching_entries(base: &Path, parent: &str, prefix: &str, automatic: bool) -> Vec<(String, String)> {
     let prefix = prefix.to_lowercase();
     let Some(directory) = crate::vfs::profile_path(parent).map_or_else(
         || Some(crate::vfs::resolve_input_path(base, parent)), Result::ok,
@@ -51,13 +77,5 @@ pub(crate) fn directories(base: &Path, line: &str, automatic: bool) -> Vec<(Stri
     }).take(4096).collect::<Vec<_>>();
     if automatic && matches.iter().any(|(key, _)| *key == prefix) { return Vec::new(); }
     matches.sort_unstable();
-    matches.into_iter().take(MAX_SUGGESTIONS).map(|(_, name)| {
-        let path = format!("{parent}{name}\\");
-        let completed = if quoted || path.contains(char::is_whitespace) {
-            format!("{command}\"{path}\"")
-        } else {
-            format!("{command}{path}")
-        };
-        (path, completed)
-    }).collect()
+    matches
 }

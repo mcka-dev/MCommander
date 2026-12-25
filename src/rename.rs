@@ -278,7 +278,7 @@ fn new_name_with_content(path: &Path, e: &FileEntry, index: usize, rules: &Rules
     if !rules.search.is_empty() {
         if rules.regex {
             let re = crate::tc_regex::build(&rules.search, rules.case_sensitive).map_err(|e| format!("Invalid regular expression: {e}"))?;
-            full = re.try_replacen(&full, 0, |captures: &fancy_regex::Captures<'_>| crate::tc_regex::replacement(&rules.replace, captures))
+            full = re.try_replacen(&full, 0, |captures: &fancy_regex::Captures<'_, str>| crate::tc_regex::replacement(&rules.replace, captures))
                 .map_err(|error| error.to_string())?.into_owned();
         } else if rules.case_sensitive {
             full = full.replace(&rules.search, &rules.replace);

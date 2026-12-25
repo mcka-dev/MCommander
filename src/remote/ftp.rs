@@ -228,6 +228,21 @@ fn to_dos(path: &str) -> String {
 }
 
 impl RemoteFs for FtpFs {
+    fn control_reply(&mut self, dir: &str, command: &str) -> io::Result<(u32, String)> {
+        validate_control_path(dir)?;
+        validate_control_path(command)?;
+        let native = self.native(dir);
+        self.command(async |ftp| ftp.cwd(&native).await).map_err(io_err)?;
+        match self.command(async |ftp| ftp.custom_command(command, &[]).await) {
+            Ok(response) | Err(FtpError::UnexpectedResponse(response)) => {
+                let status = response.status.code() as u32;
+                let reply = &response.body[..response.body.len().min(16384)];
+                Ok((status, String::from_utf8_lossy(reply).into_owned()))
+            }
+            Err(error) => Err(io_err(error)),
+        }
+    }
+
     fn set_download_cancellation(&mut self, cancel: Option<Arc<Cancellation>>) -> io::Result<()> {
         if let Some(old) = &self.cancel {
             old.check()?;

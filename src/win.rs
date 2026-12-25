@@ -648,7 +648,21 @@ pub fn clipboard_text() -> Option<String> {
     clipboard_text_up_to(usize::MAX)
 }
 
+pub(crate) fn play_operation_sound(configured: &str) {
+    use windows::Win32::Media::Audio::{PlaySoundW, SND_ASYNC, SND_FILENAME, SND_NODEFAULT};
+    let file = std::path::Path::new(configured.trim().trim_matches('"'));
+    if file.is_absolute() && file.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("wav")) {
+        let file = wide_path(file);
+        let _ = unsafe { PlaySoundW(pcwstr(&file), None, SND_ASYNC | SND_FILENAME | SND_NODEFAULT) };
+    }
+}
+
 pub(crate) fn clipboard_text_up_to(max_units: usize) -> Option<String> {
+    let (text, truncated) = clipboard_text_prefix(max_units)?;
+    (!truncated).then_some(text)
+}
+
+pub(crate) fn clipboard_text_prefix(max_units: usize) -> Option<(String, bool)> {
     unsafe {
         OpenClipboard(None).ok()?;
         let result = (|| {
@@ -659,7 +673,20 @@ pub(crate) fn clipboard_text_up_to(max_units: usize) -> Option<String> {
                 return None;
             }
             let data = std::slice::from_raw_parts(ptr, units);
-            let text = data.iter().position(|&unit| unit == 0).map(|end| String::from_utf16_lossy(&data[..end]));
+            let text = if let Some(end) = data.iter().position(|&unit| unit == 0) {
+                Some((String::from_utf16_lossy(&data[..end]), false))
+            } else if data.len() > max_units {
+                let end = if max_units != 0 && (0xd800..=0xdbff).contains(&data[max_units - 1])
+                    && (0xdc00..=0xdfff).contains(&data[max_units])
+                {
+                    max_units - 1
+                } else {
+                    max_units
+                };
+                Some((String::from_utf16_lossy(&data[..end]), true))
+            } else {
+                None
+            };
             let _ = GlobalUnlock(handle);
             text
         })();

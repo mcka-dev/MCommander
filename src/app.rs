@@ -128,7 +128,7 @@ pub(crate) enum PopupPlacement {
     Drive(Side),
     Places(Side),
     CommandHistory,
-    PathCompletion,
+    PathCompletion(Option<Side>),
 }
 
 pub struct PopupMenu {
@@ -184,7 +184,9 @@ pub struct DirSizeScan {
 pub enum BgMsg {
     ProfileName(String),
     ShortcutDropped(std::io::Result<PathBuf>),
-    PathCompletion { tab: u64, base: PathBuf, draft: String, automatic: bool, choices: Vec<(String, String)> },
+    FtpReply { connection: u64, reply: std::io::Result<(u32, String)> },
+    FtpListPrepared(Result<Vec<OpRequest>, String>),
+    PathCompletion { field: Option<Side>, tab: u64, base: PathBuf, draft: String, automatic: bool, choices: Vec<(String, String)> },
     DirSize { scan: Arc<DirSizeScan>, index: usize, name: String, size: Option<u64> },
     DirSizesDone { scan: Arc<DirSizeScan>, error: Option<String> },
     DriveInfo { letter: char, label: Option<String>, space: Option<(u64, u64)> },
@@ -262,7 +264,7 @@ pub struct App {
     pub(crate) content_cache: crate::plugins::content::Cache,
     pub cmdline: String,
     completing_path: bool,
-    next_completion: Option<bool>,
+    next_completion: Option<(Option<Side>, bool)>,
     pub(crate) focus: MainFocus,
     /// History index and the draft to restore when stepping back past the newest entry.
     pub(crate) cmd_recall: Option<(usize, String)>,
@@ -345,6 +347,7 @@ pub struct App {
     pub(crate) startup_paths: VecDeque<(Side, String, bool, bool, crate::win::instance::TabOpen)>,
     pub(crate) instance: Option<crate::win::instance::Registration>,
     pub(crate) external_drop: Option<crate::win::drop_target::Receiver>,
+    pub(crate) displayed_modes: [Option<crate::view_modes::Displayed>; 2],
     pub(crate) instance_number: u16,
     pub connect_attempt: u64,
     /// Connections stay available even when both panels show other locations.
@@ -420,6 +423,7 @@ impl App {
                     let mut tab = Tab::new(if restore { loc } else { startup_folder() }, sort, view);
                     tab.directory_sort = cfg.directory_sort;
                     if let Some(keys) = pc.tab_sort_keys.get(&i) { tab.secondary.clone_from(keys); }
+                    if restore { tab.mode.manual = pc.tab_modes.get(&i).copied(); }
                     tab.ignored = ignored.clone();
                     let root = pc.tab_roots.get(&i).map(Location::fs);
                     if restore && root.as_ref().is_none_or(|root| cfg.refresh.remembers(root)) {
@@ -525,6 +529,7 @@ impl App {
             startup_paths: VecDeque::new(),
             instance: None,
             external_drop: None,
+            displayed_modes: [None; 2],
             instance_number: 1,
             connect_attempt: 0,
             remote_drives: Vec::new(),
@@ -1503,11 +1508,11 @@ impl App {
         self.next_job += 1;
         // Stop watching while a big operation floods change notifications;
         // panels are refreshed when the job finishes.
-        let job = if control.is_some() {
-            Job::start_controlled(id, req, self.ctx_clone(), self.hwnd, control)
-        } else {
-            Job::start(id, req, self.ctx_clone(), self.hwnd)
+        let policy = crate::ops::CopyPolicy {
+            preserve_folder_times: self.cfg.preserve_folder_times,
+            unbuffered_large_copy: self.cfg.unbuffered_large_copy,
         };
+        let job = Job::start_controlled(id, req, self.ctx_clone(), self.hwnd, control, policy);
         self.jobs.push(job);
         id
     }
@@ -1542,9 +1547,16 @@ impl App {
                 finished.push((i, p));
             }
         }
+        let mut play_sound = false;
         for (i, p) in finished.into_iter().rev() {
             let job = self.jobs.remove(i);
             self.transfer_queue.finished(job.id);
+            play_sound |= operation_sound_due(
+                job.log_categories,
+                p.errors.is_empty() && !p.cancelled && p.files_done > 0,
+                p.started.elapsed(),
+                self.cfg.operation_sound_seconds,
+            );
             if let Err(error) = self.cfg.operation_log.record(job.id, job.log_categories, &p) {
                 self.toast(format!("Could not write operation log: {error}"));
             }
@@ -1588,6 +1600,9 @@ impl App {
             } else if job.background {
                 self.toast(format!("{} finished", p.title));
             }
+        }
+        if play_sound && !self.cfg.operation_sound.trim().is_empty() {
+            win::play_operation_sound(&self.cfg.operation_sound);
         }
     }
 
@@ -1705,6 +1720,25 @@ impl App {
         });
         while let Ok(msg) = self.bg_rx.try_recv() {
             match msg {
+                BgMsg::FtpReply { connection, reply } => {
+                    if self.atab().loc.remote().is_some_and(|(active, _)| active.id == connection) {
+                        match reply {
+                            Ok((code, text)) => self.dialog = Some(Dialog::Message {
+                                title: format!("FTP reply · {code}"), text, error: code >= 400,
+                            }),
+                            Err(error) => self.error(format!("FTP command: {error}")),
+                        }
+                    }
+                }
+                BgMsg::FtpListPrepared(result) => match result {
+                    Ok(requests) => {
+                        let count = requests.len();
+                        self.transfer_queue.tasks.extend(requests);
+                        self.transfer_queue.visible = true;
+                        self.toast(format!("Queued {count} downloads"));
+                    }
+                    Err(error) => self.error(error),
+                },
                 BgMsg::ShortcutDropped(result) => match result {
                     Ok(path) => {
                         self.refresh_all();
@@ -1712,25 +1746,24 @@ impl App {
                     }
                     Err(error) => self.error(format!("Could not create the Internet shortcut: {error}")),
                 },
-                BgMsg::PathCompletion { tab, base, draft, automatic, choices } => {
+                BgMsg::PathCompletion { field, tab, base, draft, automatic, choices } => {
                     self.completing_path = false;
                     let next = self.next_completion.take();
-                    if self.atab().id == tab && self.atab().loc.logical_fs_path() == Some(base.as_path())
-                        && self.focus == MainFocus::CommandLine && self.cmdline == draft && self.main_input_available()
+                    let current_tab = self.tab(field.unwrap_or(self.active));
+                    if current_tab.id == tab && current_tab.loc.logical_fs_path() == Some(base.as_path())
+                        && self.completion_draft(field) == Some(&draft)
                     {
                         if choices.is_empty() {
                             if !automatic { self.toast("No matching directories"); }
                         } else {
                             let items = choices.into_iter().map(|(label, line)| {
-                                PopupItem::new(label, "", Cmd::ApplyCompletedPath(line))
+                                PopupItem::new(label, "", Cmd::ApplyCompletedPath(field, line))
                             }).collect();
-                            self.open_popup_with_placement(items, PopupPlacement::PathCompletion, 0);
+                            self.open_popup_with_placement(items, PopupPlacement::PathCompletion(field), 0);
                         }
                     }
-                    if self.focus == MainFocus::CommandLine && self.main_input_available()
-                        && let Some(automatic) = next
-                    {
-                        self.complete_directory_argument(ctx, automatic);
+                    if let Some((field, automatic)) = next {
+                        self.complete_directory(ctx, field, automatic);
                     }
                 }
                 BgMsg::ProfileName(name) => {
@@ -2155,12 +2188,16 @@ impl App {
         }
         let mut kc = KeyCtx { editing: self.focus == MainFocus::CommandLine, brief: !self.atab().view.detailed() };
         if !main_input {
-            if self.dialog.is_none() && self.popup.as_ref().is_some_and(|p| matches!(p.placement, PopupPlacement::PathCompletion))
+            if self.dialog.is_none() && let Some(PopupPlacement::PathCompletion(field)) = self.popup.as_ref().map(|p| p.placement)
                 && ctx.input(|i| i.events.iter().any(|e| matches!(e, Event::Text(_) | Event::Paste(_)))
                     || i.key_pressed(Key::Backspace) || i.key_pressed(Key::Delete) || self.cfg.complete_tab == 0 && i.key_pressed(Key::Tab))
             {
                 self.popup = None;
-                if ctx.input(|i| i.key_pressed(Key::Tab)) {
+                if field.is_some() {
+                    if let Some(edit) = &mut self.path_edit {
+                        ctx.memory_mut(|m| m.request_focus(egui::Id::unique(("path-edit", edit.side.index()))));
+                    }
+                } else if ctx.input(|i| i.key_pressed(Key::Tab)) {
                     self.focus = MainFocus::Panel;
                 } else {
                     self.focus_command_line(ctx);
@@ -2688,9 +2725,66 @@ impl App {
 
     // ---- command line ------------------------------------------------------------
 
+    fn run_ftp_command(&mut self, conn: Arc<crate::remote::Connection>, dir: String, line: &str) {
+        let verb = line.split_whitespace().next().unwrap_or("");
+        let argument = line[verb.len()..].trim().trim_matches('"');
+        if ["GET", "RETR", "PUT", "STOR"].iter().any(|name| verb.eq_ignore_ascii_case(name)) {
+            let Some(local) = self.tab(self.active.other()).loc.fs_path().map(Path::to_path_buf) else {
+                self.error("Open a local folder in the other panel before transferring files.");
+                return;
+            };
+            if argument.is_empty() || argument.contains(['\r', '\n', '\0']) {
+                self.error("Enter a file path for the FTP transfer.");
+                return;
+            }
+            if verb.eq_ignore_ascii_case("PUT") || verb.eq_ignore_ascii_case("STOR") {
+                let source = vfs::resolve_input_path(&local, argument);
+                self.start_job(OpRequest {
+                    kind: OpKind::Copy, sources: vec![Source::Fs(source)],
+                    dest: Some(Dest::Remote { conn, dir }), mask: "*.*".into(),
+                });
+            } else {
+                let path = crate::remote::normalize(argument, &dir);
+                let tx = self.bg_tx.clone();
+                let ctx = self.ctx_clone();
+                std::thread::spawn(move || {
+                    let result = crate::remote::download_list::request(conn, path, Some(local)).map(|request| vec![request]);
+                    let _ = tx.send(BgMsg::FtpListPrepared(result));
+                    ctx.request_repaint();
+                });
+            }
+        } else if let Some(command) = crate::remote::download_list::simple_control(line) {
+            let tx = self.bg_tx.clone();
+            let ctx = self.ctx_clone();
+            std::thread::spawn(move || {
+                let reply = conn.with(|session| session.control_reply(&dir, &command));
+                let _ = tx.send(BgMsg::FtpReply { connection: conn.id, reply });
+                ctx.request_repaint();
+            });
+        } else {
+            self.error("Available FTP commands: cd, PWD, SYST, FEAT, NOOP, STAT, HELP, SIZE, MDTM, MLST, GET and PUT.");
+        }
+    }
+
+    fn queue_ftp_download_list(&self, list: PathBuf, base: PathBuf) {
+        let connections = self.panels.iter().flat_map(|panel| &panel.tabs)
+            .filter_map(|tab| tab.loc.remote().map(|(conn, _)| conn.clone())).collect::<Vec<_>>();
+        let tx = self.bg_tx.clone();
+        let ctx = self.ctx_clone();
+        std::thread::spawn(move || {
+            let result = crate::remote::download_list::prepare_file(&list, &base, &connections);
+            let _ = tx.send(BgMsg::FtpListPrepared(result));
+            ctx.request_repaint();
+        });
+    }
+
     pub fn run_command_line(&mut self, line: &str, keep_open: bool) {
         let line = line.trim();
         if line.is_empty() {
+            return;
+        }
+        if self.atab().loc.remote().is_some() && crate::remote::download_list::is_sensitive_control(line) {
+            self.error("Use the connection dialog to change FTP authentication.");
             return;
         }
         self.cmd_recall = None;
@@ -2713,7 +2807,6 @@ impl App {
             return;
         }
         if let Some((conn, dir)) = self.atab().loc.remote().map(|(c, d)| (c.clone(), d.to_string())) {
-            // On a server only "cd" works, like in Total Commander.
             let lower = line.to_lowercase();
             match lower.strip_prefix("cd").filter(|r| r.is_empty() || r.starts_with([' ', '/', '.'])) {
                 Some(_) => {
@@ -2722,7 +2815,8 @@ impl App {
                     let side = self.active;
                     self.go(side, Location::Remote { conn, path: target }, None);
                 }
-                None => self.error("Only \"cd <path>\" is available on the command line while connected to a server."),
+                None if conn.params.protocol.is_ftp() => self.run_ftp_command(conn, dir, line),
+                None => self.error("Use cd <path> to navigate on this SFTP connection."),
             }
             return;
         }
@@ -3328,15 +3422,21 @@ impl App {
                     }
                 }).collect();
                 if save_panels {
-                    pc.tab_layouts = panel.tabs.iter().enumerate()
-                        .map(|(index, tab)| (index, (tab.sort, tab.view))).collect();
-                    pc.tab_sort_keys = panel.tabs.iter().enumerate().filter(|(_, tab)| !tab.secondary.is_empty())
-                        .map(|(index, tab)| (index, tab.secondary.clone())).collect();
+                    pc.tab_layouts = panel.tabs.iter().enumerate().map(|(index, tab)| {
+                        let (sort, view, _) = tab.saved_layout();
+                        (index, (sort, view))
+                    }).collect();
+                    pc.tab_sort_keys = panel.tabs.iter().enumerate().filter_map(|(index, tab)| {
+                        let (_, _, keys) = tab.saved_layout();
+                        (!keys.is_empty()).then(|| (index, keys.to_vec()))
+                    }).collect();
+                    pc.tab_modes = panel.tabs.iter().enumerate().filter_map(|(index, tab)| Some((index, tab.mode.manual?))).collect();
                 } else {
                     pc.tab_layouts.retain(|index, _| {
                         paths.get(*index).is_some_and(|path| pc.tabs.get(*index) == Some(path))
                     });
                     pc.tab_sort_keys.retain(|index, _| pc.tab_layouts.contains_key(index));
+                    pc.tab_modes.retain(|index, _| pc.tab_layouts.contains_key(index));
                 }
                 pc.tabs = paths;
                 // Only filesystem tabs are restored at their original location.
@@ -3356,14 +3456,18 @@ impl App {
                 if !save_directories {
                     for (index, (saved, tab)) in pc.tabs.iter().zip(&panel.tabs).enumerate() {
                         if tab.loc.logical_fs_path() == Some(Path::new(saved)) {
-                            pc.tab_layouts.insert(index, (tab.sort, tab.view));
-                            if tab.secondary.is_empty() { pc.tab_sort_keys.remove(&index); }
-                            else { pc.tab_sort_keys.insert(index, tab.secondary.clone()); }
+                            let (sort, view, keys) = tab.saved_layout();
+                            pc.tab_layouts.insert(index, (sort, view));
+                            if keys.is_empty() { pc.tab_sort_keys.remove(&index); }
+                            else { pc.tab_sort_keys.insert(index, keys.to_vec()); }
+                            if let Some(mode) = tab.mode.manual { pc.tab_modes.insert(index, mode); }
+                            else { pc.tab_modes.remove(&index); }
                         }
                     }
                 }
-                pc.sort = panel.tab().sort;
-                pc.view = panel.tab().view;
+                let (sort, view, _) = panel.tab().saved_layout();
+                pc.sort = sort;
+                pc.view = view;
             }
         }
         if save_panels {
@@ -4275,7 +4379,19 @@ impl App {
             OpenDesktop => self.exec(ctx, OpenPlace(side, win::places::DESKTOP)),
             CmdHistory | CompletePath | CmdAddName | CmdAddPath | CmdCopyPath | CmdCopyTargetPath if !self.cfg.show_cmdline => {}
             CompletePath => self.complete_directory_argument(ctx, false),
-            ApplyCompletedPath(line) => {
+            ApplyCompletedPath(Some(side), line) => {
+                if let Some(edit) = self.path_edit.as_mut().filter(|edit| edit.side == side) {
+                    edit.text = line;
+                    edit.edit_mask = false;
+                    edit.init = false;
+                    let id = egui::Id::unique(("path-edit", side.index()));
+                    ctx.memory_mut(|m| m.request_focus(id));
+                    let mut state = egui::TextEdit::load_state(ctx, id).unwrap_or_default();
+                    state.cursor.set_char_range(Some(egui::text::CCursorRange::one(egui::text::CCursor::new(edit.text.chars().count()))));
+                    state.store(ctx, id);
+                }
+            }
+            ApplyCompletedPath(None, line) => {
                 self.cmdline = line;
                 self.cmd_recall = None;
                 self.focus_command_line(ctx);
@@ -4334,6 +4450,24 @@ impl App {
             },
             ConfigureShortcuts => self.dialog = Some(Dialog::Shortcuts(crate::shortcuts::Editor::new(self.cfg.shortcuts.clone()))),
             ConfigureColumns => self.dialog = Some(Dialog::CustomColumns(crate::custom_columns::Editor::new(self.cfg.column_sets.clone()))),
+            ConfigureViews(rules) => self.dialog = Some(Dialog::ViewModes(crate::view_modes::Editor::new(self.cfg.view_modes.clone(), rules))),
+            ToggleAutoView => {
+                let mut modes = self.cfg.view_modes.clone();
+                modes.enabled = !modes.enabled;
+                self.replace_view_modes(modes);
+            }
+            ApplyViewMode(panel, id) => self.set_named_view(panel.side(self.active), id),
+            NumberedViewMode(panel, index) => {
+                if index == 0 {
+                    self.set_named_view(panel.side(self.active), self.cfg.view_modes.fallback);
+                } else if let Some(mode) = self.cfg.view_modes.profiles.get(index - 1) {
+                    self.set_named_view(panel.side(self.active), Some(mode.id));
+                }
+            }
+            ViewModesMenu(panel) => {
+                let side = panel.side(self.active);
+                self.open_view_mode_menu(side, self.panel_rects[side.index()].left_top() + egui::vec2(4.0, 60.0));
+            }
             ConfigurePlugins => {
                 let tab = self.atab();
                 let path = tab.cursor_entry().and_then(|entry| tab.loc.child_path(entry));
@@ -4653,6 +4787,16 @@ impl App {
             FtpConnect => self.dialog = Some(Dialog::Sites { sel: 0 }),
             FtpNew => self.dialog = Some(Dialog::QuickConnect { text: self.cfg.ftp_history.first().cloned().unwrap_or_default(), error: None, init: true }),
             FtpDisconnect => self.disconnect(side),
+            FtpDownloadList => {
+                let Some(base) = self.atab().loc.fs_path().or_else(|| self.tab(side.other()).loc.fs_path()) else {
+                    self.error("Open a local destination folder before importing a download list.");
+                    return;
+                };
+                let base = base.to_owned();
+                if let Some(list) = self.pick_profile_file(base.join("download-list.txt"), false) {
+                    self.queue_ftp_download_list(list, base);
+                }
+            }
             HistoryGoto(pos) => {
                 let delta = pos as isize - self.atab().hist_pos as isize;
                 if delta != 0 {
@@ -5533,7 +5677,21 @@ impl App {
             if checked { selected = items.len(); }
             items.push(PopupItem { checked, ..PopupItem::new(&set.name, "", Cmd::ColumnSet(index)) });
         }
+        self.add_named_view_items(side, &mut items);
+        if let Some(index) = items.iter().rposition(|item| item.checked) { selected = index; }
         self.open_popup_with_placement(items, PopupPlacement::Point(pos), selected);
+    }
+
+    fn add_named_view_items(&self, side: Side, items: &mut Vec<PopupItem>) {
+        let current = self.tab(side).mode.current;
+        if self.cfg.view_modes.profiles.is_empty() { return; }
+        items.push(PopupItem::separator());
+        let target = if side == Side::Left { crate::commands::PanelRef::Left } else { crate::commands::PanelRef::Right };
+        items.extend(self.cfg.view_modes.profiles.iter().map(|mode| PopupItem {
+            checked: current == Some(mode.id),
+            ..PopupItem::new(&mode.name, "", Cmd::ApplyViewMode(target, Some(mode.id)))
+        }));
+        items.push(PopupItem::new("Previous view", "", Cmd::ApplyViewMode(target, None)));
     }
 
     fn open_popup_with_placement(&mut self, items: Vec<PopupItem>, placement: PopupPlacement, sel: usize) {
@@ -5657,6 +5815,7 @@ impl App {
                 PopupItem { checked, ..PopupItem::new(&set.name, "", Cmd::ColumnSet(index)) }
             }));
         }
+        if index == 4 { self.add_named_view_items(self.active, &mut items); }
         let pos = self.menu_rects.get(index).map(|r| r.left_bottom()).unwrap_or(egui::pos2(4.0, 22.0));
         self.open_popup_at(items, pos);
         if let Some(p) = &mut self.popup {
@@ -5853,23 +6012,47 @@ impl App {
     }
 
     pub(crate) fn complete_directory_argument(&mut self, ctx: &egui::Context, automatic: bool) {
-        if automatic && (!self.cfg.auto_complete_paths || !crate::path_completion::supports_automatic(&self.cmdline)) {
+        self.complete_directory(ctx, None, automatic);
+    }
+
+    fn completion_draft(&self, field: Option<Side>) -> Option<&str> {
+        if let Some(side) = field {
+            if self.dialog.is_some() || self.popup.is_some() { return None; }
+            self.path_edit.as_ref().filter(|edit| edit.side == side && !edit.edit_mask).map(|edit| edit.text.as_str())
+        } else {
+            (self.focus == MainFocus::CommandLine && self.main_input_available()).then_some(self.cmdline.as_str())
+        }
+    }
+
+    pub(crate) fn complete_directory(&mut self, ctx: &egui::Context, field: Option<Side>, automatic: bool) {
+        let Some(draft) = self.completion_draft(field) else { return };
+        if automatic && (!self.cfg.auto_complete_paths || if field.is_none() {
+            !crate::path_completion::supports_automatic(draft)
+        } else {
+            draft.is_empty() || draft.ends_with(['\\', '/'])
+        }) {
             return;
         }
         if self.completing_path {
-            self.next_completion = Some(self.next_completion.unwrap_or(true) && automatic);
+            let automatic = automatic && self.next_completion.is_none_or(|(last, auto)| last != field || auto);
+            self.next_completion = Some((field, automatic));
             return;
         }
-        let Some(base) = self.atab().loc.logical_fs_path().map(Path::to_path_buf) else { return };
-        let tab = self.atab().id;
-        let draft = self.cmdline.clone();
+        let tab = self.tab(field.unwrap_or(self.active));
+        let Some(base) = tab.loc.logical_fs_path().map(Path::to_path_buf) else { return };
+        let tab = tab.id;
+        let draft = draft.to_owned();
         let input = self.expand_command_variables(&draft);
         let tx = self.bg_tx.clone();
         let ctx = ctx.clone();
         self.completing_path = true;
         std::thread::spawn(move || {
-            let choices = crate::path_completion::directories(&base, &input, automatic);
-            let _ = tx.send(BgMsg::PathCompletion { tab, base, draft, automatic, choices });
+            let choices = if field.is_some() {
+                crate::path_completion::path_field(&base, &input, automatic)
+            } else {
+                crate::path_completion::directories(&base, &input, automatic)
+            };
+            let _ = tx.send(BgMsg::PathCompletion { field, tab, base, draft, automatic, choices });
             ctx.request_repaint();
         });
     }
@@ -6021,11 +6204,16 @@ impl App {
             _ => None,
         };
         let verify = self.cfg.verify_copy && sources.iter().all(|s| matches!(s, Source::Fs(_)));
+        let target = format!("{}*.*", Location::fs(dest).display());
+        if !self.cfg.confirm_drag_transfer {
+            self.start_transfer(mv, sources, &target, src_dir, verify, Default::default());
+            return;
+        }
         self.dialog = Some(Dialog::Transfer {
             mv,
             label: format!("{} {} item(s) to:", if mv { "Move" } else { "Copy" }, sources.len()),
             sources,
-            target: format!("{}*.*", Location::fs(dest).display()),
+            target,
             src_dir,
             verify,
             extra: Default::default(),
@@ -6108,9 +6296,15 @@ impl App {
                 } else if let Some(dir) = loc.fs_path() {
                     self.drop_into_folder(sources, dir, moving);
                 } else if matches!(loc, Location::Archive { .. } | Location::Remote { .. }) {
+                    let src_dir = self.atab().loc.host_dir();
+                    let target = format!("{}*.*", loc.transfer_path());
+                    if !self.cfg.confirm_drag_transfer {
+                        self.start_transfer(moving, sources, &target, src_dir, false, Default::default());
+                        return;
+                    }
                     self.dialog = Some(Dialog::Transfer {
                         mv: moving, label: format!("{} {} item(s) to:", if moving { "Move" } else { "Copy" }, sources.len()),
-                        src_dir: self.atab().loc.host_dir(), sources, target: format!("{}*.*", loc.transfer_path()),
+                        src_dir, sources, target,
                         init: true, verify: false, extra: Default::default(),
                     });
                 }
@@ -6562,6 +6756,9 @@ impl eframe::App for App {
         }
         self.poll_background(&ctx);
         self.process_startup_paths();
+        if self.standalone.is_none() && self.dialog.is_none() && self.rename.is_none() {
+            self.update_view_modes(&ctx);
+        }
         let raw_keys = win::take_raw_keys();
         if self.standalone.is_none() {
             self.handle_input(&ctx, &raw_keys);
@@ -6759,6 +6956,22 @@ pub(crate) fn shell_location(input: &str) -> Option<Location> {
         if let win::places::Place::Shell(id) = place && input.eq_ignore_ascii_case(id) { Some(title) } else { None }
     }).unwrap_or(label);
     Some(Location::Shell { title: title.into(), name: input.into(), parent: None })
+}
+
+fn operation_sound_due(categories: u16, completed: bool, elapsed: Duration, minimum_seconds: u64) -> bool {
+    let audible = crate::operation_log::TRANSFER | crate::operation_log::DELETE | crate::operation_log::ARCHIVES;
+    completed && categories & audible != 0 && elapsed >= Duration::from_secs(minimum_seconds)
+}
+
+#[test]
+fn operation_sound_respects_job_type_duration_and_success() {
+    let quick = Duration::from_secs(2);
+    let adequate = Duration::from_secs(4);
+    assert!(!operation_sound_due(crate::operation_log::TRANSFER, true, quick, 4));
+    assert!(operation_sound_due(crate::operation_log::TRANSFER, true, adequate, 4));
+    assert!(operation_sound_due(crate::operation_log::ARCHIVES, true, adequate, 4));
+    assert!(!operation_sound_due(crate::operation_log::FOLDERS, true, adequate, 4));
+    assert!(!operation_sound_due(crate::operation_log::DELETE, false, adequate, 4));
 }
 
 fn hotlist_command(command: &str) -> bool {

@@ -155,12 +155,13 @@ pub struct Job {
 }
 
 impl Job {
+    #[cfg(test)]
     pub fn start(id: u64, request: OpRequest, ctx: egui::Context, owner: Option<windows::Win32::Foundation::HWND>) -> Job {
-        Self::start_controlled(id, request, ctx, owner, None)
+        Self::start_controlled(id, request, ctx, owner, None, CopyPolicy::default())
     }
 
     pub(crate) fn start_controlled(id: u64, request: OpRequest, ctx: egui::Context, owner: Option<windows::Win32::Foundation::HWND>,
-        control: Option<Arc<crate::transfer_queue::Control>>,
+        control: Option<Arc<crate::transfer_queue::Control>>, copy_policy: CopyPolicy,
     ) -> Job {
         let log_categories = crate::operation_log::categories(&request);
         let title = match &request.kind {
@@ -215,6 +216,7 @@ impl Job {
             displace_all: None,
             started: Instant::now(),
             control: control.clone(),
+            copy_policy,
         };
         let req = request;
         std::thread::Builder::new()
@@ -311,6 +313,18 @@ enum Publication {
     KeepPrevious(DisplacedFile),
 }
 
+#[derive(Clone, Copy)]
+pub(crate) struct CopyPolicy {
+    pub preserve_folder_times: bool,
+    pub unbuffered_large_copy: bool,
+}
+
+impl Default for CopyPolicy {
+    fn default() -> Self {
+        Self { preserve_folder_times: true, unbuffered_large_copy: false }
+    }
+}
+
 struct Worker {
     pending_copies: Option<Vec<CopyItem>>,
     owner: isize,
@@ -326,6 +340,7 @@ struct Worker {
     displace_all: Option<bool>,
     started: Instant,
     control: Option<Arc<crate::transfer_queue::Control>>,
+    copy_policy: CopyPolicy,
 }
 
 type R<T> = Result<T, String>;
@@ -880,8 +895,10 @@ impl Worker {
             let dst = target.join(child.file_name());
             all_ok &= if moving { self.move_item(&child.path(), &dst)? } else { self.copy_item(&child.path(), &dst)? };
         }
-        if let Some(t) = modified {
-            let _ = set_dir_mtime(target, t);
+        if self.copy_policy.preserve_folder_times && all_ok && let Some(t) = modified {
+            if let Err(error) = set_dir_mtime(target, t) {
+                self.error(format!("Could not restore the folder time for {}: {error}", target.display()));
+            }
         }
         if moving && all_ok && !self.cancelled() {
             std::fs::remove_dir(src).map_err(|e| format!("{}: {e}", src.display()))?;
@@ -1055,7 +1072,8 @@ impl Worker {
         let explicit_publication = !matches!(publish, Publication::Replace);
         let result = prepare_copy_to(target, cancel, publish, |temp| {
             let mut last = 0u64;
-            copy_file_with_progress(src, temp, cancel, |done| {
+            let unbuffered = self.copy_policy.unbuffered_large_copy && size >= 64 * 1024 * 1024;
+            copy_file_with_progress(src, temp, cancel, unbuffered, |done| {
                 self.update(|p| {
                     p.cur_done = done;
                     p.bytes_done = base + done;
@@ -1475,6 +1493,22 @@ impl Worker {
             }
         }
         if complete {
+            if self.copy_policy.preserve_folder_times {
+                for item in idx.items.iter().filter(|item| item.is_dir) {
+                    let Some(modified) = item.modified else { continue };
+                    if self.cancelled() { return Err(CANCELLED.into()); }
+                    let name = if let Some((_, directories)) = exact {
+                        directories.get(&item.path).map(String::as_str)
+                    } else {
+                        sels.iter().find(|sel| sel.is_dir && archive::within(&item.path, &sel.inner))
+                            .map(|sel| &item.path[sel.base..])
+                    };
+                    let Some(target) = name.and_then(|name| archive::safe_join(dest, name)) else { continue };
+                    if let Err(error) = set_dir_mtime(&target, modified) {
+                        self.error(format!("Could not restore the folder time for {}: {error}", target.display()));
+                    }
+                }
+            }
             let names: Vec<String> = sources.iter().map(|s| s.name()).collect();
             self.update(|p| p.done_sources.extend(names));
         }
@@ -2002,8 +2036,10 @@ fn clear_readonly(p: &Path) {
 
 fn set_dir_mtime(dir: &Path, t: SystemTime) -> std::io::Result<()> {
     use std::os::windows::fs::OpenOptionsExt;
-    const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
-    let f = std::fs::OpenOptions::new().write(true).custom_flags(FILE_FLAG_BACKUP_SEMANTICS).open(dir)?;
+    use windows::Win32::Storage::FileSystem::{FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_WRITE_ATTRIBUTES};
+    let f = std::fs::OpenOptions::new().access_mode(FILE_WRITE_ATTRIBUTES.0)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS.0 | FILE_FLAG_OPEN_REPARSE_POINT.0)
+        .open(dir)?;
     f.set_modified(t)
 }
 
@@ -2031,7 +2067,7 @@ fn auto_rename_inner(name: &str, existing: &HashSet<&str>) -> String {
 
 #[cfg(test)]
 fn copy_staged(src: &Path, dst: &Path, cancel: &AtomicBool, progress: impl FnMut(u64)) -> std::io::Result<()> {
-    prepare_copy(dst, cancel, |temp| copy_file_with_progress(src, temp, cancel, progress))
+    prepare_copy(dst, cancel, |temp| copy_file_with_progress(src, temp, cancel, false, progress))
 }
 
 fn verify_copy(source: &Path, staged: &Path, cancel: &AtomicBool) -> std::io::Result<()> {
@@ -2080,10 +2116,10 @@ fn prepare_copy_to(dst: &Path, cancel: &AtomicBool, publish: Publication, copy: 
 }
 
 /// CopyFileExW with a progress callback and cancellation.
-fn copy_file_with_progress(src: &Path, dst: &Path, cancel: &AtomicBool, mut progress: impl FnMut(u64)) -> std::io::Result<()> {
+fn copy_file_with_progress(src: &Path, dst: &Path, cancel: &AtomicBool, unbuffered: bool, mut progress: impl FnMut(u64)) -> std::io::Result<()> {
     use windows::Win32::Foundation::HANDLE;
     use windows::Win32::Storage::FileSystem::{
-        COPY_FILE_ALLOW_DECRYPTED_DESTINATION, COPYPROGRESSROUTINE_PROGRESS, CopyFileExW, LPPROGRESS_ROUTINE_CALLBACK_REASON,
+        COPY_FILE_ALLOW_DECRYPTED_DESTINATION, COPY_FILE_NO_BUFFERING, COPYPROGRESSROUTINE_PROGRESS, CopyFileExW, LPPROGRESS_ROUTINE_CALLBACK_REASON,
         PROGRESS_CANCEL, PROGRESS_CONTINUE,
     };
     struct Ctx<'a> {
@@ -2115,7 +2151,7 @@ fn copy_file_with_progress(src: &Path, dst: &Path, cancel: &AtomicBool, mut prog
             Some(cb),
             Some(&mut ctx as *mut Ctx as *const core::ffi::c_void),
             None,
-            COPY_FILE_ALLOW_DECRYPTED_DESTINATION,
+            COPY_FILE_ALLOW_DECRYPTED_DESTINATION | if unbuffered { COPY_FILE_NO_BUFFERING } else { Default::default() },
         )
     }
     .map_err(|e| std::io::Error::from_raw_os_error((e.code().0 & 0xFFFF) as i32))
@@ -2126,6 +2162,42 @@ mod tests {
     use super::*;
     use std::io::Write;
     use std::time::Duration;
+
+    #[test]
+    fn copy_policy_preserves_requested_folder_time_and_uses_uncached_copy_without_changing_content() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("source");
+        let destination = dir.path().join("destination");
+        std::fs::create_dir(&source).unwrap();
+        std::fs::create_dir(&destination).unwrap();
+        let file = std::fs::File::create(source.join("한 Ⅳ.bin")).unwrap();
+        file.set_len(64 * 1024 * 1024 + 17).unwrap();
+        drop(file);
+        let original = SystemTime::UNIX_EPOCH + Duration::from_secs(1_699_000_000);
+        set_dir_mtime(&source, original).unwrap();
+
+        for preserve in [true, false] {
+            let name = if preserve { "preserve" } else { "current" };
+            let kind = OpKind::VerifiedTransfer { moving: false };
+            let request = OpRequest { kind, sources: vec![Source::Fs(source.clone())],
+                dest: Some(Dest::Dir(destination.clone())), mask: name.into(),
+            };
+            let policy = CopyPolicy { preserve_folder_times: preserve, unbuffered_large_copy: true };
+            let job = Job::start_controlled(1, request, egui::Context::default(), None, None, policy);
+            let limit = Instant::now() + Duration::from_secs(20);
+            let result = loop {
+                let progress = job.progress();
+                if progress.finished { break progress; }
+                assert!(Instant::now() < limit, "{progress:?}");
+                std::thread::sleep(Duration::from_millis(10));
+            };
+            assert!(result.errors.is_empty(), "{:?}", result.errors);
+            let copied = destination.join(name);
+            assert_eq!(copied.join("한 Ⅳ.bin").metadata().unwrap().len(), 64 * 1024 * 1024 + 17);
+            assert_eq!(copied.metadata().unwrap().modified().unwrap() == original, preserve);
+            assert_eq!(source.metadata().unwrap().modified().unwrap(), original);
+        }
+    }
 
     #[test]
     fn archive_target_cannot_be_a_source_or_inside_a_source_directory() {

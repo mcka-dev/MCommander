@@ -358,7 +358,7 @@ fn command_line(app: &mut App, ui: &mut Ui) {
         let keys_free = app.main_input_available() && app.menu_focus.is_none();
         // Preview the highlighted entry without overwriting the draft or its undo history.
         let history = app.popup.as_ref().filter(|p| matches!(p.placement, PopupPlacement::CommandHistory) && app.dialog.is_none());
-        let completion = app.popup.as_ref().is_some_and(|p| matches!(p.placement, PopupPlacement::PathCompletion)) && app.dialog.is_none();
+        let completion = app.popup.as_ref().is_some_and(|p| matches!(p.placement, PopupPlacement::PathCompletion(None))) && app.dialog.is_none();
         let id = if history.is_some() { egui::Id::unique("cmdline-preview") } else { egui::Id::unique("cmdline") };
         let editing = (keys_free || history.is_some() || completion) && app.focus == MainFocus::CommandLine;
         if !command_line_menu_open(ui.ctx()) {
@@ -474,7 +474,9 @@ fn draw_half(app: &mut App, ui: &mut Ui, rect: Rect, side: Side) {
         body.min.x = tree.right() + TREE_SPLIT;
     }
     let pal = app.pal.clone();
-    ui.painter().rect_filled(body, 0.0, pal.list_bg);
+    let panel_bg = app.view_profile(app.tab(side)).and_then(|mode| mode.colors(pal.dark).background)
+        .map_or(pal.list_bg, crate::view_modes::color);
+    ui.painter().rect_filled(body, 0.0, panel_bg);
     ui.painter().rect_stroke(body, 0.0, Stroke::new(1.0, pal.border), StrokeKind::Outside);
     if app.quick_view && side != app.active {
         quick_view(app, ui, body);
@@ -724,9 +726,26 @@ fn tab_bar(app: &mut App, ui: &mut Ui, rect: Rect, side: Side, max_rows: usize) 
         if tab.locked_name.is_some() {
             title.insert(0, '\u{1F512}');
         }
-        let galley = ui.painter().layout_no_wrap(title, font(app), pal.text);
-        let width = (galley.size().x + 16.0).max(40.0).min(max_width);
-        (index, galley, width)
+        let mode = app.view_profile(tab);
+        let fill = mode.and_then(|mode| mode.colors(pal.dark).tab).map(crate::view_modes::color);
+        let icon = mode.and_then(|mode| mode.icon().map(|icon| {
+            if mode.prefer_icon {
+                icon
+            } else {
+                match &tab.loc {
+                    Location::Remote { .. } | Location::Network(_) => Icon::Network,
+                    Location::Archive { .. } => Icon::Pack,
+                    _ => icon,
+                }
+            }
+        }));
+        let text = fill.map_or(pal.text, |fill| {
+            let luma = (u32::from(fill.r()) * 299 + u32::from(fill.g()) * 587 + u32::from(fill.b()) * 114) / 1000;
+            if luma >= 150 { Color32::BLACK } else { Color32::WHITE }
+        });
+        let galley = ui.painter().layout_no_wrap(title, font(app), text);
+        let width = (galley.size().x + if icon.is_some() { 32.0 } else { 16.0 }).max(40.0).min(max_width);
+        (index, galley, width, fill, icon, text)
     }).collect();
     if settings.equal_width {
         let width = if settings.wrap { labels.iter().map(|label| label.2).fold(0.0, f32::max) } else { max_width };
@@ -737,7 +756,7 @@ fn tab_bar(app: &mut App, ui: &mut Ui, rect: Rect, side: Side, max_rows: usize) 
     let mut row = 0;
     let mut x = 0.0;
     let mut active_row = 0;
-    let layout: Vec<_> = labels.into_iter().map(|(index, galley, width)| {
+    let layout: Vec<_> = labels.into_iter().map(|(index, galley, width, fill, icon, text)| {
         if settings.wrap && x > 0.0 && x + width > available {
             row += 1;
             x = 0.0;
@@ -745,13 +764,13 @@ fn tab_bar(app: &mut App, ui: &mut Ui, rect: Rect, side: Side, max_rows: usize) 
         if index == panel_active {
             active_row = row;
         }
-        let slot = (index, galley, width, row, x);
+        let slot = (index, galley, width, row, x, fill, icon, text);
         x += width + 1.0;
         slot
     }).collect();
     let rows = (row + 1).min(max_rows);
     let first = (active_row + 1_usize).saturating_sub(rows);
-    for (i, galley, width, row, x) in layout {
+    for (i, galley, width, row, x, fill, icon, text) in layout {
         if !(first..first + rows).contains(&row) {
             continue;
         }
@@ -762,9 +781,18 @@ fn tab_bar(app: &mut App, ui: &mut Ui, rect: Rect, side: Side, max_rows: usize) 
         if drop_hover(app, ui, r) {
             app.drop_target = Some(DropTarget::Folder(tab.loc.clone()));
         }
-        let fill = if i == panel_active { pal.tab_active } else if resp.hovered() { pal.hover } else { pal.tab_inactive };
-        ui.painter().rect(r, egui::CornerRadius { nw: 3, ne: 3, sw: 0, se: 0 }, fill, Stroke::new(1.0, pal.border), StrokeKind::Inside);
-        ui.painter().with_clip_rect(r.shrink(2.0)).galley(pos2(r.left() + 8.0, r.center().y - galley.size().y / 2.0), galley, pal.text);
+        let border = if i == panel_active && fill.is_some() { pal.accent } else { pal.border };
+        let fill = fill.unwrap_or_else(|| {
+            if i == panel_active { pal.tab_active } else if resp.hovered() { pal.hover } else { pal.tab_inactive }
+        });
+        ui.painter().rect(r, egui::CornerRadius { nw: 3, ne: 3, sw: 0, se: 0 }, fill, Stroke::new(1.0, border), StrokeKind::Inside);
+        let painter = ui.painter().with_clip_rect(r.shrink(2.0));
+        if let Some(icon) = icon {
+            let image = Rect::from_min_size(pos2(r.left() + 5.0, r.center().y - 6.0), vec2(12.0, 12.0));
+            paint_icons::paint(&painter, image, icon, text);
+        }
+        let left = r.left() + if icon.is_some() { 22.0 } else { 8.0 };
+        painter.galley(pos2(left, r.center().y - galley.size().y / 2.0), galley, text);
         if resp.middle_clicked() || resp.double_clicked() {
             app.pending.push(Cmd::TabAt(side, tab.id, TabAction::Close));
         } else if resp.clicked() {
@@ -1015,6 +1043,9 @@ fn path_edit_field(app: &mut App, ui: &mut Ui, text_rect: Rect, side: Side) {
     let id = egui::Id::unique(("path-edit", side.index()));
     // After a failed attempt the error dialog has the keyboard first.
     let blocked = app.dialog.is_some();
+    let completion = app.popup.as_ref().is_some_and(|popup| {
+        matches!(popup.placement, PopupPlacement::PathCompletion(Some(target)) if target == side)
+    });
     let Some(pe) = app.path_edit.as_mut() else { return };
     if !blocked {
         // Requested on two frames: egui refuses focus on the frame a dialog closes.
@@ -1025,13 +1056,20 @@ fn path_edit_field(app: &mut App, ui: &mut Ui, text_rect: Rect, side: Side) {
         };
         crate::dialogs::focus_select_modal(ui, id, std::mem::take(&mut pe.init), from, pe.text.chars().count());
     }
+    let manual = !blocked && !completion && ui.memory(|m| m.has_focus(id))
+        && ui.input_mut(|input| input.consume_key(egui::Modifiers::CTRL, Key::Space));
+    let events = completion.then(|| ui.input_mut(|input| std::mem::take(&mut input.events)));
     let edit = egui::TextEdit::singleline(&mut pe.text).font(fnt.clone()).margin(egui::Margin::symmetric(3, 0));
-    let resp = ui.put(edit_rect, crate::text_edit::custom(edit).id(id).menu_enabled(!blocked));
+    let resp = ui.put(edit_rect, crate::text_edit::custom(edit).id(id).menu_enabled(!blocked && !completion));
+    if let Some(events) = events {
+        ui.input_mut(|input| input.events = events);
+    }
     let ok = ui.interact(ok_rect, id.with("ok"), Sense::click()).on_hover_text("Go to this path (Enter)");
     if ok.hovered() {
         ui.painter().rect_filled(ok_rect, 0.0, pal.hover.gamma_multiply(0.6));
     }
     ui.painter().text(ok_rect.center(), Align2::CENTER_CENTER, "\u{2714}", fnt, pal.header_text);
+    if blocked || completion { return; }
     let lost = resp.lost_focus() && !crate::text_edit::menu_open(ui.ctx(), id);
     // Consumed, so the same Enter doesn't also close the error dialog a bad path opens.
     let enter = lost && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::Enter));
@@ -1059,6 +1097,8 @@ fn path_edit_field(app: &mut App, ui: &mut Ui, text_rect: Rect, side: Side) {
             // Focus taken by a closing dialog or another window: keep editing.
             pe.init = true;
         }
+    } else if manual || resp.changed() {
+        app.complete_directory(ui.ctx(), Some(side), !manual);
     }
 }
 
@@ -1499,7 +1539,7 @@ fn file_list(app: &mut App, ui: &mut Ui, body: Rect, side: Side) {
     } else {
         None
     };
-    let press_on_current = primary_press.and_then(|(pos, mods)| {
+    let press_on_current = primary_press.filter(|_| !app.cfg.single_click_open).and_then(|(pos, mods)| {
         let tab = app.tab(side);
         (mods.is_none() && side == app.active && app.focus == MainFocus::Panel && app.main_input_available()
             && index_at(pos, tab.top) == Some(tab.cursor) && ui.input(|i| i.focused)).then_some(pos)
@@ -1534,7 +1574,12 @@ fn file_list(app: &mut App, ui: &mut Ui, body: Rect, side: Side) {
     }
     if let Some(p) = resp.interact_pointer_pos() {
         let hit = hit_at(p);
-        if double_click && hit == Some(app.tab(side).cursor) {
+        let open = if app.cfg.single_click_open {
+            resp.clicked_by(primary) && ui.input(|input| input.modifiers.is_none())
+        } else {
+            double_click
+        };
+        if open && hit == Some(app.tab(side).cursor) {
             app.pending.push(Cmd::Open);
         }
         if secondary_click && !app.cfg.right_button_select {
@@ -1593,6 +1638,8 @@ fn file_list(app: &mut App, ui: &mut Ui, body: Rect, side: Side) {
         }
         false
     });
+    let alternate = app.view_profile(app.tab(side)).and_then(|mode| mode.colors(pal.dark).alternate)
+        .map(crate::view_modes::color);
     // Rows.
     let painter = ui.painter().with_clip_rect(list_rect);
     let outline_drop = |rect: Rect| painter.rect_stroke(rect.shrink(1.0), 0.0, Stroke::new(1.0, pal.accent), StrokeKind::Inside);
@@ -1629,6 +1676,9 @@ fn file_list(app: &mut App, ui: &mut Ui, body: Rect, side: Side) {
             if i == cursor {
                 app.cursor_rects[side.index()] = Some(r.intersect(list_rect));
             }
+            if !is_current && i % 2 == 1 && let Some(color) = alternate {
+                painter.rect_filled(r, 0.0, color);
+            }
             let name = draw_thumb_cell(app, ui, &painter, r, &e, &loc, is_current, renaming == Some(i));
             if drop_row == Some(i) {
                 outline_drop(r);
@@ -1653,6 +1703,8 @@ fn file_list(app: &mut App, ui: &mut Ui, body: Rect, side: Side) {
         if is_current {
             painter.rect_filled(row_rect.shrink2(vec2(1.0, 0.0)), 0.0, pal.cursor_fill);
             painter.rect_stroke(row_rect.shrink2(vec2(1.0, 0.0)), 0.0, Stroke::new(1.0, pal.cursor_border), StrokeKind::Inside);
+        } else if i % 2 == 1 && let Some(color) = alternate {
+            painter.rect_filled(row_rect, 0.0, color);
         }
         if drop_row == Some(i) {
             outline_drop(row_rect);
@@ -2626,7 +2678,8 @@ pub fn draw_popup(app: &mut App, ctx: &egui::Context) {
     let mut layout = crate::menu::Layout::new(ctx);
     let n = popup.items.len();
     let was_history = matches!(popup.placement, PopupPlacement::CommandHistory);
-    let path_completion = matches!(popup.placement, PopupPlacement::PathCompletion);
+    let path_completion = matches!(popup.placement, PopupPlacement::PathCompletion(_));
+    let header_completion = if let PopupPlacement::PathCompletion(side) = popup.placement { side } else { None };
     let tab_completion = path_completion && app.cfg.complete_tab != 0;
     let previous_selection = popup.sel;
     // Keyboard navigation.
@@ -2720,7 +2773,8 @@ pub fn draw_popup(app: &mut App, ctx: &egui::Context) {
         PopupPlacement::Drive(side) => ctx.read_response(egui::Id::unique(("drivecombo", side.index()))),
         PopupPlacement::Places(side) => ctx.read_response(egui::Id::unique(("hdrplaces", side.index()))),
         PopupPlacement::CommandHistory if app.cfg.show_cmdline => ctx.read_response(egui::Id::unique("cmdline-preview")),
-        PopupPlacement::PathCompletion => ctx.read_response(egui::Id::unique("cmdline")),
+        PopupPlacement::PathCompletion(None) => ctx.read_response(egui::Id::unique("cmdline")),
+        PopupPlacement::PathCompletion(Some(side)) => ctx.read_response(egui::Id::unique(("path-edit", side.index()))),
         _ => None,
     };
     let width = if let Some(field) = anchor.as_ref().filter(|_| was_history || path_completion) {
@@ -2850,7 +2904,8 @@ pub fn draw_popup(app: &mut App, ctx: &egui::Context) {
         let pos = popup.menu.and_then(|index| app.menu_rects.get(index)).map(|r| r.left_bottom()).unwrap_or_else(|| match popup.placement {
             PopupPlacement::Point(pos) | PopupPlacement::DirectoryHistory(pos) => pos,
             PopupPlacement::Drive(side) | PopupPlacement::Places(side) => app.panel_rects[side.index()].left_top() + vec2(4.0, 40.0),
-            PopupPlacement::CommandHistory | PopupPlacement::PathCompletion => app.list_rects[app.active.index()].left_bottom() + vec2(20.0, -(20.0 * n.min(15) as f32 + 30.0)),
+            PopupPlacement::PathCompletion(Some(side)) => app.list_rects[side.index()].left_top(),
+            PopupPlacement::CommandHistory | PopupPlacement::PathCompletion(None) => app.list_rects[app.active.index()].left_bottom() + vec2(20.0, -(20.0 * n.min(15) as f32 + 30.0)),
         });
         let bounds = if main_menu { screen.with_min_y(pos.y.clamp(screen.top(), screen.bottom())) } else { screen };
         Some(egui::Area::new(egui::Id::unique("mc-popup"))
@@ -2880,7 +2935,15 @@ pub fn draw_popup(app: &mut App, ctx: &egui::Context) {
             app.menu_focus = None;
         }
         if (was_history || path_completion && !clicked_outside) && chosen.is_none() {
-            app.focus_command_line(ctx);
+            if let Some(side) = header_completion {
+                ctx.memory_mut(|m| m.request_focus(egui::Id::unique(("path-edit", side.index()))));
+            } else {
+                app.focus_command_line(ctx);
+            }
+        } else if clicked_outside && header_completion.is_some()
+            && anchor.as_ref().is_none_or(|field| ctx.pointer_interact_pos().is_none_or(|pos| !field.rect.contains(pos)))
+        {
+            app.path_edit = None;
         }
     } else if was_history && popup.sel != previous_selection {
         // The command field was drawn before the popup changed its selection.
@@ -3795,6 +3858,64 @@ mod tests {
 
     fn draw_frame(app: &mut App, ctx: &egui::Context, events: Vec<egui::Event>) -> egui::FullOutput {
         render_frame(app, ctx, egui::RawInput { events, ..Default::default() })
+    }
+
+    #[test]
+    fn named_view_rules_switch_one_panel_and_restore_its_layout() {
+        use crate::view_modes::{Condition, Profile, Rule, Settings};
+        use crate::vfs::{SortColumn, SortSpec};
+        let temp = tempfile::tempdir().unwrap();
+        let photos = temp.path().join("Фото Ⅳ");
+        std::fs::create_dir(&photos).unwrap();
+        std::fs::write(photos.join("한.jpg"), b"image").unwrap();
+        std::fs::write(photos.join("notes.txt"), b"text").unwrap();
+        let (mut app, ctx) = test_app(temp.path(), ViewMode::Brief);
+        let mut profile = Profile::new(8, "Фото".into());
+        profile.view = ViewMode::Thumbs;
+        profile.sort = SortSpec { column: SortColumn::Size, reverse: true };
+        profile.light.background = Some(0xe0edf8);
+        profile.dark.tab = Some(0x125683);
+        profile.icon = 4;
+        profile.commands = "cm_SwitchHidSys | cm_SwitchHidSys".into();
+        let manual = Profile::new(11, "Project".into());
+        let matches_location = Condition { scope: 2, path: Location::fs(&photos).display(), ..Default::default() };
+        let half_images = Condition { files: "*.jpg | hidden*".into(), test: 2, ..Default::default() };
+        let settings = Settings {
+            enabled: true,
+            profiles: vec![profile.clone(), manual.clone()],
+            rules: vec![
+                Rule { profile: profile.id, groups: vec![vec![matches_location.clone(), half_images], vec![Condition { scope: 7, ..Default::default() }]] },
+                Rule { profile: manual.id, groups: vec![vec![matches_location]] },
+            ],
+            fallback: None,
+        };
+        app.replace_view_modes(settings.clone());
+        assert_eq!(crate::config::Config::load(app.cfg.file.clone()).view_modes, settings);
+        let original = app.tab(Side::Right).sort;
+        let before_hidden = app.cfg.show_hidden;
+        app.go(Side::Right, Location::fs(&photos), None);
+        draw_frame(&mut app, &ctx, vec![]);
+        assert_eq!(app.view_profile(app.tab(Side::Right)), Some(&profile));
+        assert_eq!(app.tab(Side::Right).sort, profile.sort);
+        assert_eq!(app.tab(Side::Right).view, ViewMode::Thumbs);
+        assert_eq!(app.tab(Side::Left).view, ViewMode::Brief);
+        assert_ne!(app.cfg.show_hidden, before_hidden);
+        app.exec(&ctx, Cmd::Parent);
+        draw_frame(&mut app, &ctx, vec![]);
+        assert!(app.view_profile(app.tab(Side::Right)).is_none());
+        assert_eq!(app.tab(Side::Right).sort, original);
+        assert_eq!(app.tab(Side::Right).view, ViewMode::Full);
+        assert_eq!(app.cfg.show_hidden, before_hidden);
+        assert!(matches!(crate::commands::tc_command("cm_TrgViewMode2").map(|entry| &entry.cmd),
+            Some(Cmd::NumberedViewMode(crate::commands::PanelRef::Target, 2))));
+        app.exec(&ctx, crate::commands::tc_command("cm_TrgViewMode2").unwrap().cmd.clone());
+        draw_frame(&mut app, &ctx, vec![]);
+        assert_eq!(app.view_profile(app.tab(Side::Left)), Some(&manual));
+        assert!(app.view_profile(app.tab(Side::Right)).is_none());
+        app.save_config();
+        let config = crate::config::Config::load(app.cfg.file.clone());
+        assert_eq!(config.left.tab_modes.get(&0), Some(&manual.id));
+        assert_eq!(config.left.view, ViewMode::Brief);
     }
 
     #[test]
@@ -6382,6 +6503,37 @@ mod tests {
     }
 
     #[test]
+    fn path_header_completes_unicode_folder_before_navigating() {
+        use std::time::{Duration, Instant};
+        let temp = tempfile::tempdir().unwrap();
+        let child = temp.path().join("한 папка Ⅳ");
+        std::fs::create_dir(&child).unwrap();
+        std::fs::write(temp.path().join("한 file.txt"), b"file").unwrap();
+        let (mut app, ctx) = test_app(temp.path(), ViewMode::Brief);
+        app.cfg.auto_complete_paths = true;
+        app.exec(&ctx, Cmd::EditPath(crate::commands::PanelRef::Left));
+        draw_frame(&mut app, &ctx, vec![]);
+        draw_frame(&mut app, &ctx, vec![egui::Event::Text("한".into())]);
+        let until = Instant::now() + Duration::from_secs(3);
+        while app.popup.is_none() && Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(5));
+            draw_frame(&mut app, &ctx, vec![]);
+        }
+        let popup = app.popup.as_ref().unwrap();
+        assert!(matches!(popup.placement, PopupPlacement::PathCompletion(Some(Side::Left))));
+        assert_eq!(popup.items.len(), 1);
+        assert_eq!(popup.items[0].label, "한 папка Ⅳ\\");
+
+        draw_frame(&mut app, &ctx, dialog_key(Key::Enter));
+        assert_eq!(app.path_edit.as_ref().unwrap().text, "한 папка Ⅳ\\");
+        assert_eq!(app.tab(Side::Left).loc.fs_path(), Some(temp.path()));
+        draw_frame(&mut app, &ctx, dialog_key(Key::Enter));
+        assert!(app.path_edit.is_none());
+        assert_eq!(app.tab(Side::Left).loc.fs_path(), Some(child.as_path()));
+        assert_eq!(app.tab(Side::Right).loc.fs_path(), Some(temp.path()));
+    }
+
+    #[test]
     fn command_line_completes_unicode_directory_and_waits_for_execution() {
         let temp = tempfile::tempdir().unwrap();
         let folder = temp.path().join("Проект Ⅳ");
@@ -6398,7 +6550,7 @@ mod tests {
             draw_frame(&mut app, &ctx, vec![]);
         }
         let popup = app.popup.as_ref().unwrap();
-        assert!(matches!(popup.placement, PopupPlacement::PathCompletion));
+        assert!(matches!(popup.placement, PopupPlacement::PathCompletion(None)));
         assert_eq!(popup.items.len(), 1);
         draw_frame(&mut app, &ctx, modified_key(Key::Enter, egui::Modifiers::NONE));
         assert_eq!(app.cmdline, "cd \"Проект Ⅳ\\\"");
@@ -7959,6 +8111,56 @@ mod tests {
         } else {
             assert!(matches!(app.dialog, Some(Dialog::Message { error: true, .. })));
         }
+    }
+
+    #[test]
+    fn single_click_opens_a_folder_but_control_click_only_selects() {
+        let dir = tempfile::tempdir().unwrap();
+        let folder = dir.path().join("folder");
+        std::fs::create_dir(&folder).unwrap();
+        let (mut app, ctx) = test_app(dir.path(), ViewMode::Full);
+        app.cfg.single_click_open = true;
+        let frame = timed_frame(&mut app, &ctx, 0.0, Vec::new());
+        let pos = filename_pos(&app, &frame, Side::Right, "[folder]");
+        let click = |modifiers| {
+            let mut events = vec![egui::Event::ModifiersChanged(modifiers)];
+            events.extend(pointer_button(pos, true, modifiers));
+            events.extend(pointer_button(pos, false, modifiers));
+            events
+        };
+        timed_frame(&mut app, &ctx, 1.0, click(egui::Modifiers::CTRL));
+        assert_eq!(app.atab().loc.fs_path(), Some(dir.path()));
+        assert!(app.atab().cursor_entry().unwrap().selected);
+        timed_frame(&mut app, &ctx, 2.0, click(egui::Modifiers::NONE));
+        assert_eq!(app.atab().loc.fs_path(), Some(folder.as_path()));
+        assert!(app.mouse_rename.is_none() && app.rename.is_none());
+    }
+
+    #[test]
+    fn drag_transfer_option_skips_confirmation_and_keeps_the_captured_destination() {
+        use crate::{dialogs::Dialog, ops::Source};
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("한 Ⅳ.txt");
+        let target = dir.path().join("target");
+        std::fs::write(&file, b"contents").unwrap();
+        std::fs::create_dir(&target).unwrap();
+        let (mut app, ctx) = test_app(dir.path(), ViewMode::Full);
+        app.drop_into_folder(vec![Source::Fs(file.clone())], &target, false);
+        assert!(matches!(app.dialog, Some(Dialog::Transfer { .. })));
+        assert!(app.jobs.is_empty());
+        app.dialog = None;
+        app.cfg.confirm_drag_transfer = false;
+        app.drop_into_folder(vec![Source::Fs(file.clone())], &target, false);
+        assert!(app.dialog.is_none());
+        assert_eq!(app.jobs.len(), 1);
+        let limit = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        while !app.jobs.is_empty() && std::time::Instant::now() < limit {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+            draw_frame(&mut app, &ctx, vec![]);
+        }
+        assert!(app.jobs.is_empty() && app.dialog.is_none());
+        assert_eq!(std::fs::read(target.join(file.file_name().unwrap())).unwrap(), b"contents");
+        assert_eq!(std::fs::read(&file).unwrap(), b"contents");
     }
 
     #[test]

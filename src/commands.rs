@@ -66,6 +66,7 @@ pub enum Cmd {
     FtpNew,
     /// Disconnect the server in the active panel (Ctrl+Shift+F).
     FtpDisconnect,
+    FtpDownloadList,
     /// Jump to entry n of the active tab's directory history.
     HistoryGoto(usize),
     FrequentFolder(std::path::PathBuf),
@@ -214,7 +215,7 @@ pub enum Cmd {
     // Command line
     CmdHistory,
     CompletePath,
-    ApplyCompletedPath(String),
+    ApplyCompletedPath(Option<Side>, String),
     PrevCommand,
     NextCommand,
     ExecuteCommandLine { keep_open: bool },
@@ -248,6 +249,11 @@ pub enum Cmd {
     ConfigureMainMenu,
     ConfigureShortcuts,
     ConfigureColumns,
+    ConfigureViews(bool),
+    ToggleAutoView,
+    ViewModesMenu(PanelRef),
+    ApplyViewMode(PanelRef, Option<crate::view_modes::ModeId>),
+    NumberedViewMode(PanelRef, usize),
     ConfigurePlugins,
     ColumnSet(usize),
     CycleColumns(bool),
@@ -336,6 +342,12 @@ pub fn tc_commands() -> &'static [TcCommand] {
             c("cm_LeftPathFocus", 132, EditPath(PanelRef::Left), "Edit left path"),
             c("cm_RightPathFocus", 232, EditPath(PanelRef::Right), "Edit right path"),
             c("cm_EditPath", 2912, EditPath(PanelRef::Source), "Edit current path"),
+            c("cm_SrcViewModeList", 333, ViewModesMenu(PanelRef::Source), "Show the source view modes"),
+            c("cm_LeftViewModeList", 133, ViewModesMenu(PanelRef::Left), "Show the left panel view modes"),
+            c("cm_RightViewModeList", 233, ViewModesMenu(PanelRef::Right), "Show the right panel view modes"),
+            c("cm_ConfigViewModes", 2939, ConfigureViews(false), "Configure named view modes"),
+            c("cm_ConfigViewModeSwitch", 2940, ConfigureViews(true), "Configure automatic view mode switching"),
+            c("cm_ToggleAutoViewModeSwitch", 2947, ToggleAutoView, "Toggle automatic view mode switching"),
             c("cm_ListInternalOnly", 1006, ViewInternal(false), "View file under cursor with the internal viewer"),
             c("cm_ListInternalMulti", 2933, ViewInternal(true), "View selected files with the internal viewer"),
             c("cm_ListOnly", 2934, ViewInternal(false), "View file under cursor"),
@@ -402,6 +414,7 @@ pub fn tc_commands() -> &'static [TcCommand] {
             c("cm_FtpConnect", 550, FtpConnect, "Connect to FTP/SFTP server"),
             c("cm_FtpNew", 551, FtpNew, "New FTP/SFTP connection"),
             c("cm_FtpDisconnect", 552, FtpDisconnect, "Disconnect from server"),
+            c("cm_FtpDownloadList", 558, FtpDownloadList, "Queue FTP downloads from a list"),
             c("cm_CRCcreate", 564, Checksum, "Create checksum files"),
             c("cm_CRCcheck", 565, VerifyChecksums, "Verify checksum files"),
             c("cm_GoToPreviousDir", 570, HistoryBack, "Back"),
@@ -499,6 +512,15 @@ pub fn tc_commands() -> &'static [TcCommand] {
             c("cm_ConfigMainMenu", 0, ConfigureMainMenu, "Change the main menu file"),
             c("cm_OpenWsl", 0, OpenWsl, "Open Windows Subsystem for Linux"),
         ];
+        for (prefix, panel, base) in [
+            ("Left", PanelRef::Left, 8000), ("Right", PanelRef::Right, 8250),
+            ("Src", PanelRef::Source, 8500), ("Trg", PanelRef::Target, 8750),
+        ] {
+            for number in 0..=9 {
+                let name: &'static str = Box::leak(format!("cm_{prefix}ViewMode{number}").into_boxed_str());
+                entries.push(c(name, base + number, NumberedViewMode(panel, number as usize), "Apply a view mode by number"));
+            }
+        }
         for (prefix, panel, base) in [("Left", PanelRef::Left, 100), ("Right", PanelRef::Right, 200)] {
             for (suffix, id, action) in [
                 ("Short", base + 1, Brief), ("Long", base + 2, Full), ("Thumbs", base - 31, Thumbnails),
@@ -812,6 +834,7 @@ pub fn main_menu() -> Vec<(&'static str, Vec<MenuItem>)> {
                 item("FTP/SFTP Connect...", "Ctrl+F", FtpConnect),
                 item("FTP/SFTP New Connection...", "Ctrl+N", FtpNew),
                 item("FTP/SFTP Disconnect", "Ctrl+Shift+F", FtpDisconnect),
+                item("FTP Download from List…", "", FtpDownloadList),
                 SEP,
                 item("Map Network Drive...", "", MapNetworkDrive),
                 item("Disconnect Network Drive...", "", DisconnectNetworkDrive),
@@ -861,6 +884,8 @@ pub fn main_menu() -> Vec<(&'static str, Vec<MenuItem>)> {
                 item("Directory Hotlist...", "", ConfigureHotlist),
                 item("Keyboard Shortcuts...", "", ConfigureShortcuts),
                 item("Custom Columns...", "", ConfigureColumns),
+                item("View Modes...", "", ConfigureViews(false)),
+                item("Automatic View Modes...", "", ConfigureViews(true)),
                 item("Plugins...", "", ConfigurePlugins),
                 item("Button Bar...", "", ConfigureBar(crate::buttonbar::BarKind::Main)),
                 item("Vertical Button Bar...", "", ConfigureBar(crate::buttonbar::BarKind::Vertical)),

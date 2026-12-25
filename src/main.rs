@@ -64,6 +64,7 @@ mod user_commands;
 mod start_menu;
 mod vfs;
 mod viewer;
+mod view_modes;
 mod watch;
 mod win;
 

@@ -5,6 +5,7 @@
 //! while a transfer runs. All calls block, so they run on worker threads.
 
 mod cancellation;
+pub(crate) mod download_list;
 pub mod ftp;
 pub(crate) mod ftp_listing;
 #[cfg(test)]
@@ -362,6 +363,10 @@ pub type Progress<'a> = &'a mut dyn FnMut(u64) -> bool;
 
 /// A logged-in session. Paths are absolute and use `/`.
 pub trait RemoteFs: Send {
+    fn control_reply(&mut self, _dir: &str, _command: &str) -> io::Result<(u32, String)> {
+        Err(io::ErrorKind::Unsupported.into())
+    }
+
     fn set_download_cancellation(&mut self, _cancel: Option<Arc<Cancellation>>) -> io::Result<()> {
         Ok(())
     }

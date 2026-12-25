@@ -1013,6 +1013,11 @@ pub fn expand_env(s: &str) -> String {
 }
 
 pub(crate) fn expand_env_with(s: &str, mut resolve: impl FnMut(&str) -> Option<String>) -> String {
+    let mut clipboard = None;
+    let mut resolve = |name: &str| {
+        clipboard_variable::expand(name, &mut clipboard)
+            .or_else(|| resolve(name))
+    };
     let mut out = String::new();
     let mut rest = s;
     while let Some(start) = rest.find('%') {
@@ -1046,11 +1051,13 @@ pub(crate) fn expand_env_with(s: &str, mut resolve: impl FnMut(&str) -> Option<S
     out
 }
 
+mod clipboard_variable;
+
 fn resolve_env_variable(name: &str, resolve: &mut impl FnMut(&str) -> Option<String>) -> Option<String> {
     if let Some(date) = name.strip_prefix("$DATE").filter(|spec| spec.is_empty() || spec.starts_with([':', '+', '-'])) {
         date_variable::format(date, chrono::Local::now().naive_local())
     } else if let Some(folder) = name.strip_prefix('$').filter(|name| !name.is_empty()) {
-        crate::win::places::folder_variable(folder).or_else(|| resolve(name))
+        resolve(name).or_else(|| crate::win::places::folder_variable(folder))
     } else if !name.is_empty() {
         resolve(name)
     } else {

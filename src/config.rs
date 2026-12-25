@@ -70,6 +70,7 @@ pub struct PanelConfig {
     pub tab_roots: std::collections::HashMap<usize, String>,
     pub tab_layouts: std::collections::HashMap<usize, (SortSpec, ViewMode)>,
     pub(crate) tab_sort_keys: std::collections::HashMap<usize, Vec<SortSpec>>,
+    pub(crate) tab_modes: std::collections::HashMap<usize, crate::view_modes::ModeId>,
     pub active_tab: usize,
     pub sort: SortSpec,
     pub view: ViewMode,
@@ -191,7 +192,7 @@ fn read_lister_fonts(ini: &Ini, mut fonts: [String; 3]) -> [String; 3] {
 impl PanelConfig {
     fn new(path: String) -> Self {
         PanelConfig { tabs: vec![path], locked_tabs: Default::default(), tab_roots: Default::default(),
-            tab_layouts: Default::default(), tab_sort_keys: Default::default(), active_tab: 0, sort: SortSpec::default(), view: ViewMode::Full }
+            tab_layouts: Default::default(), tab_sort_keys: Default::default(), tab_modes: Default::default(), active_tab: 0, sort: SortSpec::default(), view: ViewMode::Full }
     }
 }
 
@@ -244,6 +245,12 @@ pub struct Config {
     pub use_recycle_bin: bool,
     pub confirm_delete: bool,
     pub verify_copy: bool,
+    pub(crate) preserve_folder_times: bool,
+    pub(crate) unbuffered_large_copy: bool,
+    pub(crate) confirm_drag_transfer: bool,
+    pub(crate) single_click_open: bool,
+    pub(crate) operation_sound: String,
+    pub(crate) operation_sound_seconds: u64,
     pub check_for_updates: bool,
     pub operation_log: crate::operation_log::Settings,
     pub refresh: crate::watch::Settings,
@@ -285,6 +292,7 @@ pub struct Config {
     pub(crate) thumbnails: crate::thumbs::Settings,
     pub(crate) directory_sort: crate::vfs::DirectorySort,
     pub(crate) column_sets: Vec<crate::custom_columns::Set>,
+    pub(crate) view_modes: crate::view_modes::Settings,
     pub(crate) plugins: Vec<crate::plugins::Plugin>,
     /// Left panel share of the width (0..1).
     pub divider: f32,
@@ -346,6 +354,12 @@ impl Default for Config {
             use_recycle_bin: true,
             confirm_delete: true,
             verify_copy: false,
+            preserve_folder_times: true,
+            unbuffered_large_copy: false,
+            confirm_drag_transfer: true,
+            single_click_open: false,
+            operation_sound: String::new(),
+            operation_sound_seconds: 10,
             check_for_updates: false,
             operation_log: crate::operation_log::Settings::default(),
             refresh: Default::default(),
@@ -384,6 +398,7 @@ impl Default for Config {
             thumbnails: Default::default(),
             directory_sort: Default::default(),
             column_sets: Vec::new(),
+            view_modes: Default::default(),
             plugins: Vec::new(),
             divider: 0.5,
             stacked_panels: false,
@@ -442,7 +457,7 @@ pub(crate) fn sort_to_ini(s: SortSpec) -> String {
     format!("{},{}", s.column.index(), s.reverse as i32)
 }
 
-fn sort_from_ini(v: &str) -> SortSpec {
+pub(crate) fn sort_from_ini(v: &str) -> SortSpec {
     let mut it = v.split(';').next().unwrap_or("").split(',');
     let col = it.next().and_then(|c| c.trim().parse().ok()).unwrap_or(0);
     let rev = it.next().map(|r| r.trim() == "1").unwrap_or(false);
@@ -466,7 +481,7 @@ pub(crate) fn write_sort_keys(keys: &[SortSpec]) -> String {
     keys.iter().copied().map(sort_to_ini).collect::<Vec<_>>().join(";")
 }
 
-fn view_from_ini(mode: &str, column_sets: usize) -> Option<ViewMode> {
+pub(crate) fn view_from_ini(mode: &str, column_sets: usize) -> Option<ViewMode> {
     match mode {
         "brief" => Some(ViewMode::Brief),
         "full" => Some(ViewMode::Full),
@@ -476,7 +491,7 @@ fn view_from_ini(mode: &str, column_sets: usize) -> Option<ViewMode> {
     }
 }
 
-fn view_to_ini(view: ViewMode) -> String {
+pub(crate) fn view_to_ini(view: ViewMode) -> String {
     match view {
         ViewMode::Brief => "brief".into(),
         ViewMode::Thumbs => "thumbs".into(),
@@ -540,6 +555,7 @@ impl Config {
             _ => ThemeMode::System,
         };
         let column_sets = crate::custom_columns::read(ini);
+        let view_modes = crate::view_modes::Settings::read(ini, column_sets.len());
         let search_presets = crate::search::Preset::read(ini);
         let panel = |sec: &str, def: &PanelConfig| -> PanelConfig {
             let indexed = ini.section(sec).map_or_else(Vec::new, |section| section.indexed("tab", ""));
@@ -569,6 +585,10 @@ impl Config {
                     let spec = ini.get(sec, &format!("tabsort{original}"))?;
                     let secondary = read_sort_keys(spec.split_once(';')?.1, sort_from_ini(spec).column);
                     (!secondary.is_empty()).then_some((i, secondary))
+                }).collect(),
+                tab_modes: indexed.iter().enumerate().filter_map(|(i, (original, _, _))| {
+                    let id = ini.get(sec, &format!("tabmode{original}"))?.parse().ok()?;
+                    view_modes.get(Some(id)).map(|_| (i, id))
                 }).collect(),
                 active_tab,
                 sort,
@@ -628,6 +648,12 @@ impl Config {
             use_recycle_bin: b("UseRecycleBin", d.use_recycle_bin),
             confirm_delete: b("ConfirmDelete", d.confirm_delete),
             verify_copy: b("VerifyCopy", d.verify_copy),
+            preserve_folder_times: b("PreserveFolderTimes", d.preserve_folder_times),
+            unbuffered_large_copy: b("UnbufferedLargeCopy", d.unbuffered_large_copy),
+            confirm_drag_transfer: b("ConfirmDragTransfer", d.confirm_drag_transfer),
+            single_click_open: b("SingleClickOpen", d.single_click_open),
+            operation_sound: s("OperationSound", ""),
+            operation_sound_seconds: ini.get_i64("Configuration", "OperationSoundSeconds").unwrap_or(10).clamp(0, 3600) as u64,
             check_for_updates: b("MCommanderCheckForUpdates", false),
             operation_log: crate::operation_log::Settings::read(ini),
             refresh: {
@@ -719,6 +745,7 @@ impl Config {
             left: panel("Left", &d.left),
             right: panel("Right", &d.right),
             column_sets,
+            view_modes,
             plugins: crate::plugins::read(ini),
             active_right: ini.get_bool("Layout", "activeright", false),
             hotlist,
@@ -769,6 +796,10 @@ impl Config {
             ("UseRecycleBin", self.use_recycle_bin),
             ("ConfirmDelete", self.confirm_delete),
             ("VerifyCopy", self.verify_copy),
+            ("PreserveFolderTimes", self.preserve_folder_times),
+            ("UnbufferedLargeCopy", self.unbuffered_large_copy),
+            ("ConfirmDragTransfer", self.confirm_drag_transfer),
+            ("SingleClickOpen", self.single_click_open),
             ("MCommanderCheckForUpdates", self.check_for_updates),
             ("RefreshOnActivate", self.refresh.on_activate),
             ("RefreshSlowPaths", self.refresh.slow_paths),
@@ -790,6 +821,8 @@ impl Config {
             ini.set(c, k, v as i32);
         }
         ini.set(c, "PopupDelay", self.popup_delay_ms);
+        ini.set(c, "OperationSound", &self.operation_sound);
+        ini.set(c, "OperationSoundSeconds", self.operation_sound_seconds);
         ini.set(c, "AutoComplete", u8::from(self.auto_complete_paths));
         ini.set(c, "AutoCompleteTab", self.complete_tab);
         ini.set(c, "WatchDirs", self.refresh.watch_flags());
@@ -846,6 +879,7 @@ impl Config {
                     ini.set(sec, &format!("tabsort{i}"), sorts);
                     ini.set(sec, &format!("tabview{i}"), view_to_ini(view));
                 }
+                if let Some(id) = p.tab_modes.get(&i) { ini.set(sec, &format!("tabmode{i}"), id); }
             }
             ini.set(sec, "activetab", p.active_tab);
             ini.set(sec, "sort", sort_to_ini(p.sort));
@@ -912,6 +946,7 @@ impl Config {
         }
         self.operation_log.write(&mut ini);
         crate::custom_columns::write(&mut ini, &self.column_sets);
+        self.view_modes.write(&mut ini);
         crate::plugins::write(&mut ini, &self.plugins);
         ini
     }
@@ -944,6 +979,7 @@ impl Config {
         };
         for section in existing.sections {
             let name = section.name.to_ascii_lowercase();
+            if name == "mcommanderviewmodes" || name.starts_with("mcommanderviewmode:") || name.starts_with("mcommanderviewrule:") { continue; }
             if self.site_file.is_some() && site_section(&name) {
                 next.sections.push(section);
                 continue;
@@ -952,7 +988,7 @@ impl Config {
             for (key, value) in section.entries {
                 let lower = key.to_ascii_lowercase();
                 let indexed = match name.as_str() {
-                    "left" | "right" => ["tab", "locked", "tabroot", "tabsort", "tabview"].iter().any(|prefix| numbered(&lower, prefix)),
+                    "left" | "right" => ["tab", "locked", "tabroot", "tabsort", "tabview", "tabmode"].iter().any(|prefix| numbered(&lower, prefix)),
                     "hotlist" => numbered(&lower, "name") || numbered(&lower, "path") || numbered(&lower, "target"),
                     "cmdhistory" => save_commands && numbered(&lower, ""),
                     "selecthistory" | "searchhistory" | "ftphistory" | "ignored" => numbered(&lower, ""),
@@ -1453,6 +1489,25 @@ PopupDelay=800
             let ini = Ini::parse(&format!("[Layout]\nwindow={window}\n"));
             assert_eq!(Config::from_ini(&ini).window, None, "{window}");
         }
+    }
+
+    #[test]
+    fn file_operation_preferences_have_safe_defaults_and_round_trip() {
+        let mut cfg = Config::default();
+        assert!(cfg.confirm_drag_transfer && cfg.preserve_folder_times);
+        assert!(!cfg.single_click_open && !cfg.unbuffered_large_copy);
+        assert!(cfg.operation_sound.is_empty());
+        cfg.confirm_drag_transfer = false;
+        cfg.preserve_folder_times = false;
+        cfg.single_click_open = true;
+        cfg.unbuffered_large_copy = true;
+        cfg.operation_sound = String::from(r"C:\Sounds\Готово.wav");
+        cfg.operation_sound_seconds = 42;
+        let read = Config::from_ini(&Ini::parse(&cfg.to_ini().to_string()));
+        assert!(!read.confirm_drag_transfer && !read.preserve_folder_times);
+        assert!(read.single_click_open && read.unbuffered_large_copy);
+        assert_eq!(read.operation_sound, cfg.operation_sound);
+        assert_eq!(read.operation_sound_seconds, 42);
     }
 
     #[test]

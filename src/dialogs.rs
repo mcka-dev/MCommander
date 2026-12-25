@@ -183,6 +183,7 @@ pub enum Dialog {
     Shortcuts(crate::shortcuts::Editor),
     StartMenu(crate::start_menu::Editor),
     CustomColumns(crate::custom_columns::Editor),
+    ViewModes(crate::view_modes::Editor),
     Plugins(crate::plugins::Editor),
     MultiRename(Box<crate::rename::RenameTool>),
     Sync(Box<crate::sync::SyncTool>),
@@ -1565,16 +1566,32 @@ pub fn draw(app: &mut App, ctx: &Context) {
             let (r, esc) = modal(ctx, "dlg-custom-columns", "Custom columns", &pal, 590.0, |ui| editor.draw(ui));
             match (r, esc) {
                 (Some(0), false) => {
+                    let remap = |view| {
+                        if let crate::config::ViewMode::Custom(index) = view {
+                            editor.original.iter().position(|old| *old == Some(index))
+                                .map_or(crate::config::ViewMode::Full, crate::config::ViewMode::Custom)
+                        } else { view }
+                    };
                     for panel in &mut app.panels {
                         for tab in &mut panel.tabs {
-                            if let crate::config::ViewMode::Custom(index) = tab.view {
-                                tab.view = editor.original.iter().position(|old| *old == Some(index))
-                                    .map_or(crate::config::ViewMode::Full, crate::config::ViewMode::Custom);
-                            }
+                            tab.view = remap(tab.view);
+                            if let Some(baseline) = &mut tab.mode.baseline { baseline.view = remap(baseline.view); }
                         }
                     }
+                    for mode in &mut app.cfg.view_modes.profiles { mode.view = remap(mode.view); }
                     app.cfg.column_sets = std::mem::take(&mut editor.sets);
                     app.save_config();
+                    false
+                }
+                (Some(_), _) | (_, true) => false,
+                _ => true,
+            }
+        }
+        Dialog::ViewModes(editor) => {
+            let (r, esc) = modal_layout(ctx, "dlg-view-modes", "View Modes", &pal, 670.0, |ui| editor.ui(ui, &app.cfg.column_sets));
+            match (r, esc) {
+                (Some(0), false) => {
+                    app.replace_view_modes(std::mem::take(&mut editor.settings));
                     false
                 }
                 (Some(_), _) | (_, true) => false,
@@ -2586,6 +2603,21 @@ fn options_fields(ui: &mut Ui, cfg: &mut Config, font_error: &mut Option<String>
         ui.label("Additional options");
         egui::CollapsingHeader::new("File rules, refresh and logging").show(ui, |ui| {
             ui.checkbox(&mut cfg.check_for_updates, "Check GitHub for stable updates once a day");
+            egui::CollapsingHeader::new("Mouse, transfer and sound").show(ui, |ui| {
+                ui.checkbox(&mut cfg.single_click_open, "Open files and folders with a single click");
+                ui.checkbox(&mut cfg.confirm_drag_transfer, "Confirm drag-and-drop transfers");
+                ui.checkbox(&mut cfg.preserve_folder_times, "Preserve folder modification times");
+                ui.checkbox(&mut cfg.unbuffered_large_copy, "Bypass the Windows file cache for copies of 64 MiB or more");
+                let sound = ui.label("Operation sound");
+                ui.add(crate::text_edit::field(&mut cfg.operation_sound, 320.0).hint_text("Full path to a WAV file (optional)"))
+                    .labelled_by(sound.id);
+                ui.add_enabled_ui(!cfg.operation_sound.trim().is_empty(), |ui| {
+                    ui.horizontal(|ui| {
+                        ui.label("Play after operations lasting at least");
+                        ui.add(egui::DragValue::new(&mut cfg.operation_sound_seconds).range(0..=3600).suffix(" s"));
+                    });
+                });
+            });
             egui::CollapsingHeader::new("Auto-refresh").show(ui, |ui| {
                 ui.checkbox(&mut cfg.refresh.on_activate, "When switching back to MCommander");
                 ui.horizontal(|ui| {

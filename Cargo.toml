@@ -44,7 +44,7 @@ russh-sftp = "3"
 tokio = { version = "1", features = ["rt-multi-thread", "net", "io-util", "sync", "time"] }
 windows-core = "0.62"
 blake3 = "1"
-fancy-regex = { version = "0.16", default-features = false, features = ["std", "unicode", "perf"] }
+fancy-regex = { version = "0.22", default-features = false, features = ["std", "unicode", "perf"] }
 
 [dependencies.windows]
 version = "0.62"
@@ -78,6 +78,7 @@ features = [
     "Win32_NetworkManagement_IpHelper",
     "Win32_NetworkManagement_Ndis",
     "Win32_Networking_WinHttp",
+    "Win32_Media_Audio",
     "Win32_Graphics_Printing",
     "Win32_Storage_Xps",
     "Win32_UI_Controls_Dialogs",
