@@ -102,6 +102,51 @@ fn ftp_end_to_end() {
 }
 
 #[test]
+fn ftp_list_timezone_is_applied_only_to_list() {
+    let root = fixture();
+    let port = servers::ftp(root.path(), None);
+    let mut params = ConnParams::new(Protocol::Ftp, "127.0.0.1");
+    params.port = port;
+    let state = tempfile::tempdir().unwrap();
+    let trust = trust_in(state.path());
+    let list_date = |params: &ConnParams| {
+        let mut connection = connect(params, &trust).unwrap();
+        connection.list("/").unwrap().into_iter().find(|entry| entry.name == "hello.txt").unwrap().modified.unwrap()
+    };
+    params.ftp_listing = FtpListing::List;
+    let utc = list_date(&params);
+    for (offset, expected) in [(330, utc - Duration::from_secs(19800)), (-90, utc + Duration::from_secs(5400))] {
+        params.ftp_list_utc_offset = offset;
+        assert_eq!(list_date(&params), expected);
+    }
+    params.ftp_listing = FtpListing::Mlsd;
+    params.ftp_list_utc_offset = 0;
+    let utc = list_date(&params);
+    params.ftp_list_utc_offset = 330;
+    assert_eq!(list_date(&params), utc);
+}
+
+#[test]
+fn ftp_custom_list_profile_reads_the_server_and_rejects_an_incomplete_listing() {
+    let root = fixture();
+    std::fs::write(root.path().join("한글 Ⅳ.txt"), b"content").unwrap();
+    let mut params = ConnParams::new(Protocol::Ftp, "127.0.0.1");
+    params.port = servers::ftp(root.path(), None);
+    params.ftp_listing = FtpListing::List;
+    params.ftp_list_pattern = r"(?P<type>[-d])\S+\s+\d+\s+\S+\s+\S+\s+(?P<size>\d+)\s+\S+\s+\S+\s+\S+ (?P<name>.+)".into();
+    let state = tempfile::tempdir().unwrap();
+    let trust = trust_in(state.path());
+    let mut connection = connect(&params, &trust).unwrap();
+    let entries = connection.list("/").unwrap();
+    assert!(entries.iter().any(|entry| entry.name == "한글 Ⅳ.txt" && entry.size == 7));
+    assert!(entries.iter().any(|entry| entry.name == "sub dir" && entry.is_dir));
+
+    params.ftp_list_pattern = params.ftp_list_pattern.replace("(?P<type>[-d])", "(?P<type>-)");
+    let mut connection = connect(&params, &trust).unwrap();
+    assert_eq!(connection.list("/").unwrap_err().kind(), io::ErrorKind::InvalidData);
+}
+
+#[test]
 fn ftps_asks_about_self_signed_certificates() {
     let root = fixture();
     let certs = tempfile::tempdir().unwrap();

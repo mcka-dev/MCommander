@@ -124,9 +124,11 @@ impl PopupItem {
 #[derive(Clone, Copy)]
 pub(crate) enum PopupPlacement {
     Point(Pos2),
+    DirectoryHistory(Pos2),
     Drive(Side),
     Places(Side),
     CommandHistory,
+    PathCompletion,
 }
 
 pub struct PopupMenu {
@@ -159,7 +161,9 @@ pub enum ListingTarget {
     NewTab { activate: bool, filter: Option<FileFilter> },
     History(usize),
     Refresh,
+    Watch,
     Reread,
+    Paired { session: u64, source: Side, old: Location, current: Location },
 }
 
 pub struct FolderRetry {
@@ -179,6 +183,7 @@ pub struct DirSizeScan {
 
 pub enum BgMsg {
     ProfileName(String),
+    PathCompletion { tab: u64, base: PathBuf, draft: String, automatic: bool, choices: Vec<(String, String)> },
     DirSize { scan: Arc<DirSizeScan>, index: usize, name: String, size: Option<u64> },
     DirSizesDone { scan: Arc<DirSizeScan>, error: Option<String> },
     DriveInfo { letter: char, label: Option<String>, space: Option<(u64, u64)> },
@@ -255,6 +260,8 @@ pub struct App {
     pub thumbs: crate::thumbs::ThumbCache,
     pub(crate) content_cache: crate::plugins::content::Cache,
     pub cmdline: String,
+    completing_path: bool,
+    next_completion: Option<bool>,
     pub(crate) focus: MainFocus,
     /// History index and the draft to restore when stepping back past the newest entry.
     pub(crate) cmd_recall: Option<(usize, String)>,
@@ -295,6 +302,8 @@ pub struct App {
     pub drive_extra: HashMap<char, DriveExtra>,
     profile_name: Option<String>,
     drive_requested: HashMap<char, Instant>,
+    frequent_folders: HashMap<String, (String, u64)>,
+    last_counted_folder: [Option<PathBuf>; 2],
     pub bg_tx: Sender<BgMsg>,
     bg_rx: Receiver<BgMsg>,
     watcher: DirWatcher,
@@ -304,8 +313,9 @@ pub struct App {
     pub toast: Option<Toast>,
     pub quick_view: bool,
     pub(crate) sync_change_dir: bool,
-    sync_paused_at: Option<(Side, PathBuf)>,
-    sync_last_missing: Option<PathBuf>,
+    sync_paused_at: Option<(Side, Location)>,
+    sync_last_missing: Option<Location>,
+    sync_generation: u64,
     pub(crate) separate_preview: Option<crate::quick_preview::SeparateWindow>,
     pub(crate) panel_preview: crate::quick_preview::WindowState,
     pub(crate) preview: Option<crate::quick_preview::QuickPreview>,
@@ -331,7 +341,9 @@ pub struct App {
     pub ppp: f32,
     /// Id of the connection attempt in progress (results of others are dropped).
     pub connecting: Option<u64>,
-    pub(crate) startup_paths: VecDeque<(Side, String, bool, bool, bool)>,
+    pub(crate) startup_paths: VecDeque<(Side, String, bool, bool, crate::win::instance::TabOpen)>,
+    pub(crate) instance: Option<crate::win::instance::Registration>,
+    pub(crate) instance_number: u16,
     pub connect_attempt: u64,
     /// Connections stay available even when both panels show other locations.
     pub(crate) remote_drives: Vec<crate::remote_ui::RemoteDrive>,
@@ -364,8 +376,9 @@ impl Standalone {
     }
 }
 
-pub(crate) fn main_window_title() -> String {
-    format!("MCommander (x64) {}", env!("CARGO_PKG_VERSION"))
+pub(crate) fn main_window_title(instance: u16) -> String {
+    let title = format!("MCommander (x64) {}", env!("CARGO_PKG_VERSION"));
+    if instance == 1 { title } else { format!("{title} [{instance}]") }
 }
 
 pub struct Options {
@@ -378,9 +391,12 @@ pub struct Options {
 impl App {
     pub fn new(cc: &eframe::CreationContext<'_>, mut cfg: Config, opts: Options) -> App {
         let ctx = cc.egui_ctx.clone();
-        if !fonts::set_ui_family(&ctx, &cfg.font_family) {
-            cfg.font_family = fonts::DEFAULT_UI_FONT.into();
-            fonts::set_ui_family(&ctx, fonts::DEFAULT_UI_FONT);
+        while let Err(family) = fonts::set_ui_family(&ctx, &cfg.font_family, &cfg.history_settings.font, &cfg.lister_fonts) {
+            if family == cfg.font_family { cfg.font_family = fonts::DEFAULT_UI_FONT.into(); }
+            if family == cfg.history_settings.font { cfg.history_settings.font = "0".into(); }
+            for lister in &mut cfg.lister_fonts {
+                if *lister == family { lister.clear(); }
+            }
         }
         setup_font_style(&ctx, cfg.font_size);
         let hwnd = win::hwnd_of(cc);
@@ -396,15 +412,23 @@ impl App {
                 .enumerate()
                 .map(|(i, p)| {
                     let (sort, view) = pc.tab_layouts.get(&i).copied().unwrap_or((pc.sort, pc.view));
-                    let mut tab = Tab::new(Location::fs(p), sort, view);
+                    let loc = Location::fs(p);
+                    let restore = cfg.refresh.remembers(&loc);
+                    let mut tab = Tab::new(if restore { loc } else { startup_folder() }, sort, view);
+                    tab.directory_sort = cfg.directory_sort;
+                    if let Some(keys) = pc.tab_sort_keys.get(&i) { tab.secondary.clone_from(keys); }
                     tab.ignored = ignored.clone();
-                    tab.locked_name = pc.locked_tabs.get(&i).cloned();
+                    let root = pc.tab_roots.get(&i).map(Location::fs);
+                    if restore && root.as_ref().is_none_or(|root| cfg.refresh.remembers(root)) {
+                        tab.locked_name = pc.locked_tabs.get(&i).cloned();
+                        tab.locked_root = root.filter(|_| tab.locked_name.is_some());
+                    }
                     tab
                 })
                 .collect();
             if let Some(p) = override_path {
                 let i = pc.active_tab.min(tabs.len() - 1);
-                tabs[i] = Tab::new(Location::fs(p), tabs[i].sort, tabs[i].view);
+                tabs[i] = tabs[i].with_layout(Location::fs(p));
                 tabs[i].ignored = ignored.clone();
             }
             let mut panel = Panel::new(tabs.remove(0));
@@ -424,6 +448,8 @@ impl App {
             thumbs: crate::thumbs::ThumbCache::new(ctx.clone()),
             content_cache: Default::default(),
             cmdline: String::new(),
+            completing_path: false,
+            next_completion: None,
             focus: MainFocus::Panel,
             cmd_recall: None,
             pending: Vec::new(),
@@ -458,6 +484,8 @@ impl App {
             drive_extra: HashMap::new(),
             profile_name: None,
             drive_requested: HashMap::new(),
+            frequent_folders: cfg.frequent_folders.iter().map(|(path, count)| (path.to_lowercase(), (path.clone(), *count))).collect(),
+            last_counted_folder: [None, None],
             bg_tx,
             bg_rx,
             update_check: None,
@@ -469,6 +497,7 @@ impl App {
             sync_change_dir: false,
             sync_paused_at: None,
             sync_last_missing: None,
+            sync_generation: 0,
             separate_preview: None,
             panel_preview: Default::default(),
             preview: None,
@@ -491,6 +520,8 @@ impl App {
             ppp: 1.0,
             connecting: None,
             startup_paths: VecDeque::new(),
+            instance: None,
+            instance_number: 1,
             connect_attempt: 0,
             remote_drives: Vec::new(),
             remote_edits: Vec::new(),
@@ -522,6 +553,7 @@ impl App {
                     for parent in parents.chain(std::iter::once(Path::new("C:\\"))) {
                         if tab.go(Location::fs(parent), None, lo, &mut app.zips).is_ok() {
                             tab.locked_name = None;
+                            tab.locked_root = None;
                             break;
                         }
                     }
@@ -532,6 +564,7 @@ impl App {
             app.tab_mut(side).restore_history(&saved);
             app.cfg.directory_history[side.index()] = saved;
         }
+        app.thumbs.configure(&app.cfg.thumbnails, &app.cfg.file);
         app.update_watches();
         app.load_bars();
         if let Some(src) = app.cfg.imported_from.clone().filter(|_| !app.cfg.file.exists()) {
@@ -608,7 +641,7 @@ impl App {
 
     fn promote_standalone_find(&mut self, ctx: &egui::Context) {
         self.standalone = None;
-        ctx.send_viewport_cmd(egui::ViewportCommand::Title(main_window_title()));
+        ctx.send_viewport_cmd(egui::ViewportCommand::Title(main_window_title(self.instance_number)));
     }
 
     pub fn list_opts(&self) -> ListOptions {
@@ -766,6 +799,14 @@ impl App {
         let (tab_id, generation) = request;
         let (listing, resolved) = result;
         let lo = self.list_opts();
+        let pair_valid = match &target {
+            ListingTarget::Paired { session, source, current, .. } => {
+                self.sync_change_dir && self.sync_generation == *session && self.tab(*source).loc == *current
+            }
+            _ => true,
+        };
+        let mut follow = None;
+        let mut pair_failed = false;
         for side in [Side::Left, Side::Right] {
             let panel = &mut self.panels[side.index()];
             let Some(index) = panel.tabs.iter().position(|t| t.id == tab_id) else { continue };
@@ -773,11 +814,17 @@ impl App {
             if tab.listing_generation != generation || tab.loading.as_ref() != Some(&loc) {
                 return; // Cancelled or superseded by another navigation.
             }
+            if !pair_valid || matches!(target, ListingTarget::Paired { .. }) && index != panel.active {
+                tab.loading = None;
+                return;
+            }
             if opts != lo && (loc.fs_path().is_some() || matches!(loc, Location::Remote { .. } | Location::Shell { .. } | Location::Results { origin: Some(_), .. })) {
                 self.spawn_listing(side, index, loc, focus, target);
                 return;
             }
             tab.loading = None;
+            let previous = (self.sync_change_dir && index == panel.active && matches!(target, ListingTarget::Navigate(_) | ListingTarget::History(_)))
+                .then(|| tab.loc.clone());
             let loc = if let Some(alias) = resolved {
                 // Replace a saved path in place so Back cannot land on a second copy.
                 if !matches!(target, ListingTarget::History(_) | ListingTarget::NewTab { .. }) && tab.loc == loc {
@@ -788,8 +835,13 @@ impl App {
             } else {
                 loc
             };
-            let failed = if matches!(target, ListingTarget::Refresh | ListingTarget::Reread) {
-                let error = tab.finish_refresh(listing, lo, &mut self.zips);
+            let failed = if matches!(target, ListingTarget::Refresh | ListingTarget::Reread | ListingTarget::Watch) {
+                let error = if target == ListingTarget::Watch {
+                    tab.finish_refresh_watched(listing, lo, &mut self.zips, &self.cfg.refresh);
+                    None
+                } else {
+                    tab.finish_refresh(listing, lo, &mut self.zips)
+                };
                 if matches!(tab.loc, Location::Network(_)) && tab.cursor == 0
                     && let Some(i) = focus.as_deref().and_then(|name| tab.index_of(name))
                 {
@@ -797,7 +849,7 @@ impl App {
                 }
                 error.filter(|_| target == ListingTarget::Reread)
             } else if let ListingTarget::NewTab { activate, ref filter } = target {
-                let mut new_tab = Tab::new(loc.clone(), tab.sort, tab.view);
+                let mut new_tab = tab.with_layout(loc.clone());
                 new_tab.ignored = self.ignored.clone();
                 match new_tab.finish_go(loc, listing, focus.as_deref(), filter.as_ref()) {
                     Ok(()) => {
@@ -810,15 +862,26 @@ impl App {
                 let result = match &target {
                     ListingTarget::History(pos) => tab.finish_history(*pos, loc, listing, focus.as_deref()),
                     ListingTarget::Navigate(filter) => tab.finish_go(loc, listing, focus.as_deref(), filter.as_ref()),
+                    ListingTarget::Paired { .. } => tab.finish_go(loc, listing, focus.as_deref(), None),
                     _ => unreachable!(),
                 };
                 match result {
-                    Ok(()) => None,
+                    Ok(()) => {
+                        if let Some(previous) = previous.filter(|previous| *previous != tab.loc) {
+                            follow = Some((side, previous, tab.loc.clone()));
+                        }
+                        None
+                    }
+                    Err(_) if matches!(target, ListingTarget::Paired { .. }) => {
+                        pair_failed = true;
+                        None
+                    }
                     Err(e) => {
                         if tab.entries.is_empty() {
                             // Nothing shown yet (startup): fall back to the system drive.
                             let _ = tab.go(Location::fs("C:\\"), None, lo, &mut self.zips);
                             tab.locked_name = None;
+                            tab.locked_root = None;
                         }
                         Some(e)
                     }
@@ -826,7 +889,7 @@ impl App {
             };
             if let Some(e) = failed && self.dialog.is_none() {
                 if panel.tab().id == tab_id {
-                    self.listing_error(side, e, focus.as_deref(), target);
+                    self.listing_error(side, e, focus.as_deref(), target.clone());
                 } else {
                     self.error(e.message);
                 }
@@ -835,6 +898,14 @@ impl App {
             break;
         }
         self.update_watches();
+        if let Some((side, old, current)) = follow {
+            self.sync_folder_change(side, &old, &current);
+        }
+        if pair_failed && let ListingTarget::Paired { source, old, current, .. } = target {
+            self.sync_missing(source, &old, &current);
+        } else if matches!(target, ListingTarget::Paired { .. }) {
+            self.sync_last_missing = None;
+        }
     }
 
     fn listing_error(&mut self, side: Side, error: ListingError, focus: Option<&str>, target: ListingTarget) {
@@ -875,7 +946,7 @@ impl App {
             return;
         }
         let tab = self.tab(side);
-        let mut next = Tab::new(loc.clone(), tab.sort, tab.view);
+        let mut next = tab.with_layout(loc.clone());
         next.ignored = self.ignored.clone();
         match next.go_filtered(loc, focus, self.list_opts(), &mut self.zips, filter.as_ref()) {
             Ok(()) => {
@@ -897,52 +968,66 @@ impl App {
             self.go_filtered_inner(side, loc, focus, filter);
             return;
         }
-        let previous = self.tab(side).loc.fs_path().map(Path::to_owned);
-        let target = loc.fs_path().map(Path::to_owned);
+        let previous = self.tab(side).loc.clone();
+        if previous != loc { self.sync_generation = self.sync_generation.wrapping_add(1); }
         self.go_filtered_inner(side, loc, focus, filter);
-        if let (Some(previous), Some(target)) = (previous, target)
-            && previous != target && self.tab(side).loc.fs_path() == Some(target.as_path())
-        {
+        let target = self.tab(side).loc.clone();
+        if previous != target {
             self.sync_folder_change(side, &previous, &target);
         }
     }
 
-    fn sync_folder_change(&mut self, side: Side, previous: &Path, target: &Path) {
-        use std::path::Component;
+    fn sync_folder_change(&mut self, side: Side, previous: &Location, target: &Location) {
+        use crate::sync_navigation::{Match, below, matching};
         if let Some((paused_side, base)) = &self.sync_paused_at {
-            if *paused_side == side && target != base && target.starts_with(base) { return; }
+            if *paused_side == side && target != base && below(target, base).is_some() { return; }
             self.sync_paused_at = None;
             self.sync_last_missing = None;
             return;
         }
         let other = side.other();
-        let Some(other_path) = self.tab(other).loc.fs_path().map(Path::to_owned) else { return };
         let mode = self.cfg.sync_change_dir_mode;
-        let candidate = if let Ok(relative) = target.strip_prefix(previous) {
-            Some(other_path.join(relative))
-        } else if let Ok(relative) = previous.strip_prefix(target) {
-            let count = relative.components().filter(|component| matches!(component, Component::Normal(_))).count();
-            let peer_parent = other_path.ancestors().nth(count);
-            let mismatch = mode & 4 != 0 && !target.file_name().zip(peer_parent.and_then(Path::file_name))
-                .is_some_and(|(left, right)| left.eq_ignore_ascii_case(right));
-            if mismatch { None } else { peer_parent.map(Path::to_owned) }
-        } else {
-            self.sync_last_missing = None;
-            return;
+        let peer = self.tab(other);
+        let candidate = match matching(previous, target, &peer.loc, mode & 4 != 0) {
+            Match::Candidate(candidate) if !(peer.locked_name.is_some() && peer.locked_root.is_none()) => candidate,
+            Match::Candidate(_) | Match::Missing => return self.sync_missing(side, previous, target),
+            Match::Unrelated => { self.sync_last_missing = None; return; }
         };
-        if let Some(path) = candidate.filter(|path| !self.is_slow(&Location::fs(path)) && path.is_dir()) {
-            self.sync_last_missing = None;
-            self.go_filtered_inner(other, Location::fs(path), None, None);
+        if self.is_slow(&candidate) {
+            let index = self.panels[other.index()].active;
+            let request = ListingTarget::Paired { session: self.sync_generation, source: side, old: previous.clone(), current: target.clone() };
+            self.spawn_listing(other, index, candidate, None, request);
         } else {
-            if mode & 2 != 0 && self.sync_last_missing.as_deref() != Some(target) {
-                self.toast("The other panel has no matching folder.");
+            if let Location::Archive { archive, inner } = &candidate
+                && !inner.is_empty() && !self.zips.get(archive).is_ok_and(|index| {
+                    index.items.iter().any(|entry| entry.is_dir && entry.path == *inner
+                        || entry.path.strip_prefix(inner).is_some_and(|tail| tail.starts_with('/')))
+                })
+            {
+                self.sync_missing(side, previous, target);
+                return;
             }
-            self.sync_last_missing = Some(target.to_owned());
-            if mode & 4 != 0 {
-                self.sync_paused_at = Some((side, previous.to_owned()));
-            } else if mode & 1 == 0 {
-                self.sync_change_dir = false;
+            let opts = self.list_opts();
+            if self.panels[other.index()].tab_mut().go(candidate, None, opts, &mut self.zips).is_err() {
+                self.sync_missing(side, previous, target);
+                return;
             }
+            self.sync_last_missing = None;
+            self.remember_drive(other);
+            self.update_watches();
+        }
+    }
+
+    fn sync_missing(&mut self, side: Side, previous: &Location, target: &Location) {
+        let mode = self.cfg.sync_change_dir_mode;
+        if mode & 2 != 0 && self.sync_last_missing.as_ref() != Some(target) {
+            self.toast("The other panel has no matching folder.");
+        }
+        self.sync_last_missing = Some(target.clone());
+        if mode & 4 != 0 {
+            self.sync_paused_at = Some((side, previous.clone()));
+        } else if mode & 1 == 0 {
+            self.sync_change_dir = false;
         }
     }
 
@@ -954,7 +1039,7 @@ impl App {
         }
         let tab = self.tab(side);
         let network = matches!(loc, Location::Network(_));
-        if tab.locked_name.is_some() && loc != tab.loc && !network {
+        if tab.locked_name.is_some() && tab.locked_root.is_none() && loc != tab.loc && !network {
             self.open_new_tab(side, loc, focus, true, filter);
             return;
         }
@@ -963,8 +1048,8 @@ impl App {
                 self.rename = None;
             }
             let panel = &mut self.panels[side.index()];
-            if panel.tab().locked_name.is_some() && panel.tab().loc != loc {
-                let mut tab = Tab::new(loc.clone(), panel.tab().sort, panel.tab().view);
+            if panel.tab().locked_name.is_some() && panel.tab().locked_root.is_none() && panel.tab().loc != loc {
+                let mut tab = panel.tab().with_layout(loc.clone());
                 tab.ignored = self.ignored.clone();
                 panel.insert_tab_after(panel.active, tab, true);
             }
@@ -1013,7 +1098,9 @@ impl App {
             }
             return;
         }
-        if let Some(e) = self.panels[side.index()].tab_mut().refresh(lo, &mut self.zips)
+        if target == ListingTarget::Watch {
+            self.panels[side.index()].tab_mut().refresh_watched(lo, &mut self.zips, &self.cfg.refresh);
+        } else if let Some(e) = self.panels[side.index()].tab_mut().refresh(lo, &mut self.zips)
             && target == ListingTarget::Reread
         {
             self.listing_error(side, e, None, target);
@@ -1092,6 +1179,16 @@ impl App {
             && let Some(drive) = self.remote_drives.iter_mut().find(|drive| drive.conn.id == conn.id)
         {
             path.clone_into(&mut drive.dirs[side.index()]);
+        }
+        let current = panel.tab().loc.logical_fs_path();
+        let previous = &mut self.last_counted_folder[side.index()];
+        if current != previous.as_deref() {
+            *previous = current.map(Path::to_path_buf);
+            if let Some(path) = current {
+                let path = path.to_string_lossy();
+                let count = &mut self.frequent_folders.entry(path.to_lowercase()).or_insert_with(|| (path.into_owned(), 0)).1;
+                *count = count.saturating_add(1);
+            }
         }
     }
 
@@ -1252,10 +1349,14 @@ impl App {
             }
             (pos as usize, tab.history[pos as usize].clone())
         };
-        if self.tab(side).locked_name.is_some() {
+        if self.tab(side).locked_name.is_some() && self.tab(side).locked_root.is_none() {
             self.go(side, target.1, None);
             return;
         }
+        let previous = self.sync_change_dir.then(|| {
+            self.sync_generation = self.sync_generation.wrapping_add(1);
+            self.tab(side).loc.clone()
+        });
         if self.is_slow(&target.1) {
             // Read in the background; the history is restored afterwards.
             let index = self.panels[side.index()].active;
@@ -1269,7 +1370,14 @@ impl App {
             let focus = tab.loc.parent().filter(|(p, _)| *p == target.1).map(|(_, n)| n);
             self.listing_error(side, e, focus.as_deref(), ListingTarget::History(target.0));
         }
+        self.remember_drive(side);
         self.update_watches();
+        if let Some(previous) = previous {
+            let current = self.tab(side).loc.clone();
+            if current != previous {
+                self.sync_folder_change(side, &previous, &current);
+            }
+        }
     }
 
     /// Full path of an entry on disk; archive members are extracted to a
@@ -1589,6 +1697,27 @@ impl App {
         });
         while let Ok(msg) = self.bg_rx.try_recv() {
             match msg {
+                BgMsg::PathCompletion { tab, base, draft, automatic, choices } => {
+                    self.completing_path = false;
+                    let next = self.next_completion.take();
+                    if self.atab().id == tab && self.atab().loc.logical_fs_path() == Some(base.as_path())
+                        && self.focus == MainFocus::CommandLine && self.cmdline == draft && self.main_input_available()
+                    {
+                        if choices.is_empty() {
+                            if !automatic { self.toast("No matching directories"); }
+                        } else {
+                            let items = choices.into_iter().map(|(label, line)| {
+                                PopupItem::new(label, "", Cmd::ApplyCompletedPath(line))
+                            }).collect();
+                            self.open_popup_with_placement(items, PopupPlacement::PathCompletion, 0);
+                        }
+                    }
+                    if self.focus == MainFocus::CommandLine && self.main_input_available()
+                        && let Some(automatic) = next
+                    {
+                        self.complete_directory_argument(ctx, automatic);
+                    }
+                }
                 BgMsg::ProfileName(name) => {
                     if let Some(popup) = &mut self.popup
                         && let PopupPlacement::Places(side) = popup.placement
@@ -1730,16 +1859,27 @@ impl App {
             self.drives = win::drives();
             self.drives_at = Instant::now();
         }
-        let dirty = self.watcher.poll();
-        if !self.cfg.refresh.foreground_only || ctx.input(|input| input.focused) {
-            for side in [Side::Left, Side::Right] {
-                if dirty[side.index()] && self.rename.as_ref().is_none_or(|r| r.side != side) {
-                    self.refresh(side);
-                }
+        let sides = [Side::Left, Side::Right];
+        let can_refresh = !self.cfg.refresh.foreground_only || ctx.input(|input| input.focused);
+        let ready = sides.map(|side| can_refresh && self.tab(side).loading.is_none() && self.rename.as_ref().is_none_or(|r| r.side != side));
+        let mut refreshed_drive = None;
+        for (side, dirty) in sides.into_iter().zip(self.watcher.poll(ready)) {
+            if !dirty { continue; }
+            if self.cfg.refresh.update_header && let Some(letter) = self.tab(side).loc.drive_letter()
+                && refreshed_drive != Some(letter)
+            {
+                self.invalidate_drive_label(letter);
+                refreshed_drive = Some(letter);
             }
+            self.refresh_panel(side, ListingTarget::Watch);
         }
         self.icons.poll(ctx);
-        self.thumbs.poll(ctx);
+        if let Some(result) = self.thumbs.poll(ctx, self.cfg.thumbnails.memory_mib) {
+            match result {
+                Ok(()) => self.toast("Thumbnail disk cache cleared."),
+            Err(error) => self.toast(format!("Could not clear thumbnail disk cache: {error}")),
+            }
+        }
         for t in &mut self.trees {
             t.poll(ctx);
         }
@@ -2000,6 +2140,18 @@ impl App {
         }
         let mut kc = KeyCtx { editing: self.focus == MainFocus::CommandLine, brief: !self.atab().view.detailed() };
         if !main_input {
+            if self.dialog.is_none() && self.popup.as_ref().is_some_and(|p| matches!(p.placement, PopupPlacement::PathCompletion))
+                && ctx.input(|i| i.events.iter().any(|e| matches!(e, Event::Text(_) | Event::Paste(_)))
+                    || i.key_pressed(Key::Backspace) || i.key_pressed(Key::Delete) || self.cfg.complete_tab == 0 && i.key_pressed(Key::Tab))
+            {
+                self.popup = None;
+                if ctx.input(|i| i.key_pressed(Key::Tab)) {
+                    self.focus = MainFocus::Panel;
+                } else {
+                    self.focus_command_line(ctx);
+                }
+                return;
+            }
             if self.dialog.is_none() && let Some(popup) = &self.popup
                 && matches!(popup.placement, PopupPlacement::CommandHistory)
                 && ctx.input(|i| i.events.iter().any(|e| matches!(e, Event::Text(_) | Event::Paste(_)))
@@ -2049,6 +2201,7 @@ impl App {
         let mut escape = false;
         let quick_open = self.quick.is_some();
         let cmdline_visible = self.cfg.show_cmdline;
+        let ignore_empty_tab = self.cfg.complete_tab == 2;
         let mut open_cmdline_menu = false;
         let mut edit_pending = false;
         let quick_sticky = self.quick.as_ref().is_some_and(|q| q.sticky);
@@ -2063,6 +2216,9 @@ impl App {
                         return true;
                     }
                     let key = *key;
+                    if kc.editing && key == Key::Tab && m.is_none() && ignore_empty_tab {
+                        return false;
+                    }
                     if file_keys && !in_tree && !kc.editing && key != Key::Escape
                         && (!quick_open || key == Key::F2 && m.is_none())
                         && let Some(command) = self.panel_shortcut(key, *m)
@@ -2524,6 +2680,11 @@ impl App {
         }
         self.cmd_recall = None;
         Config::push_history(&mut self.cfg.cmd_history, line);
+        let expanded;
+        let line = if line.contains('%') {
+            expanded = self.expand_command_variables(line);
+            expanded.as_str()
+        } else { line };
         let first = line.split_whitespace().next().unwrap_or("");
         if let Some((_, command)) = self.cfg.aliases.iter().find(|(name, _)| name.eq_ignore_ascii_case(first)) {
             let command = crate::buttonbar::BarButton::command(command);
@@ -2647,29 +2808,46 @@ impl App {
         }
     }
 
-    fn process_startup_paths(&mut self) {
-        while self.dialog.is_none() && self.connecting.is_none()
-            && let Some((side, path, parent, focus_archive, new_tab)) = self.startup_paths.pop_front()
-        {
-            let active = self.active;
-            self.open_startup_path(side, &path, parent, focus_archive, new_tab);
-            self.active = active;
+    pub(crate) fn queue_startup_paths(&mut self, request: crate::win::instance::Navigation) {
+        if let Some(side) = request.side {
+            self.active = side;
+        }
+        let first = if request.source_target { self.active } else { Side::Left };
+        for (side, path) in [first, first.other()].into_iter().zip(request.paths) {
+            if let Some(path) = path {
+                self.startup_paths.push_back((side, path, request.parent, request.focus_archive, request.tab));
+            }
         }
     }
 
-    pub(crate) fn open_startup_path(&mut self, side: Side, input: &str, parent: bool, focus_archive: bool, new_tab: bool) {
+    fn process_startup_paths(&mut self) {
+        while self.dialog.is_none() && self.connecting.is_none() {
+            if let Some((side, path, parent, focus_archive, tab)) = self.startup_paths.pop_front() {
+                let active = self.active;
+                self.open_startup_path(side, &path, parent, focus_archive, tab);
+                self.active = active;
+            } else if let Some(request) = self.instance.as_ref().and_then(|instance| instance.next()) {
+                self.queue_startup_paths(request);
+            } else {
+                break;
+            }
+        }
+    }
+
+    pub(crate) fn open_startup_path(&mut self, side: Side, input: &str, parent: bool, focus_archive: bool, tab: crate::win::instance::TabOpen) {
+        use crate::win::instance::TabOpen::*;
         self.active = side;
         if let Some((command, value)) = input.split_once(':') {
             if command.eq_ignore_ascii_case("FTPOPEN") {
                 if let Some(index) = self.cfg.sites.iter().position(|site| site.name.eq_ignore_ascii_case(value)) {
-                    self.connect_site_at(index, side, Some(new_tab));
+                    self.connect_site_at(index, side, Some(tab));
                 } else {
                     self.error(format!("No saved connection named {value}"));
                 }
                 return;
             }
             if command.eq_ignore_ascii_case("LOADLIST") {
-                self.open_file_list(side, value, true, new_tab);
+                self.open_file_list(side, value, true, tab);
                 return;
             }
         }
@@ -2682,7 +2860,7 @@ impl App {
             input
         };
         if input.contains("://") {
-            if let Err(error) = self.connect_url_at(input, None, side, Some(new_tab)) {
+            if let Err(error) = self.connect_url_at(input, None, side, Some(tab)) {
                 self.error(error);
             }
             return;
@@ -2690,7 +2868,7 @@ impl App {
         let base = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("C:\\"));
         let path = vfs::resolve_input_path(&base, input);
         if !parent && path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("tab")) && path.is_file() {
-            self.load_tab_file(&path, side, new_tab, true);
+            self.load_tab_file(&path, side, tab != Current, true, tab != Background);
             return;
         }
         let mut focus = None;
@@ -2713,14 +2891,15 @@ impl App {
             self.goto_typed_path(side, input);
             return;
         };
-        if new_tab {
-            self.open_new_tab(side, loc, focus.as_deref(), true, None);
+        if tab != Current {
+            self.open_new_tab(side, loc, focus.as_deref(), tab == New, None);
         } else {
             self.go(side, loc, focus.as_deref());
         }
     }
 
-    fn open_file_list(&mut self, side: Side, name: &str, quiet: bool, new_tab: bool) {
+    fn open_file_list(&mut self, side: Side, name: &str, quiet: bool, tab: crate::win::instance::TabOpen) {
+        use crate::win::instance::TabOpen::*;
         let base = self.tab(side).loc.host_dir().unwrap_or_else(|| PathBuf::from("."));
         let file = vfs::resolve_input_path(&base, name);
         match crate::file_list::load(&file, &base) {
@@ -2728,8 +2907,8 @@ impl App {
                 let loc = Location::Results {
                     title: file.file_name().unwrap_or_default().to_string_lossy().into_owned(), items: Arc::new(items), origin: None,
                 };
-                if new_tab {
-                    self.open_new_tab(side, loc, None, true, None);
+                if tab != Current {
+                    self.open_new_tab(side, loc, None, tab == New, None);
                 } else {
                     self.go(side, loc, None);
                 }
@@ -2865,7 +3044,7 @@ impl App {
         self.toast(format!("Marked {count} new item(s). {} name(s) not found.", names.len() - matched.len()));
     }
 
-    fn load_tab_file(&mut self, file: &Path, first: Side, append: bool, both: bool) {
+    fn load_tab_file(&mut self, file: &Path, first: Side, append: bool, both: bool, activate: bool) {
         let ini = match crate::ini::Ini::load_tc(file) {
             Ok(ini) => ini,
             Err(error) => { self.error(format!("{}: {error}", file.display())); return; }
@@ -2890,6 +3069,8 @@ impl App {
                 });
                 let Some(loc) = candidate else { missing.push(settings.path); continue; };
                 let mut tab = Tab::new(loc.clone(), settings.sort, settings.view);
+                tab.secondary = settings.sort_keys;
+                tab.directory_sort = self.cfg.directory_sort;
                 tab.ignored = self.ignored.clone();
                 let slow = self.is_slow(&loc);
                 if !slow && tab.go(loc, None, self.list_opts(), &mut self.zips).is_err() {
@@ -2897,6 +3078,9 @@ impl App {
                     continue;
                 }
                 tab.locked_name = settings.caption.or_else(|| settings.locked.then(String::new));
+                if tab.locked_name.is_some() {
+                    tab.locked_root = settings.root.map(|root| Location::fs(vfs::resolve_input_path(&base, &root)));
+                }
                 if i <= selected { active = tabs.len(); }
                 tabs.push((tab, slow));
             }
@@ -2912,7 +3096,7 @@ impl App {
             let slow: Vec<_> = tabs.iter().enumerate().filter(|(_, (_, slow))| *slow)
                 .map(|(i, (tab, _))| (first_index + i, tab.loc.clone())).collect();
             panel.tabs.extend(tabs.into_iter().map(|(tab, _)| tab));
-            panel.active = first_index + active;
+            if activate { panel.active = first_index + active; }
             for (index, loc) in slow {
                 self.spawn_listing(side, index, loc, None, ListingTarget::Navigate(None));
             }
@@ -2938,6 +3122,11 @@ impl App {
     }
 
     pub fn goto_typed_path(&mut self, side: Side, input: &str) -> bool {
+        let expanded;
+        let input = if input.contains('%') {
+            expanded = self.expand_command_variables(input);
+            expanded.as_str()
+        } else { input };
         let (text, mask) = vfs::split_path_mask(input);
         self.active = side;
         let filter = mask.map(FileFilter::from_mask);
@@ -3105,27 +3294,46 @@ impl App {
         for (side, pc) in [(Side::Left, &mut cfg.left), (Side::Right, &mut cfg.right)] {
             let panel = &self.panels[side.index()];
             if save_directories {
-                let paths: Vec<_> = panel.tabs.iter().map(|tab| match &tab.loc {
+                let paths: Vec<_> = panel.tabs.iter().map(|tab| {
+                    if !cfg.refresh.remembers(&tab.loc) {
+                        return tab.history.iter().take(tab.hist_pos + 1).rev()
+                            .filter(|loc| cfg.refresh.remembers(loc))
+                            .find_map(|loc| loc.logical_fs_path())
+                            .map(|path| path.to_string_lossy().into_owned())
+                            .unwrap_or_else(|| startup_folder().display());
+                    }
+                    match &tab.loc {
                     Location::Fs(p) | Location::FsAlias { path: p, .. } => p.to_string_lossy().into_owned(),
                     // Server connections aren't restored; keep the last local folder.
-                    Location::Remote { .. } | Location::Network(_) | Location::Shell { .. } => Panel::last_local(tab)
-                        .and_then(|l| l.logical_fs_path().map(|p| p.to_string_lossy().into_owned()))
+                    Location::Remote { .. } | Location::Network(_) | Location::Shell { .. } => tab.history
+                        .iter().take(tab.hist_pos + 1).rev().filter(|loc| cfg.refresh.remembers(loc))
+                        .find_map(|loc| loc.logical_fs_path().map(|p| p.to_string_lossy().into_owned()))
                         .unwrap_or_else(|| "C:\\".into()),
                     other => other.host_dir().map(|p| p.to_string_lossy().into_owned()).unwrap_or_else(|| "C:\\".into()),
+                    }
                 }).collect();
                 if save_panels {
                     pc.tab_layouts = panel.tabs.iter().enumerate()
                         .map(|(index, tab)| (index, (tab.sort, tab.view))).collect();
+                    pc.tab_sort_keys = panel.tabs.iter().enumerate().filter(|(_, tab)| !tab.secondary.is_empty())
+                        .map(|(index, tab)| (index, tab.secondary.clone())).collect();
                 } else {
                     pc.tab_layouts.retain(|index, _| {
                         paths.get(*index).is_some_and(|path| pc.tabs.get(*index) == Some(path))
                     });
+                    pc.tab_sort_keys.retain(|index, _| pc.tab_layouts.contains_key(index));
                 }
                 pc.tabs = paths;
                 // Only filesystem tabs are restored at their original location.
                 pc.locked_tabs = panel.tabs.iter().enumerate()
-                    .filter(|(_, t)| t.loc.fs_path().is_some())
+                    .filter(|(_, t)| t.loc.fs_path().is_some() && cfg.refresh.remembers(&t.loc)
+                        && t.locked_root.as_ref().is_none_or(|root| cfg.refresh.remembers(root)))
                     .filter_map(|(i, t)| t.locked_name.clone().map(|name| (i, name)))
+                    .collect();
+                pc.tab_roots = panel.tabs.iter().enumerate()
+                    .filter(|(index, _)| pc.locked_tabs.contains_key(index))
+                    .filter_map(|(index, tab)| Some((index,
+                        tab.locked_root.as_ref()?.logical_fs_path()?.to_string_lossy().into_owned())))
                     .collect();
                 pc.active_tab = panel.active;
             }
@@ -3134,6 +3342,8 @@ impl App {
                     for (index, (saved, tab)) in pc.tabs.iter().zip(&panel.tabs).enumerate() {
                         if tab.loc.logical_fs_path() == Some(Path::new(saved)) {
                             pc.tab_layouts.insert(index, (tab.sort, tab.view));
+                            if tab.secondary.is_empty() { pc.tab_sort_keys.remove(&index); }
+                            else { pc.tab_sort_keys.insert(index, tab.secondary.clone()); }
                         }
                     }
                 }
@@ -3171,13 +3381,7 @@ impl App {
                 self.focus = MainFocus::Panel;
             }
             ActivateTab(panel, index) => {
-                let target = panel.side(side);
-                let panel = &mut self.panels[target.index()];
-                if index < panel.tabs.len() {
-                    panel.active = index;
-                    self.remember_drive(target);
-                    self.update_watches();
-                }
+                self.activate_folder_tab(panel.side(side), index, false);
             }
             Up | Down => {
                 // In the thumbnails grid Up/Down move by a whole row.
@@ -3254,7 +3458,8 @@ impl App {
             }
             Parent => self.go_parent(side),
             Root => {
-                let root = self.atab().loc.root();
+                let tab = self.atab();
+                let root = tab.locked_root.clone().unwrap_or_else(|| tab.loc.root());
                 self.go(side, root, None);
             }
             Reread => {
@@ -3338,7 +3543,7 @@ impl App {
                 }
             }
             GotoPath(p) => {
-                self.goto_typed_path(side, &vfs::expand_env(&p));
+                self.goto_typed_path(side, &p);
             }
             NetworkDrives => {
                 let items = self
@@ -3435,6 +3640,22 @@ impl App {
                     self.atab_mut().resort();
                 }
             }
+            SortSecondary { column, remove_if_present } => {
+                let tab = self.atab_mut();
+                if column == tab.sort.column {
+                    if remove_if_present && !tab.secondary.is_empty() {
+                        tab.sort = tab.secondary.remove(0);
+                    } else if !remove_if_present {
+                        tab.sort.reverse = !tab.sort.reverse;
+                    }
+                } else if let Some(index) = tab.secondary.iter().position(|key| key.column == column) {
+                    if remove_if_present { tab.secondary.remove(index); }
+                    else { tab.secondary[index].reverse = !tab.secondary[index].reverse; }
+                } else {
+                    tab.secondary.push(SortSpec { column, reverse: false });
+                }
+                tab.resort();
+            }
             ReverseSort => {
                 self.atab_mut().sort.reverse ^= true;
                 self.atab_mut().resort();
@@ -3529,7 +3750,7 @@ impl App {
             }
             NewTab => {
                 let t = self.panels[side.index()].tab();
-                let mut nt = Tab::new(t.loc.clone(), t.sort, t.view);
+                let mut nt = t.with_layout(t.loc.clone());
                 nt.ignored = self.ignored.clone();
                 if self.is_slow(&t.loc) || nt.go(t.loc.clone(), None, lo, &mut self.zips).is_err() {
                     // Copy the full snapshot for slow or protected folders.
@@ -3563,11 +3784,10 @@ impl App {
             CurrentTab(action) => self.tab_action(side, self.atab().id, action),
             TabAt(side, id, action) => self.tab_action(side, id, action),
             NextTab | PrevTab => {
-                let p = &mut self.panels[side.index()];
+                let p = &self.panels[side.index()];
                 let n = p.tabs.len();
-                p.active = if cmd == NextTab { (p.active + 1) % n } else { (p.active + n - 1) % n };
-                self.remember_drive(side);
-                self.update_watches();
+                let index = if cmd == NextTab { (p.active + 1) % n } else { (p.active + n - 1) % n };
+                self.activate_folder_tab(side, index, false);
             }
             Select => {
                 let tab = self.atab_mut();
@@ -3887,11 +4107,12 @@ impl App {
             MultiRename | MultiRenamePreset(_) => {
                 let tab = self.atab();
                 let mut items: Vec<(PathBuf, FileEntry)> = Vec::new();
-                if let Some(dir) = tab.loc.fs_path() {
+                if matches!(tab.loc, Location::Fs(_) | Location::FsAlias { .. } | Location::Results { origin: None, .. }) {
                     for i in tab.targets() {
                         let e = tab.entries[i].clone();
-                        let p = e.full_path.clone().unwrap_or_else(|| dir.join(&e.name));
-                        items.push((p, e));
+                        if let Some(path) = tab.loc.child_path(&e) {
+                            items.push((path, e));
+                        }
                     }
                 }
                 if !items.is_empty() || self.rename_undo.is_some() {
@@ -3976,7 +4197,7 @@ impl App {
                 if hotlist_command(command) {
                     self.run_button(ctx, crate::buttonbar::BarButton::command(command), Vec::new());
                 } else if let Some(path) = command.strip_suffix("\\:") {
-                    self.open_startup_path(side, path, true, false, false);
+                    self.open_startup_path(side, path, true, false, crate::win::instance::TabOpen::Current);
                 } else if !command.is_empty() {
                     self.goto_typed_path(side, hotlist_path(command));
                 }
@@ -4037,7 +4258,20 @@ impl App {
                 }
             }
             OpenDesktop => self.exec(ctx, OpenPlace(side, win::places::DESKTOP)),
-            CmdHistory | CmdAddName | CmdAddPath | CmdCopyPath if !self.cfg.show_cmdline => {}
+            CmdHistory | CompletePath | CmdAddName | CmdAddPath | CmdCopyPath | CmdCopyTargetPath if !self.cfg.show_cmdline => {}
+            CompletePath => self.complete_directory_argument(ctx, false),
+            ApplyCompletedPath(line) => {
+                self.cmdline = line;
+                self.cmd_recall = None;
+                self.focus_command_line(ctx);
+                if self.cmdline.ends_with('"') {
+                    let id = egui::Id::unique("cmdline");
+                    let mut state = egui::TextEdit::load_state(ctx, id).unwrap_or_default();
+                    let caret = egui::text::CCursor::new(self.cmdline.chars().count() - 1);
+                    state.cursor.set_char_range(Some(egui::text::CCursorRange::two(caret, caret)));
+                    state.store(ctx, id);
+                }
+            }
             CmdHistory => {
                 self.focus_command_line(ctx);
                 self.open_cmd_history();
@@ -4068,8 +4302,9 @@ impl App {
                     self.focus_command_line(ctx);
                 }
             }
-            CmdCopyPath => {
-                let p = self.atab().loc.display();
+            CmdCopyPath | CmdCopyTargetPath => {
+                let source = if cmd == CmdCopyPath { side } else { side.other() };
+                let p = self.tab(source).loc.display();
                 self.cmdline.push_str(&p);
                 self.cmd_recall = None;
                 self.focus_command_line(ctx);
@@ -4199,7 +4434,7 @@ impl App {
                 let first = side.unwrap_or(self.active);
                 let base = self.atab().loc.host_dir().unwrap_or_else(|| PathBuf::from("."));
                 let path = vfs::resolve_input_path(&base, &name);
-                self.load_tab_file(&path, first, append, side.is_none());
+                self.load_tab_file(&path, first, append, side.is_none(), true);
             }
             SaveTabs { name, side, both } => {
                 let first = side.unwrap_or(self.active);
@@ -4252,7 +4487,7 @@ impl App {
                     Err(error) => self.error(format!("{}: {error}", path.display())),
                 }
             }
-            LoadFileList { name, quiet } => self.open_file_list(side, &name, quiet, false),
+            LoadFileList { name, quiet } => self.open_file_list(side, &name, quiet, crate::win::instance::TabOpen::Current),
             ZipFromList(spec) => self.zip_from_list(side, &spec),
             SelectBySpec(spec) => {
                 let include_dirs = self.cfg.num_plus_selects_dirs;
@@ -4371,12 +4606,13 @@ impl App {
             SyncChangeDir | SetSyncChangeDir(_) => {
                 let enabled = match cmd { SetSyncChangeDir(enabled) => enabled, _ => !self.sync_change_dir };
                 if enabled && [Side::Left, Side::Right].into_iter().any(|side| {
-                    self.tab(side).loc.fs_path().is_none() || self.is_slow(&self.tab(side).loc)
+                    !crate::sync_navigation::supported(&self.tab(side).loc)
                 }) {
-                    self.error("Synchronized navigation requires two local folders.");
+                    self.error("Synchronized navigation requires folders on a disk, network share, archive or server.");
                     return;
                 }
                 self.sync_change_dir = enabled;
+                self.sync_generation = self.sync_generation.wrapping_add(1);
                 self.sync_paused_at = None;
                 self.sync_last_missing = None;
             }
@@ -4408,6 +4644,7 @@ impl App {
                     self.history_step(side, delta);
                 }
             }
+            FrequentFolder(path) => self.go(side, Location::fs(path), None),
         }
     }
 
@@ -5128,6 +5365,7 @@ impl App {
             item("Duplicate this tab", Duplicate),
             item("Rename/Lock tab...", Rename),
             item(if tab.locked_name.is_some() { "Unlock this tab" } else { "Lock this tab" }, ToggleLock),
+            item("Locked, but directory changes allowed", LockWithNavigation),
             PopupItem::separator(),
             item("Copy tab to other panel", CopyToOther),
             PopupItem::separator(),
@@ -5153,6 +5391,19 @@ impl App {
         }
     }
 
+    fn activate_folder_tab(&mut self, side: Side, index: usize, clicked: bool) {
+        let panel = &mut self.panels[side.index()];
+        let Some(tab) = panel.tabs.get(index) else { return };
+        let return_to_root = if panel.active == index { clicked } else { self.cfg.folder_tabs.return_on_switch };
+        let root = tab.locked_root.clone().filter(|root| return_to_root && *root != tab.loc);
+        panel.active = index;
+        if let Some(root) = root {
+            self.go(side, root, None);
+        }
+        self.remember_drive(side);
+        self.update_watches();
+    }
+
     fn tab_action(&mut self, side: Side, id: u64, action: TabAction) {
         use TabAction::*;
         let panel = &mut self.panels[side.index()];
@@ -5167,15 +5418,16 @@ impl App {
                     if save {
                         self.save_tab_file(&path, side, both);
                     } else {
-                        self.load_tab_file(&path, side, both, true);
+                        self.load_tab_file(&path, side, both, true, true);
                     }
                 }
             }
             Activate => {
-                panel.active = index;
                 self.active = side;
                 self.focus = MainFocus::Panel;
                 self.quick = None;
+                self.activate_folder_tab(side, index, true);
+                return;
             }
             Duplicate | CopyToOther => {
                 let loading = tab.loading.as_ref() == Some(&tab.loc);
@@ -5204,6 +5456,15 @@ impl App {
             }
             ToggleLock => {
                 panel.tabs[index].locked_name = tab.locked_name.is_none().then(String::new);
+                panel.tabs[index].locked_root = None;
+                return;
+            }
+            LockWithNavigation => {
+                let tab = &mut panel.tabs[index];
+                if tab.locked_root.is_none() {
+                    tab.locked_name.get_or_insert_with(String::new);
+                    tab.locked_root = Some(tab.loc.clone());
+                }
                 return;
             }
             Close => {
@@ -5491,8 +5752,31 @@ impl App {
             .collect();
         if !settings.newest_first { items.reverse(); }
         let selected = items.iter().position(|item| item.checked).unwrap_or(0);
+        if settings.show_frequent && !self.frequent_folders.is_empty() {
+            let mut folders = self.ranked_folders(if all { usize::MAX } else { settings.frequent_shown });
+            if settings.most_used_last { folders.reverse(); }
+            items.push(PopupItem::separator());
+            items.extend(folders.into_iter().map(|(path, count)| {
+                PopupItem::new(path, count.to_string(), Cmd::FrequentFolder(PathBuf::from(path)))
+            }));
+        }
         let anchor = self.ctx_clone().pointer_latest_pos().unwrap_or(Pos2::new(30.0, 100.0));
-        self.open_popup_with_placement(items, PopupPlacement::Point(anchor), selected);
+        self.open_popup_with_placement(items, PopupPlacement::DirectoryHistory(anchor), selected);
+    }
+
+    fn ranked_folders(&self, limit: usize) -> Vec<&(String, u64)> {
+        let mut folders: Vec<_> = self.frequent_folders.values().collect();
+        folders.sort_unstable_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        folders.truncate(limit);
+        folders
+    }
+
+    pub(crate) fn snapshot_frequent_folders(&self, limit: usize) -> Vec<(String, u64)> {
+        self.ranked_folders(limit).into_iter().cloned().collect()
+    }
+
+    pub(crate) fn clear_frequent_folders(&mut self) {
+        self.frequent_folders.clear();
     }
 
     pub(crate) fn snapshot_directory_history(&self, settings: &crate::config::HistorySettings) -> [Vec<(String, bool)>; 2] {
@@ -5551,6 +5835,59 @@ impl App {
         }
         let selected = self.cmd_recall.as_ref().map_or(0, |(index, _)| *index).min(items.len() - 1);
         self.open_popup_with_placement(items, PopupPlacement::CommandHistory, selected);
+    }
+
+    pub(crate) fn complete_directory_argument(&mut self, ctx: &egui::Context, automatic: bool) {
+        if automatic && (!self.cfg.auto_complete_paths || !crate::path_completion::supports_automatic(&self.cmdline)) {
+            return;
+        }
+        if self.completing_path {
+            self.next_completion = Some(self.next_completion.unwrap_or(true) && automatic);
+            return;
+        }
+        let Some(base) = self.atab().loc.logical_fs_path().map(Path::to_path_buf) else { return };
+        let tab = self.atab().id;
+        let draft = self.cmdline.clone();
+        let input = self.expand_command_variables(&draft);
+        let tx = self.bg_tx.clone();
+        let ctx = ctx.clone();
+        self.completing_path = true;
+        std::thread::spawn(move || {
+            let choices = crate::path_completion::directories(&base, &input, automatic);
+            let _ = tx.send(BgMsg::PathCompletion { tab, base, draft, automatic, choices });
+            ctx.request_repaint();
+        });
+    }
+
+    fn expand_command_variables(&self, input: &str) -> String {
+        vfs::expand_env_with(input, |name| {
+            if name.eq_ignore_ascii_case("COMMANDER_INI") {
+                return Some(self.cfg.file.to_string_lossy().into_owned());
+            }
+            if name.eq_ignore_ascii_case("COMMANDER_INI_PATH") {
+                return self.cfg.file.parent().map(|path| path.to_string_lossy().into_owned());
+            }
+            if name.eq_ignore_ascii_case("COMMANDER_INSTANCE") {
+                return Some(self.instance_number.to_string());
+            }
+            if name.eq_ignore_ascii_case("COMMANDER_OPEN") {
+                return Some("cmdline".into());
+            }
+            if name.eq_ignore_ascii_case("COMMANDER_SESSIONNAME") {
+                return win::file_operation::process_elevated().map(|elevated| if elevated { "admin" } else { "user" }.into());
+            }
+            if name.eq_ignore_ascii_case("COMMANDER_EXE") || name.eq_ignore_ascii_case("COMMANDER_PATH")
+                || name.eq_ignore_ascii_case("COMMANDER_DRIVE")
+            {
+                let executable = std::env::current_exe().ok()?;
+                let path = if name.eq_ignore_ascii_case("COMMANDER_DRIVE") { vfs::root_of(&executable) }
+                    else if name.eq_ignore_ascii_case("COMMANDER_PATH") { executable.parent()?.to_path_buf() }
+                    else { executable };
+                let value = path.to_string_lossy();
+                return Some(if name.eq_ignore_ascii_case("COMMANDER_DRIVE") { value.trim_end_matches('\\').to_owned() } else { value.into_owned() });
+            }
+            std::env::var(name).ok()
+        })
     }
 
     /// Explorer's context menu for the selection (or the item under the
@@ -6356,6 +6693,9 @@ impl eframe::App for App {
             if self.standalone.is_none() && self.cfg.history_settings.save {
                 self.cfg.directory_history = self.snapshot_directory_history(&self.cfg.history_settings);
             }
+            if self.standalone.is_none() && self.cfg.history_settings.save_frequent {
+                self.cfg.frequent_folders = self.snapshot_frequent_folders(self.cfg.history_settings.frequent_stored);
+            }
             self.save_config();
         }
     }
@@ -6376,8 +6716,11 @@ impl eframe::App for App {
 
 // ---- free helpers ------------------------------------------------------------------------
 
-// A metadata denial must reach the same listing check as Enter on a directory.
-fn shell_location(input: &str) -> Option<Location> {
+fn startup_folder() -> Location {
+    Location::fs(std::env::var_os("USERPROFILE").map_or_else(|| PathBuf::from("C:\\"), PathBuf::from))
+}
+
+pub(crate) fn shell_location(input: &str) -> Option<Location> {
     let input = input.trim().trim_matches('"');
     let label = input.strip_prefix("shell:").or_else(|| input.strip_prefix("::{"))?;
     if label.is_empty() { return None; }

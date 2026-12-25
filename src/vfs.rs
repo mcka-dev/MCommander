@@ -9,6 +9,8 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::SystemTime;
 
+mod date_variable;
+
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum Location {
     /// A directory on a local or UNC file system.
@@ -350,6 +352,16 @@ pub(crate) fn is_wsl_host(host: &str) -> bool {
     host.eq_ignore_ascii_case("wsl.localhost") || host.eq_ignore_ascii_case("wsl$")
 }
 
+/// A single Windows file name, without a path prefix or DOS device alias.
+pub(crate) fn valid_file_name(name: &str) -> bool {
+    let stem = name.split('.').next().unwrap_or("").trim_end().to_ascii_uppercase();
+    let device = matches!(stem.as_str(), "CON" | "NUL" | "PRN" | "AUX" | "CONIN$" | "CONOUT$")
+        || stem.strip_prefix("COM").or_else(|| stem.strip_prefix("LPT"))
+            .is_some_and(|number| matches!(number, "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "¹" | "²" | "³"));
+    !device && !name.ends_with(['.', ' ']) && !name.contains(['\\', '/', ':', '*', '?', '"', '<', '>', '|'])
+        && !name.chars().any(|ch| ch < ' ') && matches!(Path::new(name).components().next(), Some(std::path::Component::Normal(_)))
+}
+
 /// Splits a UNC path into a computer name and the part below that computer.
 pub fn unc_parts(path: &str) -> Option<(&str, &str)> {
     let rest = path.strip_prefix(r"\\")?.trim_matches('\\');
@@ -549,12 +561,38 @@ impl Default for SortSpec {
 /// unless sorting by date/size.
 #[cfg(test)]
 pub fn sort_entries(entries: &mut [FileEntry], spec: SortSpec) {
-    sort_with_secondary(entries, spec, &[]);
+    sort_with_secondary(entries, spec, &[], DirectorySort::default());
 }
 
-pub fn sort_with_secondary(entries: &mut [FileEntry], spec: SortSpec, secondary: &[SortSpec]) {
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum DirectorySort {
+    Name,
+    #[default]
+    Panel,
+    PanelWithExtension,
+}
+
+impl DirectorySort {
+    pub fn read(ini: &crate::ini::Ini, current: Self) -> Self {
+        let section = "Configuration";
+        if ini.get_bool(section, "SortDirsByName", current == Self::Name) {
+            Self::Name
+        } else if ini.get_bool(section, "SortDirExt", current == Self::PanelWithExtension) {
+            Self::PanelWithExtension
+        } else {
+            Self::Panel
+        }
+    }
+
+    pub fn write(self, ini: &mut crate::ini::Ini) {
+        ini.set("Configuration", "SortDirsByName", u8::from(self == Self::Name));
+        ini.set("Configuration", "SortDirExt", u8::from(self == Self::PanelWithExtension));
+    }
+}
+
+pub(crate) fn sort_with_secondary(entries: &mut [FileEntry], spec: SortSpec, secondary: &[SortSpec], directories: DirectorySort) {
     use std::cmp::Ordering;
-    if spec.column == SortColumn::Unsorted {
+    if spec.column == SortColumn::Unsorted && directories != DirectorySort::Name {
         return;
     }
     let by_name = |a: &FileEntry, b: &FileEntry| format::natural_cmp(a.name_shown(), b.name_shown());
@@ -565,9 +603,17 @@ pub fn sort_with_secondary(entries: &mut [FileEntry], spec: SortSpec, secondary:
         if a.is_dir != b.is_dir {
             return if a.is_dir { Ordering::Less } else { Ordering::Greater };
         }
+        if a.is_dir && directories == DirectorySort::Name {
+            return by_name(a, b);
+        }
+        if spec.column == SortColumn::Unsorted {
+            return Ordering::Equal;
+        }
         for key in std::iter::once(&spec).chain(secondary) {
             let ord = match key.column {
                 SortColumn::Name => by_name(a, b),
+                SortColumn::Ext if a.is_dir && directories == DirectorySort::PanelWithExtension =>
+                    format::natural_cmp(format::split_ext(&a.name, false).1, format::split_ext(&b.name, false).1),
                 SortColumn::Ext if a.is_dir => by_name(a, b),
                 SortColumn::Ext => format::natural_cmp(a.ext(), b.ext()),
                 SortColumn::Size if a.is_dir && a.dir_size.is_none() && b.dir_size.is_none() => by_name(a, b),
@@ -963,6 +1009,10 @@ pub fn clean_path(p: &Path) -> PathBuf {
 
 /// Expands `%VAR%` references.
 pub fn expand_env(s: &str) -> String {
+    expand_env_with(s, |name| std::env::var(name).ok())
+}
+
+pub(crate) fn expand_env_with(s: &str, mut resolve: impl FnMut(&str) -> Option<String>) -> String {
     let mut out = String::new();
     let mut rest = s;
     while let Some(start) = rest.find('%') {
@@ -971,8 +1021,13 @@ pub fn expand_env(s: &str) -> String {
         match after.find('%') {
             Some(end) => {
                 let name = &after[..end];
-                match std::env::var(name) {
-                    Ok(v) if !name.is_empty() => out.push_str(&v),
+                let value = if let Some((variable, spec)) = name.split_once(":~") {
+                    resolve_env_variable(variable, &mut resolve).and_then(|value| slice_env_value(&value, spec))
+                } else {
+                    resolve_env_variable(name, &mut resolve)
+                };
+                match value {
+                    Some(v) => out.push_str(&v),
                     _ => {
                         out.push('%');
                         out.push_str(name);
@@ -991,9 +1046,44 @@ pub fn expand_env(s: &str) -> String {
     out
 }
 
+fn resolve_env_variable(name: &str, resolve: &mut impl FnMut(&str) -> Option<String>) -> Option<String> {
+    if let Some(date) = name.strip_prefix("$DATE").filter(|spec| spec.is_empty() || spec.starts_with([':', '+', '-'])) {
+        date_variable::format(date, chrono::Local::now().naive_local())
+    } else if let Some(folder) = name.strip_prefix('$').filter(|name| !name.is_empty()) {
+        crate::win::places::folder_variable(folder).or_else(|| resolve(name))
+    } else if !name.is_empty() {
+        resolve(name)
+    } else {
+        None
+    }
+}
+
+fn slice_env_value(value: &str, spec: &str) -> Option<String> {
+    let (start, length) = spec.split_once(',').map_or((spec, None), |(start, length)| (start, Some(length)));
+    let count = value.chars().count() as isize;
+    let start = start.parse::<isize>().ok()?;
+    let start = if start < 0 { count.saturating_add(start) } else { start }.clamp(0, count);
+    let end = if let Some(length) = length {
+        let length = length.parse::<isize>().ok()?;
+        if length < 0 { count.saturating_add(length) } else { start.saturating_add(length) }
+    } else { count }.clamp(start, count);
+    Some(value.chars().skip(start as usize).take((end - start) as usize).collect())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn command_variables_expand_substrings_without_splitting_unicode_and_resolve_known_folders() {
+        let resolve = |name: &str| (name == "MC_TEST").then(|| "a한Ⅳ😀z".into());
+        assert_eq!(expand_env_with("%MC_TEST:~1,3%/%MC_TEST:~-2%/%MC_TEST:~0,-2%", resolve), "한Ⅳ😀/😀z/a한Ⅳ");
+        assert_eq!(expand_env_with("%MC_TEST:~9,2%/%MC_TEST:~x%/%UNKNOWN%", resolve), "/%MC_TEST:~x%/%UNKNOWN%");
+        let downloads = crate::win::places::folder_path(&windows::Win32::UI::Shell::FOLDERID_Downloads).unwrap();
+        assert_eq!(expand_env("%$Downloads%"), downloads.to_string_lossy());
+        assert_eq!(expand_env("%${374DE290-123F-4565-9164-39C4925E467B}%"), downloads.to_string_lossy());
+        assert_eq!(expand_env("%$PERSONAL%"), expand_env("%$Documents%"));
+    }
 
     #[test]
     fn both_wsl_aliases_use_the_linux_location_as_the_distro_parent() {

@@ -11,7 +11,7 @@ use crate::vfs::FileEntry;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::File;
 use std::io::{self, BufReader, Read, Write};
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 use std::sync::{Mutex, atomic::{AtomicBool, Ordering}};
 use std::time::SystemTime;
 use zip::write::SimpleFileOptions;
@@ -694,13 +694,7 @@ pub fn safe_join(dest: &Path, rel: &str) -> Option<PathBuf> {
     let rel = normalize_inner(rel)?;
     let mut out = dest.to_path_buf();
     for part in rel.split('/') {
-        let comp = Path::new(part);
-        let stem = part.split('.').next()?.trim_end().to_ascii_uppercase();
-        let device = matches!(stem.as_str(), "CON" | "NUL" | "PRN" | "AUX" | "CONIN$" | "CONOUT$")
-            || stem.strip_prefix("COM").or_else(|| stem.strip_prefix("LPT"))
-                .is_some_and(|n| matches!(n, "1"|"2"|"3"|"4"|"5"|"6"|"7"|"8"|"9"|"¹"|"²"|"³"));
-        if device || part.chars().any(|c| c < ' ') || part.contains([':', '*', '?', '"', '<', '>', '|']) || part.ends_with(['.', ' '])
-            || comp.components().count() != 1 || !matches!(comp.components().next(), Some(Component::Normal(_))) {
+        if !crate::vfs::valid_file_name(part) {
             return None;
         }
         out.push(part);

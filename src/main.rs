@@ -32,6 +32,9 @@ mod operation_log;
 mod ops;
 mod paint_icons;
 mod panel;
+mod panel_format;
+mod path_completion;
+mod sync_navigation;
 mod quick_preview;
 mod params;
 mod plugins;
@@ -68,6 +71,7 @@ use panel::Side;
 use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::sync::OnceLock;
+use win::instance::{Navigation, Profile, TabOpen};
 
 /// The egui context, for background threads that need to request repaints.
 pub static CTX: OnceLock<egui::Context> = OnceLock::new();
@@ -85,6 +89,10 @@ fn usage() -> &'static str {
      /P             open the parent and focus the supplied name\n\
      /P=L or /P=R   select the active panel\n\
      /T             open paths in new tabs\n\
+     /B             open background tabs in an existing instance\n\
+     /O             pass paths to an existing instance when available\n\
+     /O0            pass paths only if an existing instance is running\n\
+     /N             start a new window\n\
      /S             interpret left and right as source and target\n\
      /S=C|F|L|S    start Compare, Find Files, Lister or Synchronize directly\n\
      /M=0|1|2       set light, system or dark mode\n\
@@ -176,13 +184,22 @@ struct Startup {
     size: Option<[f32; 2]>,
     parent: bool,
     focus_archive: bool,
-    tabs: bool,
+    tab: TabOpen,
+    instance: InstanceMode,
     source_target: bool,
     side: Option<Side>,
     theme: Option<config::ThemeMode>,
     ftp_file: Option<PathBuf>,
     delay: u64,
     tool: Option<(app::Standalone, String)>,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum InstanceMode {
+    #[default]
+    New,
+    Reuse,
+    RunningOnly,
 }
 
 fn parse_args(args: impl IntoIterator<Item = String>) -> Result<(Options, Startup), String> {
@@ -210,7 +227,13 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> Result<(Options, Startu
         } else if lower == "/p" {
             start.parent = true;
         } else if lower == "/t" || lower == "/b" {
-            start.tabs = true;
+            start.tab = if lower == "/t" { TabOpen::New } else { TabOpen::Background };
+        } else if matches!(lower.as_str(), "/n" | "/o" | "/o0") {
+            start.instance = match lower.as_str() {
+                "/o" => InstanceMode::Reuse,
+                "/o0" => InstanceMode::RunningOnly,
+                _ => InstanceMode::New,
+            };
         } else if lower == "/s" {
             start.source_target = true;
         } else if lower.starts_with("/s=") {
@@ -246,9 +269,7 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> Result<(Options, Startu
                 opts.steps.push_back(parse_step(tok).ok_or_else(|| format!("unknown key step: {tok}"))?);
             }
         } else if arg.starts_with('-') || arg.starts_with('/') && !arg.starts_with("//") {
-            if !matches!(lower.as_str(), "/n" | "/o") {
-                return Err(format!("Unsupported startup option: {arg}"));
-            }
+            return Err(format!("Unsupported startup option: {arg}"));
         } else {
             positional.push(arg);
         }
@@ -270,6 +291,20 @@ fn window_icon() -> Option<egui::IconData> {
     let img = image::load_from_memory(ICON_PNG).ok()?.into_rgba8();
     let (width, height) = img.dimensions();
     Some(egui::IconData { rgba: img.into_raw(), width, height })
+}
+
+fn forwarding_path(base: &std::path::Path, input: &str) -> String {
+    let input = input.trim().trim_matches('"');
+    if input.is_empty() || input.contains("://") || app::shell_location(input).is_some() {
+        return input.to_owned();
+    }
+    if let Some((command, value)) = input.split_once(':') {
+        if command.eq_ignore_ascii_case("FTPOPEN") { return input.to_owned(); }
+        if command.eq_ignore_ascii_case("LOADLIST") {
+            return format!("LOADLIST:{}", vfs::resolve_input_path(base, value).display());
+        }
+    }
+    vfs::resolve_input_path(base, input).to_string_lossy().into_owned()
 }
 
 fn main() -> eframe::Result {
@@ -297,6 +332,28 @@ fn main() -> eframe::Result {
     if start.delay > 0 {
         std::thread::sleep(std::time::Duration::from_secs(start.delay));
     }
+    let paths = [opts.left.take(), opts.right.take()];
+    let profile = start.tool.is_none().then(|| Profile::new(&opts.config, start.ftp_file.as_deref()));
+    let may_forward = profile.is_some() && start.instance != InstanceMode::New && opts.steps.is_empty();
+    let startup_lock = match profile.as_ref().map(Profile::lock).transpose() {
+        Ok(lock) => lock,
+        Err(error) if may_forward => { startup_message(&error); return Ok(()); }
+        Err(_) => None,
+    };
+    let mut request = Navigation {
+        paths: [None, None], parent: start.parent, focus_archive: start.focus_archive,
+        source_target: start.source_target, side: start.side, tab: start.tab,
+    };
+    if may_forward && let Some(profile) = &profile {
+        let base = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("C:\\"));
+        request.paths = paths.each_ref().map(|path| path.as_ref().map(|path| forwarding_path(&base, path)));
+        match profile.forward(&request) {
+            Ok(true) => return Ok(()),
+            Ok(false) if start.instance == InstanceMode::RunningOnly => return Ok(()),
+            Ok(false) => {}
+            Err(error) => { startup_message(&error); return Ok(()); }
+        }
+    }
     let mut cfg = config::Config::load(opts.config.clone());
     if let Some(file) = &start.ftp_file {
         let file = std::env::current_dir().map_or_else(|_| file.clone(), |base| vfs::resolve_input_path(&base, &file.to_string_lossy()));
@@ -310,12 +367,15 @@ fn main() -> eframe::Result {
     }
     let active = start.side.unwrap_or(if cfg.active_right { Side::Right } else { Side::Left });
     cfg.active_right = active == Side::Right;
-    let paths = [opts.left.take(), opts.right.take()];
+    request.paths = paths;
+    if request.tab == TabOpen::Background { request.tab = TabOpen::New; }
     let size = start.size;
     let saved = cfg.window.filter(|_| size.is_none());
     let center = saved.is_none();
     let maximized = cfg.maximized && size.is_none();
-    let title = start.tool.as_ref().map_or_else(app::main_window_title, |(tool, _)| tool.title().to_owned());
+    let instance_number = win::instance::Number::claim();
+    let number = instance_number.as_ref().map_or(1, win::instance::Number::get);
+    let title = start.tool.as_ref().map_or_else(|| app::main_window_title(number), |(tool, _)| tool.title().to_owned());
     let mut viewport = egui::ViewportBuilder::default()
         .with_title(title)
         .with_app_id("MCommander")
@@ -341,17 +401,19 @@ fn main() -> eframe::Result {
             }
             let _ = CTX.set(cc.egui_ctx.clone());
             let mut app = app::App::new(cc, cfg, opts);
+            app.instance_number = number;
             if let Some((tool, arguments)) = start.tool {
-                app.start_standalone(&cc.egui_ctx, tool, paths, &arguments);
-                return Ok(Box::new(app));
-            }
-            let first = if start.source_target { active } else { Side::Left };
-            for (side, path) in [first, first.other()].into_iter().zip(paths) {
-                if let Some(path) = path {
-                    app.startup_paths.push_back((side, path, start.parent, start.focus_archive, start.tabs));
+                app.start_standalone(&cc.egui_ctx, tool, request.paths, &arguments);
+            } else {
+                if let (Some(hwnd), Some(profile)) = (app.hwnd, profile) {
+                    match win::instance::Registration::new(hwnd, profile, cc.egui_ctx.clone()) {
+                        Ok(registration) => app.instance = Some(registration),
+                        Err(error) => app.toast(format!("Could not register this window for /O: {error}")),
+                    }
                 }
+                app.queue_startup_paths(request);
             }
-            app.active = active;
+            drop(startup_lock);
             Ok(Box::new(app))
         }),
     )
@@ -374,13 +436,29 @@ mod tests {
         let (opts, start) = parse_args(args.map(str::to_owned)).unwrap();
         assert_eq!(opts.left.as_deref(), Some("FTPOPEN:work"));
         assert_eq!(opts.right.as_deref(), Some("D:\\data files"));
-        assert!(start.tabs && start.source_target && start.focus_archive && start.parent);
+        assert_eq!(start.tab, TabOpen::New);
+        assert!(start.source_target && start.focus_archive && start.parent);
         assert_eq!(start.side, Some(Side::Right));
         assert_eq!(start.theme, Some(config::ThemeMode::Dark));
         assert_eq!(start.ftp_file, Some(PathBuf::from("ftp profile.ini")));
         assert_eq!(start.delay, 5);
         assert!(parse_args(["/D=-1".to_owned()]).is_err());
         assert!(parse_args(["/unexpected=bad".to_owned()]).is_err());
+    }
+
+    #[test]
+    fn parses_instance_selection_and_resolves_paths_for_the_receiving_process() {
+        for (args, mode) in [(["/N", "/O"], InstanceMode::Reuse), (["/O", "/N"], InstanceMode::New),
+            (["/n", "/o0"], InstanceMode::RunningOnly)] {
+            let (_, start) = parse_args(args.map(str::to_owned)).unwrap();
+            assert_eq!(start.instance, mode);
+        }
+        let (_, start) = parse_args(["/O", "/B"].map(str::to_owned)).unwrap();
+        assert_eq!(start.tab, TabOpen::Background);
+        let base = std::path::Path::new(r"E:\work");
+        assert_eq!(forwarding_path(base, r"relative\한글"), r"E:\work\relative\한글");
+        assert_eq!(forwarding_path(base, "LOADLIST:names.txt"), r"LOADLIST:E:\work\names.txt");
+        assert_eq!(forwarding_path(base, "FTPOPEN:Archive Server"), "FTPOPEN:Archive Server");
     }
 
     #[test]

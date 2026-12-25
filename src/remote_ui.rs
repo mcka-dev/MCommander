@@ -10,6 +10,7 @@ use crate::panel::{FileFilter, Panel, Side};
 use crate::remote::sites::{self, Site};
 use crate::remote::{self, CertInfo, ConnParams, ConnectError, Connection, HostKeyInfo, Protocol, RemoteFs, Secret, Trust, TrustStore};
 use crate::vfs::Location;
+use crate::win::instance::TabOpen;
 use egui::{Context, RichText};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -30,7 +31,7 @@ pub struct ConnectRequest {
     /// Made with Ctrl+N (offer to save it when disconnecting).
     pub adhoc: bool,
     pub filter: Option<FileFilter>,
-    pub(crate) startup: Option<bool>,
+    pub(crate) startup: Option<TabOpen>,
 }
 
 /// What to do once a server file has been downloaded to a temporary folder.
@@ -78,6 +79,11 @@ pub struct SiteEdit {
     pub save_password: bool,
     pub dir: String,
     pub passive: bool,
+    pub ftp_listing: remote::FtpListing,
+    pub ftp_list_utc_offset: i16,
+    pub ftp_list_pattern: String,
+    pub ftp_list_sample: String,
+    pub ftp_list_preview: Option<Result<String, String>>,
     pub timeout_seconds: u16,
     pub transfer_mode: remote::TransferMode,
     pub ascii_masks: String,
@@ -108,6 +114,11 @@ impl SiteEdit {
             save_password: site.save_password,
             dir: p.remote_dir.clone(),
             passive: p.passive,
+            ftp_listing: p.ftp_listing,
+            ftp_list_utc_offset: p.ftp_list_utc_offset,
+            ftp_list_pattern: p.ftp_list_pattern.clone(),
+            ftp_list_sample: String::new(),
+            ftp_list_preview: None,
             timeout_seconds: p.timeout_seconds,
             transfer_mode: p.transfer_mode,
             ascii_masks: p.ascii_masks.clone(),
@@ -138,6 +149,12 @@ impl SiteEdit {
         p.user = if self.anonymous && p.protocol.is_ftp() { String::new() } else { self.user.trim().to_string() };
         p.remote_dir = self.dir.trim().to_string();
         p.passive = self.passive;
+        p.ftp_listing = self.ftp_listing;
+        p.ftp_list_utc_offset = self.ftp_list_utc_offset;
+        if p.protocol.is_ftp() {
+            remote::ftp_listing::Pattern::compile(&self.ftp_list_pattern).map_err(|error| error.to_string())?;
+        }
+        p.ftp_list_pattern.clone_from(&self.ftp_list_pattern);
         p.timeout_seconds = self.timeout_seconds;
         p.transfer_mode = self.transfer_mode;
         p.ascii_masks.clone_from(&self.ascii_masks);
@@ -204,8 +221,9 @@ impl App {
                 });
                 let loc = Location::Remote { conn, path: home };
                 match req.startup {
-                    Some(true) => self.open_new_tab(req.side, loc, None, true, req.filter),
-                    Some(false) => self.go_filtered(req.side, loc, None, req.filter),
+                    Some(TabOpen::New) => self.open_new_tab(req.side, loc, None, true, req.filter),
+                    Some(TabOpen::Background) => self.open_new_tab(req.side, loc, None, false, req.filter),
+                    Some(TabOpen::Current) => self.go_filtered(req.side, loc, None, req.filter),
                     None => {
                         self.active = req.side;
                         self.go_filtered(req.side, loc, None, req.filter);
@@ -226,7 +244,7 @@ impl App {
         self.connect_site_at(index, self.active, None);
     }
 
-    pub(crate) fn connect_site_at(&mut self, index: usize, side: Side, startup: Option<bool>) {
+    pub(crate) fn connect_site_at(&mut self, index: usize, side: Side, startup: Option<TabOpen>) {
         let Some(site) = self.cfg.sites.get(index) else { return };
         let req = ConnectRequest {
             side,
@@ -246,7 +264,7 @@ impl App {
         self.connect_url_at(text, filter, self.active, None)
     }
 
-    pub(crate) fn connect_url_at(&mut self, text: &str, filter: Option<FileFilter>, side: Side, startup: Option<bool>) -> Result<(), String> {
+    pub(crate) fn connect_url_at(&mut self, text: &str, filter: Option<FileFilter>, side: Side, startup: Option<TabOpen>) -> Result<(), String> {
         let params = remote::parse_url(text)?;
         let text = text.trim();
         let address = text.split_once("://").map_or(text, |(_, address)| address);
@@ -305,6 +323,7 @@ impl App {
                 }
                 let back = Panel::last_local(tab).unwrap_or_else(|| Location::fs(&home));
                 tab.locked_name = None;
+                tab.locked_root = None;
                 if i == active {
                     self.go(s, back.clone(), None);
                 } else {
@@ -830,12 +849,55 @@ fn site_form(ui: &mut egui::Ui, st: &mut SiteEdit, first: bool) -> Option<usize>
             ui.label("");
             ui.checkbox(&mut st.passive, "Passive mode for transfers (like a web browser)");
             ui.end_row();
+            ui.label("Directory listing:");
+            egui::ComboBox::from_id_salt("ftp-listing").selected_text(st.ftp_listing.label())
+                .show_ui(ui, |ui| {
+                    use remote::FtpListing::{Auto, List, Mlsd};
+                    for mode in [Auto, Mlsd, List] {
+                        ui.selectable_value(&mut st.ftp_listing, mode, mode.label());
+                    }
+                });
+            ui.end_row();
+            ui.label("LIST time zone:");
+            ui.add(egui::DragValue::new(&mut st.ftp_list_utc_offset)
+                .range(remote::FTP_LIST_UTC_OFFSET_RANGE).suffix(" min from UTC"))
+                .on_hover_text("Enter 120 for a server using UTC+02:00. Applies only to LIST timestamps.");
+            ui.end_row();
         } else {
             ui.label("Private key:");
             ui.add(crate::text_edit::field(&mut st.key_file, 360.0).hint_text("optional; default: keys in %USERPROFILE%\\.ssh"));
             ui.end_row();
         }
     });
+    if st.protocol.is_ftp() {
+        ui.collapsing("Custom FTP LIST format", |ui| {
+            ui.label("Use a regular expression with named captures: name, size, type, modified, skip.");
+            let edited = ui.add(egui::TextEdit::singleline(&mut st.ftp_list_pattern).desired_width(f32::INFINITY).char_limit(4096)
+                .hint_text(r"(?P<type>file|dir)\|(?P<size>\d+)\|(?P<name>.+)")).changed();
+            let sample_changed = ui.add(egui::TextEdit::singleline(&mut st.ftp_list_sample).desired_width(f32::INFINITY).char_limit(4096)
+                .hint_text("Paste a raw LIST line")).changed();
+            if edited || sample_changed { st.ftp_list_preview = None; }
+            if ui.button("Test sample").clicked() {
+                st.ftp_list_preview = Some(remote::ftp_listing::Pattern::compile(&st.ftp_list_pattern)
+                    .and_then(|pattern| {
+                        let pattern = pattern.ok_or_else(|| std::io::Error::other("Enter a custom pattern first."))?;
+                        if st.ftp_list_sample.is_empty() { return Err(std::io::Error::other("Enter a sample line.")); }
+                        Ok(pattern.parse(&st.ftp_list_sample, st.ftp_list_utc_offset)?.map_or_else(|| "Line skipped".into(), |entry| {
+                            let kind = if entry.is_link { "Link" } else if entry.is_dir { "Folder" } else { "File" };
+                            let date = entry.modified.map(chrono::DateTime::<chrono::Utc>::from).map(|time| format!(" · {} UTC", time.format("%Y-%m-%d %H:%M:%S"))).unwrap_or_default();
+                            format!("{kind} · {} · {} bytes{date}", entry.name, entry.size)
+                        }))
+                    }).map_err(|error| error.to_string()));
+            }
+            if let Some(preview) = &st.ftp_list_preview {
+                match preview {
+                    Ok(text) => { ui.label(text); }
+                    Err(error) => { ui.colored_label(egui::Color32::from_rgb(200, 40, 40), error); }
+                }
+            }
+            ui.small("Optional modified field: YYYY-MM-DD HH:MM:SS. Capture a header as skip to ignore it.");
+        });
+    }
     if let Some(e) = &st.error {
         ui.colored_label(egui::Color32::from_rgb(200, 40, 40), e);
     }

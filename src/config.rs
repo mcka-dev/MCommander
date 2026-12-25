@@ -67,10 +67,55 @@ impl ViewMode {
 pub struct PanelConfig {
     pub tabs: Vec<String>,
     pub locked_tabs: std::collections::HashMap<usize, String>,
+    pub tab_roots: std::collections::HashMap<usize, String>,
     pub tab_layouts: std::collections::HashMap<usize, (SortSpec, ViewMode)>,
+    pub(crate) tab_sort_keys: std::collections::HashMap<usize, Vec<SortSpec>>,
     pub active_tab: usize,
     pub sort: SortSpec,
     pub view: ViewMode,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct FolderTabSettings {
+    pub show_single: bool,
+    pub wrap: bool,
+    pub equal_width: bool,
+    pub limit_titles: bool,
+    pub max_chars: usize,
+    pub return_on_switch: bool,
+    other_flags: i64,
+}
+
+impl Default for FolderTabSettings {
+    fn default() -> Self {
+        Self { show_single: false, wrap: false, equal_width: false, limit_titles: false,
+            max_chars: 32, return_on_switch: true, other_flags: 0 }
+    }
+}
+
+impl FolderTabSettings {
+    fn apply(&mut self, ini: &Ini) {
+        let section = "Configuration";
+        if let Some(flags) = ini.get_i64(section, "DirTabOptions") {
+            self.show_single = flags & 1 != 0;
+            self.wrap = flags & 2 != 0;
+            self.equal_width = flags & 4 != 0;
+            self.limit_titles = flags & 8 != 0;
+            self.other_flags = flags & !15;
+        }
+        if let Some(limit) = ini.get_i64(section, "DirTabLimit") {
+            self.max_chars = limit.clamp(1, 255) as usize;
+        }
+        self.return_on_switch = ini.get_bool(section, "DirTabRevert", self.return_on_switch);
+    }
+
+    fn write(&self, ini: &mut Ini) {
+        let flags = self.other_flags | i64::from(self.show_single) | (i64::from(self.wrap) << 1)
+            | (i64::from(self.equal_width) << 2) | (i64::from(self.limit_titles) << 3);
+        ini.set("Configuration", "DirTabOptions", flags);
+        ini.set("Configuration", "DirTabLimit", self.max_chars);
+        ini.set("Configuration", "DirTabRevert", i32::from(self.return_on_switch));
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -81,11 +126,20 @@ pub(crate) struct HistorySettings {
     pub stored: usize,
     pub thin: bool,
     pub milliseconds: u64,
+    pub show_frequent: bool,
+    pub save_frequent: bool,
+    pub frequent_shown: usize,
+    pub frequent_stored: usize,
+    pub most_used_last: bool,
+    pub icons: bool,
+    pub font: String,
 }
 
 impl Default for HistorySettings {
     fn default() -> Self {
-        Self { save: true, newest_first: true, shown: 26, stored: 200, thin: false, milliseconds: 5000 }
+        Self { save: true, newest_first: true, shown: 26, stored: 200, thin: false, milliseconds: 5000,
+            show_frequent: false, save_frequent: true, frequent_shown: 30, frequent_stored: 200,
+            most_used_last: false, icons: false, font: "0".into() }
     }
 }
 
@@ -98,6 +152,13 @@ impl HistorySettings {
         if let Some(value) = integer("HistoryLenStored") { self.stored = value.clamp(1, 200) as usize; }
         if let Some(value) = integer("HistoryThinning") { self.thin = value != 0; }
         if let Some(value) = integer("HistoryThinningDelta") { self.milliseconds = value.clamp(0, 3_600_000) as u64; }
+        if let Some(value) = integer("ShowFrequentlyUsed") { self.show_frequent = value != 0; }
+        if let Some(value) = integer("SaveFrequentlyUsed").or_else(|| integer("SaveHistory")) { self.save_frequent = value != 0; }
+        if let Some(value) = integer("FrequentlyUsedLen") { self.frequent_shown = value.clamp(1, 200) as usize; }
+        if let Some(value) = integer("FrequentlyUsedLenStored") { self.frequent_stored = value.clamp(1, 10_000) as usize; }
+        if let Some(value) = integer("ShowFrequentlyUsedMaxInMiddle") { self.most_used_last = value == 0; }
+        if let Some(value) = integer("HistoryIcons") { self.icons = value != 0; }
+        if let Some(font) = ini.get("Configuration", "HistoryFont") { self.font = font.to_owned(); }
     }
 
     fn read(ini: &Ini) -> Self {
@@ -118,9 +179,19 @@ fn read_directory_history(ini: &Ini) -> [Vec<(String, bool)>; 2] {
     })
 }
 
+fn read_lister_fonts(ini: &Ini, mut fonts: [String; 3]) -> [String; 3] {
+    for (index, family) in fonts.iter_mut().enumerate() {
+        if let Some(value) = ini.get("Lister", &format!("Font{}", index + 1)) {
+            *family = value.split(',').next().unwrap_or_default().trim().to_owned();
+        }
+    }
+    fonts
+}
+
 impl PanelConfig {
     fn new(path: String) -> Self {
-        PanelConfig { tabs: vec![path], locked_tabs: Default::default(), tab_layouts: Default::default(), active_tab: 0, sort: SortSpec::default(), view: ViewMode::Full }
+        PanelConfig { tabs: vec![path], locked_tabs: Default::default(), tab_roots: Default::default(),
+            tab_layouts: Default::default(), tab_sort_keys: Default::default(), active_tab: 0, sort: SortSpec::default(), view: ViewMode::Full }
     }
 }
 
@@ -178,6 +249,7 @@ pub struct Config {
     pub refresh: crate::watch::Settings,
     pub lister_code_page: Option<u32>,
     pub(crate) lister: crate::viewer::Preferences,
+    pub(crate) lister_fonts: [String; 3],
     pub(crate) shortcuts: Vec<crate::shortcuts::Shortcut>,
     pub(crate) aliases: Vec<(String, String)>,
     pub space_calculates_dirs: bool,
@@ -209,6 +281,9 @@ pub struct Config {
     pub show_status: bool,
     /// Widths of the Ext, Size, Date and Attr columns; Name takes the rest.
     pub columns: [f32; 4],
+    pub(crate) panel_formats: crate::panel_format::Settings,
+    pub(crate) thumbnails: crate::thumbs::Settings,
+    pub(crate) directory_sort: crate::vfs::DirectorySort,
     pub(crate) column_sets: Vec<crate::custom_columns::Set>,
     pub(crate) plugins: Vec<crate::plugins::Plugin>,
     /// Left panel share of the width (0..1).
@@ -230,12 +305,16 @@ pub struct Config {
     pub save_directories: bool,
     pub save_panels: bool,
     pub save_command_lines: bool,
+    pub(crate) auto_complete_paths: bool,
+    pub(crate) complete_tab: i64,
     pub hotlist: Vec<HotlistEntry>,
     pub cmd_history: Vec<String>,
     pub select_history: Vec<String>,
     pub search_history: Vec<String>,
     pub(crate) history_settings: HistorySettings,
+    pub(crate) folder_tabs: FolderTabSettings,
     pub(crate) directory_history: [Vec<(String, bool)>; 2],
+    pub(crate) frequent_folders: Vec<(String, u64)>,
     pub(crate) everything_instance: String,
     pub search_presets: Vec<crate::search::Preset>,
     pub imported_from: Option<String>,
@@ -270,8 +349,10 @@ impl Default for Config {
             check_for_updates: false,
             operation_log: crate::operation_log::Settings::default(),
             refresh: Default::default(),
+            folder_tabs: Default::default(),
             lister_code_page: None,
             lister: Default::default(),
+            lister_fonts: Default::default(),
             shortcuts: Vec::new(),
             aliases: Vec::new(),
             space_calculates_dirs: true,
@@ -299,6 +380,9 @@ impl Default for Config {
             show_fkeys: true,
             show_status: true,
             columns: [100.0, 82.0, 108.0, 40.0],
+            panel_formats: Default::default(),
+            thumbnails: Default::default(),
+            directory_sort: Default::default(),
             column_sets: Vec::new(),
             plugins: Vec::new(),
             divider: 0.5,
@@ -321,7 +405,10 @@ impl Default for Config {
             select_history: vec!["*.*".into()],
             search_history: Vec::new(),
             history_settings: HistorySettings::default(),
+            auto_complete_paths: true,
+            complete_tab: 0,
             directory_history: Default::default(),
+            frequent_folders: Vec::new(),
             everything_instance: String::new(),
             search_presets: Vec::new(),
             imported_from: None,
@@ -351,15 +438,32 @@ pub fn find_tc_ini() -> Option<PathBuf> {
     candidates.into_iter().find(|p| p.is_file())
 }
 
-fn sort_to_ini(s: SortSpec) -> String {
+pub(crate) fn sort_to_ini(s: SortSpec) -> String {
     format!("{},{}", s.column.index(), s.reverse as i32)
 }
 
 fn sort_from_ini(v: &str) -> SortSpec {
-    let mut it = v.split(',');
+    let mut it = v.split(';').next().unwrap_or("").split(',');
     let col = it.next().and_then(|c| c.trim().parse().ok()).unwrap_or(0);
     let rev = it.next().map(|r| r.trim() == "1").unwrap_or(false);
     SortSpec { column: SortColumn::from_index(col), reverse: rev }
+}
+
+pub(crate) fn read_sort_keys(text: &str, primary: SortColumn) -> Vec<SortSpec> {
+    let mut keys = Vec::<SortSpec>::new();
+    for pair in text.split(';') {
+        let Some((number, reverse)) = pair.split_once(',') else { continue };
+        let Ok(number @ 0..=6) = number.parse::<i64>() else { continue };
+        let column = SortColumn::from_index(number);
+        if column != primary && column != SortColumn::Unsorted && keys.iter().all(|key| key.column != column) {
+            keys.push(SortSpec { column, reverse: reverse == "1" });
+        }
+    }
+    keys
+}
+
+pub(crate) fn write_sort_keys(keys: &[SortSpec]) -> String {
+    keys.iter().copied().map(sort_to_ini).collect::<Vec<_>>().join(";")
 }
 
 fn view_from_ini(mode: &str, column_sets: usize) -> Option<ViewMode> {
@@ -456,8 +560,16 @@ impl Config {
             PanelConfig {
                 locked_tabs: indexed.iter().enumerate().filter_map(|(i, (original, _, _))|
                     ini.get(sec, &format!("locked{original}")).map(|name| (i, name.to_owned()))).collect(),
+                tab_roots: indexed.iter().enumerate().filter_map(|(i, (original, _, _))|
+                    ini.get(sec, &format!("tabroot{original}")).filter(|root| !root.is_empty())
+                        .map(|root| (i, root.to_owned()))).collect(),
                 tabs,
                 tab_layouts,
+                tab_sort_keys: indexed.iter().enumerate().filter_map(|(i, (original, _, _))| {
+                    let spec = ini.get(sec, &format!("tabsort{original}"))?;
+                    let secondary = read_sort_keys(spec.split_once(';')?.1, sort_from_ini(spec).column);
+                    (!secondary.is_empty()).then_some((i, secondary))
+                }).collect(),
                 active_tab,
                 sort,
                 view,
@@ -520,15 +632,36 @@ impl Config {
             operation_log: crate::operation_log::Settings::read(ini),
             refresh: {
                 let mut refresh = d.refresh.clone();
-                refresh.apply_watch_flags(ini.get_i64("Configuration", "WatchDirs").unwrap_or(i64::from(refresh.watch_flags())));
+                if let Some(flags) = ini.get_i64("Configuration", "WatchDirs") {
+                    refresh.apply_watch_flags(flags);
+                    refresh.update_footer = b("MCommanderWatchFooter", refresh.update_footer || flags & (4 | 16 | 32) == 0);
+                }
                 refresh.on_activate = b("RefreshOnActivate", refresh.on_activate);
                 refresh.slow_paths = b("RefreshSlowPaths", refresh.slow_paths);
                 refresh.watching_excluded = s("WatchDirsExclude", "");
                 refresh.activation_excluded = s("NoReread", "");
+                refresh.restart_excluded = s("NoReread2", "");
                 refresh
             },
+            folder_tabs: {
+                let mut settings = d.folder_tabs.clone();
+                settings.apply(ini);
+                settings
+            },
+            panel_formats: {
+                let mut formats = d.panel_formats.clone();
+                formats.apply(ini);
+                formats
+            },
+            thumbnails: {
+                let mut settings = d.thumbnails.clone();
+                settings.apply(ini);
+                settings
+            },
+            directory_sort: crate::vfs::DirectorySort::read(ini, d.directory_sort),
             lister_code_page: ini.get_i64("Configuration", "ListerCodePage").and_then(|v| u32::try_from(v).ok()),
             lister,
+            lister_fonts: read_lister_fonts(ini, Default::default()),
             shortcuts: crate::shortcuts::read(ini),
             aliases: crate::user_commands::aliases(ini),
             space_calculates_dirs: b("SpaceCalculatesDirs", d.space_calculates_dirs),
@@ -599,7 +732,15 @@ impl Config {
             },
             search_history: list("SearchHistory"),
             history_settings: HistorySettings::read(ini),
+            auto_complete_paths: ini.get_i64("Configuration", "AutoComplete").is_none_or(|value| value & 1 != 0),
+            complete_tab: ini.get_i64("Configuration", "AutoCompleteTab").unwrap_or(0).clamp(0, 2),
             directory_history: read_directory_history(ini),
+            frequent_folders: ini.section("FrequentFolders").into_iter()
+                .flat_map(|section| section.indexed("Path", ""))
+                .filter_map(|(index, _, path)| {
+                    let count = ini.get("FrequentFolders", &format!("Count{index}"))?.parse::<u64>().ok()?;
+                    (count > 0 && !path.is_empty()).then(|| (path.to_owned(), count))
+                }).take(10_000).collect(),
             everything_instance: s("UseEverythingInstance", ""),
             search_presets,
             imported_from: ini.get("Configuration", "ImportedFrom").map(str::to_string),
@@ -649,15 +790,27 @@ impl Config {
             ini.set(c, k, v as i32);
         }
         ini.set(c, "PopupDelay", self.popup_delay_ms);
+        ini.set(c, "AutoComplete", u8::from(self.auto_complete_paths));
+        ini.set(c, "AutoCompleteTab", self.complete_tab);
         ini.set(c, "WatchDirs", self.refresh.watch_flags());
+        ini.set(c, "MCommanderWatchFooter", i32::from(self.refresh.update_footer));
         ini.set(c, "WatchDirsExclude", &self.refresh.watching_excluded);
         ini.set(c, "NoReread", &self.refresh.activation_excluded);
+        ini.set(c, "NoReread2", &self.refresh.restart_excluded);
         ini.set(c, "Editor", &self.editor);
         ini.set(c, "Terminal", &self.terminal);
         if let Some(cp) = self.lister_code_page {
             ini.set(c, "ListerCodePage", cp);
         }
         self.lister.write_ini(&mut ini);
+        for (index, family) in self.lister_fonts.iter().enumerate() {
+            let value = if family.is_empty() { String::new() } else { format!("{family},-{:.0}", self.lister.font_size) };
+            ini.set("Lister", &format!("Font{}", index + 1), value);
+        }
+        self.folder_tabs.write(&mut ini);
+        self.panel_formats.write(&mut ini);
+        self.thumbnails.write(&mut ini);
+        self.directory_sort.write(&mut ini);
         ini.set(c, "FontFamily", &self.font_family);
         ini.set(c, "FontSize", self.font_size);
         if let Some(src) = &self.imported_from {
@@ -681,9 +834,16 @@ impl Config {
                 ini.set(sec, &format!("tab{i}"), t);
                 if let Some(name) = p.locked_tabs.get(&i) {
                     ini.set(sec, &format!("locked{i}"), name);
+                    if let Some(root) = p.tab_roots.get(&i) {
+                        ini.set(sec, &format!("tabroot{i}"), root);
+                    }
                 }
                 if let Some(&(sort, view)) = p.tab_layouts.get(&i) {
-                    ini.set(sec, &format!("tabsort{i}"), sort_to_ini(sort));
+                    let primary = sort_to_ini(sort);
+                    let sorts = p.tab_sort_keys.get(&i).filter(|keys| !keys.is_empty()).map_or(primary.clone(), |keys| {
+                        format!("{primary};{}", write_sort_keys(keys))
+                    });
+                    ini.set(sec, &format!("tabsort{i}"), sorts);
                     ini.set(sec, &format!("tabview{i}"), view_to_ini(view));
                 }
             }
@@ -724,12 +884,20 @@ impl Config {
             ("SaveHistory", u64::from(history.save)), ("ReverseHistory", u64::from(history.newest_first)),
             ("HistoryLen", history.shown as u64), ("HistoryLenStored", history.stored as u64),
             ("HistoryThinning", u64::from(history.thin)), ("HistoryThinningDelta", history.milliseconds),
+            ("ShowFrequentlyUsed", u64::from(history.show_frequent)), ("SaveFrequentlyUsed", u64::from(history.save_frequent)),
+            ("FrequentlyUsedLen", history.frequent_shown as u64), ("FrequentlyUsedLenStored", history.frequent_stored as u64),
+            ("ShowFrequentlyUsedMaxInMiddle", u64::from(!history.most_used_last)), ("HistoryIcons", u64::from(history.icons)),
         ] { ini.set("Configuration", key, value); }
+        ini.set("Configuration", "HistoryFont", &history.font);
         for (section, paths) in ["LeftHistory", "RightHistory"].into_iter().zip(&self.directory_history) {
             for (index, (path, visible)) in paths.iter().enumerate() {
                 ini.set(section, &index.to_string(), path);
                 ini.set(section, &format!("Visible{index}"), u8::from(*visible));
             }
+        }
+        for (index, (path, count)) in self.frequent_folders.iter().enumerate() {
+            ini.set("FrequentFolders", &format!("Path{index}"), path);
+            ini.set("FrequentFolders", &format!("Count{index}"), count);
         }
         ini.set("Configuration", "Viewer", &self.viewer);
         ini.set("Configuration", "ViewExternalByDefault", self.view_external_by_default as u8);
@@ -784,11 +952,12 @@ impl Config {
             for (key, value) in section.entries {
                 let lower = key.to_ascii_lowercase();
                 let indexed = match name.as_str() {
-                    "left" | "right" => ["tab", "locked", "tabsort", "tabview"].iter().any(|prefix| numbered(&lower, prefix)),
+                    "left" | "right" => ["tab", "locked", "tabroot", "tabsort", "tabview"].iter().any(|prefix| numbered(&lower, prefix)),
                     "hotlist" => numbered(&lower, "name") || numbered(&lower, "path") || numbered(&lower, "target"),
                     "cmdhistory" => save_commands && numbered(&lower, ""),
                     "selecthistory" | "searchhistory" | "ftphistory" | "ignored" => numbered(&lower, ""),
                     "lefthistory" | "righthistory" => numbered(&lower, "") || numbered(&lower, "visible"),
+                    "frequentfolders" => numbered(&lower, "path") || numbered(&lower, "count"),
                     "shortcuts" => crate::shortcuts::owns_key(&lower),
                     "alias" => true,
                     _ if numbered(&name, "association") && next.section(&section.name).is_some() => numbered(&lower, "verb") || numbered(&lower, "command"),
@@ -869,7 +1038,14 @@ impl Config {
         if let Some(path) = audit.text(cfg, "Mainmenu") { self.main_menu_file = path.to_owned(); }
         if let Some(instance) = audit.text(cfg, "UseEverythingInstance") { self.everything_instance = instance.to_owned(); }
         self.history_settings.apply(ini);
+        if let Some(value) = audit.integer(cfg, "AutoComplete") { self.auto_complete_paths = value & 1 != 0; }
+        if let Some(value) = audit.integer(cfg, "AutoCompleteTab") { self.complete_tab = value.clamp(0, 2); }
+        self.folder_tabs.apply(ini);
+        self.panel_formats.apply(ini);
+        self.thumbnails.apply(ini);
+        self.directory_sort = crate::vfs::DirectorySort::read(ini, self.directory_sort);
         self.lister.apply_ini(ini);
+        self.lister_fonts = read_lister_fonts(ini, self.lister_fonts.clone());
         let imported = read_directory_history(ini);
         for (history, paths) in self.directory_history.iter_mut().zip(imported) {
             for path in paths {
@@ -882,6 +1058,12 @@ impl Config {
         }
         if let Some(excluded) = audit.text(cfg, "NoReread") {
             self.refresh.activation_excluded = excluded.to_owned();
+            if ini.get(cfg, "NoReread2").is_none() {
+                self.refresh.restart_excluded = excluded.to_owned();
+            }
+        }
+        if let Some(excluded) = audit.text(cfg, "NoReread2") {
+            self.refresh.restart_excluded = excluded.to_owned();
         }
         if let Some(excluded) = audit.text(cfg, "WatchDirsExclude") {
             self.refresh.watching_excluded = excluded.to_owned();
@@ -959,7 +1141,9 @@ impl Config {
                 target.active_tab = tabs.range(..=active).count().saturating_sub(1);
                 target.tabs = tabs.into_values().collect();
                 target.locked_tabs.clear();
+                target.tab_roots.clear();
                 target.tab_layouts.clear();
+                target.tab_sort_keys.clear();
             }
             let col = match audit.integer(sec, "sortorder").unwrap_or(0) {
                 1 => SortColumn::Ext,

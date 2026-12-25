@@ -65,6 +65,7 @@ pub enum RenameResult {
     Close,
     Done { message: String, changed: usize },
     Error(String),
+    EditNames(PathBuf),
 }
 
 pub struct RenameTool {
@@ -75,6 +76,12 @@ pub struct RenameTool {
     profile_name: String,
     auto_start: bool,
     keep_after_run: bool,
+    selected: Option<usize>,
+    exact_names: Option<Vec<String>>,
+    external_list: Option<tempfile::TempDir>,
+    external_order_stale: bool,
+    list_error: Option<String>,
+    moved_paths: Vec<(PathBuf, PathBuf)>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -282,16 +289,7 @@ fn new_name_with_content(path: &Path, e: &FileEntry, index: usize, rules: &Rules
         }
     }
     let full = apply_case(&full, rules.case);
-    if full.ends_with(['.', ' ']) {
-        return Err("names cannot end in a dot or space".into());
-    }
-    if full.trim().is_empty() {
-        return Err("empty name".into());
-    }
-    if full.contains(['\\', '/', ':', '*', '?', '"', '<', '>', '|']) {
-        return Err("invalid character".into());
-    }
-    Ok(full)
+    if crate::vfs::valid_file_name(&full) { Ok(full) } else { Err("invalid file name".into()) }
 }
 
 #[cfg(test)]
@@ -315,7 +313,9 @@ fn rename_profiles_round_trip_literal_whitespace_and_quotes() {
 
 impl RenameTool {
     pub fn new(items: Vec<(PathBuf, FileEntry)>) -> RenameTool {
-        RenameTool { items, rules: Rules::default(), focus: 2, profile_name: String::new(), auto_start: false, keep_after_run: false }
+        RenameTool { items, rules: Rules::default(), focus: 2, profile_name: String::new(), auto_start: false,
+            keep_after_run: false, selected: None, exact_names: None, external_list: None, external_order_stale: false,
+            list_error: None, moved_paths: Vec::new() }
     }
 
     pub(crate) fn load_profile(&mut self, profiles: &crate::ini::Ini, name: &str, auto_start: bool, keep: bool) -> bool {
@@ -346,6 +346,8 @@ impl RenameTool {
         self.profile_name = name.to_owned();
         self.auto_start = auto_start;
         self.keep_after_run = keep;
+        self.exact_names = None;
+        self.list_error = None;
         true
     }
 
@@ -364,10 +366,67 @@ impl RenameTool {
 
     pub(crate) fn keep_after_run(&self) -> bool { self.keep_after_run }
 
+    pub(crate) fn report_list_error(&mut self, message: String) {
+        self.list_error = Some(message);
+    }
+
+    pub(crate) fn take_moved_paths(&mut self) -> Vec<(PathBuf, PathBuf)> {
+        std::mem::take(&mut self.moved_paths)
+    }
+
+    fn import_names(&mut self, path: &Path) -> Result<(), String> {
+        use std::io::Read;
+        const LIMIT: u64 = 16 * 1024 * 1024;
+        let mut bytes = Vec::new();
+        std::fs::File::open(path).and_then(|file| file.take(LIMIT + 1).read_to_end(&mut bytes))
+            .map_err(|error| error.to_string())?;
+        if bytes.len() as u64 > LIMIT { return Err("The name list is larger than 16 MiB.".into()); }
+        let text = std::str::from_utf8(&bytes).map(|s| s.trim_start_matches('\u{FEFF}').to_owned())
+            .unwrap_or_else(|_| crate::ini::decode_tc_text(&bytes, windows::Win32::Globalization::CP_ACP));
+        let names: Vec<_> = text.lines().map(str::to_owned).collect();
+        if names.len() != self.items.len() {
+            return Err(format!("Expected {} names, found {}.", self.items.len(), names.len()));
+        }
+        if let Some(row) = names.iter().position(|name| !crate::vfs::valid_file_name(name)) {
+            return Err(format!("Invalid file name on line {}.", row + 1));
+        }
+        self.exact_names = Some(names);
+        Ok(())
+    }
+
+    fn export_for_editing(&mut self, preview: &[Result<String, String>]) -> Result<PathBuf, String> {
+        use std::io::Write;
+        let directory = tempfile::tempdir().map_err(|error| error.to_string())?;
+        let path = directory.path().join("rename-list.txt");
+        let mut file = std::fs::File::create_new(&path).map_err(|error| error.to_string())?;
+        file.write_all(&[0xEF, 0xBB, 0xBF]).map_err(|error| error.to_string())?;
+        for ((_, entry), name) in self.items.iter().zip(preview) {
+            write!(file, "{}\r\n", name.as_deref().unwrap_or(&entry.name)).map_err(|error| error.to_string())?;
+        }
+        self.external_list = Some(directory);
+        self.external_order_stale = false;
+        Ok(path)
+    }
+
+    fn move_row(&mut self, from: usize, to: usize) {
+        let item = self.items.remove(from);
+        self.items.insert(to, item);
+        if let Some(names) = &mut self.exact_names {
+            let name = names.remove(from);
+            names.insert(to, name);
+        }
+        // An external list still refers to the previous order.
+        self.external_order_stale = true;
+        self.selected = Some(to);
+    }
+
     fn preview(&self, mut content: impl FnMut(&Path, &FileEntry, crate::plugins::content::Reference) -> Result<String, String>) -> Vec<Result<String, String>> {
-        let results: Vec<Result<String, String>> =
+        let results: Vec<Result<String, String>> = if let Some(names) = &self.exact_names {
+            names.iter().cloned().map(Ok).collect()
+        } else {
             self.items.iter().enumerate()
-                .map(|(i, (p, e))| new_name_with_content(p, e, i, &self.rules, |field| content(p, e, field))).collect();
+                .map(|(i, (p, e))| new_name_with_content(p, e, i, &self.rules, |field| content(p, e, field))).collect()
+        };
         // Flag duplicates (case-insensitive, as on NTFS).
         let mut seen = HashSet::new();
         let mut dup = HashSet::new();
@@ -467,6 +526,71 @@ impl RenameTool {
             self.auto_start = false;
             return self.execute_preview(&preview, undo);
         }
+        let mut action = RenameResult::Open;
+        let has_rows = !self.items.is_empty();
+        let mut changed_preview = false;
+        ui.horizontal_wrapped(|ui| {
+            ui.add_enabled_ui(has_rows, |ui| {
+                ui.menu_button("Name list", |ui| {
+                    if ui.button("Load names from file…").clicked() {
+                        let initial = self.items.first().map_or_else(|| PathBuf::from("rename-list.txt"), |(path, _)| path.with_file_name("rename-list.txt"));
+                        match crate::win::file_dialog::pick(&initial, false) {
+                            Ok(Some(path)) => match self.import_names(&path) {
+                                Ok(()) => { self.list_error = None; changed_preview = true; }
+                                Err(error) => self.report_list_error(error),
+                            },
+                            Ok(None) => {}
+                            Err(error) => self.report_list_error(error.to_string()),
+                        }
+                        ui.close();
+                    }
+                    if ui.button("Edit names in configured editor…").clicked() {
+                        match self.export_for_editing(&preview) {
+                            Ok(path) => action = RenameResult::EditNames(path),
+                            Err(error) => self.report_list_error(error),
+                        }
+                        ui.close();
+                    }
+                    if let Some(path) = self.external_list.as_ref().map(|directory| directory.path().join("rename-list.txt")) {
+                        let load = ui.add_enabled(!self.external_order_stale, egui::Button::new("Reload edited names"));
+                        if load.clicked() {
+                            match self.import_names(&path) {
+                                Ok(()) => { self.list_error = None; changed_preview = true; }
+                                Err(error) => self.report_list_error(error),
+                            }
+                            ui.close();
+                        }
+                    }
+                    if ui.add_enabled(self.exact_names.is_some() || self.list_error.is_some(), egui::Button::new("Use rename masks")).clicked() {
+                        self.exact_names = None;
+                        self.list_error = None;
+                        changed_preview = true;
+                        ui.close();
+                    }
+                });
+            });
+            if let Some(index) = self.selected {
+                let up = ui.add_enabled(index > 0, egui::Button::new("Move up")).clicked();
+                let down = ui.add_enabled(index + 1 < self.items.len(), egui::Button::new("Move down")).clicked();
+                if up || down {
+                    self.move_row(index, if up { index - 1 } else { index + 1 });
+                    changed_preview = true;
+                }
+            } else {
+                ui.add_enabled(false, egui::Button::new("Move up"));
+                ui.add_enabled(false, egui::Button::new("Move down"));
+            }
+            if self.exact_names.is_some() {
+                ui.label("Using names from the list");
+            }
+        });
+        if let Some(error) = &self.list_error {
+            ui.colored_label(pal.error, error);
+        }
+        if changed_preview || !matches!(action, RenameResult::Open) {
+            ui.ctx().request_repaint();
+            return action;
+        }
         egui::Frame::new().fill(pal.list_bg).stroke(egui::Stroke::new(1.0, pal.border)).inner_margin(4.0).show(ui, |ui| {
             let height = crate::dialogs::list_height(ui, 300.0, 44.0);
             crate::dialogs::scroll_panel(ui, pal, "rename-preview", height, |ui| {
@@ -474,8 +598,12 @@ impl RenameTool {
                     ui.label(RichText::new("Old name").strong());
                     ui.label(RichText::new("New name").strong());
                     ui.end_row();
-                    for ((_, e), p) in self.items.iter().zip(&preview) {
-                        ui.label(&e.name);
+                    for (index, ((path, e), p)) in self.items.iter().zip(&preview).enumerate() {
+                        if ui.selectable_label(self.selected == Some(index), &e.name)
+                            .on_hover_text(path.display().to_string()).clicked()
+                        {
+                            self.selected = Some(index);
+                        }
                         match p {
                             Ok(n) if *n != e.name => ui.label(RichText::new(n).color(pal.accent)),
                             Ok(n) => ui.label(n),
@@ -498,7 +626,8 @@ impl RenameTool {
                 if ui.add(close).clicked() {
                     result = RenameResult::Close;
                 }
-                let start = ui.add_enabled(errors == 0 && !preview.is_empty(), egui::Button::new("Start!").min_size(egui::vec2(84.0, 24.0)));
+                let start = ui.add_enabled(errors == 0 && !preview.is_empty() && self.list_error.is_none(),
+                    egui::Button::new("Start!").min_size(egui::vec2(84.0, 24.0)));
                 if start.clicked() {
                     result = self.execute_preview(&preview, undo);
                 }
@@ -507,6 +636,7 @@ impl RenameTool {
                 {
                     result = batch.restore();
                     if matches!(result, RenameResult::Done { .. }) {
+                        self.moved_paths = batch.0.iter().map(|(from, to, _)| (to.clone(), from.clone())).collect();
                         *undo = None;
                     }
                 }
@@ -521,7 +651,14 @@ impl RenameTool {
 
     fn execute_preview(&mut self, preview: &[Result<String, String>], undo: &mut Option<UndoBatch>) -> RenameResult {
         let result = self.execute(preview, undo);
-        if matches!(result, RenameResult::Done { .. }) && self.keep_after_run {
+        if matches!(result, RenameResult::Done { .. }) {
+            self.moved_paths = self.items.iter().zip(preview).filter_map(|((path, entry), result)| {
+                let name = result.as_ref().ok()?;
+                (name != &entry.name).then(|| (path.clone(), path.with_file_name(name)))
+            }).collect();
+            if !self.keep_after_run {
+                return result;
+            }
             for ((path, entry), name) in self.items.iter_mut().zip(preview) {
                 if let Ok(name) = name {
                     path.set_file_name(name);
@@ -531,12 +668,17 @@ impl RenameTool {
                     }
                 }
             }
+            self.exact_names = None;
+            self.external_order_stale = true;
         }
         if self.keep_after_run && matches!(result, RenameResult::Close) { RenameResult::Open } else { result }
     }
 
     /// Renames in two phases (via temporary names) so chains and swaps work.
     fn execute(&self, preview: &[Result<String, String>], undo: &mut Option<UndoBatch>) -> RenameResult {
+        if preview.len() != self.items.len() {
+            return RenameResult::Error("The names no longer match the selected rows.".into());
+        }
         let mut plan = Vec::new();
         let mut history = Vec::new();
         let mut reserved = HashSet::new();
@@ -571,6 +713,12 @@ impl RenameTool {
 fn execute_moves(plan: Vec<(&Path, PathBuf)>) -> RenameResult {
         let key = |p: &Path| p.to_string_lossy().to_lowercase();
         let sources: HashSet<_> = plan.iter().map(|(from, _)| key(from)).collect();
+    if sources.len() != plan.len() {
+        return RenameResult::Error("The same source appears more than once.".into());
+    }
+    if plan.iter().any(|(source, _)| source.ancestors().skip(1).any(|parent| sources.contains(&key(parent)))) {
+        return RenameResult::Error("Select either a parent directory or its contents for a rename batch.".into());
+    }
         let mut reserved: HashSet<_> = plan.iter().map(|(_, to)| key(to)).collect();
         for (_, to) in &plan {
             if !sources.contains(&key(to)) && !is_vacant(to) {
@@ -684,6 +832,58 @@ mod tests {
             display: None,
             mode: None,
         }
+    }
+
+    #[test]
+    fn edited_name_list_keeps_order_and_supports_undo_across_directories() {
+        let dir = tempfile::tempdir().unwrap();
+        let left = dir.path().join("left");
+        let right = dir.path().join("right");
+        std::fs::create_dir(&left).unwrap();
+        std::fs::create_dir(&right).unwrap();
+        let a = left.join("old.txt");
+        let b = right.join("old.txt");
+        std::fs::write(&a, b"left").unwrap();
+        std::fs::write(&b, b"right").unwrap();
+        let mut tool = RenameTool::new(vec![(a.clone(), entry("old.txt")), (b.clone(), entry("old.txt"))]);
+        let preview = tool.preview(|_, _, _| unreachable!());
+        let list = tool.export_for_editing(&preview).unwrap();
+        assert_eq!(std::fs::read(&list).unwrap(), b"\xEF\xBB\xBFold.txt\r\nold.txt\r\n");
+        std::fs::write(&list, "\u{feff}한글 Ⅳ.txt\r\nПример.txt\r\n").unwrap();
+        tool.import_names(&list).unwrap();
+        for invalid in ["one.txt\n", "good.txt\n../bad.txt\n", "good.txt\nCON.txt\n"] {
+            std::fs::write(&list, invalid).unwrap();
+            assert!(tool.import_names(&list).is_err());
+        }
+        tool.move_row(0, 1);
+        assert!(tool.external_order_stale);
+        let preview = tool.preview(|_, _, _| unreachable!());
+        assert_eq!(preview, [Ok("Пример.txt".into()), Ok("한글 Ⅳ.txt".into())]);
+        let mut undo = None;
+        assert!(matches!(tool.execute_preview(&preview, &mut undo), RenameResult::Done { changed: 2, .. }));
+        let renamed_a = left.join("한글 Ⅳ.txt");
+        let renamed_b = right.join("Пример.txt");
+        assert_eq!(tool.take_moved_paths(), [(b.clone(), renamed_b.clone()), (a.clone(), renamed_a.clone())]);
+        assert_eq!(std::fs::read(renamed_a).unwrap(), b"left");
+        assert_eq!(std::fs::read(renamed_b).unwrap(), b"right");
+        assert!(matches!(undo.unwrap().restore(), RenameResult::Done { changed: 2, .. }));
+        assert_eq!(std::fs::read(a).unwrap(), b"left");
+        assert_eq!(std::fs::read(b).unwrap(), b"right");
+    }
+
+    #[test]
+    fn overlapping_sources_are_rejected_before_renaming_either_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let parent = dir.path().join("old");
+        let child = parent.join("old.txt");
+        std::fs::create_dir(&parent).unwrap();
+        std::fs::write(&child, b"keep").unwrap();
+        let folder = FileEntry { is_dir: true, ..entry("old") };
+        let tool = RenameTool::new(vec![(parent, folder), (child.clone(), entry("old.txt"))]);
+        let preview = [Ok("new".into()), Ok("new.txt".into())];
+        assert!(matches!(tool.execute(&preview, &mut None), RenameResult::Error(_)));
+        assert_eq!(std::fs::read(child).unwrap(), b"keep");
+        assert!(!dir.path().join("new").exists());
     }
 
     #[test]

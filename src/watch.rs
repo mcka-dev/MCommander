@@ -16,6 +16,10 @@ pub struct Settings {
     pub slow_paths: bool,
     pub activation_excluded: String,
     pub watching_excluded: String,
+    pub restart_excluded: String,
+    pub append_new: bool,
+    pub update_footer: bool,
+    pub update_header: bool,
 }
 
 impl Default for Settings {
@@ -28,6 +32,10 @@ impl Default for Settings {
             slow_paths: false,
             activation_excluded: String::new(),
             watching_excluded: String::new(),
+            restart_excluded: String::new(),
+            append_new: false,
+            update_footer: true,
+            update_header: false,
         }
     }
 }
@@ -51,34 +59,67 @@ mod tests {
         assert!(!accepts_change(EventKind::Modify(ModifyKind::Any), false));
         assert!(accepts_change(EventKind::Modify(ModifyKind::Any), true));
     }
+
+    #[test]
+    fn watcher_keeps_changes_for_a_panel_until_it_can_refresh() {
+        let directory = PathBuf::from(r"D:\working");
+        let watcher = DirWatcher {
+            watcher: None,
+            watched: [Some(directory.clone()), Some(directory.clone())],
+            state: Arc::new(Mutex::new(State {
+                dirty: HashSet::from([key(&directory), key(&directory.join("new.txt"))]),
+                first: Some(Instant::now() - Duration::from_secs(2)),
+                last: Some(Instant::now()),
+                metadata: false,
+                pending: [false, false],
+            })),
+        };
+        assert_eq!(watcher.poll([false, false]), [false, false]);
+        assert_eq!(watcher.poll([true, false]), [true, false]);
+        assert_eq!(watcher.poll([true, true]), [false, true]);
+        assert_eq!(watcher.poll([true, true]), [false, false]);
+    }
 }
 
 impl Settings {
     pub(crate) fn apply_watch_flags(&mut self, value: i64) {
         self.changes = value & 1 != 0;
         self.metadata = value & 2 != 0;
+        self.append_new = value & 4 != 0;
         self.foreground_only = value & 8 != 0;
+        self.update_footer = value & 16 != 0;
+        self.update_header = value & 32 != 0;
     }
 
     pub(crate) fn watch_flags(&self) -> u8 {
-        u8::from(self.changes) | (u8::from(self.metadata) << 1) | (u8::from(self.foreground_only) << 3)
+        u8::from(self.changes) | (u8::from(self.metadata) << 1) | (u8::from(self.append_new) << 2)
+            | (u8::from(self.foreground_only) << 3) | (u8::from(self.update_footer) << 4)
+            | (u8::from(self.update_header) << 5)
     }
 
     pub(crate) fn allows(&self, loc: &crate::vfs::Location, slow: bool, activation: bool) -> bool {
-        use crate::vfs::Location;
         if slow && !self.slow_paths {
             return false;
         }
         let exclusions = if activation { &self.activation_excluded } else { &self.watching_excluded };
-        let namespace = match loc {
-            Location::Remote { .. } => Some('/'),
-            Location::Shell { .. } | Location::Results { .. } => Some(':'),
-            Location::Network(_) => Some('\\'),
-            _ if loc.is_windows_network() => Some('\\'),
-            _ => loc.drive_letter(),
-        };
-        !namespace.is_some_and(|ch| exclusions.chars().any(|entry| entry.eq_ignore_ascii_case(&ch)))
+        !excluded(loc, exclusions)
     }
+
+    pub(crate) fn remembers(&self, loc: &crate::vfs::Location) -> bool {
+        !excluded(loc, &self.restart_excluded)
+    }
+}
+
+fn excluded(loc: &crate::vfs::Location, exclusions: &str) -> bool {
+    use crate::vfs::Location;
+    let namespace = match loc {
+        Location::Remote { .. } => Some('/'),
+        Location::Shell { .. } | Location::Results { .. } => Some(':'),
+        Location::Network(_) => Some('\\'),
+        _ if loc.is_windows_network() => Some('\\'),
+        _ => loc.drive_letter(),
+    };
+    namespace.is_some_and(|ch| exclusions.chars().any(|entry| entry.eq_ignore_ascii_case(&ch)))
 }
 
 #[derive(Default)]
@@ -87,6 +128,7 @@ struct State {
     first: Option<Instant>,
     last: Option<Instant>,
     metadata: bool,
+    pending: [bool; 2],
 }
 
 pub struct DirWatcher {
@@ -156,20 +198,23 @@ impl DirWatcher {
             }
         }
         self.watched[slot] = new;
+        self.state.lock().unwrap().pending[slot] = false;
     }
 
     /// Returns `true` for each slot whose directory changed and has been
     /// quiet for a moment (or busy for over a second).
-    pub fn poll(&self) -> [bool; 2] {
+    pub fn poll(&self, ready: [bool; 2]) -> [bool; 2] {
         let mut s = self.state.lock().unwrap();
-        let (Some(first), Some(last)) = (s.first, s.last) else { return [false, false] };
-        if last.elapsed() < Duration::from_millis(200) && first.elapsed() < Duration::from_secs(1) {
-            return [false, false];
+        if let (Some(first), Some(last)) = (s.first, s.last)
+            && (last.elapsed() >= Duration::from_millis(200) || first.elapsed() >= Duration::from_secs(1))
+        {
+            let dirty = std::mem::take(&mut s.dirty);
+            s.first = None;
+            s.last = None;
+            for (slot, dir) in self.watched.iter().enumerate() {
+                s.pending[slot] |= dir.as_ref().is_some_and(|dir| dirty.contains(&key(dir)));
+            }
         }
-        let dirty = std::mem::take(&mut s.dirty);
-        s.first = None;
-        s.last = None;
-        let hit = |slot: usize| self.watched[slot].as_ref().is_some_and(|d| dirty.contains(&key(d)));
-        [hit(0), hit(1)]
+        std::array::from_fn(|slot| ready[slot] && std::mem::take(&mut s.pending[slot]))
     }
 }

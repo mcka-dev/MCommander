@@ -131,22 +131,26 @@ impl Column {
         if self.expression.is_empty() {
             return self.text(entry);
         }
-        let mut out = String::new();
-        let mut rest = self.expression.as_str();
-        while let Some(start) = rest.find("[=") {
-            out.push_str(&rest[..start]);
-            rest = &rest[start..];
-            let Some(end) = rest.find(']') else { break };
-            if let Some(field) = crate::plugins::content::Reference::parse(&rest[..=end])
-                && let Some(value) = content(field)
-            {
-                out.push_str(&value);
-            }
-            rest = &rest[end + 1..];
-        }
-        out.push_str(rest);
-        out
+        evaluate_fields(&self.expression, content)
     }
+}
+
+pub(crate) fn evaluate_fields(expression: &str, mut content: impl FnMut(crate::plugins::content::Reference) -> Option<String>) -> String {
+    let mut out = String::new();
+    let mut rest = expression;
+    while let Some(start) = rest.find("[=") {
+        out.push_str(&rest[..start]);
+        rest = &rest[start..];
+        let Some(end) = rest.find(']') else { break };
+        if let Some(field) = crate::plugins::content::Reference::parse(&rest[..=end])
+            && let Some(value) = content(field)
+        {
+            out.push_str(&value);
+        }
+        rest = &rest[end + 1..];
+    }
+    out.push_str(rest);
+    out
 }
 
 fn cell_anchor(cell: Rect, right: bool) -> (Pos2, Align2) {

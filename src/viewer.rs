@@ -16,12 +16,50 @@ use unicode_segmentation::UnicodeSegmentation;
 const TEXT_CAP: u64 = 32 * 1024 * 1024;
 const TEXT_PAGE_BYTES: u64 = 1024 * 1024;
 const HEX_ROW_BYTES: u64 = 16;
+const DEFAULT_BINARY_COLUMNS: usize = 74;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Mode {
     Text,
+    Binary,
     Hex,
     Image,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum TextFont {
+    #[default]
+    Auto,
+    Ansi,
+    Oem,
+    Variable,
+}
+
+impl TextFont {
+    fn code_page(self) -> Option<u32> {
+        match self {
+            Self::Ansi => Some(unsafe { windows::Win32::Globalization::GetACP() }),
+            Self::Oem => Some(unsafe { windows::Win32::Globalization::GetOEMCP() }),
+            _ => None,
+        }
+    }
+
+    fn font_id(self, ctx: &egui::Context, size: f32) -> FontId {
+        let family = match self {
+            Self::Auto => return FontId::monospace(size),
+            Self::Ansi => crate::fonts::LISTER_FAMILIES[0],
+            Self::Oem => crate::fonts::LISTER_FAMILIES[1],
+            Self::Variable => crate::fonts::LISTER_FAMILIES[2],
+        };
+        let family = egui::FontFamily::Name(family.into());
+        if ctx.fonts(|fonts| fonts.definitions().families.contains_key(&family)) {
+            FontId::new(size, family)
+        } else if self == Self::Variable {
+            FontId::proportional(size)
+        } else {
+            FontId::monospace(size)
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -30,6 +68,8 @@ pub(crate) struct Preferences {
     pub show_images: bool,
     pub wrap: bool,
     pub columns: usize,
+    pub binary_columns: usize,
+    pub font: TextFont,
     pub font_size: f32,
     pub image_scale: u8,
     pub center_images: bool,
@@ -37,7 +77,8 @@ pub(crate) struct Preferences {
 
 impl Default for Preferences {
     fn default() -> Self {
-        Self { startup: None, show_images: true, wrap: true, columns: 0, font_size: 13.0, image_scale: 2, center_images: true }
+        Self { startup: None, show_images: true, wrap: true, columns: 0, binary_columns: DEFAULT_BINARY_COLUMNS,
+            font: TextFont::Auto, font_size: 13.0, image_scale: 2, center_images: true }
     }
 }
 
@@ -64,10 +105,11 @@ impl Preferences {
                 'T' => {
                     self.startup = Some(match tail.as_bytes().first() {
                         Some(b'1') => Mode::Text,
+                        Some(b'2') => Mode::Binary,
                         Some(b'3') => Mode::Hex,
                         Some(b'4') => Mode::Image,
                         Some(b'7') => { *code_page = Some(65001); Mode::Text }
-                        _ => return Err("Supported Lister modes are T1, T3, T4 and T7.".into()),
+                        _ => return Err("Supported Lister modes are T1, T2, T3, T4 and T7.".into()),
                     });
                     tail = &tail[1..];
                 }
@@ -89,13 +131,23 @@ impl Preferences {
         if let Some(startup) = value("Startup") {
             self.startup = match startup & 0xF {
                 1 => Some(Mode::Text),
+                2 => Some(Mode::Binary),
                 3 => Some(Mode::Hex),
                 _ => None,
+            };
+            self.font = match startup & 0x30 {
+                16 => TextFont::Ansi,
+                32 => TextFont::Oem,
+                48 => TextFont::Variable,
+                _ => TextFont::Auto,
             };
         }
         if let Some(wrap) = value("Wrap") { self.wrap = wrap != 0; }
         if let Some(width) = value("TextWidth") {
             self.columns = if width <= 0 { 0 } else { width.clamp(10, 1024) as usize };
+        }
+        if let Some(width) = value("BinWidth") {
+            self.binary_columns = width.clamp(1, 1024) as usize;
         }
         if let Some(images) = value("BmpStartup") { self.show_images = images != 0; }
         if let Some(center) = value("CenterBitmap") { self.center_images = center != 0; }
@@ -108,12 +160,15 @@ impl Preferences {
     pub(crate) fn write_ini(self, ini: &mut crate::ini::Ini) {
         let startup = match self.startup {
             Some(Mode::Text) => 1,
+            Some(Mode::Binary) => 2,
             Some(Mode::Hex) => 3,
             _ => 0,
         };
-        ini.set("Lister", "Startup", startup);
+        let font = match self.font { TextFont::Auto => 0, TextFont::Ansi => 16, TextFont::Oem => 32, TextFont::Variable => 48 };
+        ini.set("Lister", "Startup", startup | font);
         ini.set("Lister", "Wrap", u8::from(self.wrap));
         ini.set("Lister", "TextWidth", self.columns);
+        ini.set("Lister", "BinWidth", self.binary_columns);
         ini.set("Lister", "BmpStartup", u8::from(self.show_images));
         ini.set("Lister", "MCommanderFontSize", self.font_size);
         ini.set("Lister", "ShrinkBitmap", self.image_scale);
@@ -128,6 +183,7 @@ fn lister_preferences_restore_display_and_apply_standalone_overrides() {
         "[Lister]\nStartup=35\nTextWidth=81\nWrap=0\nBmpStartup=0\nCenterBitmap=0\nShrinkBitmap=1\nMCommanderFontSize=17\n"
     ));
     assert_eq!(defaults.startup, Some(Mode::Hex));
+    assert_eq!(defaults.font, TextFont::Oem);
     assert_eq!(defaults.columns, 81);
     assert_eq!(defaults.font_size, 17.0);
     assert!(!defaults.wrap && !defaults.center_images && !defaults.show_images);
@@ -246,6 +302,7 @@ enum Action {
     Find,
     FindNext { backwards: bool },
     Mode(Mode),
+    Font(TextFont),
     Wrap,
     Fit,
     Encoding(Option<u32>),
@@ -636,7 +693,7 @@ impl ViewerWindow {
         viewer.preferences = preferences;
         viewer.wrap = preferences.wrap;
         viewer.fit = preferences.image_scale != 0;
-        viewer.set_code_page(code_page);
+        viewer.set_code_page(code_page.or_else(|| preferences.font.code_page()));
         viewer.encoding_changed = false;
         viewer.mode = preferences.detect(&viewer.path, &viewer.head);
     }
@@ -946,7 +1003,7 @@ impl Viewer {
         let fraction = value / 100.0;
         let offset = (self.size.saturating_sub(1) as f64 * fraction) as u64;
         match self.mode {
-            Mode::Hex => self.top = (offset / HEX_ROW_BYTES) as usize,
+            Mode::Hex | Mode::Binary => self.top = (offset / self.byte_row_width().unwrap()) as usize,
             Mode::Text if self.paged => {
                 self.load_page(offset / TEXT_PAGE_BYTES);
                 let count = offset.saturating_sub(self.page_offset).min(self.head.len() as u64) as usize;
@@ -1236,7 +1293,7 @@ impl Viewer {
 
     fn find_hex_next(&mut self, backwards: bool) -> Result<(), String> {
         let needle = hex_pattern(&self.find)?;
-        let here = if self.mode == Mode::Hex { self.top as u64 * HEX_ROW_BYTES } else { 0 };
+        let here = self.byte_row_width().map_or(0, |width| self.top as u64 * width);
         let at = self.hex_found.as_ref().map_or(here, |m| if backwards { m.start } else { m.end });
         let mut ranges = if backwards { [0..at, at..self.size] } else { [at..self.size, 0..at] };
         for range in &mut ranges {
@@ -1245,8 +1302,10 @@ impl Viewer {
                 let end = start + needle.len() as u64;
                 self.hex_found = Some(start..end);
                 self.hex_sel = Some((start, end));
-                self.mode = Mode::Hex;
-                self.top = (start / HEX_ROW_BYTES) as usize;
+                if self.mode != Mode::Binary {
+                    self.mode = Mode::Hex;
+                }
+                self.top = (start / self.byte_row_width().unwrap()) as usize;
                 self.message.clear();
                 return Ok(());
             }
@@ -1408,7 +1467,7 @@ impl Viewer {
 
     fn copy_selection(&mut self, ctx: &egui::Context, format: CopyFormat) {
         match (self.mode, format) {
-            (Mode::Hex, format) => self.copy_hex_selection(ctx, format),
+            (Mode::Hex | Mode::Binary, format) => self.copy_hex_selection(ctx, format),
             (_, CopyFormat::Text) => {
                 if let Some(text) = self.selected_text() {
                     ctx.copy_text(text);
@@ -1426,7 +1485,7 @@ impl Viewer {
     fn copy_context_menu(&mut self, response: &egui::Response) {
         let layout = crate::menu::Layout::new(&response.ctx);
         egui::Popup::context_menu(response).frame(layout.frame(&response.ctx)).show(|ui| {
-            let has_selection = if self.mode == Mode::Hex { self.selected_hex_range().is_some() } else { self.selected_text_range().is_some() };
+            let has_selection = if self.byte_row_width().is_some() { self.selected_hex_range().is_some() } else { self.selected_text_range().is_some() };
             for (label, shortcut, format) in [
                 ("Copy as text", "Ctrl+C", CopyFormat::Text),
                 ("Copy as hexadecimal", "Ctrl+Shift+C", CopyFormat::Hex),
@@ -1521,7 +1580,7 @@ impl Viewer {
             Action::Close => self.close(ctx),
             Action::Copy(format) => self.copy_selection(ctx, format),
             Action::SelectAll => match self.mode {
-                Mode::Hex => self.hex_sel = Some((0, self.size)),
+                Mode::Hex | Mode::Binary => self.hex_sel = Some((0, self.size)),
                 Mode::Text => {
                     if let Some(last) = self.lines.last() {
                         self.sel = Some((TextPosition { line: 0, byte: 0 }, TextPosition { line: self.lines.len() - 1, byte: last.len() }));
@@ -1534,7 +1593,21 @@ impl Viewer {
                 self.find_focus = true;
             }
             Action::FindNext { backwards } => self.search_next(backwards, Some(ctx)),
-            Action::Mode(mode) => self.mode = mode,
+            Action::Mode(mode) => {
+                let offset = self.byte_row_width().map(|width| self.top as u64 * width);
+                self.mode = mode;
+                if let Some((offset, width)) = offset.zip(self.byte_row_width()) {
+                    self.top = (offset / width) as usize;
+                }
+            }
+            Action::Font(font) => {
+                self.preferences.font = font;
+                if let Some(code_page) = font.code_page() {
+                    self.set_code_page(Some(code_page));
+                }
+                self.mode = Mode::Text;
+                self.visual_cols = 0;
+            }
             Action::Wrap => {
                 self.wrap = !self.wrap;
                 self.visual_cols = 0;
@@ -1656,7 +1729,7 @@ impl Viewer {
                 ui.painter().rect_filled(rect, 0.0, pal.list_bg);
                 match self.mode {
                     Mode::Text => self.draw_text(ui, rect, pal),
-                    Mode::Hex => self.draw_hex(ui, rect, pal),
+                    Mode::Hex | Mode::Binary => self.draw_bytes(ui, rect, pal),
                     Mode::Image => self.draw_image(ui, rect, pal),
                 }
             });
@@ -1704,10 +1777,18 @@ impl Viewer {
             Action::Print
         } else if plain && pressed(Key::Num1) {
             Action::Mode(Mode::Text)
+        } else if plain && pressed(Key::Num2) {
+            Action::Mode(Mode::Binary)
         } else if plain && pressed(Key::Num3) {
             Action::Mode(Mode::Hex)
         } else if plain && pressed(Key::Num4) && is_image(&self.path) {
             Action::Mode(Mode::Image)
+        } else if plain && pressed(Key::A) {
+            Action::Font(TextFont::Ansi)
+        } else if plain && pressed(Key::S) {
+            Action::Font(TextFont::Oem)
+        } else if plain && pressed(Key::V) {
+            Action::Font(TextFont::Variable)
         } else if plain && pressed(Key::W) {
             Action::Wrap
         } else if plain && pressed(Key::N) || mods.alt && !mods.ctrl && pressed(Key::ArrowRight) {
@@ -1757,7 +1838,7 @@ impl Viewer {
             ui.menu_button("Edit", |ui| {
                 let selected = match self.mode {
                     Mode::Text => self.selected_text_range().is_some(),
-                    Mode::Hex => self.selected_hex_range().is_some(),
+                    Mode::Hex | Mode::Binary => self.selected_hex_range().is_some(),
                     Mode::Image => false,
                 };
                 let select = if self.paged && self.mode == Mode::Text { "Select page" } else { "Select all" };
@@ -1771,9 +1852,15 @@ impl Viewer {
                     .or(command(ui, "Find previous", "Shift+F3", has_query, Action::FindNext { backwards: true }));
             });
             ui.menu_button("Options", |ui| {
-                for (mode, label, key) in [(Mode::Text, "Text", "1"), (Mode::Hex, "Hex", "3"), (Mode::Image, "Image", "4")] {
+                for (mode, label, key) in [(Mode::Text, "Text", "1"), (Mode::Binary, "Binary (fixed width)", "2"),
+                    (Mode::Hex, "Hex", "3"), (Mode::Image, "Image", "4")] {
                     let enabled = mode != Mode::Image || is_image(&self.path);
                     action = action.or(item(ui, label, key, enabled, self.mode == mode, Action::Mode(mode)));
+                }
+                ui.separator();
+                for (font, label, key) in [(TextFont::Ansi, "Windows ANSI", "A"), (TextFont::Oem, "DOS OEM", "S"),
+                    (TextFont::Variable, "Variable-width font", "V")] {
+                    action = action.or(item(ui, label, key, true, self.preferences.font == font, Action::Font(font)));
                 }
                 ui.separator();
                 action = action.or(item(ui, "Wrap text", "W", self.mode == Mode::Text, self.wrap, Action::Wrap))
@@ -1798,10 +1885,10 @@ impl Viewer {
 
     fn top_bar(&mut self, ui: &mut egui::Ui) {
         ui.horizontal(|ui| {
-            ui.selectable_value(&mut self.mode, Mode::Text, "1 Text");
-            ui.selectable_value(&mut self.mode, Mode::Hex, "3 Hex");
-            if is_image(&self.path) {
-                ui.selectable_value(&mut self.mode, Mode::Image, "4 Image");
+            for (mode, label) in [(Mode::Text, "1 Text"), (Mode::Binary, "2 Binary"), (Mode::Hex, "3 Hex"), (Mode::Image, "4 Image")] {
+                if (mode != Mode::Image || is_image(&self.path)) && ui.selectable_label(self.mode == mode, label).clicked() {
+                    self.action(ui.ctx(), Action::Mode(mode));
+                }
             }
             ui.separator();
             if ui.selectable_label(self.wrap, "W Wrap").clicked() {
@@ -1837,7 +1924,7 @@ impl Viewer {
                 let total = self.visual.len().max(1);
                 let visible = last.min(total) as f64 / total as f64;
                 let percent = match self.mode {
-                    Mode::Hex => last.saturating_mul(HEX_ROW_BYTES as usize).min(self.size as usize) as f64 / size as f64,
+                    Mode::Hex | Mode::Binary => last.saturating_mul(self.byte_row_width().unwrap() as usize).min(self.size as usize) as f64 / size as f64,
                     Mode::Text if self.paged => (self.page_offset as f64 + self.head.len() as f64 * visible) / size as f64,
                     _ => visible,
                 } * 100.0;
@@ -1899,7 +1986,7 @@ impl Viewer {
     }
 
     fn draw_text(&mut self, ui: &mut egui::Ui, rect: Rect, pal: &Palette) {
-        let font = FontId::monospace(self.preferences.font_size);
+        let font = self.preferences.font.font_id(ui.ctx(), self.preferences.font_size);
         let (cw, lh) = ui.fonts_mut(|f| (f.glyph_width(&font, 'M'), f.row_height(&font)));
         let inner = rect.shrink2(vec2(6.0, 4.0));
         let cols = ((inner.width() - 14.0) / cw).floor().max(10.0) as usize;
@@ -2062,13 +2149,23 @@ impl Viewer {
         Rect::from_min_max(rect.min, pos2(track.left(), rect.bottom()))
     }
 
-    fn draw_hex(&mut self, ui: &mut egui::Ui, rect: Rect, pal: &Palette) {
+    fn byte_row_width(&self) -> Option<u64> {
+        match self.mode {
+            Mode::Hex => Some(HEX_ROW_BYTES),
+            Mode::Binary => Some(self.preferences.binary_columns as u64),
+            _ => None,
+        }
+    }
+
+    fn draw_bytes(&mut self, ui: &mut egui::Ui, rect: Rect, pal: &Palette) {
+        let hex = self.mode == Mode::Hex;
+        let columns = self.byte_row_width().unwrap();
         let font = FontId::monospace(self.preferences.font_size);
         let (cw, lh) = ui.fonts_mut(|f| (f.glyph_width(&font, 'M'), f.row_height(&font)));
         let inner = rect.shrink2(vec2(6.0, 4.0));
         let rows = (inner.height() / lh).floor().max(1.0) as usize;
         self.last_rows = rows;
-        let total = self.size.div_ceil(HEX_ROW_BYTES) as usize;
+        let total = self.size.div_ceil(columns) as usize;
         let inner = inner.intersect(self.scroll(ui, rect, rows, total, lh, pal));
         if total == 0 || !inner.is_positive() {
             return;
@@ -2076,10 +2173,10 @@ impl Viewer {
 
         let address_width = (u64::BITS - (self.size - 1).leading_zeros()).div_ceil(4).max(8) as usize;
         let hex_column = address_width + 2;
-        let ascii_column = hex_column + HEX_ROW_BYTES as usize * 3 + 2;
-        let hex_x = inner.left() + hex_column as f32 * cw;
+        let ascii_column = if hex { hex_column + columns as usize * 3 + 2 } else { 0 };
+        let hex_x = if hex { inner.left() + hex_column as f32 * cw } else { inner.left() };
         let ascii_x = inner.left() + ascii_column as f32 * cw;
-        let data_rect = Rect::from_min_max(pos2(hex_x, inner.top()), pos2(ascii_x + HEX_ROW_BYTES as f32 * cw, inner.bottom())).intersect(inner);
+        let data_rect = Rect::from_min_max(pos2(hex_x, inner.top()), pos2(ascii_x + columns as f32 * cw, inner.bottom())).intersect(inner);
         if data_rect.is_positive() {
             let response = ui.interact(data_rect, egui::Id::unique(("lister-hex", self.id)), Sense::click_and_drag())
                 .on_hover_cursor(egui::CursorIcon::Text);
@@ -2089,12 +2186,12 @@ impl Viewer {
             if (pressed || dragging) && let Some(pointer) = response.interact_pointer_pos() {
                 let byte_at = |point: egui::Pos2| {
                     let row = ((point.y - inner.top()).clamp(0.0, inner.height()) / lh) as u64;
-                    let column = if point.x >= ascii_x {
+                    let column = if !hex || point.x >= ascii_x {
                         ((point.x - ascii_x) / cw).round()
                     } else {
                         (((point.x - hex_x) / cw + 2.0) / 3.0).floor()
-                    }.clamp(0.0, HEX_ROW_BYTES as f32) as u64;
-                    ((self.top as u64 + row) * HEX_ROW_BYTES).saturating_add(column).min(self.size)
+                    }.clamp(0.0, columns as f32) as u64;
+                    ((self.top as u64 + row) * columns).saturating_add(column).min(self.size)
                 };
                 let end = byte_at(pointer);
                 let anchor = if pressed || response.drag_started_by(primary) {
@@ -2116,17 +2213,21 @@ impl Viewer {
             if row >= total {
                 break;
             }
-            let off = row as u64 * HEX_ROW_BYTES;
-            let bytes = self.hex_bytes(off, HEX_ROW_BYTES as usize);
-            let mut line = format!("{off:0address_width$X}  ");
-            for (i, b) in bytes.iter().enumerate() {
-                push_hex_byte(&mut line, *b);
-                line.push(if i == 7 { '-' } else { ' ' });
+            let off = row as u64 * columns;
+            let bytes = self.hex_bytes(off, columns as usize);
+            let mut line = String::with_capacity(ascii_column + bytes.len());
+            if hex {
+                use std::fmt::Write as _;
+                let _ = write!(line, "{off:0address_width$X}  ");
+                for (i, b) in bytes.iter().enumerate() {
+                    push_hex_byte(&mut line, *b);
+                    line.push(if i == 7 { '-' } else { ' ' });
+                }
+                for _ in bytes.len()..columns as usize {
+                    line.push_str("   ");
+                }
+                line.push_str("  ");
             }
-            for _ in bytes.len()..HEX_ROW_BYTES as usize {
-                line.push_str("   ");
-            }
-            line.push_str("  ");
             line.extend(bytes.iter().map(|&b| if (32..127).contains(&b) { b as char } else { '.' }));
             let pos = pos2(inner.left(), inner.top() + r as f32 * lh);
             let galley = painter.layout_no_wrap(line, font.clone(), pal.text);
@@ -2139,9 +2240,11 @@ impl Viewer {
                     let highlight = |from, to| painter.rect_filled(
                         Rect::from_min_max(pos2(x(from), pos.y), pos2(x(to), pos.y + lh)), 0.0, pal.cursor_fill,
                     );
-                    for byte in start..end {
-                        let col = hex_column + 3 * byte;
-                        highlight(col, col + 2);
+                    if hex {
+                        for byte in start..end {
+                            let col = hex_column + 3 * byte;
+                            highlight(col, col + 2);
+                        }
                     }
                     highlight(ascii_column + start, ascii_column + end);
                 }
@@ -2314,6 +2417,58 @@ mod tests {
         }).unwrap_or_else(|| panic!("Missing control {label}"));
         draw(viewer, vec![Event::PointerMoved(point), mouse_button(point, true)]);
         draw(viewer, vec![mouse_button(point, false)])
+    }
+
+    #[test]
+    fn lister_keeps_font_families_independent_and_switches_them_from_the_keyboard() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("sample.txt");
+        std::fs::write(&path, "text").unwrap();
+        let ctx = egui::Context::default();
+        crate::fonts::set_ui_family(&ctx, "Segoe UI", "0", &["Consolas".into(), "Courier New".into(), "Segoe UI".into()]).unwrap();
+        let source = ViewerFile::open(&path).unwrap();
+        let mut viewer = Viewer::new(ViewportId::ROOT, path, source, Palette::light());
+        let screen = Rect::from_min_size(egui::Pos2::ZERO, vec2(760.0, 360.0));
+        let _ = frame(&mut viewer, &ctx, screen, 1.0, vec![]);
+        for (index, key, expected) in [(0, Key::A, TextFont::Ansi), (1, Key::S, TextFont::Oem), (2, Key::V, TextFont::Variable)] {
+            let output = frame(&mut viewer, &ctx, screen, 1.0, key_press(key, Modifiers::NONE));
+            assert_eq!(viewer.preferences.font, expected);
+            assert!(output.shapes.iter().any(|clip| match &clip.shape {
+                egui::Shape::Text(text) if text.galley.text() == "text" => text.galley.job.sections.first()
+                    .is_some_and(|section| section.format.font_id.family == egui::FontFamily::Name(crate::fonts::LISTER_FAMILIES[index].into())),
+                _ => false,
+            }));
+        }
+    }
+
+    #[test]
+    fn lister_binary_mode_treats_line_breaks_as_bytes_and_preserves_binary_search_offsets() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("fixed.bin");
+        std::fs::write(&path, b"ab\r\nc\0d!efgh").unwrap();
+        let ctx = egui::Context::default();
+        let file = ViewerFile::open(&path).unwrap();
+        let mut viewer = Viewer::new(ViewportId::ROOT, path, file, Palette::light());
+        viewer.preferences.binary_columns = 4;
+        let screen = Rect::from_min_size(egui::Pos2::ZERO, vec2(800.0, 360.0));
+        let _ = frame(&mut viewer, &ctx, screen, 1.0, vec![]);
+        let rendered = frame(&mut viewer, &ctx, screen, 1.0, key_press(Key::Num2, Modifiers::NONE));
+        assert_eq!(viewer.mode, Mode::Binary);
+        assert!(char_position(&rendered, "ab..", 0).y < char_position(&rendered, "c.d!", 0).y);
+        viewer.find = "0D 0A 63".into();
+        viewer.find_hex_next(false).unwrap();
+        assert_eq!(viewer.selected_hex_range(), Some(2..5));
+        assert_eq!(viewer.mode, Mode::Binary);
+        assert!(viewer.goto_percent("100"));
+        assert_eq!(viewer.top, 2);
+        let mut ini = crate::ini::Ini::default();
+        viewer.preferences.startup = Some(Mode::Binary);
+        viewer.preferences.write_ini(&mut ini);
+        let mut preferences = Preferences::default();
+        preferences.apply_ini(&ini);
+        assert_eq!(preferences.startup, Some(Mode::Binary));
+        assert_eq!(preferences.binary_columns, 4);
+        assert!(preferences.apply_arguments("T2", &mut None).is_ok());
     }
 
     #[test]

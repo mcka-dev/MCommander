@@ -128,6 +128,52 @@ pub fn folder_path(id: &GUID) -> Result<PathBuf, String> {
     }
 }
 
+pub(crate) fn folder_variable(name: &str) -> Option<String> {
+    use windows::Win32::UI::Shell::{FOLDERID_LocalAppData, FOLDERID_ProgramData, FOLDERID_PublicDesktop,
+        FOLDERID_PublicDocuments, FOLDERID_PublicPictures, FOLDERID_RoamingAppData};
+    let standard = match name {
+        "APPDATA" | "RoamingAppData" => Some(FOLDERID_RoamingAppData),
+        "PERSONAL" | "Personal" | "Documents" => Some(FOLDERID_Documents),
+        "LOCAL_APPDATA" | "LocalAppData" => Some(FOLDERID_LocalAppData),
+        "COMMON_APPDATA" | "ProgramData" => Some(FOLDERID_ProgramData),
+        "COMMON_DESKTOPDIRECTORY" | "PublicDesktop" => Some(FOLDERID_PublicDesktop),
+        "COMMON_DOCUMENTS" | "PublicDocuments" => Some(FOLDERID_PublicDocuments),
+        "COMMON_PICTURES" | "PublicPictures" => Some(FOLDERID_PublicPictures),
+        "DESKTOP" | "Desktop" => Some(FOLDERID_Desktop),
+        "Downloads" => Some(FOLDERID_Downloads),
+        "MYPICTURES" | "Pictures" => Some(FOLDERID_Pictures),
+        "MYVIDEO" | "Videos" => Some(FOLDERID_Videos),
+        "MYMUSIC" | "Music" => Some(FOLDERID_Music),
+        "Profile" => Some(FOLDERID_Profile),
+        _ => None,
+    };
+    let id = if let Some(guid) = name.strip_prefix('{').and_then(|value| value.strip_suffix('}')) {
+        GUID::try_from(guid).ok()?
+    } else if let Some(id) = standard {
+        id
+    } else {
+        use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance};
+        use windows::Win32::UI::Shell::{IKnownFolderManager, KnownFolderManager};
+        let name = match name {
+            "COMMON_PROGRAMS" => "CommonPrograms",
+            "COMMON_STARTMENU" => "CommonStartMenu",
+            "COMMON_STARTUP" => "CommonStartup",
+            name => name,
+        };
+        let name = super::wide(name);
+        unsafe {
+            CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok().ok()?;
+            let result = (|| {
+                let manager: IKnownFolderManager = CoCreateInstance(&KnownFolderManager, None, CLSCTX_INPROC_SERVER)?;
+                manager.GetFolderByName(super::pcwstr(&name))?.GetId()
+            })();
+            CoUninitialize();
+            result.ok()?
+        }
+    };
+    folder_path(&id).ok().map(|path| path.to_string_lossy().into_owned())
+}
+
 pub fn display_name() -> Option<String> {
     let mut buffer = [0u16; 512];
     let mut len = buffer.len() as u32;

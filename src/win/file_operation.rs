@@ -55,11 +55,15 @@ pub(super) fn local(path: &Path) -> bool {
 }
 
 pub(super) fn running_unelevated() -> bool {
+    process_elevated() == Some(false)
+}
+
+pub(crate) fn process_elevated() -> Option<bool> {
     let mut token = HANDLE::default();
     let mut elevation = TOKEN_ELEVATION::default();
     unsafe {
         if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token).is_err() {
-            return false;
+            return None;
         }
         let result = GetTokenInformation(
             token,
@@ -69,7 +73,7 @@ pub(super) fn running_unelevated() -> bool {
             &mut 0,
         );
         let _ = CloseHandle(token);
-        result.is_ok() && elevation.TokenIsElevated == 0
+        result.ok().map(|()| elevation.TokenIsElevated != 0)
     }
 }
 

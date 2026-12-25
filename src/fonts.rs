@@ -114,15 +114,31 @@ fn default_definitions() -> &'static FontDefinitions {
     })
 }
 
-/// Applies the requested interface font, or leaves the active fonts alone on failure.
-pub fn set_ui_family(ctx: &Context, family: &str) -> bool {
+pub(crate) const HISTORY_FAMILY: &str = "directory-history";
+pub(crate) const LISTER_FAMILIES: [&str; 3] = ["lister-ansi", "lister-oem", "lister-variable"];
+
+/// Applies the requested fonts, or leaves the active fonts alone on failure.
+pub fn set_ui_family(ctx: &Context, family: &str, history: &str, lister: &[String; 3]) -> Result<(), String> {
     let mut fonts = default_definitions().clone();
-    if !family.eq_ignore_ascii_case(DEFAULT_UI_FONT) {
-        let Some(data) = installed_font_file(family).and_then(|(path, index)| read_font(&path, index)) else { return false };
-        let name = format!("windows:{family}");
-        fonts.font_data.insert(name.clone(), Arc::new(data));
-        fonts.families.entry(FontFamily::Proportional).or_default().insert(0, name);
+    for (name, target, fallback) in [
+        ((!family.eq_ignore_ascii_case(DEFAULT_UI_FONT)).then_some(family), FontFamily::Proportional, FontFamily::Proportional),
+        ((!matches!(history, "" | "0" | "1")).then_some(history), FontFamily::Name(HISTORY_FAMILY.into()), FontFamily::Proportional),
+        (Some(lister[0].as_str()), FontFamily::Name(LISTER_FAMILIES[0].into()), FontFamily::Monospace),
+        (Some(lister[1].as_str()), FontFamily::Name(LISTER_FAMILIES[1].into()), FontFamily::Monospace),
+        (Some(lister[2].as_str()), FontFamily::Name(LISTER_FAMILIES[2].into()), FontFamily::Proportional),
+    ] {
+        let Some(name) = name.filter(|name| !name.is_empty()) else { continue };
+        let key = format!("windows:{name}");
+        if !fonts.font_data.contains_key(&key) {
+            let data = installed_font_file(name).and_then(|(path, index)| read_font(&path, index))
+                .ok_or_else(|| name.to_owned())?;
+            fonts.font_data.insert(key.clone(), Arc::new(data));
+        }
+        let mut chain = fonts.families[&fallback].clone();
+        chain.retain(|entry| entry != &key);
+        chain.insert(0, key);
+        fonts.families.insert(target, chain);
     }
     ctx.set_fonts(fonts);
-    true
+    Ok(())
 }

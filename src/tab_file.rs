@@ -14,6 +14,8 @@ pub(crate) struct TabSettings {
     pub sort: SortSpec,
     pub view: ViewMode,
     pub locked: bool,
+    pub root: Option<String>,
+    pub sort_keys: Vec<SortSpec>,
 }
 
 pub(crate) fn read(ini: &Ini, section: &str) -> (Vec<TabSettings>, usize) {
@@ -32,7 +34,9 @@ pub(crate) fn read(ini: &Ini, section: &str) -> (Vec<TabSettings>, usize) {
         let caption = ini.get(section, &format!("{i}_name")).map(str::to_owned);
         let locked = ini.get_bool(section, &format!("{i}_locked"), false);
         if i <= active { index += 1; }
-        Some(TabSettings { path, caption, sort, view, locked })
+        let root = ini.get(section, &format!("{i}_mcommander_root")).filter(|root| !root.is_empty()).map(str::to_owned);
+        let sort_keys = crate::config::read_sort_keys(ini.get_or(section, &format!("{i}_mcommander_sort"), ""), sort.column);
+        Some(TabSettings { path, caption, sort, view, locked, root, sort_keys })
     }).collect();
     (tabs, index.saturating_sub(1))
 }
@@ -50,9 +54,15 @@ pub(crate) fn write(ini: &mut Ini, section: &str, tabs: &[Tab], active: usize) {
         ini.set(section, &format!("{count}_path"), path);
         let view = u8::from(tab.view != ViewMode::Brief);
         ini.set(section, &format!("{count}_options"), format!("{view}|{}|{}|0|0|0|0", tab.sort.column.index(), u8::from(tab.sort.reverse)));
+        if !tab.secondary.is_empty() {
+            ini.set(section, &format!("{count}_mcommander_sort"), crate::config::write_sort_keys(&tab.secondary));
+        }
         if let Some(name) = &tab.locked_name {
             ini.set(section, &format!("{count}_name"), name);
             ini.set(section, &format!("{count}_locked"), 1);
+            if let Some(root) = tab.locked_root.as_ref().and_then(Location::logical_fs_path) {
+                ini.set(section, &format!("{count}_mcommander_root"), root.to_string_lossy());
+            }
         }
         count += 1;
     }

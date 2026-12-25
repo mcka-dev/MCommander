@@ -358,8 +358,9 @@ fn command_line(app: &mut App, ui: &mut Ui) {
         let keys_free = app.main_input_available() && app.menu_focus.is_none();
         // Preview the highlighted entry without overwriting the draft or its undo history.
         let history = app.popup.as_ref().filter(|p| matches!(p.placement, PopupPlacement::CommandHistory) && app.dialog.is_none());
+        let completion = app.popup.as_ref().is_some_and(|p| matches!(p.placement, PopupPlacement::PathCompletion)) && app.dialog.is_none();
         let id = if history.is_some() { egui::Id::unique("cmdline-preview") } else { egui::Id::unique("cmdline") };
-        let editing = (keys_free || history.is_some()) && app.focus == MainFocus::CommandLine;
+        let editing = (keys_free || history.is_some() || completion) && app.focus == MainFocus::CommandLine;
         if !command_line_menu_open(ui.ctx()) {
             ui.memory_mut(|m| {
                 if editing && !m.has_focus(id) {
@@ -385,13 +386,14 @@ fn command_line(app: &mut App, ui: &mut Ui) {
             .event_filter(egui::EventFilter { tab: true, horizontal_arrows: true, vertical_arrows: true, escape: true })
             .frame(frame);
         // TextEdit needs focus to paint a selection. Leave navigation to the popup.
-        let events = history.map(|_| ui.input_mut(|i| std::mem::take(&mut i.events)));
+        let events = (history.is_some() || completion).then(|| ui.input_mut(|i| std::mem::take(&mut i.events)));
         let resp = ui.add(crate::text_edit::custom(edit).id(id).menu_enabled(keys_free));
         if let Some(events) = events {
             ui.input_mut(|i| i.events = events);
         }
         if resp.changed() {
             app.cmd_recall = None;
+            if keys_free { app.complete_directory_argument(ui.ctx(), true); }
         }
         if keys_free && (resp.has_focus() || resp.secondary_clicked() || command_line_menu_open(ui.ctx())) {
             app.focus = MainFocus::CommandLine;
@@ -455,13 +457,13 @@ fn draw_half(app: &mut App, ui: &mut Ui, rect: Rect, side: Side) {
     }
     info_line(app, ui, Rect::from_min_size(pos2(rect.left(), y), vec2(rect.width(), INFO_H)), side);
     y += INFO_H;
-    if app.panels[side.index()].tabs.len() > 1 || app.tab(side).locked_name.is_some() {
-        tab_bar(app, ui, Rect::from_min_size(pos2(rect.left(), y), vec2(rect.width(), TABS_H)), side);
-        y += TABS_H;
+    let status_h = if app.cfg.show_status { STATUS_H } else { 0.0 };
+    if app.cfg.folder_tabs.show_single || app.panels[side.index()].tabs.len() > 1 || app.tab(side).locked_name.is_some() {
+        let rows = ((rect.bottom() - y - HEADER_H - status_h - 48.0) / TABS_H).floor() as usize;
+        y += tab_bar(app, ui, Rect::from_min_size(pos2(rect.left(), y), vec2(rect.width(), TABS_H)), side, rows.max(1));
     }
     path_header(app, ui, Rect::from_min_size(pos2(rect.left() + 2.0, y), vec2(rect.width() - 4.0, HEADER_H)), side);
     y += HEADER_H + 1.0;
-    let status_h = if app.cfg.show_status { STATUS_H } else { 0.0 };
     let mut body = Rect::from_min_max(pos2(rect.left() + 2.0, y), pos2(rect.right() - 2.0, rect.bottom() - status_h - 2.0));
     if app.cfg.separate_tree == 2 {
         // Two separate trees: each panel's tree left of its file list.
@@ -670,7 +672,7 @@ fn info_line(app: &mut App, ui: &mut Ui, rect: Rect, side: Side) {
                 let label = x.label.clone().unwrap_or_default();
                 let label = if label.is_empty() { "_none_".into() } else { label };
                 match x.space {
-                    Some((free, total)) => format!("[{label}]  {} of {} free", format::kilo(free), format::kilo(total)),
+                    Some((free, total)) => format!("[{label}]  {} of {} free", app.cfg.panel_formats.size(free, true), app.cfg.panel_formats.size(total, true)),
                     None => format!("[{label}]"),
                 }
             }
@@ -698,23 +700,64 @@ fn info_line(app: &mut App, ui: &mut Ui, rect: Rect, side: Side) {
     }
 }
 
-fn tab_bar(app: &mut App, ui: &mut Ui, rect: Rect, side: Side) {
+fn tab_bar(app: &mut App, ui: &mut Ui, rect: Rect, side: Side, max_rows: usize) -> f32 {
     let pal = app.pal.clone();
-    let panel_active = app.panels[side.index()].active;
-    let count = app.panels[side.index()].tabs.len();
+    let panel = &app.panels[side.index()];
+    let panel_active = panel.active;
+    let count = panel.tabs.len();
+    let settings = &app.cfg.folder_tabs;
     // Keep the active tab visible even when selected from the full list.
     let available = (rect.width() - 3.0).max(1.0);
     let visible = count.min((available / 41.0).floor() as usize).max(1);
     let start = (panel_active + 1).saturating_sub(visible);
-    let max_width = (available / visible as f32 - 1.0).clamp(1.0, 180.0);
-    let mut x = rect.left() + 2.0;
-    for i in start..start + visible {
+    let indices = if settings.wrap { 0..count } else { start..start + visible };
+    let max_width = if settings.wrap { available.min(180.0) } else { (available / visible as f32 - 1.0).clamp(1.0, 180.0) };
+    let mut labels: Vec<_> = indices.map(|index| {
+        let tab = &panel.tabs[index];
+        let mut title = tab.caption();
+        if settings.limit_titles {
+            if let Some((end, _)) = title.char_indices().nth(settings.max_chars) {
+                title.truncate(end);
+                title.push('…');
+            }
+        }
+        if tab.locked_name.is_some() {
+            title.insert(0, '\u{1F512}');
+        }
+        let galley = ui.painter().layout_no_wrap(title, font(app), pal.text);
+        let width = (galley.size().x + 16.0).max(40.0).min(max_width);
+        (index, galley, width)
+    }).collect();
+    if settings.equal_width {
+        let width = if settings.wrap { labels.iter().map(|label| label.2).fold(0.0, f32::max) } else { max_width };
+        for label in &mut labels {
+            label.2 = width;
+        }
+    }
+    let mut row = 0;
+    let mut x = 0.0;
+    let mut active_row = 0;
+    let layout: Vec<_> = labels.into_iter().map(|(index, galley, width)| {
+        if settings.wrap && x > 0.0 && x + width > available {
+            row += 1;
+            x = 0.0;
+        }
+        if index == panel_active {
+            active_row = row;
+        }
+        let slot = (index, galley, width, row, x);
+        x += width + 1.0;
+        slot
+    }).collect();
+    let rows = (row + 1).min(max_rows);
+    let first = (active_row + 1_usize).saturating_sub(rows);
+    for (i, galley, width, row, x) in layout {
+        if !(first..first + rows).contains(&row) {
+            continue;
+        }
         let tab = &app.panels[side.index()].tabs[i];
-        let cap = tab.caption();
-        let text = if tab.locked_name.is_some() { format!("\u{1F512}{cap}") } else { cap };
-        let galley = ui.painter().layout_no_wrap(text, font(app), pal.text);
-        let w = (galley.size().x + 16.0).max(40.0).min(max_width);
-        let r = Rect::from_min_size(pos2(x, rect.top() + 2.0), vec2(w, rect.height() - 2.0));
+        let y = rect.top() + (row - first) as f32 * TABS_H + 2.0;
+        let r = Rect::from_min_size(pos2(rect.left() + 2.0 + x, y), vec2(width, TABS_H - 2.0));
         let resp = ui.interact(r, egui::Id::unique(("tab", side.index(), i)), Sense::click());
         if drop_hover(app, ui, r) {
             app.drop_target = Some(DropTarget::Folder(tab.loc.clone()));
@@ -731,8 +774,8 @@ fn tab_bar(app: &mut App, ui: &mut Ui, rect: Rect, side: Side) {
         } else if resp.hovered() && app.popup.is_none() {
             resp.on_hover_text(tab.loc.display());
         }
-        x += w + 1.0;
     }
+    rows as f32 * TABS_H
 }
 
 fn path_header(app: &mut App, ui: &mut Ui, rect: Rect, side: Side) {
@@ -1031,6 +1074,18 @@ fn columns(app: &App, width: f32, side: Side) -> [f32; 5] {
     [name, ext, size, date, attr]
 }
 
+fn header_sort_command(ui: &Ui, column: SortColumn) -> Cmd {
+    let modifiers = ui.input(|input| input.raw.events.iter().rev().find_map(|event| match event {
+        egui::Event::PointerButton { button: egui::PointerButton::Primary, pressed: false, modifiers, .. } => Some(*modifiers),
+        _ => None,
+    }).unwrap_or(input.modifiers));
+    if modifiers.ctrl || modifiers.shift {
+        Cmd::SortSecondary { column, remove_if_present: modifiers.shift }
+    } else {
+        Cmd::SortBy(column)
+    }
+}
+
 fn column_header(app: &mut App, ui: &mut Ui, rect: Rect, side: Side, list_width: f32) {
     let pal = app.pal.clone();
     let full = app.tab(side).view == ViewMode::Full;
@@ -1058,7 +1113,8 @@ fn column_header(app: &mut App, ui: &mut Ui, rect: Rect, side: Side, list_width:
         let r = Rect::from_min_size(pos2(x, rect.top()), vec2(width, rect.height()));
         let hit_rect = if full { r.shrink2(vec2(3.0, 0.0)) } else { r };
         let resp = ui.interact(hit_rect.intersect(rect), egui::Id::unique(("colhdr", side.index(), i)), Sense::click());
-        let sorted = sort.column == column;
+        let key = if sort.column == column { Some(sort) } else { app.tab(side).secondary.iter().find(|key| key.column == column).copied() };
+        let sorted = key.is_some();
         if sorted {
             painter.rect_filled(r, 0.0, pal.col_header_sorted);
         } else if resp.hovered() {
@@ -1074,8 +1130,8 @@ fn column_header(app: &mut App, ui: &mut Ui, rect: Rect, side: Side, list_width:
             (true, false) => right,
             _ => left,
         };
-        if sorted {
-            let descending = column.descending() != sort.reverse;
+        if let Some(key) = key {
+            let descending = column.descending() != key.reverse;
             let center = pos2(tx - arrow_space + arrow_size * 0.5, r.center().y);
             let arrow_rect = Rect::from_center_size(center, vec2(arrow_size, arrow_size));
             paint_icons::paint(&content, arrow_rect, Icon::SortArrow { descending }, pal.text);
@@ -1087,7 +1143,7 @@ fn column_header(app: &mut App, ui: &mut Ui, rect: Rect, side: Side, list_width:
             app.open_view_mode_menu(side, resp.interact_pointer_pos().unwrap_or(r.center()));
         } else if resp.clicked() {
             app.active = side;
-            app.pending.push(Cmd::SortBy(column));
+            app.pending.push(header_sort_command(ui, column));
         }
         // Full view can resize the metadata columns.
         if full && i > 0 {
@@ -1129,8 +1185,9 @@ fn entry_name(e: &FileEntry, dir_brackets: bool) -> String {
     if e.is_dir && dir_brackets { format!("[{name}]") } else { name.to_string() }
 }
 
-fn entry_size_text(entry: &FileEntry) -> String {
-    if entry.is_dir && entry.dir_size.is_none() { "<DIR>".into() } else { format::thousands(entry.effective_size()) }
+fn entry_size_text(entry: &FileEntry, formats: &crate::panel_format::Settings) -> String {
+    if entry.is_dir && entry.dir_size.is_none() { "<DIR>".into() }
+    else { formats.size(entry.effective_size(), false) }
 }
 
 #[derive(Clone, Copy)]
@@ -1290,7 +1347,8 @@ fn file_list(app: &mut App, ui: &mut Ui, body: Rect, side: Side) {
     };
     // Test the full area first so a scrollbar cannot create its own overflow.
     let mut rows = cells_in(rect.height(), rh);
-    let cell = vec2(THUMB_CELL, THUMB_CELL + rh);
+    let thumb_height = app.cfg.thumbnails.height as f32;
+    let cell = vec2(app.cfg.thumbnails.width as f32, thumb_height + rh * (1 + app.cfg.thumbnails.lines().count()) as f32);
     let trows = cells_in(rect.height(), cell.y);
     let mut tcols = cells_in(rect.width(), cell.x);
     let vscroll = match view {
@@ -1326,7 +1384,7 @@ fn file_list(app: &mut App, ui: &mut Ui, body: Rect, side: Side) {
                 app.open_view_mode_menu(side, point);
             } else {
                 app.active = side;
-                app.pending.push(Cmd::SortBy(column));
+                app.pending.push(header_sort_command(ui, column));
             }
         }
         (name_width, width, offset)
@@ -1609,7 +1667,13 @@ fn file_list(app: &mut App, ui: &mut Ui, body: Rect, side: Side) {
         if renaming == Some(i) {
             continue;
         }
-        let name = entry_name(&e, app.cfg.dir_brackets);
+        let formats = &app.cfg.panel_formats;
+        let (name, extension) = if view == ViewMode::Full && formats.separate_extension && !e.is_dir {
+            let (stem, extension) = format::split_ext(e.name_shown(), false);
+            (stem.to_owned(), extension)
+        } else {
+            (entry_name(&e, app.cfg.dir_brackets), "")
+        };
         let name_rect = Rect::from_min_max(pos2(name_x, row_rect.top()), pos2(name_left + name_w - FILE_NAME_PAD, row_rect.bottom())).intersect(list_rect);
         let name_painter = painter.with_clip_rect(name_rect);
         let galley = if view == ViewMode::Brief && name_rect.is_positive() {
@@ -1638,11 +1702,19 @@ fn file_list(app: &mut App, ui: &mut Ui, body: Rect, side: Side) {
                 cache.value(ui.ctx(), plugins, path.as_deref()?, &e, field)?.ok().flatten()
             });
         } else if view.detailed() {
+            let ext_left = list_rect.left() + cols[0];
+            if !extension.is_empty() {
+                let clip = Rect::from_min_size(pos2(ext_left, row_rect.top()), vec2(cols[1], rh)).intersect(list_rect);
+                painter.with_clip_rect(clip).text(pos2(ext_left + 4.0, row_rect.center().y),
+                    Align2::LEFT_CENTER, extension, fnt.clone(), color);
+            }
             let mut x = list_rect.left() + cols[0] + cols[1];
-            painter.text(pos2(x + cols[2] - 4.0, row_rect.center().y), Align2::RIGHT_CENTER, entry_size_text(&e), fnt.clone(), color);
+            let size_clip = Rect::from_min_size(pos2(x, row_rect.top()), vec2(cols[2], rh)).intersect(list_rect);
+            painter.with_clip_rect(size_clip).text(pos2(x + cols[2] - 4.0, row_rect.center().y), Align2::RIGHT_CENTER,
+                entry_size_text(&e, formats), fnt.clone(), color);
             x += cols[2];
             if let Some(t) = e.modified {
-                painter.with_clip_rect(Rect::from_min_size(pos2(x, row_rect.top()), vec2(cols[3], rh))).text(pos2(x + 4.0, row_rect.center().y), Align2::LEFT_CENTER, format::datetime(t), fnt.clone(), color);
+                painter.with_clip_rect(Rect::from_min_size(pos2(x, row_rect.top()), vec2(cols[3], rh))).text(pos2(x + 4.0, row_rect.center().y), Align2::LEFT_CENTER, formats.date(t), fnt.clone(), color);
             }
             x += cols[3];
             painter.text(pos2(x + 4.0, row_rect.center().y), Align2::LEFT_CENTER, e.attr_text(), fnt.clone(), color);
@@ -1683,7 +1755,7 @@ fn file_list(app: &mut App, ui: &mut Ui, body: Rect, side: Side) {
                 }
                 ViewMode::Thumbs => {
                     let cell = thumb_cell_rect(index - top);
-                    let center = pos2(cell.center().x, thumb_name_rect(cell).center().y);
+                    let center = pos2(cell.center().x, thumb_name_rect(cell, thumb_height, rh).center().y);
                     Rect::from_center_size(center, vec2(cell.width() - 4.0, rh + 2.0))
                 }
             };
@@ -1939,11 +2011,13 @@ pub(crate) fn secondary_shift(ui: &Ui, pressed: bool) -> bool {
 }
 
 /// Edge of a thumbnails-view cell (the name line comes on top of this).
-const THUMB_CELL: f32 = 128.0;
+#[cfg(test)]
+const THUMB_CELL: f32 = crate::thumbs::DEFAULT_EDGE as f32;
 
-fn thumb_name_rect(cell: Rect) -> Rect {
+fn thumb_name_rect(cell: Rect, thumb_height: f32, row_h: f32) -> Rect {
     let inner = cell.shrink(3.0);
-    Rect::from_min_max(pos2(inner.left() + 2.0, inner.top() + THUMB_CELL - 10.0), pos2(inner.right() - 2.0, inner.bottom()))
+    let top = inner.top() + thumb_height - 10.0;
+    Rect::from_min_max(pos2(inner.left() + 2.0, top), pos2(inner.right() - 2.0, (top + row_h + 4.0).min(inner.bottom())))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1955,11 +2029,13 @@ fn draw_thumb_cell(app: &mut App, ui: &Ui, painter: &egui::Painter, r: Rect, e: 
     } else if e.selected {
         painter.rect_stroke(inner, 3.0, Stroke::new(1.5, pal.marked), StrokeKind::Inside);
     }
-    let name_rect = thumb_name_rect(r);
+    let rh = file_row_height(app);
+    let name_rect = thumb_name_rect(r, app.cfg.thumbnails.height as f32, rh);
     let image_box = Rect::from_min_max(inner.min + vec2(6.0, 6.0), pos2(inner.right() - 6.0, name_rect.top() - 2.0));
     let full = loc.child_path(e);
+    let resolution = ((image_box.width().max(image_box.height()) * app.ppp / 16.0).ceil() as i32 * 16).clamp(48, 768);
     let thumb = match (&full, e.is_parent) {
-        (Some(p), false) => app.thumbs.get(p, e.modified),
+        (Some(p), false) => app.thumbs.get(p, e.modified, resolution),
         _ => None,
     };
     match thumb {
@@ -1978,7 +2054,7 @@ fn draw_thumb_cell(app: &mut App, ui: &Ui, painter: &egui::Painter, r: Rect, e: 
         None => {
             // Still loading (or no preview): the small icon, centred.
             let icon = Rect::from_center_size(image_box.center(), vec2(32.0, 32.0));
-            draw_icon(app, ui, icon, e, full, matches!(loc, Location::Network(None)));
+            draw_icon(app, ui, icon, e, full.clone(), matches!(loc, Location::Network(None)));
         }
     }
     if renaming {
@@ -1989,6 +2065,21 @@ fn draw_thumb_cell(app: &mut App, ui: &Ui, painter: &egui::Painter, r: Rect, e: 
     let width = galley.size().x;
     let x = if width <= name_rect.width() { name_rect.center().x - width / 2.0 } else { name_rect.left() };
     painter.with_clip_rect(name_rect).galley(pos2(x, name_rect.center().y - galley.size().y / 2.0), galley, color);
+    if !e.is_parent {
+        let label_font = font(app);
+        for (index, line) in app.cfg.thumbnails.lines().enumerate() {
+            let text = crate::custom_columns::evaluate_fields(line, |field| {
+                if field.builtin() {
+                    crate::thumbs::caption_field(e, full.as_deref(), &field, &app.cfg.panel_formats)
+                } else {
+                    app.content_cache.value(ui.ctx(), &app.cfg.plugins, full.as_deref()?, e, field)?.ok().flatten()
+                }
+            });
+            let top = name_rect.bottom() + index as f32 * rh;
+            let caption = Rect::from_min_size(pos2(name_rect.left(), top), vec2(name_rect.width(), rh)).intersect(inner);
+            painter.with_clip_rect(caption).text(caption.center(), Align2::CENTER_CENTER, text, label_font.clone(), color);
+        }
+    }
     is_cursor.then(|| Rect::from_min_size(pos2(x, name_rect.top()), vec2(width, name_rect.height())).intersect(name_rect).intersect(painter.clip_rect()))
 }
 
@@ -2117,6 +2208,7 @@ fn status_line(app: &App, ui: &Ui, rect: Rect, side: Side) {
     let pal = &app.pal;
     let tab = app.tab(side);
     let s = tab.stats();
+    let totals = tab.watched_totals.filter(|_| !app.cfg.refresh.update_footer).unwrap_or(s);
     let entry = tab.cursor_entry().filter(|entry| {
         tab.view == ViewMode::Brief && (!app.quick_view || side == app.active)
             && s.sel_files == 0 && s.sel_dirs == 0 && !entry.is_parent
@@ -2124,8 +2216,8 @@ fn status_line(app: &App, ui: &Ui, rect: Rect, side: Side) {
     let (name, mut text) = if let Some(entry) = entry {
         let (stem, ext) = format::split_ext(&entry.name, entry.is_dir);
         let name = if entry.is_dir { entry_name(entry, app.cfg.dir_brackets) } else { stem.to_owned() };
-        let size = entry_size_text(entry);
-        let date = entry.modified.map(format::datetime).unwrap_or_default();
+        let size = entry_size_text(entry, &app.cfg.panel_formats);
+        let date = entry.modified.map(|time| app.cfg.panel_formats.date(time)).unwrap_or_default();
         let attrs = entry.attr_text();
         let mut details = String::new();
         for field in [ext, &size, &date, &attrs].into_iter().filter(|field| !field.is_empty()) {
@@ -2136,15 +2228,19 @@ fn status_line(app: &App, ui: &Ui, rect: Rect, side: Side) {
         }
         (Some(name), details)
     } else {
-        (None, format!(
-            "{} / {} in {} / {} file(s), {} / {} dir(s)",
-            format::kilo(s.sel_bytes),
-            format::kilo(s.total_bytes),
+        let formats = &app.cfg.panel_formats;
+        let mut text = format!(
+            "{} / {} in {} / {} file(s)",
+            formats.size(s.sel_bytes, true),
+            formats.size(totals.total_bytes, true),
             s.sel_files,
-            s.total_files,
-            s.sel_dirs,
-            s.total_dirs
-        ))
+            totals.total_files
+        );
+        if formats.show_directory_count {
+            use std::fmt::Write as _;
+            let _ = write!(text, ", {} / {} dir(s)", s.sel_dirs, totals.total_dirs);
+        }
+        (None, text)
     };
     if side == Side::Right {
         let bg_jobs = app.jobs.iter().filter(|j| j.background).count();
@@ -2492,12 +2588,15 @@ pub fn draw_popup(app: &mut App, ctx: &egui::Context) {
     let mut layout = crate::menu::Layout::new(ctx);
     let n = popup.items.len();
     let was_history = matches!(popup.placement, PopupPlacement::CommandHistory);
+    let path_completion = matches!(popup.placement, PopupPlacement::PathCompletion);
+    let tab_completion = path_completion && app.cfg.complete_tab != 0;
     let previous_selection = popup.sel;
     // Keyboard navigation.
     let (up, down, enter, esc, left, right) = ctx.input_mut(|i| {
         (
             i.consume_key(egui::Modifiers::NONE, Key::ArrowUp) || was_history && i.consume_key(egui::Modifiers::CTRL, Key::ArrowUp),
-            i.consume_key(egui::Modifiers::NONE, Key::ArrowDown) || was_history && i.consume_key(egui::Modifiers::CTRL, Key::ArrowDown),
+            i.consume_key(egui::Modifiers::NONE, Key::ArrowDown) || was_history && i.consume_key(egui::Modifiers::CTRL, Key::ArrowDown)
+                || tab_completion && i.consume_key(egui::Modifiers::NONE, Key::Tab),
             i.consume_key(egui::Modifiers::NONE, Key::Enter),
             i.consume_key(egui::Modifiers::NONE, Key::Escape) || i.consume_key(egui::Modifiers::NONE, Key::F10),
             i.consume_key(egui::Modifiers::NONE, Key::ArrowLeft),
@@ -2554,23 +2653,39 @@ pub fn draw_popup(app: &mut App, ctx: &egui::Context) {
     let style = ctx.global_style();
     let frame = layout.frame(ctx);
     let margin = frame.total_margin().sum();
-    let row_h = layout.height();
     let main_menu = popup.menu.is_some();
     let start_menu = popup.start_route.is_some();
     let drive_menu = matches!(popup.placement, PopupPlacement::Drive(_));
     let places_menu = matches!(popup.placement, PopupPlacement::Places(_));
+    let directory_history = matches!(popup.placement, PopupPlacement::DirectoryHistory(_));
+    let history_icons = directory_history && app.cfg.history_settings.icons;
+    if directory_history {
+        match app.cfg.history_settings.font.as_str() {
+            "" | "0" => layout.font = FontId::proportional(app.cfg.font_size),
+            "1" => {}
+            _ => {
+                let family = egui::FontFamily::Name(crate::fonts::HISTORY_FAMILY.into());
+                if ctx.fonts(|fonts| fonts.definitions().families.contains_key(&family)) {
+                    layout.font.family = family;
+                }
+            }
+        }
+        if history_icons { layout.column += 22.0; }
+    }
     if drive_menu {
         layout.column = DRIVE_MENU_ICON_COLUMN;
-    } else if was_history || places_menu {
+    } else if was_history || path_completion || places_menu {
         layout.column = 0.0;
     }
+    let row_h = layout.height();
     let anchor = match popup.placement {
         PopupPlacement::Drive(side) => ctx.read_response(egui::Id::unique(("drivecombo", side.index()))),
         PopupPlacement::Places(side) => ctx.read_response(egui::Id::unique(("hdrplaces", side.index()))),
         PopupPlacement::CommandHistory if app.cfg.show_cmdline => ctx.read_response(egui::Id::unique("cmdline-preview")),
+        PopupPlacement::PathCompletion => ctx.read_response(egui::Id::unique("cmdline")),
         _ => None,
     };
-    let width = if let Some(field) = anchor.as_ref().filter(|_| was_history) {
+    let width = if let Some(field) = anchor.as_ref().filter(|_| was_history || path_completion) {
         (field.rect.width() - margin.x).max(1.0)
     } else {
         layout.width(ctx, popup.items.iter().map(|i| (i.label.as_str(), i.detail.as_str())))
@@ -2616,6 +2731,23 @@ pub fn draw_popup(app: &mut App, ctx: &egui::Context) {
                     label: &item.label, detail: &item.detail, enabled: item.cmd.is_some(), checked: item.checked,
                 };
                 layout.paint_with_mnemonic(ui, r, &row, item.mnemonic);
+                if history_icons {
+                    let icon = match &item.cmd {
+                        Some(Cmd::FrequentFolder(_)) => Some(Icon::Folder),
+                        Some(Cmd::HistoryGoto(index)) => app.panels[app.active.index()].tab().history.get(*index).map(|location| {
+                            match location {
+                                Location::Remote { .. } | Location::Network(_) => Icon::Network,
+                                Location::Archive { .. } => Icon::Pack,
+                                _ => Icon::Folder,
+                            }
+                        }),
+                        _ => None,
+                    };
+                    if let Some(icon) = icon {
+                        let at = pos2(r.left() + crate::menu::INSET, r.center().y - 7.0);
+                        paint_icons::paint(ui.painter(), Rect::from_min_size(at, vec2(14.0, 14.0)), icon, layout.palette.text);
+                    }
+                }
                 if drive_menu {
                     let color = layout.palette.text;
                     let left = r.left() + crate::menu::INSET;
@@ -2666,7 +2798,7 @@ pub fn draw_popup(app: &mut App, ctx: &egui::Context) {
         let above = anchor.rect.top() - screen.top() - GAP;
         let below = screen.bottom() - anchor.rect.bottom() - GAP;
         let wanted = n as f32 * row_h + (n - 1) as f32 * style.spacing.item_spacing.y + margin.y;
-        let open_above = if was_history { above >= wanted || above >= below } else { below < wanted && above > below };
+        let open_above = if was_history || path_completion { above >= wanted || above >= below } else { below < wanted && above > below };
         let (align, height) = if open_above { (egui::RectAlign::TOP_START, above) } else { (egui::RectAlign::BOTTOM_START, below) };
         egui::Popup::from_response(anchor)
             .align(align)
@@ -2678,9 +2810,9 @@ pub fn draw_popup(app: &mut App, ctx: &egui::Context) {
             .show(|ui| render_items(ui, (height - margin.y).max(1.0)))
     } else {
         let pos = popup.menu.and_then(|index| app.menu_rects.get(index)).map(|r| r.left_bottom()).unwrap_or_else(|| match popup.placement {
-            PopupPlacement::Point(pos) => pos,
+            PopupPlacement::Point(pos) | PopupPlacement::DirectoryHistory(pos) => pos,
             PopupPlacement::Drive(side) | PopupPlacement::Places(side) => app.panel_rects[side.index()].left_top() + vec2(4.0, 40.0),
-            PopupPlacement::CommandHistory => app.list_rects[app.active.index()].left_bottom() + vec2(20.0, -(20.0 * n.min(15) as f32 + 30.0)),
+            PopupPlacement::CommandHistory | PopupPlacement::PathCompletion => app.list_rects[app.active.index()].left_bottom() + vec2(20.0, -(20.0 * n.min(15) as f32 + 30.0)),
         });
         let bounds = if main_menu { screen.with_min_y(pos.y.clamp(screen.top(), screen.bottom())) } else { screen };
         Some(egui::Area::new(egui::Id::unique("mc-popup"))
@@ -2709,7 +2841,7 @@ pub fn draw_popup(app: &mut App, ctx: &egui::Context) {
         if main_menu {
             app.menu_focus = None;
         }
-        if was_history && chosen.is_none() {
+        if (was_history || path_completion && !clicked_outside) && chosen.is_none() {
             app.focus_command_line(ctx);
         }
     } else if was_history && popup.sel != previous_selection {
@@ -2821,7 +2953,7 @@ mod tests {
         app.dialog = None;
         let remote_root = tempfile::tempdir().unwrap();
         let port = servers::ftp(remote_root.path(), None);
-        app.startup_paths.push_back((Side::Left, format!("ftp://127.0.0.1:{port}"), false, false, false));
+        app.startup_paths.push_back((Side::Left, format!("ftp://127.0.0.1:{port}"), false, false, crate::win::instance::TabOpen::Current));
         wait(&mut app, &|app| app.atab().loc.remote().is_some() && app.atab().loading.is_none());
         mkdir(&mut app, "<1-2>Folder [C]");
         wait(&mut app, &|app| app.atab().index_of("Folder 2").is_some());
@@ -2843,7 +2975,7 @@ mod tests {
         let (mut app, ctx) = test_app(local.path(), ViewMode::Full);
         app.cfg.editor = "cmd.exe /d /c rem".into();
         app.active = Side::Left;
-        app.startup_paths.push_back((Side::Left, format!("ftp://127.0.0.1:{port}"), false, false, false));
+        app.startup_paths.push_back((Side::Left, format!("ftp://127.0.0.1:{port}"), false, false, crate::win::instance::TabOpen::Current));
         let wait = |app: &mut App, ready: &dyn Fn(&App) -> bool| {
             let deadline = Instant::now() + Duration::from_secs(8);
             while !ready(app) {
@@ -3346,8 +3478,8 @@ mod tests {
         let (mut app, ctx) = test_app(root.path(), ViewMode::Full);
         app.active = Side::Left;
         app.startup_paths.extend([
-            (Side::Left, format!("ftp://anonymous:sample-password@127.0.0.1:{left_port}"), false, false, true),
-            (Side::Right, format!("ftp://127.0.0.1:{right_port}"), false, false, true),
+            (Side::Left, format!("ftp://anonymous:sample-password@127.0.0.1:{left_port}"), false, false, crate::win::instance::TabOpen::New),
+            (Side::Right, format!("ftp://127.0.0.1:{right_port}"), false, false, crate::win::instance::TabOpen::New),
         ]);
         let deadline = Instant::now() + Duration::from_secs(8);
         while app.tab(Side::Left).index_of("left.txt").is_none() || app.tab(Side::Right).index_of("right.txt").is_none() {
@@ -3373,12 +3505,67 @@ mod tests {
         std::fs::write(&file, b"").unwrap();
         std::fs::write(&list, file.to_str().unwrap()).unwrap();
         let (mut app, ctx) = test_app(root.path(), ViewMode::Full);
-        app.startup_paths.push_back((Side::Right, format!("LOADLIST:{}", list.display()), false, false, true));
+        app.startup_paths.push_back((Side::Right, format!("LOADLIST:{}", list.display()), false, false, crate::win::instance::TabOpen::New));
         draw_frame(&mut app, &ctx, vec![]);
         assert!(matches!(app.tab(Side::Right).loc, Location::Results { .. }));
         assert_eq!(app.panels[1].tabs.len(), 2);
         assert_eq!(app.tab(Side::Right).entries.len(), 1);
         assert_eq!(app.tab(Side::Right).entries[0].name, "файл.txt");
+    }
+
+    #[test]
+    fn forwarded_source_target_paths_open_in_background_tabs() {
+        use crate::win::instance::{Navigation, TabOpen};
+        let root = tempfile::tempdir().unwrap();
+        let source = root.path().join("источник");
+        let target = root.path().join("한글 Ⅳ");
+        std::fs::create_dir(&source).unwrap();
+        std::fs::create_dir(&target).unwrap();
+        let (mut app, ctx) = test_app(root.path(), ViewMode::Full);
+        app.active = Side::Right;
+        app.queue_startup_paths(Navigation {
+            paths: [Some(source.to_string_lossy().into_owned()), Some(target.to_string_lossy().into_owned())],
+            source_target: true, tab: TabOpen::Background, ..Navigation::default()
+        });
+        draw_frame(&mut app, &ctx, vec![]);
+        assert_eq!(app.active, Side::Right);
+        for (index, expected) in [(0, target), (1, source)] {
+            let panel = &app.panels[index];
+            assert_eq!(panel.active, 0);
+            assert_eq!(panel.tabs.len(), 2);
+            assert_eq!(panel.tabs[1].loc.host_dir().unwrap(), expected);
+        }
+    }
+
+    #[test]
+    fn multi_rename_from_search_results_updates_both_paths_in_the_panel() {
+        let root = tempfile::tempdir().unwrap();
+        let first = root.path().join("first");
+        let second = root.path().join("second");
+        std::fs::create_dir(&first).unwrap();
+        std::fs::create_dir(&second).unwrap();
+        let a = first.join("same.txt");
+        let b = second.join("same.txt");
+        std::fs::write(&a, b"left").unwrap();
+        std::fs::write(&b, b"right").unwrap();
+        let (mut app, ctx) = test_app(root.path(), ViewMode::Full);
+        app.go(Side::Right, Location::Results {
+            items: std::sync::Arc::new(vec![a, b]), title: "Search results".into(), origin: None,
+        }, None);
+        app.active = Side::Right;
+        for entry in &mut app.tab_mut(Side::Right).entries { entry.selected = true; }
+        app.cfg.tool_profiles.set("RenameProfile:SearchResults", "Name", "[N]_renamed");
+        app.exec(&ctx, Cmd::MultiRenamePreset("==SearchResults".into()));
+        assert!(matches!(app.dialog, Some(crate::dialogs::Dialog::MultiRename(_))));
+        draw_frame(&mut app, &ctx, vec![]);
+        assert!(app.dialog.is_none());
+        let results = &app.tab(Side::Right).loc;
+        let Location::Results { items, .. } = results else { panic!("expected a search list") };
+        let a = first.join("same_renamed.txt");
+        let b = second.join("same_renamed.txt");
+        assert_eq!(items.as_slice(), [a.clone(), b.clone()]);
+        assert_eq!(std::fs::read(a).unwrap(), b"left");
+        assert_eq!(std::fs::read(b).unwrap(), b"right");
     }
 
     #[test]
@@ -3615,6 +3802,142 @@ mod tests {
     }
 
     #[test]
+    fn project_tab_returns_to_its_saved_folder_on_root_click_and_tab_switch() {
+        let temp = tempfile::tempdir().unwrap();
+        let project = temp.path().join("Проект Ⅳ");
+        let child = project.join("src");
+        std::fs::create_dir_all(&child).unwrap();
+        let (mut app, ctx) = test_app(&project, ViewMode::Brief);
+        app.exec(&ctx, Cmd::CurrentTab(TabAction::LockWithNavigation));
+        app.go(Side::Right, Location::fs(&child), None);
+        assert_eq!(app.panels[1].tabs.len(), 1);
+        assert_eq!(app.atab().loc.fs_path(), Some(child.as_path()));
+
+        app.exec(&ctx, Cmd::Root);
+        assert_eq!(app.atab().loc.fs_path(), Some(project.as_path()));
+        app.go(Side::Right, Location::fs(&child), None);
+        app.exec(&ctx, Cmd::CurrentTab(TabAction::Activate));
+        assert_eq!(app.atab().loc.fs_path(), Some(project.as_path()));
+
+        app.exec(&ctx, Cmd::NewTab);
+        let project_id = app.panels[1].tabs[0].id;
+        app.exec(&ctx, Cmd::TabAt(Side::Right, project_id, TabAction::Activate));
+        app.go(Side::Right, Location::fs(&child), None);
+        app.exec(&ctx, Cmd::NextTab);
+        app.exec(&ctx, Cmd::PrevTab);
+        assert_eq!(app.atab().loc.fs_path(), Some(project.as_path()));
+
+        app.cfg.folder_tabs.return_on_switch = false;
+        app.go(Side::Right, Location::fs(&child), None);
+        app.exec(&ctx, Cmd::NextTab);
+        app.exec(&ctx, Cmd::PrevTab);
+        assert_eq!(app.atab().loc.fs_path(), Some(child.as_path()));
+        app.save_config();
+        let cfg = crate::config::Config::load(app.cfg.file.clone());
+        assert!(!cfg.folder_tabs.return_on_switch);
+        let opts = crate::app::Options { config: cfg.file.clone(), left: None, right: None, steps: Default::default() };
+        let mut restored = App::new(&eframe::CreationContext::_new_kittest(ctx.clone()), cfg, opts);
+        assert_eq!(restored.atab().loc.fs_path(), Some(child.as_path()));
+        restored.exec(&ctx, Cmd::Root);
+        assert_eq!(restored.atab().loc.fs_path(), Some(project.as_path()));
+        restored.exec(&ctx, Cmd::CurrentTab(TabAction::ToggleLock));
+        restored.save_config();
+        assert!(crate::config::Config::load(restored.cfg.file.clone()).right.tab_roots.is_empty());
+    }
+
+    #[test]
+    fn thumbnail_view_uses_saved_dimensions_and_custom_fields_under_the_filename() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("photo.txt"), b"abcd").unwrap();
+        let (mut app, ctx) = test_app(dir.path(), ViewMode::Brief);
+        app.atab_mut().view = ViewMode::Thumbs;
+        app.cfg.thumbnails.width = 160;
+        app.cfg.thumbnails.height = 84;
+        app.cfg.thumbnails.labels_enabled = true;
+        app.cfg.thumbnails.labels = r"File size [=tc.size] bytes\nType [=tc.ext]".into();
+        draw_frame(&mut app, &ctx, vec![]);
+        let index = app.atab().index_of("photo.txt").unwrap();
+        app.atab_mut().set_cursor(index);
+        let frame = draw_frame(&mut app, &ctx, vec![]);
+        let cell = app.cursor_rects[Side::Right.index()].unwrap();
+        assert_eq!(cell.width(), 160.0);
+        let label_y = |value| painted_text(&frame, cell).find(|(text, _)| text.galley.text() == value).unwrap().0.pos.y;
+        assert!(label_y("photo.txt") < label_y("File size 4 bytes"));
+        assert!(label_y("File size 4 bytes") < label_y("Type txt"));
+        app.save_config();
+        let settings = crate::config::Config::load(app.cfg.file.clone()).thumbnails;
+        assert_eq!((settings.width, settings.height), (160, 84));
+        assert_eq!(settings.lines().count(), 2);
+    }
+
+    #[test]
+    fn folder_tabs_wrap_with_equal_width_and_keep_the_active_tab_visible() {
+        let temp = tempfile::tempdir().unwrap();
+        let (mut app, ctx) = test_app(temp.path(), ViewMode::Brief);
+        for i in 0..6 {
+            let folder = temp.path().join(format!("프로젝트 Ⅳ {i}"));
+            std::fs::create_dir(&folder).unwrap();
+            if i > 0 { app.exec(&ctx, Cmd::NewTab); }
+            app.go(Side::Right, Location::fs(folder), None);
+        }
+        app.cfg.folder_tabs.wrap = true;
+        app.cfg.folder_tabs.equal_width = true;
+        app.cfg.folder_tabs.limit_titles = true;
+        app.cfg.folder_tabs.max_chars = 8;
+        let input = egui::RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(430.0, 600.0))), ..Default::default() };
+        render_frame(&mut app, &ctx, input);
+        let tab = |i: usize| ctx.read_response(egui::Id::unique(("tab", Side::Right.index(), i))).unwrap().rect;
+        assert!(tab(5).top() > tab(0).top());
+        assert_eq!(tab(5).width(), tab(0).width());
+        assert!(app.panel_rects[1].contains_rect(tab(5)));
+    }
+
+    #[test]
+    fn watcher_appends_new_rows_and_manual_reread_reapplies_the_sort() {
+        let temp = tempfile::tempdir().unwrap();
+        std::fs::write(temp.path().join("z-old.txt"), b"abc").unwrap();
+        let (mut app, ctx) = test_app(temp.path(), ViewMode::Brief);
+        let mut settings = app.cfg.refresh.clone();
+        settings.append_new = true;
+        settings.update_footer = false;
+        let old_index = app.atab().index_of("z-old.txt").unwrap();
+        app.atab_mut().set_cursor(old_index);
+        app.atab_mut().toggle(old_index);
+
+        std::fs::write(temp.path().join("a-new.txt"), b"defgh").unwrap();
+        let opts = app.list_opts();
+        let mut cache = crate::panel::ArchiveCache::default();
+        app.atab_mut().refresh_watched(opts, &mut cache, &settings);
+        let tab = app.atab();
+        assert!(tab.index_of("z-old.txt").unwrap() < tab.index_of("a-new.txt").unwrap());
+        assert!(tab.cursor_entry().unwrap().selected);
+        assert_eq!(tab.watched_totals.unwrap().total_files, 1);
+        assert_eq!(tab.stats().total_files, 2);
+
+        app.exec(&ctx, Cmd::Reread);
+        assert!(app.atab().index_of("a-new.txt").unwrap() < app.atab().index_of("z-old.txt").unwrap());
+        assert!(app.atab().watched_totals.is_none());
+    }
+
+    #[test]
+    fn excluded_unc_tab_saves_its_last_local_directory_and_no_locked_root() {
+        let temp = tempfile::tempdir().unwrap();
+        let (mut app, ctx) = test_app(temp.path(), ViewMode::Brief);
+        let unc = Location::fs(r"\\unreachable.invalid\share\folder");
+        let tab = app.atab_mut();
+        tab.loc = unc.clone();
+        tab.history.push(unc);
+        tab.hist_pos += 1;
+        app.exec(&ctx, Cmd::CurrentTab(TabAction::LockWithNavigation));
+        app.cfg.refresh.restart_excluded = "\\".into();
+        app.save_config();
+        let cfg = crate::config::Config::load(app.cfg.file.clone());
+        assert_eq!(cfg.right.tabs, [temp.path().to_string_lossy()]);
+        assert_eq!(cfg.refresh.restart_excluded, "\\");
+        assert!(cfg.right.locked_tabs.is_empty() && cfg.right.tab_roots.is_empty());
+    }
+
+    #[test]
     fn file_panel_renders_hangul_and_roman_numerals_with_system_fonts() {
         let temp = tempfile::tempdir().unwrap();
         let folder = "프로젝트 Ⅻ";
@@ -3744,6 +4067,52 @@ mod tests {
         assert!(visible(&restored, "used\\") && !visible(&restored, "brief\\"));
         restored.exec(&ctx, Cmd::HistoryMenuAll);
         assert!(visible(&restored, "brief\\"));
+    }
+
+    #[test]
+    fn directory_history_ranks_frequent_folders_across_tabs_and_restores_them() {
+        let dir = tempfile::tempdir().unwrap();
+        let frequent = dir.path().join("Проект Ⅳ");
+        let other = dir.path().join("Другой");
+        std::fs::create_dir(&frequent).unwrap();
+        std::fs::create_dir(&other).unwrap();
+        let (mut app, ctx) = test_app(dir.path(), ViewMode::Brief);
+        app.cfg.history_settings.show_frequent = true;
+        app.cfg.history_settings.frequent_shown = 1;
+        app.cfg.history_settings.font = "Segoe UI".into();
+        app.cfg.history_settings.icons = true;
+        for folder in [&frequent, &other, &frequent, &other, &frequent] {
+            app.go(Side::Right, Location::fs(folder), None);
+        }
+        app.exec(&ctx, Cmd::NewTab);
+        app.exec(&ctx, Cmd::HistoryMenu);
+        let items = |app: &App| app.popup.as_ref().unwrap().items.iter().filter_map(|item| {
+            if let Some(Cmd::FrequentFolder(path)) = &item.cmd {
+                Some((path.clone(), item.detail.clone()))
+            } else { None }
+        }).collect::<Vec<_>>();
+        assert_eq!(items(&app).len(), 1);
+        assert!(crate::septree::same(&items(&app)[0].0, &frequent));
+        assert_eq!(items(&app)[0].1, "3");
+        app.exec(&ctx, Cmd::HistoryMenuAll);
+        assert_eq!(items(&app).len(), 3);
+
+        app.cfg.frequent_folders = app.snapshot_frequent_folders(2);
+        app.save_config();
+        let cfg = crate::config::Config::load(app.cfg.file.clone());
+        assert_eq!(cfg.frequent_folders.len(), 2);
+        assert_eq!(cfg.history_settings.font, "Segoe UI");
+        let opts = crate::app::Options { config: cfg.file.clone(), left: None, right: None, steps: Default::default() };
+        let mut restored = App::new(&eframe::CreationContext::_new_kittest(ctx.clone()), cfg, opts);
+        restored.exec(&ctx, Cmd::HistoryMenu);
+        draw_frame(&mut restored, &ctx, vec![]);
+        let command = restored.popup.as_ref().unwrap().items.iter().find_map(|item| match &item.cmd {
+            Some(cmd @ Cmd::FrequentFolder(path)) if crate::septree::same(path, &frequent) => Some(cmd.clone()),
+            _ => None,
+        }).unwrap();
+        restored.go(Side::Right, Location::fs(&other), None);
+        restored.exec(&ctx, command);
+        assert_eq!(restored.atab().loc.fs_path(), Some(frequent.as_path()));
     }
 
     #[test]
@@ -5944,6 +6313,66 @@ mod tests {
     }
 
     #[test]
+    fn command_line_completes_unicode_directory_and_waits_for_execution() {
+        let temp = tempfile::tempdir().unwrap();
+        let folder = temp.path().join("Проект Ⅳ");
+        std::fs::create_dir(&folder).unwrap();
+        std::fs::write(temp.path().join("Проекты.txt"), b"file").unwrap();
+        let (mut app, ctx) = test_app(temp.path(), ViewMode::Brief);
+        app.cmdline = "cd про".into();
+        app.exec(&ctx, Cmd::FocusCmdLine);
+        draw_frame(&mut app, &ctx, vec![]);
+        draw_frame(&mut app, &ctx, modified_key(Key::Space, egui::Modifiers::CTRL));
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while app.popup.is_none() && std::time::Instant::now() < until {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+            draw_frame(&mut app, &ctx, vec![]);
+        }
+        let popup = app.popup.as_ref().unwrap();
+        assert!(matches!(popup.placement, PopupPlacement::PathCompletion));
+        assert_eq!(popup.items.len(), 1);
+        draw_frame(&mut app, &ctx, modified_key(Key::Enter, egui::Modifiers::NONE));
+        assert_eq!(app.cmdline, "cd \"Проект Ⅳ\\\"");
+        assert_eq!(app.atab().loc.fs_path(), Some(temp.path()));
+        draw_frame(&mut app, &ctx, modified_key(Key::Enter, egui::Modifiers::NONE));
+        assert_eq!(app.atab().loc.fs_path(), Some(folder.as_path()));
+
+        app.run_command_line("cd \"%commander_ini_path%\"", false);
+        assert_eq!(app.atab().loc.fs_path(), Some(temp.path()));
+        assert_eq!(app.cfg.cmd_history[0], "cd \"%commander_ini_path%\"");
+        app.go(Side::Left, Location::fs(&folder), None);
+        draw_frame(&mut app, &ctx, modified_key(Key::P, egui::Modifiers::CTRL | egui::Modifiers::SHIFT));
+        assert_eq!(app.cmdline, Location::fs(&folder).display());
+        assert_eq!(app.active, Side::Right);
+    }
+
+    #[test]
+    fn absolute_cd_completion_can_cycle_with_tab_and_continues_inside_quotes() {
+        let dir = tempfile::tempdir().unwrap();
+        let first = dir.path().join("Проект A");
+        let second = dir.path().join("Проект B");
+        std::fs::create_dir(&first).unwrap();
+        std::fs::create_dir(&second).unwrap();
+        let (mut app, ctx) = test_app(dir.path(), ViewMode::Brief);
+        app.cfg.complete_tab = 1;
+        app.cmdline = format!("cd \"{}\\", dir.path().display());
+        app.exec(&ctx, Cmd::FocusCmdLine);
+        draw_frame(&mut app, &ctx, vec![]);
+        draw_frame(&mut app, &ctx, vec![egui::Event::Text("Про".into())]);
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while app.popup.is_none() && std::time::Instant::now() < until {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+            draw_frame(&mut app, &ctx, vec![]);
+        }
+        assert_eq!(app.popup.as_ref().unwrap().items.len(), 2);
+        draw_frame(&mut app, &ctx, modified_key(Key::Tab, egui::Modifiers::NONE));
+        draw_frame(&mut app, &ctx, modified_key(Key::Enter, egui::Modifiers::NONE));
+        assert_eq!(app.cmdline, format!("cd \"{}\\\"", second.display()));
+        draw_frame(&mut app, &ctx, vec![egui::Event::Text("sub".into())]);
+        assert_eq!(app.cmdline, format!("cd \"{}\\sub\"", second.display()));
+    }
+
+    #[test]
     fn command_line_cd_tilde_opens_the_windows_profile_in_the_active_panel() {
         let home = std::path::PathBuf::from(std::env::var_os("USERPROFILE").unwrap());
         let dir = tempfile::tempdir().unwrap();
@@ -7840,6 +8269,121 @@ mod tests {
     }
 
     #[test]
+    fn synchronized_navigation_follows_local_history_into_an_archive_and_keeps_it_on_missing_folders() {
+        let dir = tempfile::tempdir().unwrap();
+        let local = dir.path().join("base");
+        let matched = local.join("Общий");
+        let missing = local.join("Только локально");
+        for folder in [&matched, &missing] { std::fs::create_dir_all(folder).unwrap(); }
+        let file = dir.path().join("archive.zip");
+        let mut zip = zip::ZipWriter::new(std::fs::File::create(&file).unwrap());
+        zip.add_directory("base/Общий", zip::write::SimpleFileOptions::default()).unwrap();
+        zip.finish().unwrap();
+        let in_archive = |inner: &str| Location::Archive { archive: std::fs::canonicalize(&file).unwrap(), inner: inner.into() };
+        let (mut app, ctx) = test_app(&local, ViewMode::Brief);
+        app.go(Side::Right, in_archive("base"), None);
+        app.active = Side::Left;
+        app.cfg.sync_change_dir_mode = 7;
+        app.exec(&ctx, Cmd::SyncChangeDir);
+        app.go(Side::Left, Location::fs(&matched), None);
+        assert_eq!(app.tab(Side::Right).loc, in_archive("base/Общий"));
+        app.exec(&ctx, Cmd::HistoryBack);
+        assert_eq!(app.tab(Side::Right).loc, in_archive("base"));
+        app.go(Side::Left, Location::fs(&missing), None);
+        assert_eq!(app.tab(Side::Right).loc, in_archive("base"));
+        app.exec(&ctx, Cmd::Parent);
+        app.go(Side::Left, Location::fs(&matched), None);
+        assert_eq!(app.tab(Side::Right).loc, in_archive("base/Общий"));
+    }
+
+    #[test]
+    fn synchronized_navigation_waits_for_both_slow_listings_and_keeps_peer_on_failure() {
+        let dir = tempfile::tempdir().unwrap();
+        let left = dir.path().join("left");
+        let right = dir.path().join("right");
+        for path in [left.join("common"), right.join("common"), left.join("missing")] {
+            std::fs::create_dir_all(path).unwrap();
+        }
+        let (mut app, ctx) = test_app(&left, ViewMode::Brief);
+        app.go(Side::Right, Location::fs(&right), None);
+        let drive = app.atab().loc.drive_letter().unwrap();
+        app.drives = vec![crate::win::DriveInfo { letter: drive, kind: crate::win::DriveKind::Network }];
+        app.active = Side::Left;
+        app.cfg.sync_change_dir_mode = 3;
+        app.exec(&ctx, Cmd::SyncChangeDir);
+        let wait = |app: &mut App| {
+            let until = std::time::Instant::now() + std::time::Duration::from_secs(2);
+            while [Side::Left, Side::Right].into_iter().any(|side| app.tab(side).loading.is_some()) && std::time::Instant::now() < until {
+                draw_frame(app, &ctx, vec![]);
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+        };
+        app.go(Side::Left, Location::fs(left.join("common")), None);
+        assert_eq!(app.tab(Side::Right).loc, Location::fs(&right));
+        wait(&mut app);
+        assert_eq!(app.tab(Side::Right).loc, Location::fs(right.join("common")));
+
+        app.exec(&ctx, Cmd::HistoryBack);
+        wait(&mut app);
+        app.go(Side::Left, Location::fs(left.join("missing")), None);
+        wait(&mut app);
+        assert_eq!(app.tab(Side::Left).loc, Location::fs(left.join("missing")));
+        assert_eq!(app.tab(Side::Right).loc, Location::fs(&right));
+        assert!(app.sync_change_dir);
+        assert!(app.toast.as_ref().is_some_and(|toast| toast.text.contains("matching folder")));
+    }
+
+    #[test]
+    fn synchronized_navigation_follows_ftp_ftps_and_sftp_folders_on_loopback() {
+        use crate::remote::{ConnParams, Connection, Protocol, live_tests::{servers, trust_in}};
+        let local = tempfile::tempdir().unwrap();
+        let host = tempfile::tempdir().unwrap();
+        let state = tempfile::tempdir().unwrap();
+        let child = "sub dir";
+        std::fs::create_dir(local.path().join(child)).unwrap();
+        std::fs::create_dir(host.path().join(child)).unwrap();
+        let tls = servers::self_signed(state.path());
+        let ssh = servers::sftp(host.path(), "sync-user", "sync-password");
+        let ports = [(Protocol::Ftp, servers::ftp(host.path(), None)),
+            (Protocol::Ftps, servers::ftp(host.path(), Some(&tls))), (Protocol::Sftp, ssh.port)];
+        let trust = trust_in(state.path());
+        trust.store.save_cert("127.0.0.1", ports[1].1, &crate::remote::trust::cert_fingerprint(&tls.der)).unwrap();
+
+        for (protocol, port) in ports {
+            let mut params = ConnParams::new(protocol, "127.0.0.1");
+            params.port = port;
+            let mut trust = trust.clone();
+            if protocol == Protocol::Sftp {
+                params.user = "sync-user".into();
+                params.password = Some(crate::remote::Secret("sync-password".into()));
+                params.key_file = Some(state.path().join("no-key"));
+                trust.accepted.push(crate::remote::trust::ssh_fingerprint(&ssh.host_key));
+            }
+            let session = crate::remote::connect(&params, &trust).unwrap();
+            let connection = Connection::new(params, protocol.short().into(), trust, session);
+            let remote = |path: &str| Location::Remote { conn: connection.clone(), path: path.into() };
+            let (mut app, ctx) = test_app(local.path(), ViewMode::Brief);
+            let wait = |app: &mut App, ready: &dyn Fn(&App) -> bool| {
+                let until = std::time::Instant::now() + std::time::Duration::from_secs(8);
+                while !ready(app) {
+                    draw_frame(app, &ctx, vec![]);
+                    assert!(std::time::Instant::now() < until, "Navigation did not finish for {}", protocol.short());
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+            };
+            app.go(Side::Right, remote("/"), None);
+            wait(&mut app, &|app| app.tab(Side::Right).loc == remote("/"));
+            app.active = Side::Left;
+            app.exec(&ctx, Cmd::SyncChangeDir);
+            app.go(Side::Left, Location::fs(local.path().join(child)), None);
+            wait(&mut app, &|app| app.tab(Side::Right).loc == remote("/sub dir"));
+            app.active = Side::Right;
+            app.exec(&ctx, Cmd::Parent);
+            wait(&mut app, &|app| app.tab(Side::Left).loc == Location::fs(local.path()));
+        }
+    }
+
+    #[test]
     fn p2_selection_lists_round_trip_ansi_and_unicode_details() {
         let temp = tempfile::tempdir().unwrap();
         let ascii = "alpha.txt";
@@ -8186,7 +8730,8 @@ mod tests {
         click_tab(&mut app);
         let popup = app.popup.as_ref().unwrap();
         assert_eq!(popup.items[0].detail, "Ctrl+Shift+T");
-        assert_eq!(popup.items.iter().filter(|i| !i.label.is_empty()).count(), 12);
+        assert_eq!(popup.items.iter().filter(|i| !i.label.is_empty()).count(), 13);
+        assert!(popup.items.iter().any(|item| matches!(item.cmd, Some(Cmd::TabAt(_, _, TabAction::LockWithNavigation)))));
         assert_eq!(popup.items.iter().filter(|item| matches!(
             item.cmd, Some(Cmd::TabAt(_, _, TabAction::SaveFile { .. } | TabAction::LoadFile { .. }))
         )).count(), 4);
@@ -8200,7 +8745,9 @@ mod tests {
         assert_eq!(app.active, Side::Right);
         click_tab(&mut app);
         assert!(app.popup.as_ref().unwrap().items.iter().any(|i| matches!(i.cmd, Some(Cmd::TabAt(_, _, TabAction::CloseDuplicates)))));
-        for _ in 0..3 {
+        let steps = app.popup.as_ref().unwrap().items.iter().filter_map(|item| item.cmd.as_ref())
+            .position(|command| matches!(command, Cmd::TabAt(_, _, TabAction::CopyToOther))).unwrap();
+        for _ in 0..steps {
             draw_frame(&mut app, &ctx, dialog_key(Key::ArrowDown));
         }
         draw_frame(&mut app, &ctx, dialog_key(Key::Enter));
@@ -8360,6 +8907,47 @@ mod tests {
         choose_next(&mut app);
         assert_eq!(app.tab(Side::Left).view, ViewMode::Brief);
         assert_eq!(app.tab(Side::Right).view, ViewMode::Brief);
+    }
+
+    #[test]
+    fn panel_header_modifier_clicks_sort_ties_and_restore_the_sort_keys() {
+        let dir = tempfile::tempdir().unwrap();
+        for name in ["a.zip", "z.txt"] {
+            std::fs::write(dir.path().join(name), b"xyz").unwrap();
+        }
+        std::fs::create_dir(dir.path().join("a.zip-dir")).unwrap();
+        std::fs::create_dir(dir.path().join("z.abc-dir")).unwrap();
+        let (mut app, ctx) = test_app(dir.path(), ViewMode::Brief);
+        draw_frame(&mut app, &ctx, vec![]);
+        let list = app.list_rects[Side::Left.index()];
+        let click = |app: &mut App, index: usize, modifiers| {
+            let point = pos2(list.left() + list.width() * (index as f32 + 0.5) / 4.0, list.top() - COLHDR_H / 2.0);
+            for pressed in [true, false] {
+                draw_frame(app, &ctx, pointer_button(point, pressed, modifiers));
+            }
+        };
+        let first_file = |app: &App| app.atab().entries.iter().find(|entry| matches!(entry.name.as_str(), "a.zip" | "z.txt"))
+            .map(|entry| entry.name.clone()).unwrap();
+
+        click(&mut app, 2, egui::Modifiers::NONE);
+        click(&mut app, 1, egui::Modifiers::CTRL);
+        assert_eq!(app.atab().sort.column, SortColumn::Size);
+        assert_eq!(first_file(&app), "z.txt");
+        click(&mut app, 1, egui::Modifiers::CTRL);
+        assert_eq!(first_file(&app), "a.zip");
+        click(&mut app, 1, egui::Modifiers::SHIFT);
+        assert!(app.atab().secondary.is_empty());
+        click(&mut app, 1, egui::Modifiers::SHIFT);
+        assert_eq!(first_file(&app), "z.txt");
+
+        app.cfg.directory_sort = crate::vfs::DirectorySort::Name;
+        app.save_config();
+        let cfg = crate::config::Config::load(app.cfg.file.clone());
+        let opts = crate::app::Options { config: cfg.file.clone(), left: None, right: None, steps: Default::default() };
+        let restored = App::new(&eframe::CreationContext::_new_kittest(ctx), cfg, opts);
+        assert_eq!(restored.atab().secondary[0].column, SortColumn::Ext);
+        assert_eq!(first_file(&restored), "z.txt");
+        assert_eq!(restored.atab().directory_sort, crate::vfs::DirectorySort::Name);
     }
 
     #[test]

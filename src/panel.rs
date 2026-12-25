@@ -279,6 +279,7 @@ pub struct Tab {
     pub top: usize,
     pub sort: SortSpec,
     pub secondary: Vec<SortSpec>,
+    pub(crate) directory_sort: vfs::DirectorySort,
     pub stored_sort: Option<(SortSpec, Vec<SortSpec>)>,
     pub view: ViewMode,
     pub filter: FileFilter,
@@ -311,6 +312,8 @@ pub struct Tab {
     pub loaded_at: Instant,
     /// A locked tab uses the folder caption when the stored name is empty.
     pub locked_name: Option<String>,
+    pub locked_root: Option<Location>,
+    pub(crate) watched_totals: Option<Stats>,
 }
 
 impl Tab {
@@ -326,6 +329,7 @@ impl Tab {
             top: 0,
             sort,
             secondary: Vec::new(),
+            directory_sort: Default::default(),
             stored_sort: None,
             view,
             filter: FileFilter::All,
@@ -350,13 +354,14 @@ impl Tab {
             grid_cols: 1,
             loaded_at: Instant::now(),
             locked_name: None,
+            locked_root: None,
+            watched_totals: None,
         }
     }
 
     /// Duplicate the filtered tab without another network request or shared selection.
     pub fn duplicate(&self) -> Tab {
-        let mut copy = Tab::new(self.loc.clone(), self.sort, self.view);
-        copy.secondary.clone_from(&self.secondary);
+        let mut copy = self.with_layout(self.loc.clone());
         copy.stored_sort.clone_from(&self.stored_sort);
         copy.entries = self.entries.clone();
         copy.search_hidden = self.search_hidden.clone();
@@ -376,6 +381,13 @@ impl Tab {
         copy.zip = self.zip.clone();
         copy.error = self.error.clone();
         copy
+    }
+
+    pub(crate) fn with_layout(&self, location: Location) -> Tab {
+        let mut tab = Tab::new(location, self.sort, self.view);
+        tab.secondary.clone_from(&self.secondary);
+        tab.directory_sort = self.directory_sort;
+        tab
     }
 
     fn read(&self, loc: &Location, branch: bool, opts: ListOptions, zips: &mut ArchiveCache) -> Listing {
@@ -403,7 +415,12 @@ impl Tab {
         (loc, listing)
     }
 
-    fn apply(&mut self, mut entries: Vec<FileEntry>) {
+    fn apply(&mut self, entries: Vec<FileEntry>) {
+        self.watched_totals = None;
+        self.apply_ordered(entries, None);
+    }
+
+    fn apply_ordered(&mut self, mut entries: Vec<FileEntry>, previous: Option<&HashMap<EntryKey, usize>>) {
         if !self.ignored.is_empty() {
             entries.retain(|entry| entry.is_parent || match self.loc.remote() {
                 Some((conn, directory)) => !self.ignored.hides_remote_below(conn, &crate::remote::join(directory, &entry.name), entry.is_dir, Some(directory)),
@@ -418,7 +435,10 @@ impl Tab {
             let filter = MaskSet::parse(self.filter.mask());
             entries.retain(|e| e.is_parent || e.is_dir || filter.matches(&e.name, false));
         }
-        vfs::sort_with_secondary(&mut entries, self.sort, &self.secondary);
+        vfs::sort_with_secondary(&mut entries, self.sort, &self.secondary, self.directory_sort);
+        if let Some(previous) = previous {
+            entries.sort_by_cached_key(|entry| previous.get(&key_of(entry)).copied().unwrap_or(usize::MAX));
+        }
         self.entries = entries;
         self.partition_search();
     }
@@ -611,6 +631,19 @@ impl Tab {
 
     /// Applies a re-read of the current location.
     pub fn finish_refresh(&mut self, listing: Listing, opts: ListOptions, zips: &mut ArchiveCache) -> Option<ListingError> {
+        self.finish_refresh_with(listing, opts, zips, false, false)
+    }
+
+    pub(crate) fn refresh_watched(&mut self, opts: ListOptions, zips: &mut ArchiveCache, settings: &crate::watch::Settings) {
+        let listing = self.read(&self.loc.clone(), self.branch, opts, zips);
+        self.finish_refresh_watched(listing, opts, zips, settings);
+    }
+
+    pub(crate) fn finish_refresh_watched(&mut self, listing: Listing, opts: ListOptions, zips: &mut ArchiveCache, settings: &crate::watch::Settings) {
+        self.finish_refresh_with(listing, opts, zips, settings.append_new, !settings.update_footer);
+    }
+
+    fn finish_refresh_with(&mut self, listing: Listing, opts: ListOptions, zips: &mut ArchiveCache, append_new: bool, keep_totals: bool) -> Option<ListingError> {
         // A protected directory still exists. Keep the last listing on automatic refresh.
         if matches!(&listing, Err(e) if e.denied.is_some() && (!self.entries.is_empty() || !self.search_hidden.is_empty())) {
             return listing.err();
@@ -623,6 +656,11 @@ impl Tab {
         let old_cursor = self.cursor;
         match listing {
             Ok((mut entries, zip)) => {
+                self.watched_totals = keep_totals.then(|| self.watched_totals.unwrap_or_else(|| self.stats()));
+                let previous = append_new.then(|| {
+                    self.restore_search_rows();
+                    self.entries.iter().enumerate().map(|(index, entry)| (key_of(entry), index)).collect()
+                });
                 for e in entries.iter_mut() {
                     let k = key_of(e);
                     e.selected = selected.contains(&k);
@@ -632,7 +670,7 @@ impl Tab {
                 }
                 self.zip = zip;
                 self.error = None;
-                self.apply(entries);
+                self.apply_ordered(entries, previous.as_ref());
                 self.cursor = cursor_key
                     .and_then(|key| self.index_of_key(&key))
                     .unwrap_or_else(|| old_cursor.min(self.entries.len().saturating_sub(1)));
@@ -675,7 +713,7 @@ impl Tab {
     pub fn resort(&mut self) {
         let cursor_key = self.cursor_entry().map(key_of);
         self.restore_search_rows();
-        vfs::sort_with_secondary(&mut self.entries, self.sort, &self.secondary);
+        vfs::sort_with_secondary(&mut self.entries, self.sort, &self.secondary, self.directory_sort);
         self.partition_search();
         self.cursor = cursor_key.and_then(|key| self.index_of_key(&key)).unwrap_or(0);
         self.follow_cursor = true;

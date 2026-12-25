@@ -6,6 +6,7 @@
 
 mod cancellation;
 pub mod ftp;
+pub(crate) mod ftp_listing;
 #[cfg(test)]
 pub mod live_tests;
 pub mod sftp;
@@ -109,6 +110,42 @@ impl std::fmt::Debug for Secret {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum FtpListing {
+    #[default]
+    Auto,
+    Mlsd,
+    List,
+}
+
+impl FtpListing {
+    pub fn from_code(code: &str) -> Self {
+        match code {
+            "mlsd" => Self::Mlsd,
+            "list" => Self::List,
+            _ => Self::Auto,
+        }
+    }
+
+    pub fn code(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Mlsd => "mlsd",
+            Self::List => "list",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Auto => "Automatic (MLSD when advertised)",
+            Self::Mlsd => "Try MLSD first",
+            Self::List => "LIST only",
+        }
+    }
+}
+
+pub const FTP_LIST_UTC_OFFSET_RANGE: std::ops::RangeInclusive<i16> = -14 * 60..=14 * 60;
+
 /// Everything needed to log in to a server.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ConnParams {
@@ -122,6 +159,11 @@ pub struct ConnParams {
     pub key_file: Option<PathBuf>,
     /// Passive mode for FTP data connections (active mode otherwise).
     pub passive: bool,
+    pub ftp_listing: FtpListing,
+    /// Minutes east of UTC reported by LIST, e.g. +120 for UTC+02:00.
+    pub ftp_list_utc_offset: i16,
+    /// Optional pattern for nonstandard data returned by LIST.
+    pub ftp_list_pattern: String,
     pub timeout_seconds: u16,
     pub transfer_mode: TransferMode,
     pub ascii_masks: String,
@@ -154,6 +196,9 @@ impl ConnParams {
             password: None,
             key_file: None,
             passive: true,
+            ftp_listing: FtpListing::Auto,
+            ftp_list_utc_offset: 0,
+            ftp_list_pattern: String::new(),
             timeout_seconds: TIMEOUT.as_secs() as u16,
             transfer_mode: TransferMode::Binary,
             ascii_masks: "*.txt *.htm*".into(),

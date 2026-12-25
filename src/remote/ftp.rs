@@ -2,7 +2,8 @@
 //! against the Windows root store; a certificate the user accepted before is
 //! pinned by its SHA-256 fingerprint.
 
-use super::{Cancellation, CertInfo, ConnParams, ConnectError, Progress, Protocol, RemoteEntry, RemoteFs, RemoteKind, RemoteProperties, Trust};
+use super::{Cancellation, CertInfo, ConnParams, ConnectError, FtpListing, Progress, Protocol, RemoteEntry, RemoteFs, RemoteKind, RemoteProperties, Trust};
+use super::ftp_listing::{Pattern, time_to_utc};
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
 use rustls::{DigitallySignedStruct, SignatureScheme};
@@ -20,6 +21,8 @@ pub struct FtpFs {
     ftp: Option<AsyncRustlsFtpStream>,
     timeout: std::time::Duration,
     mlsd: bool,
+    list_utc_offset: i16,
+    list_pattern: Option<Pattern>,
     mfmt: bool,
     home: String,
     dos: bool,
@@ -47,6 +50,7 @@ async fn cancellable<T>(cancel: Option<&Cancellation>, operation: impl Future<Ou
 
 impl FtpFs {
     pub fn connect(p: &ConnParams, trust: &Trust, cancel: Option<Arc<Cancellation>>) -> Result<FtpFs, ConnectError> {
+        let list_pattern = Pattern::compile(&p.ftp_list_pattern).map_err(|error| ConnectError::Other(error.to_string()))?;
         let seen = Arc::new(Mutex::new(None));
         let fail = |e: FtpError| match seen.lock().unwrap().take() {
             Some(cert) => ConnectError::Certificate(cert),
@@ -108,10 +112,15 @@ impl FtpFs {
                 ftp_wait(timeout, ftp.cwd(&native)).await?;
                 home = dir;
             }
-            Ok((home, dos, has("MLSD") || has("MLST"), has("MFMT")))
+            let mlsd = match p.ftp_listing {
+                FtpListing::Auto => has("MLSD") || has("MLST"),
+                FtpListing::Mlsd => true,
+                FtpListing::List => false,
+            };
+            Ok((home, dos, mlsd, has("MFMT")))
         };
         let (home, dos, mlsd, mfmt) = super::runtime().block_on(cancellable(cancel.as_deref(), init)).map_err(fail)?;
-        Ok(FtpFs { ftp: Some(ftp), timeout, mlsd, mfmt, home, dos, ascii: false, cancel })
+        Ok(FtpFs { ftp: Some(ftp), timeout, mlsd, list_utc_offset: p.ftp_list_utc_offset, list_pattern, mfmt, home, dos, ascii: false, cancel })
     }
 
     /// Server path for an internal `/a/b` path.
@@ -172,7 +181,22 @@ impl FtpFs {
         if refused {
             self.mlsd = false;
         }
-        Ok(lines.iter().filter_map(|l| parse_list_line(l)).collect())
+        if let Some(pattern) = &self.list_pattern {
+            let mut entries = Vec::new();
+            for (index, line) in lines.iter().enumerate() {
+                if let Some(entry) = pattern.parse(line, self.list_utc_offset)
+                    .map_err(|error| io::Error::new(error.kind(), format!("FTP LIST line {}: {error}", index + 1)))?
+                {
+                    entries.push(entry);
+                }
+            }
+            return Ok(entries);
+        }
+        Ok(lines.iter().filter_map(|line| {
+            let mut entry = parse_list_line(line)?;
+            entry.modified = time_to_utc(entry.modified, self.list_utc_offset);
+            Some(entry)
+        }).collect())
     }
 }
 
@@ -245,8 +269,24 @@ impl RemoteFs for FtpFs {
         };
         let dir = self.native(&dir);
         self.command(async |ftp| ftp.cwd(&dir).await).map_err(io_err)?;
-        self.command(async |ftp| ftp.list(None).await).map_err(io_err)?.into_iter().find_map(|line| list_properties(&line, &name))
-            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "The server did not report this item"))
+        let lines = self.command(async |ftp| ftp.list(None).await).map_err(io_err)?;
+        if let Some(pattern) = &self.list_pattern {
+            for line in lines {
+                if let Some(entry) = pattern.parse(&line, self.list_utc_offset)? && entry.name == name {
+                    let kind = if entry.is_link { RemoteKind::Symlink } else if entry.is_dir { RemoteKind::Directory } else { RemoteKind::File };
+                    return Ok(RemoteProperties {
+                        kind: Some(kind), size: (!entry.is_dir).then_some(entry.size), modified: entry.modified,
+                        details: Some(("FTP LIST entry", line)), ..RemoteProperties::default()
+                    });
+                }
+            }
+            return Err(io::Error::new(io::ErrorKind::NotFound, "The server did not report this item"));
+        }
+        lines.into_iter().find_map(|line| {
+            let mut properties = list_properties(&line, &name)?;
+            properties.modified = time_to_utc(properties.modified, self.list_utc_offset);
+            Some(properties)
+        }).ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "The server did not report this item"))
     }
 
     fn permission_entries(&mut self, dir: &str) -> io::Result<Vec<RemoteEntry>> {

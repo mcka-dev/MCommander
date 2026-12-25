@@ -55,6 +55,10 @@ pub fn from_ini(ini: &Ini) -> Vec<Site> {
         p.user = sec.get("user").unwrap_or("").to_string();
         p.remote_dir = sec.get("dir").unwrap_or("").to_string();
         p.passive = sec.get("passive") != Some("0");
+        p.ftp_listing = super::FtpListing::from_code(sec.get("ftplisting").unwrap_or("auto"));
+        p.ftp_list_utc_offset = sec.get("ftplistutcoffset").and_then(|value| value.parse().ok())
+            .filter(|value| super::FTP_LIST_UTC_OFFSET_RANGE.contains(value)).unwrap_or_default();
+        p.ftp_list_pattern = sec.get("ftplistpattern").unwrap_or_default().into();
         p.transfer_mode = super::TransferMode::from_code(sec.get("transfermode").unwrap_or("I"));
         if let Some(masks) = sec.get("ascii") {
             p.ascii_masks = masks.into();
@@ -79,6 +83,9 @@ pub fn to_ini(ini: &mut Ini, sites: &[Site]) {
         ini.set(&sec, "user", &p.user);
         ini.set(&sec, "dir", &p.remote_dir);
         ini.set(&sec, "passive", p.passive as i32);
+        ini.set(&sec, "ftplisting", p.ftp_listing.code());
+        ini.set(&sec, "ftplistutcoffset", p.ftp_list_utc_offset);
+        ini.set(&sec, "ftplistpattern", &p.ftp_list_pattern);
         ini.set(&sec, "timeout", p.timeout_seconds);
         ini.set(&sec, "transfermode", p.transfer_mode.code());
         ini.set(&sec, "ascii", &p.ascii_masks);
@@ -181,6 +188,23 @@ pub fn delete_credential(target: &str) {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn ftp_listing_profile_round_trips_and_defaults_for_existing_sites() {
+        use super::*;
+        let mut ini = Ini::default();
+        ini.set("Site1", "host", "localhost");
+        let mut sites = from_ini(&ini);
+        assert_eq!(sites[0].params.ftp_listing, crate::remote::FtpListing::Auto);
+        assert_eq!(sites[0].params.ftp_list_utc_offset, 0);
+        sites[0].params.ftp_listing = crate::remote::FtpListing::List;
+        sites[0].params.ftp_list_utc_offset = 330;
+        sites[0].params.ftp_list_pattern = r"(?P<size>\d+) (?P<name>.+)".into();
+        to_ini(&mut ini, &sites);
+        assert_eq!(from_ini(&ini), sites);
+        ini.set("Site1", "ftplistutcoffset", -841);
+        assert_eq!(from_ini(&ini)[0].params.ftp_list_utc_offset, 0);
+    }
+
     #[test]
     fn site_timeout_round_trip_and_bounds() {
         let mut ini = Ini::default();

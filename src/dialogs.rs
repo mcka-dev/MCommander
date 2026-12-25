@@ -1603,6 +1603,36 @@ pub fn draw(app: &mut App, ctx: &Context) {
                     }
                     true
                 }
+                (Some(action @ (4 | 5)), false) => {
+                    let clear = action == 5;
+                    let folders = if clear { Vec::new() } else { app.snapshot_frequent_folders(config.history_settings.frequent_stored) };
+                    let mut saved = app.cfg.clone();
+                    saved.frequent_folders = folders;
+                    match saved.save() {
+                        Ok(()) => {
+                            if clear { app.clear_frequent_folders(); }
+                            app.cfg.frequent_folders.clone_from(&saved.frequent_folders);
+                            config.frequent_folders = saved.frequent_folders;
+                            *font_error = None;
+                            app.toast(if clear { "Frequently used folders cleared." } else { "Frequently used folders saved." });
+                        }
+                        Err(error) => *font_error = Some(error.to_string()),
+                    }
+                    true
+                }
+                (Some(6), false) => {
+                    app.thumbs.clear();
+                    app.toast("Thumbnail memory cache cleared.");
+                    true
+                }
+                (Some(7), false) => {
+                    if app.thumbs.clear_disk() {
+                        app.toast("Clearing the thumbnail disk cache…");
+                    } else {
+                        app.toast("Save a thumbnail cache folder first.");
+                    }
+                    true
+                }
                 (Some(0), false) if *page == OptionsPage::MainMenu => {
                     match crate::main_menu_file::Layout::from_setting(&config.main_menu_file, &config.file)
                         .and_then(|menu| config.save().map(|()| menu)) {
@@ -1622,8 +1652,11 @@ pub fn draw(app: &mut App, ctx: &Context) {
                     if let Err(error) = &menu {
                         *font_error = Some(format!("Cannot load the main menu: {error}"));
                         true
-                    } else if new.font_family != app.cfg.font_family && !fonts::set_ui_family(ctx, &new.font_family) {
-                        *font_error = Some(format!("Could not load {}. Select another font family.", new.font_family));
+                    } else if (new.font_family != app.cfg.font_family || new.history_settings.font != app.cfg.history_settings.font
+                        || new.lister_fonts != app.cfg.lister_fonts)
+                        && let Err(family) = fonts::set_ui_family(ctx, &new.font_family, &new.history_settings.font, &new.lister_fonts)
+                    {
+                        *font_error = Some(format!("Could not load {family}. Select another font family."));
                         true
                     } else {
                         if let Ok(Some(layout)) = menu { app.custom_menu = layout; }
@@ -1632,7 +1665,15 @@ pub fn draw(app: &mut App, ctx: &Context) {
                         let ignore_changed = new.ignore_enabled != app.cfg.ignore_enabled || new.ignore_text != app.cfg.ignore_text;
                         let tree_changed = new.separate_tree != app.cfg.separate_tree;
                         let refresh_changed = new.refresh != app.cfg.refresh;
+                        let directory_sort_changed = new.directory_sort != app.cfg.directory_sort;
                         app.cfg = new;
+                        app.thumbs.configure(&app.cfg.thumbnails, &app.cfg.file);
+                        if directory_sort_changed {
+                            for tab in app.panels.iter_mut().flat_map(|panel| &mut panel.tabs) {
+                                tab.directory_sort = app.cfg.directory_sort;
+                                tab.resort();
+                            }
+                        }
                         if refresh_changed {
                             app.update_watches();
                         }
@@ -1662,6 +1703,19 @@ pub fn draw(app: &mut App, ctx: &Context) {
             });
             match r {
                 crate::rename::RenameResult::Done { message, changed } => {
+                    let moved: std::collections::HashMap<_, _> = tool.take_moved_paths().into_iter().collect();
+                    if !moved.is_empty() {
+                        for tab in app.panels.iter_mut().flat_map(|panel| &mut panel.tabs) {
+                            if let crate::vfs::Location::Results { items, origin: None, .. } = &mut tab.loc
+                                && items.iter().any(|path| moved.contains_key(path))
+                            {
+                                for path in std::sync::Arc::make_mut(items) {
+                                    if let Some(target) = moved.get(path) { path.clone_from(target); }
+                                }
+                                tab.history[tab.hist_pos] = tab.loc.clone();
+                            }
+                        }
+                    }
                     app.refresh_all();
                     app.toast(message);
                     app.log_summary(crate::operation_log::TRANSFER, crate::operation_log::Summary {
@@ -1678,6 +1732,14 @@ pub fn draw(app: &mut App, ctx: &Context) {
                     false
                 }
                 crate::rename::RenameResult::Close => false,
+                crate::rename::RenameResult::EditNames(path) => {
+                    let editor = app.cfg.editor.trim();
+                    let editor = if editor.is_empty() || editor.eq_ignore_ascii_case("none") { "notepad.exe" } else { editor };
+                    if let Err(error) = crate::associations::launch(editor, &path) {
+                        tool.report_list_error(format!("Could not open the name list: {error}"));
+                    }
+                    true
+                }
                 crate::rename::RenameResult::Open => !esc,
             }
         }
@@ -2196,6 +2258,9 @@ pub(crate) enum OptionsPage {
     General,
     Lister,
     History,
+    FolderTabs,
+    FileList,
+    Thumbnails,
     MainMenu,
 }
 
@@ -2208,25 +2273,103 @@ fn options_ui(ui: &mut Ui, pal: &Palette, cfg: &mut Config, font_error: &mut Opt
             ui.horizontal(|ui| {
                 if ui.small_button("Lister display").clicked() { *page = OptionsPage::Lister; }
                 if ui.small_button("Session and history").clicked() { *page = OptionsPage::History; }
+                if ui.small_button("Folder tabs").clicked() { *page = OptionsPage::FolderTabs; }
+                if ui.small_button("File list formats").clicked() { *page = OptionsPage::FileList; }
+                if ui.small_button("Thumbnails").clicked() { *page = OptionsPage::Thumbnails; }
                 ui.add(egui::Label::new(RichText::new(format!("Settings file: {}", cfg.file.display())).weak().small()).truncate());
             });
         }),
+        OptionsPage::FileList => scroll_above_actions(ui, pal, "options-panel-formats", |ui| {
+            if ui.button("Back to general options").clicked() { *page = OptionsPage::General; }
+            crate::panel_format::edit(ui, &mut cfg.panel_formats);
+            ui.separator();
+            ui.label("Directory sort order");
+            use crate::vfs::DirectorySort;
+            ui.radio_value(&mut cfg.directory_sort, DirectorySort::Name, "Always by name");
+            ui.radio_value(&mut cfg.directory_sort, DirectorySort::Panel, "Use the panel sort order");
+            ui.radio_value(&mut cfg.directory_sort, DirectorySort::PanelWithExtension, "Use the panel sort order, including extensions");
+        }),
+        OptionsPage::Thumbnails => scroll_above_actions(ui, pal, "options-thumbnails", |ui| {
+            if ui.button("Back to general options").clicked() { *page = OptionsPage::General; }
+            let settings = &mut cfg.thumbnails;
+            ui.horizontal_wrapped(|ui| {
+                ui.label("Width");
+                ui.add(egui::DragValue::new(&mut settings.width).range(48..=384));
+                ui.label("Height");
+                ui.add(egui::DragValue::new(&mut settings.height).range(48..=384));
+                ui.label("Memory limit (MiB)");
+                ui.add(egui::DragValue::new(&mut settings.memory_mib).range(8..=256));
+            });
+            ui.checkbox(&mut settings.labels_enabled, "Show details under file names");
+            let edit = egui::TextEdit::singleline(&mut settings.labels).desired_width(ui.available_width())
+                .char_limit(1023).hint_text(r"[=tc.size] bytes\n[=tc.writedate]");
+            ui.add_enabled(settings.labels_enabled, crate::text_edit::custom(edit));
+            ui.label("Thumbnail cache folder");
+            ui.add(crate::text_edit::field(&mut settings.cache_directory, ui.available_width()).hint_text("Use the Windows thumbnail cache"));
+            ui.add_enabled_ui(!settings.cache_directory.trim().is_empty(), |ui| {
+                ui.horizontal(|ui| {
+                    ui.label("Disk cache target (MiB)");
+                    ui.add(egui::DragValue::new(&mut settings.disk_mib).range(16..=512));
+                });
+            });
+            ui.horizontal_wrapped(|ui| {
+                if ui.button("Clear thumbnail memory cache").clicked() { history_action = Some(6); }
+                if ui.button("Clear thumbnail disk cache").clicked() { history_action = Some(7); }
+            });
+        }),
+        OptionsPage::FolderTabs => scroll_above_actions(ui, pal, "options-folder-tabs", |ui| {
+            if ui.button("Back to general options").clicked() { *page = OptionsPage::General; }
+            let settings = &mut cfg.folder_tabs;
+            ui.checkbox(&mut settings.show_single, "Show the tab bar for a single tab");
+            ui.checkbox(&mut settings.wrap, "Show tabs on multiple rows");
+            ui.checkbox(&mut settings.equal_width, "Give all tabs the same width");
+            ui.horizontal(|ui| {
+                ui.checkbox(&mut settings.limit_titles, "Limit tab titles to");
+                ui.add_enabled(settings.limit_titles, egui::DragValue::new(&mut settings.max_chars).range(1..=255));
+                ui.label("characters");
+            });
+            ui.checkbox(&mut settings.return_on_switch, "Return to the locked folder when switching back to a tab");
+        }),
         OptionsPage::Lister => scroll_above_actions(ui, pal, "options-lister", |ui| {
-            use crate::viewer::Mode;
+            use crate::viewer::{Mode, TextFont};
             if ui.button("Back to general options").clicked() { *page = OptionsPage::General; }
             ui.label(RichText::new("Lister display").strong());
             ui.horizontal(|ui| {
                 ui.label("Display at startup");
                 ui.radio_value(&mut cfg.lister.startup, None, "Autodetect");
                 ui.radio_value(&mut cfg.lister.startup, Some(Mode::Text), "Text");
+                ui.radio_value(&mut cfg.lister.startup, Some(Mode::Binary), "Binary");
                 ui.radio_value(&mut cfg.lister.startup, Some(Mode::Hex), "Hex");
             });
+            ui.horizontal_wrapped(|ui| {
+                ui.label("Text font at startup");
+                for (value, label) in [(TextFont::Auto, "Automatic"), (TextFont::Ansi, "ANSI"),
+                    (TextFont::Oem, "DOS"), (TextFont::Variable, "Variable width")] {
+                    ui.radio_value(&mut cfg.lister.font, value, label);
+                }
+            });
+            for (label, family) in ["ANSI font family", "DOS font family", "Variable-width font family"].into_iter().zip(&mut cfg.lister_fonts) {
+                ui.horizontal(|ui| {
+                    ui.label(label);
+                    egui::ComboBox::from_id_salt(label).selected_text(if family.is_empty() { "Default" } else { family.as_str() })
+                        .show_ui(ui, |ui| {
+                            ui.selectable_value(family, String::new(), "Default");
+                            for name in fonts::installed_families() {
+                                if ui.selectable_label(family == name, name).clicked() { family.clone_from(name); }
+                            }
+                        });
+                });
+            }
             ui.checkbox(&mut cfg.lister.wrap, "Wrap text");
             ui.horizontal(|ui| {
                 ui.label("Maximum line width (0 = window)");
                 ui.add(egui::DragValue::new(&mut cfg.lister.columns).range(0..=1024));
                 ui.label("Font size");
                 ui.add(egui::DragValue::new(&mut cfg.lister.font_size).range(8.0..=32.0));
+            });
+            ui.horizontal(|ui| {
+                ui.label("Binary line width");
+                ui.add(egui::DragValue::new(&mut cfg.lister.binary_columns).range(1..=1024));
             });
             ui.checkbox(&mut cfg.lister.show_images, "Display images automatically");
             ui.checkbox(&mut cfg.lister.center_images, "Center images");
@@ -2243,6 +2386,15 @@ fn options_ui(ui: &mut Ui, pal: &Palette, cfg: &mut Config, font_error: &mut Opt
             ui.checkbox(&mut cfg.save_directories, "Directories and folder tabs");
             ui.checkbox(&mut cfg.save_panels, "Panel views and sort order");
             ui.checkbox(&mut cfg.save_command_lines, "Command line history");
+            ui.separator();
+            ui.label(RichText::new("Command line completion").strong());
+            ui.checkbox(&mut cfg.auto_complete_paths, "Suggest matches while typing an absolute cd path");
+            ui.horizontal_wrapped(|ui| {
+                ui.label("Tab key");
+                ui.radio_value(&mut cfg.complete_tab, 0, "Return to file list");
+                ui.radio_value(&mut cfg.complete_tab, 1, "Next suggestion, otherwise file list");
+                ui.radio_value(&mut cfg.complete_tab, 2, "Next suggestion only");
+            });
             ui.separator();
             ui.label(RichText::new("Directory history").strong());
             ui.checkbox(&mut cfg.history_settings.save, "Save directory history on exit");
@@ -2261,6 +2413,35 @@ fn options_ui(ui: &mut Ui, pal: &Palette, cfg: &mut Config, font_error: &mut Opt
                 let delete = ui.button("Clear saved history").clicked();
                 if save { Some(2) } else if delete { Some(3) } else { None }
             }).inner;
+            ui.checkbox(&mut cfg.history_settings.icons, "Show icons");
+            let font = &mut cfg.history_settings.font;
+            egui::ComboBox::from_id_salt("directory-history-font")
+                .selected_text(match font.as_str() { "" | "0" => "File list", "1" => "Main menu", name => name })
+                .show_ui(ui, |ui| {
+                    ui.selectable_value(font, "0".into(), "File list");
+                    ui.selectable_value(font, "1".into(), "Main menu");
+                    ui.separator();
+                    for name in fonts::installed_families() {
+                        if ui.selectable_label(font == name, name).clicked() { font.clone_from(name); }
+                    }
+                });
+            ui.separator();
+            ui.label(RichText::new("Frequently used folders").strong());
+            ui.checkbox(&mut cfg.history_settings.show_frequent, "Show in directory history");
+            ui.checkbox(&mut cfg.history_settings.save_frequent, "Save frequently used folders on exit");
+            ui.checkbox(&mut cfg.history_settings.most_used_last, "Show the most used folder last");
+            ui.horizontal_wrapped(|ui| {
+                ui.label("Maximum to show");
+                ui.add(egui::DragValue::new(&mut cfg.history_settings.frequent_shown).range(1..=200));
+                ui.label("Maximum to save");
+                ui.add(egui::DragValue::new(&mut cfg.history_settings.frequent_stored).range(1..=10_000));
+            });
+            history_action = history_action.or(ui.horizontal(|ui| {
+                let save = ui.button("Save frequent folders now").clicked();
+                let clear = ui.button("Clear frequent folders").clicked();
+                if save { Some(4) } else if clear { Some(5) } else { None }
+            }).inner);
+            if let Some(error) = font_error { ui.colored_label(pal.marked, error.as_str()); }
         }),
         OptionsPage::MainMenu => scroll_above_actions(ui, pal, "options-main-menu", |ui| {
             ui.label("Main menu file (.mnu)");
@@ -2407,6 +2588,10 @@ fn options_fields(ui: &mut Ui, cfg: &mut Config, font_error: &mut Option<String>
             ui.checkbox(&mut cfg.check_for_updates, "Check GitHub for stable updates once a day");
             egui::CollapsingHeader::new("Auto-refresh").show(ui, |ui| {
                 ui.checkbox(&mut cfg.refresh.on_activate, "When switching back to MCommander");
+                ui.horizontal(|ui| {
+                    ui.label("Do not remember these drives on exit");
+                    ui.add(crate::text_edit::field(&mut cfg.refresh.restart_excluded, 85.0));
+                });
                 ui.add_enabled_ui(cfg.refresh.on_activate, |ui| {
                     ui.horizontal(|ui| {
                         ui.label("Exclude from activation");
@@ -2416,7 +2601,10 @@ fn options_fields(ui: &mut Ui, cfg: &mut Config, font_error: &mut Option<String>
                 ui.checkbox(&mut cfg.refresh.changes, "When files are created, deleted or renamed");
                 ui.add_enabled_ui(cfg.refresh.changes, |ui| {
                     ui.checkbox(&mut cfg.refresh.metadata, "Also when size, date or attributes change");
+                    ui.checkbox(&mut cfg.refresh.append_new, "Add new files at the end of the list");
                     ui.checkbox(&mut cfg.refresh.foreground_only, "Apply changes only in the foreground");
+                    ui.checkbox(&mut cfg.refresh.update_footer, "Update file totals in the footer");
+                    ui.checkbox(&mut cfg.refresh.update_header, "Update free space in the drive header");
                     ui.horizontal(|ui| {
                         ui.label("Exclude from monitoring");
                         ui.add(crate::text_edit::field(&mut cfg.refresh.watching_excluded, 85.0));
