@@ -392,7 +392,8 @@ impl App {
                 .iter()
                 .enumerate()
                 .map(|(i, p)| {
-                    let mut tab = Tab::new(Location::fs(p), pc.sort, pc.view);
+                    let (sort, view) = pc.tab_layouts.get(&i).copied().unwrap_or((pc.sort, pc.view));
+                    let mut tab = Tab::new(Location::fs(p), sort, view);
                     tab.ignored = ignored.clone();
                     tab.locked_name = pc.locked_tabs.get(&i).cloned();
                     tab
@@ -400,7 +401,7 @@ impl App {
                 .collect();
             if let Some(p) = override_path {
                 let i = pc.active_tab.min(tabs.len() - 1);
-                tabs[i] = Tab::new(Location::fs(p), pc.sort, pc.view);
+                tabs[i] = Tab::new(Location::fs(p), tabs[i].sort, tabs[i].view);
                 tabs[i].ignored = ignored.clone();
             }
             let mut panel = Panel::new(tabs.remove(0));
@@ -3095,21 +3096,28 @@ impl App {
             return;
         }
         let cfg = &mut self.cfg;
+        let save_directories = manual || cfg.save_directories;
+        let save_panels = manual || cfg.save_panels;
         for (side, pc) in [(Side::Left, &mut cfg.left), (Side::Right, &mut cfg.right)] {
             let panel = &self.panels[side.index()];
-            if manual || cfg.save_directories {
-                pc.tabs = panel
-                .tabs
-                .iter()
-                .map(|t| match &t.loc {
+            if save_directories {
+                let paths: Vec<_> = panel.tabs.iter().map(|tab| match &tab.loc {
                     Location::Fs(p) | Location::FsAlias { path: p, .. } => p.to_string_lossy().into_owned(),
                     // Server connections aren't restored; keep the last local folder.
-                    Location::Remote { .. } | Location::Network(_) | Location::Shell { .. } => Panel::last_local(t)
+                    Location::Remote { .. } | Location::Network(_) | Location::Shell { .. } => Panel::last_local(tab)
                         .and_then(|l| l.logical_fs_path().map(|p| p.to_string_lossy().into_owned()))
                         .unwrap_or_else(|| "C:\\".into()),
                     other => other.host_dir().map(|p| p.to_string_lossy().into_owned()).unwrap_or_else(|| "C:\\".into()),
-                })
-                .collect();
+                }).collect();
+                if save_panels {
+                    pc.tab_layouts = panel.tabs.iter().enumerate()
+                        .map(|(index, tab)| (index, (tab.sort, tab.view))).collect();
+                } else {
+                    pc.tab_layouts.retain(|index, _| {
+                        paths.get(*index).is_some_and(|path| pc.tabs.get(*index) == Some(path))
+                    });
+                }
+                pc.tabs = paths;
                 // Only filesystem tabs are restored at their original location.
                 pc.locked_tabs = panel.tabs.iter().enumerate()
                     .filter(|(_, t)| t.loc.fs_path().is_some())
@@ -3117,12 +3125,19 @@ impl App {
                     .collect();
                 pc.active_tab = panel.active;
             }
-            if manual || cfg.save_panels {
+            if save_panels {
+                if !save_directories {
+                    for (index, (saved, tab)) in pc.tabs.iter().zip(&panel.tabs).enumerate() {
+                        if tab.loc.logical_fs_path() == Some(Path::new(saved)) {
+                            pc.tab_layouts.insert(index, (tab.sort, tab.view));
+                        }
+                    }
+                }
                 pc.sort = panel.tab().sort;
                 pc.view = panel.tab().view;
             }
         }
-        if manual || cfg.save_panels {
+        if save_panels {
             cfg.active_right = self.active == Side::Right;
         }
         if let Some(r) = self.window_rect {

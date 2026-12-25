@@ -67,6 +67,7 @@ impl ViewMode {
 pub struct PanelConfig {
     pub tabs: Vec<String>,
     pub locked_tabs: std::collections::HashMap<usize, String>,
+    pub tab_layouts: std::collections::HashMap<usize, (SortSpec, ViewMode)>,
     pub active_tab: usize,
     pub sort: SortSpec,
     pub view: ViewMode,
@@ -119,7 +120,7 @@ fn read_directory_history(ini: &Ini) -> [Vec<(String, bool)>; 2] {
 
 impl PanelConfig {
     fn new(path: String) -> Self {
-        PanelConfig { tabs: vec![path], locked_tabs: Default::default(), active_tab: 0, sort: SortSpec::default(), view: ViewMode::Full }
+        PanelConfig { tabs: vec![path], locked_tabs: Default::default(), tab_layouts: Default::default(), active_tab: 0, sort: SortSpec::default(), view: ViewMode::Full }
     }
 }
 
@@ -361,6 +362,26 @@ fn sort_from_ini(v: &str) -> SortSpec {
     SortSpec { column: SortColumn::from_index(col), reverse: rev }
 }
 
+fn view_from_ini(mode: &str, column_sets: usize) -> Option<ViewMode> {
+    match mode {
+        "brief" => Some(ViewMode::Brief),
+        "full" => Some(ViewMode::Full),
+        "thumbs" => Some(ViewMode::Thumbs),
+        "tree" => Some(ViewMode::Tree),
+        _ => mode.strip_prefix("custom:")?.parse::<usize>().ok().filter(|&index| index < column_sets).map(ViewMode::Custom),
+    }
+}
+
+fn view_to_ini(view: ViewMode) -> String {
+    match view {
+        ViewMode::Brief => "brief".into(),
+        ViewMode::Thumbs => "thumbs".into(),
+        ViewMode::Tree => "tree".into(),
+        ViewMode::Full => "full".into(),
+        ViewMode::Custom(index) => format!("custom:{index}"),
+    }
+}
+
 impl Config {
     pub(crate) fn use_site_file(&mut self, file: PathBuf) -> std::io::Result<()> {
         let current = crate::vfs::resolve_input_path(&std::env::current_dir()?, &self.file.to_string_lossy());
@@ -425,19 +446,21 @@ impl Config {
             } else {
                 indexed.iter().map(|(_, _, path)| (*path).to_owned()).collect()
             };
+            let sort = ini.get(sec, "sort").map(sort_from_ini).unwrap_or_default();
+            let view = view_from_ini(ini.get_or(sec, "view", "full"), column_sets.len()).unwrap_or(ViewMode::Full);
+            let tab_layouts = indexed.iter().enumerate().filter_map(|(i, (original, _, _))| {
+                let tab_sort = ini.get(sec, &format!("tabsort{original}")).map(sort_from_ini);
+                let tab_view = ini.get(sec, &format!("tabview{original}")).and_then(|mode| view_from_ini(mode, column_sets.len()));
+                (tab_sort.is_some() || tab_view.is_some()).then_some((i, (tab_sort.unwrap_or(sort), tab_view.unwrap_or(view))))
+            }).collect();
             PanelConfig {
                 locked_tabs: indexed.iter().enumerate().filter_map(|(i, (original, _, _))|
                     ini.get(sec, &format!("locked{original}")).map(|name| (i, name.to_owned()))).collect(),
                 tabs,
+                tab_layouts,
                 active_tab,
-                sort: ini.get(sec, "sort").map(sort_from_ini).unwrap_or_default(),
-                view: match ini.get_or(sec, "view", "full") {
-                    "brief" => ViewMode::Brief,
-                    "tree" => ViewMode::Tree,
-                    "thumbs" => ViewMode::Thumbs,
-                    mode => mode.strip_prefix("custom:").and_then(|index| index.parse::<usize>().ok())
-                        .filter(|&index| index < column_sets.len()).map_or(ViewMode::Full, ViewMode::Custom),
-                },
+                sort,
+                view,
             }
         };
         let list = |sec: &str| -> Vec<String> {
@@ -659,16 +682,14 @@ impl Config {
                 if let Some(name) = p.locked_tabs.get(&i) {
                     ini.set(sec, &format!("locked{i}"), name);
                 }
+                if let Some(&(sort, view)) = p.tab_layouts.get(&i) {
+                    ini.set(sec, &format!("tabsort{i}"), sort_to_ini(sort));
+                    ini.set(sec, &format!("tabview{i}"), view_to_ini(view));
+                }
             }
             ini.set(sec, "activetab", p.active_tab);
             ini.set(sec, "sort", sort_to_ini(p.sort));
-            ini.set(sec, "view", match p.view {
-                ViewMode::Brief => "brief".into(),
-                ViewMode::Thumbs => "thumbs".into(),
-                ViewMode::Tree => "tree".into(),
-                ViewMode::Full => "full".into(),
-                ViewMode::Custom(index) => format!("custom:{index}"),
-            });
+            ini.set(sec, "view", view_to_ini(p.view));
         }
         for (i, h) in self.hotlist.iter().enumerate() {
             ini.set("Hotlist", &format!("name{}", i + 1), &h.name);
@@ -763,7 +784,7 @@ impl Config {
             for (key, value) in section.entries {
                 let lower = key.to_ascii_lowercase();
                 let indexed = match name.as_str() {
-                    "left" | "right" => numbered(&lower, "tab") || numbered(&lower, "locked"),
+                    "left" | "right" => ["tab", "locked", "tabsort", "tabview"].iter().any(|prefix| numbered(&lower, prefix)),
                     "hotlist" => numbered(&lower, "name") || numbered(&lower, "path") || numbered(&lower, "target"),
                     "cmdhistory" => save_commands && numbered(&lower, ""),
                     "selecthistory" | "searchhistory" | "ftphistory" | "ignored" => numbered(&lower, ""),
@@ -938,6 +959,7 @@ impl Config {
                 target.active_tab = tabs.range(..=active).count().saturating_sub(1);
                 target.tabs = tabs.into_values().collect();
                 target.locked_tabs.clear();
+                target.tab_layouts.clear();
             }
             let col = match audit.integer(sec, "sortorder").unwrap_or(0) {
                 1 => SortColumn::Ext,

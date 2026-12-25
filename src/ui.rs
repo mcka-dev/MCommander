@@ -3566,6 +3566,44 @@ mod tests {
     }
 
     #[test]
+    fn open_folder_tabs_restore_their_directories_and_individual_views_on_restart() {
+        let temp = tempfile::tempdir().unwrap();
+        let directories = ["프로젝트 Ⅳ", "left project", "right project", "архив"].map(|name| temp.path().join(name));
+        for path in &directories { std::fs::create_dir(path).unwrap(); }
+        let (mut app, ctx) = test_app(temp.path(), ViewMode::Brief);
+        for (side, base) in [(Side::Left, 0), (Side::Right, 2)] {
+            app.active = side;
+            app.go(side, Location::fs(&directories[base]), None);
+            app.atab_mut().view = ViewMode::Brief;
+            app.exec(&ctx, Cmd::NewTab);
+            app.go(side, Location::fs(&directories[base + 1]), None);
+            app.atab_mut().view = ViewMode::Full;
+            app.atab_mut().sort = crate::vfs::SortSpec { column: crate::vfs::SortColumn::Date, reverse: true };
+        }
+        draw_frame(&mut app, &ctx, vec![]);
+        draw_frame(&mut app, &ctx, modified_key(Key::Tab, egui::Modifiers::CTRL));
+        assert_eq!(app.atab().loc.fs_path(), Some(directories[2].as_path()));
+        assert_eq!(app.tab(Side::Left).loc.fs_path(), Some(directories[1].as_path()));
+
+        let mut closing = egui::RawInput::default();
+        closing.viewports.get_mut(&egui::ViewportId::ROOT).unwrap().events.push(egui::ViewportEvent::Close);
+        render_frame(&mut app, &ctx, closing);
+        let cfg = crate::config::Config::load(app.cfg.file.clone());
+        let opts = crate::app::Options { config: cfg.file.clone(), left: None, right: None, steps: Default::default() };
+        let restored = App::new(&eframe::CreationContext::_new_kittest(ctx), cfg, opts);
+        for (side, base, expected_active) in [(Side::Left, 0, 1), (Side::Right, 2, 0)] {
+            let panel = &restored.panels[side.index()];
+            assert_eq!(panel.active, expected_active);
+            assert_eq!(panel.tabs.len(), 2);
+            assert_eq!(panel.tabs[0].loc.fs_path(), Some(directories[base].as_path()));
+            assert_eq!(panel.tabs[1].loc.fs_path(), Some(directories[base + 1].as_path()));
+            assert_eq!(panel.tabs[0].view, ViewMode::Brief);
+            assert_eq!(panel.tabs[1].view, ViewMode::Full);
+            assert_eq!(panel.tabs[1].sort, crate::vfs::SortSpec { column: crate::vfs::SortColumn::Date, reverse: true });
+        }
+    }
+
+    #[test]
     fn file_panel_renders_hangul_and_roman_numerals_with_system_fonts() {
         let temp = tempfile::tempdir().unwrap();
         let folder = "프로젝트 Ⅻ";
