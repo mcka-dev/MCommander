@@ -376,7 +376,7 @@ impl Worker {
                     Ok(())
                 })
             }
-            OpKind::Rename(from, to) => self.retry_denied(std::fs::rename(from, to), Action::Move(from, to)),
+            OpKind::Rename(from, to) => self.retry_denied(crate::safe_output::move_new(from, to), Action::Move(from, to)),
             OpKind::Copy | OpKind::Paste | OpKind::CopyReplace | OpKind::Move => self.run_transfer(&req, req.kind == OpKind::Move),
             OpKind::VerifiedTransfer { moving } => self.run_transfer(&req, *moving),
             OpKind::FilteredTransfer { moving, rules, .. } => self.run_filtered_transfer(&req, *moving, rules),
@@ -1983,8 +1983,9 @@ fn is_inside(inner: &Path, outer: &Path) -> bool {
     i == o || i.starts_with(&format!("{o}\\"))
 }
 
-fn valid_renamed_component(name: &str) -> bool {
-    !name.is_empty() && !name.ends_with(['.', ' ']) && !name.contains(['\\', '/', ':', '*', '?', '"', '\0'])
+pub(crate) fn valid_renamed_component(name: &str) -> bool {
+    !name.is_empty() && !name.ends_with(['.', ' ']) && !name.contains(['\\', '/', ':', '*', '?', '"', '<', '>', '|'])
+        && !name.chars().any(|c| c < ' ')
         && matches!(Path::new(name).components().next(), Some(std::path::Component::Normal(_)))
 }
 

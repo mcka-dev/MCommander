@@ -1264,6 +1264,7 @@ fn mouse_rename(app: &mut App, ui: &Ui, resp: &egui::Response, side: Side, name:
         }
         if now >= deadline {
             app.start_mouse_rename();
+            ui.ctx().request_repaint();
             return;
         }
     } else if ui.input(|i| !i.pointer.primary_down()) {
@@ -1555,7 +1556,11 @@ fn file_list(app: &mut App, ui: &mut Ui, body: Rect, side: Side) {
     let outline_drop = |rect: Rect| painter.rect_stroke(rect.shrink(1.0), 0.0, Stroke::new(1.0, pal.accent), StrokeKind::Inside);
     // While its separate tree has the keyboard, the list shows no cursor.
     let active_panel = app.active == side && app.focus == MainFocus::Panel;
-    let renaming = app.rename.as_ref().filter(|r| r.side == side).map(|r| r.index);
+    let renaming = app.rename.as_ref().filter(|rename| rename.side == side).and_then(|rename| {
+        let tab = app.tab(side);
+        if rename.tab_id != tab.id || rename.location != tab.loc { return None; }
+        tab.index_of(&rename.original)
+    });
     let cols = columns(app, list_rect.width(), side);
     let loc = app.tab(side).loc.clone();
     let visible_count = match view {
@@ -1672,28 +1677,28 @@ fn file_list(app: &mut App, ui: &mut Ui, body: Rect, side: Side) {
         painter.galley(r.min + vec2(14.0, 8.0), galley, pal.text);
     }
 
-    mouse_rename(app, ui, &resp, side, active_name, press_on_current);
-
     // Inline rename editor.
-    if let Some(r) = app.rename.as_mut().filter(|r| r.side == side) {
+    if let Some(r) = app.rename.as_mut().filter(|r| r.side == side)
+        && let Some(index) = renaming
+    {
         let page_size = match view {
             ViewMode::Full | ViewMode::Custom(_) | ViewMode::Tree => rows,
             ViewMode::Brief => rows * ncols_vis,
             ViewMode::Thumbs => trows * tcols,
         };
-        if (top..top + page_size).contains(&r.index) {
+        if (top..top + page_size).contains(&index) {
             let row_rect = match view {
                 ViewMode::Full | ViewMode::Custom(_) | ViewMode::Tree => {
                     let width = if custom.is_some() { custom_name_width } else { cols[0] + cols[1] };
-                    Rect::from_min_size(pos2(list_rect.left() + 21.0, list_rect.top() + (r.index - top) as f32 * rh - 1.0), vec2(width.min(list_rect.width()) - 22.0, rh + 2.0))
+                    Rect::from_min_size(pos2(list_rect.left() + 21.0, list_rect.top() + (index - top) as f32 * rh - 1.0), vec2(width.min(list_rect.width()) - 22.0, rh + 2.0))
                 }
                 ViewMode::Brief => {
-                    let cell = brief_cell_rect(r.index - top);
+                    let cell = brief_cell_rect(index - top);
                     let left = cell.left() + FILE_NAME_INSET - 2.0;
                     Rect::from_min_max(pos2(left, cell.top() - 1.0), pos2(cell.right() - 1.0, cell.bottom() + 1.0))
                 }
                 ViewMode::Thumbs => {
-                    let cell = thumb_cell_rect(r.index - top);
+                    let cell = thumb_cell_rect(index - top);
                     let center = pos2(cell.center().x, thumb_name_rect(cell).center().y);
                     Rect::from_center_size(center, vec2(cell.width() - 4.0, rh + 2.0))
                 }
@@ -1701,20 +1706,29 @@ fn file_list(app: &mut App, ui: &mut Ui, body: Rect, side: Side) {
             let id = egui::Id::unique("inline-rename");
             if std::mem::take(&mut r.init) {
                 // Select the name without its extension, like TC.
-                let stem = crate::format::split_ext(&r.text, false).0.chars().count();
+                let stem = crate::format::split_ext(&r.text, r.is_dir).0.chars().count();
                 crate::dialogs::focus_select(ui, id, 0, stem);
             }
             let edit = egui::TextEdit::singleline(&mut r.text)
                 .font(fnt.clone())
                 .margin(egui::Margin::symmetric(2, 0))
                 .align(Align2::LEFT_CENTER);
+            let (enter, cancel) = ui.input(|i| (i.modifiers.is_none() && i.key_pressed(Key::Enter), i.key_pressed(Key::Escape)));
+            let menu_open = crate::text_edit::menu_open(ui.ctx(), id);
+            let was_focused = ui.memory(|m| m.has_focus(id));
             let resp = ui.put(row_rect, crate::text_edit::custom(edit).id(id));
-            if resp.lost_focus() && !crate::text_edit::menu_open(ui.ctx(), id) {
-                let esc = ui.input(|i| i.key_pressed(Key::Escape));
-                app.finish_rename(!esc);
+            if !menu_open && !crate::text_edit::menu_open(ui.ctx(), id) {
+                if cancel || resp.lost_focus() || (enter && was_focused) {
+                    app.finish_rename(enter && was_focused && !cancel);
+                }
             }
+        } else {
+            app.finish_rename(false);
         }
+    } else if app.rename.as_ref().is_some_and(|rename| rename.side == side) {
+        app.finish_rename(false);
     }
+    mouse_rename(app, ui, &resp, side, active_name, press_on_current);
 
     // Quick search box, with TC's filter button (Ctrl+S) at its right end.
     if active_panel && let Some(q) = &app.quick {
@@ -6911,6 +6925,138 @@ mod tests {
     }
 
     #[test]
+    fn f2_presets_apply_to_both_panels_and_survive_reloading_settings() {
+        use egui::Modifiers;
+
+        let dir = tempfile::tempdir().unwrap();
+        let (mut app, ctx) = test_app(dir.path(), ViewMode::Full);
+        ctx.all_styles_mut(|style| style.animation_time = 0.0);
+        std::fs::write(app.user_command_file(), "[user]\nmenu1=My command\ncmd1=cm_RereadSource\n").unwrap();
+        let click = |app: &mut App, label| {
+            draw_frame(app, &ctx, vec![]);
+            let pos = dialog_label(&draw_frame(app, &ctx, vec![]), label);
+            for pressed in [true, false] {
+                draw_frame(app, &ctx, pointer_button(pos, pressed, Modifiers::NONE));
+            }
+        };
+        let change = |app: &mut App, current, action, confirm| {
+            app.exec(&ctx, Cmd::ConfigureShortcuts);
+            click(app, current);
+            click(app, action);
+            click(app, confirm);
+            assert!(app.dialog.is_none());
+        };
+        let reload = |app: &mut App, expected| {
+            app.cfg = crate::config::Config::load(app.cfg.file.clone());
+            assert_eq!(crate::shortcuts::binding(&app.cfg.shortcuts, Key::F2, Modifiers::NONE), expected);
+        };
+
+        change(&mut app, "Rename in place", "Open user menu (Start)", "Cancel");
+        assert!(app.cfg.shortcuts.is_empty());
+        change(&mut app, "Rename in place", "Open user menu (Start)", "OK");
+        reload(&mut app, Some(Cmd::OpenStartMenu));
+
+        app.exec(&ctx, Cmd::FocusCmdLine);
+        draw_frame(&mut app, &ctx, dialog_key(Key::F2));
+        assert!(app.popup.is_none());
+        app.exec(&ctx, Cmd::FocusPanel);
+        for side in [Side::Left, Side::Right] {
+            app.active = side;
+            draw_frame(&mut app, &ctx, dialog_key(Key::F2));
+            let popup = app.popup.as_ref().unwrap();
+            assert_eq!(popup.menu, Some(6));
+            assert!(popup.items.iter().any(|item| item.label == "My command"));
+            assert_eq!(app.active, side);
+            draw_frame(&mut app, &ctx, dialog_key(Key::Escape));
+        }
+
+        for (start, index) in [("STARTMENU\n", Some(0)), ("", None)] {
+            std::fs::write(dir.path().join("custom.mnu"), format!("{start}POPUP \"&Files\"\nEND_POPUP\n")).unwrap();
+            app.custom_menu = crate::main_menu_file::Layout::from_setting("custom.mnu", &app.cfg.file).unwrap();
+            draw_frame(&mut app, &ctx, dialog_key(Key::F2));
+            let popup = app.popup.as_ref().unwrap();
+            assert_eq!(popup.menu, index);
+            assert!(popup.items.iter().any(|item| item.label == "My command"));
+            draw_frame(&mut app, &ctx, dialog_key(Key::Escape));
+        }
+        app.custom_menu = None;
+
+        change(&mut app, "Open user menu (Start)", "Reread active panel", "OK");
+        reload(&mut app, Some(Cmd::Reread));
+        let new_file = "created outside.txt";
+        assert!(app.atab().index_of(new_file).is_none());
+        std::fs::write(dir.path().join(new_file), b"new").unwrap();
+        app.exec(&ctx, Cmd::QuickFilter);
+        assert!(app.quick.is_some());
+        draw_frame(&mut app, &ctx, dialog_key(Key::F2));
+        assert!(app.atab().index_of(new_file).is_some());
+        assert!(app.quick.is_none() && app.rename.is_none());
+
+        change(&mut app, "Reread active panel", "Rename in place", "OK");
+        reload(&mut app, None);
+        let row = app.atab().index_of(new_file).unwrap();
+        app.atab_mut().set_cursor(row);
+        draw_frame(&mut app, &ctx, dialog_key(Key::F2));
+        assert_eq!(app.rename.as_ref().unwrap().original, new_file);
+    }
+
+    #[test]
+    fn f2_renames_the_marked_file_and_focused_folder_and_escape_cancels() {
+        let temp = tempfile::tempdir().unwrap();
+        let file = "한글 Ⅳ.txt";
+        let folder = "Work.folder";
+        std::fs::write(temp.path().join("existing.txt"), b"keep").unwrap();
+        std::fs::write(temp.path().join(file), b"original").unwrap();
+        std::fs::create_dir(temp.path().join(folder)).unwrap();
+        let (mut app, ctx) = test_app(temp.path(), ViewMode::Full);
+        let folder_row = app.atab().index_of(folder).unwrap();
+        let file_row = app.atab().index_of(file).unwrap();
+        app.atab_mut().entries[file_row].selected = true;
+        app.atab_mut().set_cursor(folder_row);
+        draw_frame(&mut app, &ctx, vec![]);
+        draw_frame(&mut app, &ctx, dialog_key(Key::F2));
+        draw_frame(&mut app, &ctx, vec![]);
+        assert_eq!(app.rename.as_ref().unwrap().original, file);
+        draw_frame(&mut app, &ctx, vec![egui::Event::Text("취소 Ⅸ".into())]);
+        draw_frame(&mut app, &ctx, dialog_key(Key::Escape));
+        assert!(app.rename.is_none() && app.jobs.is_empty());
+        assert!(temp.path().join(file).is_file() && !temp.path().join("취소 Ⅸ.txt").exists());
+        draw_frame(&mut app, &ctx, dialog_key(Key::F2));
+        draw_frame(&mut app, &ctx, vec![]);
+        draw_frame(&mut app, &ctx, vec![egui::Event::Text("existing".into())]);
+        draw_frame(&mut app, &ctx, dialog_key(Key::Enter));
+        assert!(app.dialog.is_some() && app.jobs.is_empty());
+        assert_eq!(std::fs::read(temp.path().join("existing.txt")).unwrap(), b"keep");
+        assert_eq!(std::fs::read(temp.path().join(file)).unwrap(), b"original");
+        draw_frame(&mut app, &ctx, dialog_key(Key::Escape));
+
+        let rename = |app: &mut App, name: &str| {
+            draw_frame(app, &ctx, dialog_key(Key::F2));
+            draw_frame(app, &ctx, vec![]);
+            draw_frame(app, &ctx, vec![egui::Event::Text(name.into())]);
+            draw_frame(app, &ctx, dialog_key(Key::Enter));
+            wait_for_job(app.jobs.first().expect("Rename job"), |state| state.finished);
+            assert!(app.jobs[0].progress().errors.is_empty());
+            draw_frame(app, &ctx, vec![]);
+        };
+        rename(&mut app, "새 이름 Ⅷ");
+        assert_eq!(std::fs::read(temp.path().join("새 이름 Ⅷ.txt")).unwrap(), b"original");
+        assert!(!temp.path().join(file).exists());
+
+        let tab = app.atab_mut();
+        for entry in &mut tab.entries { entry.selected = false; }
+        tab.set_cursor(tab.index_of(folder).unwrap());
+        rename(&mut app, "프로젝트 Ⅴ");
+        assert!(temp.path().join("프로젝트 Ⅴ").is_dir());
+        assert!(!temp.path().join(folder).exists());
+
+        let tab = app.atab_mut();
+        tab.set_cursor(tab.index_of("existing.txt").unwrap());
+        rename(&mut app, "Existing");
+        assert!(std::fs::read_dir(temp.path()).unwrap().any(|entry| entry.unwrap().file_name() == "Existing.txt"));
+    }
+
+    #[test]
     fn a_slow_click_on_the_current_filename_starts_inline_rename() {
         use egui::{Event, Modifiers};
 
@@ -6944,7 +7090,7 @@ mod tests {
             timed_frame(&mut app, &ctx, second_click + 0.06 + delay, Vec::new());
             let rename = app.rename.as_ref().unwrap_or_else(|| panic!("Rename should be active in {view:?}"));
             assert_eq!(rename.original, "alpha.txt");
-            assert_eq!(rename.index, 1);
+            assert_eq!(app.atab().cursor, 1);
 
             let edit_time = second_click + 0.1 + delay;
             timed_frame(&mut app, &ctx, edit_time, vec![Event::Text("beta".into())]);

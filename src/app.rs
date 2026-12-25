@@ -52,7 +52,9 @@ enum QuickEdit {
 
 pub struct InlineRename {
     pub side: Side,
-    pub index: usize,
+    pub tab_id: u64,
+    pub location: Location,
+    pub is_dir: bool,
     pub original: String,
     pub text: String,
     pub init: bool,
@@ -2056,10 +2058,13 @@ impl App {
                         return true;
                     }
                     let key = *key;
-                    if file_keys && !in_tree && !quick_open && !kc.editing && key != Key::Escape
+                    if file_keys && !in_tree && !kc.editing && key != Key::Escape
+                        && (!quick_open || key == Key::F2 && m.is_none())
                         && let Some(command) = crate::shortcuts::binding(&self.cfg.shortcuts, key, *m)
+                        && (!quick_open || matches!(command, Cmd::OpenStartMenu | Cmd::Reread))
                     {
                         if !*repeat { cmds.push(command); }
+                        close_quick |= quick_open;
                         eat_alt_text = letter_of(key);
                         return false;
                     }
@@ -3764,6 +3769,12 @@ impl App {
                 self.drop_at_target(sources, crate::ui::DropTarget::Folder(location), Modifiers::CTRL | Modifiers::SHIFT);
             }
             Rename => self.start_rename(),
+            RenameSelected => {
+                let tab = self.atab();
+                let mut marked = tab.entries.iter().enumerate().filter(|(_, entry)| entry.selected && !entry.is_parent);
+                let single = marked.next().filter(|_| marked.next().is_none());
+                self.start_inline_rename(single.map_or(tab.cursor, |(index, _)| index));
+            }
             MkDir | MkDirOther => {
                 let target = if cmd == MkDirOther { side.other() } else { side };
                 let tab = self.tab(target);
@@ -4148,13 +4159,19 @@ impl App {
             RunButton { button, dropped } => self.run_button(ctx, *button, dropped),
             RunButtonAsAdministrator(button) => self.run_button_as_admin(ctx, *button),
             UserCommand { name, params } => self.run_user_command(ctx, &name, &params, Vec::new()),
+            OpenStartMenu => {
+                let index = self.custom_menu.as_ref().map_or(Some(6), |menu| menu.0.iter().position(|item| item.starter));
+                if let Some(index) = index {
+                    self.menu_focus = Some(index);
+                    self.open_main_menu(index);
+                } else {
+                    self.open_popup(self.start_menu_items());
+                }
+            }
             StartSubmenu(entries) => {
                 let mut items = crate::user_commands::popup_entries(entries);
-                let start_menu = self.custom_menu.as_ref().map_or(Some(6), |menu| menu.0.iter().position(|item| item.starter));
-                if let Some(index) = start_menu {
-                    items.push(PopupItem::separator());
-                    items.push(PopupItem::new("Back to Start", "", MenuOpen(index)));
-                }
+                items.push(PopupItem::separator());
+                items.push(PopupItem::new("Back to Start", "", OpenStartMenu));
                 self.open_popup(items);
             }
             EditUserCommands => self.edit_user_commands(),
@@ -4598,14 +4615,19 @@ impl App {
             }
             return;
         }
-        self.rename_cursor_entry();
+        self.start_inline_rename(tab.cursor);
     }
 
-    fn rename_cursor_entry(&mut self) {
+    fn start_inline_rename(&mut self, index: usize) {
         let side = self.active;
         let tab = self.tab(side);
-        let Some(e) = tab.cursor_entry().filter(|e| !e.is_parent && e.full_path.is_none()) else { return };
-        self.rename = Some(InlineRename { side, index: tab.cursor, original: e.name.clone(), text: e.name.clone(), init: true });
+        if tab.loc.fs_path().is_none() && tab.loc.remote().is_none() { return; }
+        let Some(entry) = tab.entries.get(index).filter(|entry| !entry.is_parent && entry.full_path.is_none()) else { return };
+        self.rename = Some(InlineRename {
+            side, tab_id: tab.id, location: tab.loc.clone(), is_dir: entry.is_dir,
+            original: entry.name.clone(), text: entry.name.clone(), init: true,
+        });
+        self.tab_mut(side).set_cursor(index);
     }
 
     pub fn finish_rename(&mut self, accept: bool) {
@@ -4613,21 +4635,27 @@ impl App {
         if !accept || r.text == r.original || r.text.trim().is_empty() {
             return;
         }
-        if let Some((_, dir)) = self.tab(r.side).loc.remote().map(|(c, d)| (c.clone(), d.to_string())) {
+        let tab = self.tab(r.side);
+        if tab.id != r.tab_id || tab.loc != r.location { return; }
+        if let Some((_, dir)) = r.location.remote() {
             let new = r.text.trim().to_string();
-            if new.contains('/') {
-                self.error("A name on the server cannot contain \"/\".");
+            if new.contains(['/', '\r', '\n', '\0']) || matches!(new.as_str(), "." | "..") {
+                self.error("Enter a single file or folder name.");
                 return;
             }
             if self.tab(r.side).entries.iter().any(|e| e.name == new) {
                 self.error(format!("\"{new}\" already exists."));
                 return;
             }
-            let (from, to) = (crate::remote::join(&dir, &r.original), crate::remote::join(&dir, &new));
+            let (from, to) = (crate::remote::join(dir, &r.original), crate::remote::join(dir, &new));
             self.remote_op(r.side, Some(new), move |fs| fs.rename(&from, &to));
             return;
         }
-        let Some(dir) = self.tab(r.side).loc.fs_path() else { return };
+        let Some(dir) = r.location.fs_path() else { return };
+        if !crate::ops::valid_renamed_component(r.text.trim()) {
+            self.error("Enter a single valid file or folder name.");
+            return;
+        }
         let from = dir.join(&r.original);
         let to = dir.join(r.text.trim());
         if to.exists() && !r.original.eq_ignore_ascii_case(r.text.trim()) {
@@ -5247,6 +5275,12 @@ impl App {
         })
     }
 
+    fn start_menu_items(&self) -> Vec<PopupItem> {
+        let mut items = crate::user_commands::popup_entries(self.user_menu());
+        items.push(PopupItem::new("Edit user commands and Start menu...", "", Cmd::EditUserCommands));
+        items
+    }
+
     fn open_custom_menu(&mut self, index: usize, route: Vec<usize>) {
         use crate::main_menu_file::Row;
         let Some(layout) = &self.custom_menu else { return };
@@ -5269,8 +5303,7 @@ impl App {
             }
         }).collect();
         if start {
-            items.extend(crate::user_commands::popup_entries(self.user_menu()));
-            items.push(PopupItem::new("Edit user commands and Start menu...", "", Cmd::EditUserCommands));
+            items.extend(self.start_menu_items());
         }
         let position = self.menu_rects.get(index).map(|rect| rect.left_bottom()).unwrap_or(egui::pos2(4.0, 22.0));
         self.popup = None;
@@ -5304,8 +5337,7 @@ impl App {
             .collect();
         if index == 6 {
             items.push(PopupItem::separator());
-            items.extend(crate::user_commands::popup_entries(self.user_menu()));
-            items.push(PopupItem::new("Edit user commands and Start menu...", "", Cmd::EditUserCommands));
+            items.extend(self.start_menu_items());
         }
         if index == 4 && !self.cfg.column_sets.is_empty() {
             items.push(PopupItem::separator());
@@ -6020,7 +6052,7 @@ impl App {
                     if let [index] = targets.as_slice() {
                         self.atab_mut().set_cursor(*index);
                         if self.atab().loc.fs_path().is_some() {
-                            self.rename_cursor_entry();
+                            self.start_inline_rename(self.atab().cursor);
                         } else {
                             self.start_rename();
                         }

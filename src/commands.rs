@@ -164,6 +164,7 @@ pub enum Cmd {
     LoadClipboardSelection,
     Move,
     Rename,
+    RenameSelected,
     MkDir,
     MkDirOther,
     Delete,
@@ -235,6 +236,7 @@ pub enum Cmd {
     RunButton { button: Box<crate::buttonbar::BarButton>, dropped: Vec<std::path::PathBuf> },
     RunButtonAsAdministrator(Box<crate::buttonbar::BarButton>),
     UserCommand { name: String, params: String },
+    OpenStartMenu,
     StartSubmenu(Vec<crate::user_commands::MenuEntry>),
     EditUserCommands,
     ConfigureShortcuts,
@@ -485,6 +487,7 @@ pub fn tc_commands() -> &'static [TcCommand] {
             c("cm_ConfigDirHotlist", 0, ConfigureHotlist, "Configure the directory hotlist"),
             c("cm_ButtonConfigVertical", 0, ConfigureBar(crate::buttonbar::BarKind::Vertical), "Change vertical button bar"),
             c("cm_ImportTcSettings", 0, ImportTc, "Import Total Commander settings"),
+            c("cm_OpenStartMenu", 0, OpenStartMenu, "Open the Start menu with user commands"),
         ];
         for (prefix, panel, base) in [("Left", PanelRef::Left, 100), ("Right", PanelRef::Right, 200)] {
             for (suffix, id, action) in [
@@ -578,6 +581,7 @@ pub fn map_key(key: Key, m: Modifiers, kc: KeyCtx) -> Option<Cmd> {
             Key::ArrowUp if shift => return Some(PrevCommand),
             Key::ArrowDown if shift => return Some(NextCommand),
             Key::Enter if none || shift => return Some(ExecuteCommandLine { keep_open: shift }),
+            Key::F2 if none => return None,
             Key::Tab | Key::ArrowUp | Key::ArrowDown if none => return Some(FocusPanel),
             Key::Home | Key::End | Key::PageUp | Key::PageDown | Key::ArrowLeft | Key::ArrowRight
             | Key::Backspace | Key::Delete | Key::Insert | Key::Space | Key::A | Key::W | Key::T => return None,
@@ -626,7 +630,7 @@ pub fn map_key(key: Key, m: Modifiers, kc: KeyCtx) -> Option<Cmd> {
         Key::Delete if none => Delete,
         Key::Delete if shift => DeleteNow,
         Key::F1 if none => HelpIndex,
-        Key::F2 if none => Reread,
+        Key::F2 if none => RenameSelected,
         Key::F3 if none => View,
         Key::F3 if shift => ViewAlternate,
         Key::F3 if alt => ViewOtherViewer,
@@ -912,7 +916,8 @@ pub fn help_menu() -> Vec<MenuItem> {
 pub const KEYBOARD_HELP: &[(&str, &str)] = &[
     ("Alt / F10", "Focus the main menu (arrow keys to navigate)"),
     ("F9, Alt+F/M/C/N/W/O/S/H", "Open a main menu"),
-    ("F2 / Ctrl+R", "Reread source window"),
+    ("F2", "Configurable in Keyboard Shortcuts (default: rename in place)"),
+    ("Ctrl+R", "Reread source window"),
     ("F3", "View file with the default viewer"),
     ("Alt+F3", "View file with the other viewer"),
     ("F4", "Edit file"),

@@ -93,6 +93,14 @@ pub(crate) fn binding(shortcuts: &[Shortcut], key: Key, mods: Modifiers) -> Opti
     })
 }
 
+const F2: ShortcutKey = ShortcutKey { key: Key::F2, ctrl: false, shift: false, alt: false };
+
+const F2_PRESETS: [(&str, Cmd, Option<&str>); 3] = [
+    ("Rename in place", Cmd::RenameSelected, None),
+    ("Open user menu (Start)", Cmd::OpenStartMenu, Some("cm_OpenStartMenu")),
+    ("Reread active panel", Cmd::Reread, Some("cm_RereadSource")),
+];
+
 pub(crate) struct Editor {
     pub pending: Vec<Shortcut>,
     key: String,
@@ -107,6 +115,26 @@ impl Editor {
     }
 
     pub fn draw(&mut self, ui: &mut egui::Ui, pal: &crate::theme::Palette) -> Option<usize> {
+        let current = binding(&self.pending, Key::F2, Modifiers::NONE).unwrap_or(Cmd::RenameSelected);
+        let selected = F2_PRESETS.iter().find(|(_, action, _)| *action == current)
+            .map_or("Custom assignment", |(label, _, _)| *label);
+        ui.horizontal(|ui| {
+            ui.label("F2 in file panels");
+            egui::ComboBox::from_id_salt("f2-action")
+                .selected_text(selected)
+                .show_ui(ui, |ui| {
+                    for (label, action, command) in F2_PRESETS {
+                        if ui.selectable_label(current == action, label).clicked() {
+                            self.pending.retain(|shortcut| shortcut.key != F2);
+                            if let Some(command) = command {
+                                self.pending.push(Shortcut { key: F2, command: command.into(), params: String::new() });
+                            }
+                            self.message.clear();
+                        }
+                    }
+                });
+        });
+        ui.separator();
         ui.horizontal(|ui| {
             ui.label("Shortcut");
             ui.add(crate::text_edit::field(&mut self.key, 122.0).hint_text("Ctrl+Shift+K"));
