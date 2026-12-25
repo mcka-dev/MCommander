@@ -334,6 +334,36 @@ mod tests {
     }
 
     #[test]
+    fn nested_gzip_search_preserves_the_member_name_and_content() {
+        use std::io::Write;
+        let host = tempfile::tempdir().unwrap();
+        let stage = tempfile::tempdir().unwrap();
+        let gzip = stage.path().join("отчет.txt.gz");
+        let mut compressed = flate2::write::GzEncoder::new(
+            std::fs::File::create(&gzip).unwrap(), flate2::Compression::fast(),
+        );
+        compressed.write_all(b"nested gzip needle").unwrap();
+        compressed.finish().unwrap();
+        let outer = host.path().join("outside.zip");
+        let cancel = AtomicBool::new(false);
+        archive::rebuild(&outer, &|_| true,
+            &[archive::AddItem { source: gzip, name: "packed/отчет.txt.gz".into() }],
+            &mut |_, _| true, &cancel).unwrap();
+        let mut w = window(Location::fs(host.path()));
+        w.criteria.pattern = "отчет.txt".into();
+        w.criteria.search_archives = true;
+        w.criteria.use_text = true;
+        w.criteria.text = "gzip needle".into();
+        search(&mut w);
+        let hit = w.archive_hits.get(&0).unwrap();
+        assert_eq!(hit.member, Path::new("отчет.txt"));
+        assert_eq!(hit.containers, ["packed/отчет.txt.gz"]);
+        assert!(hit.read(&cancel).is_ok());
+        let staged = hit.stage(&cancel).unwrap().unwrap();
+        assert_eq!(archive::ArchiveIndex::open(staged.path()).unwrap().items[0].path, "отчет.txt");
+    }
+
+    #[test]
     fn archive_roots_are_editable_and_reject_mixed_providers() {
         let d = fixture();
         let archive = d.path().join("test.zip");

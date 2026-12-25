@@ -76,6 +76,7 @@ pub struct OpRequest {
 pub struct TransferRules {
     pub spec: String,
     pub preset: Option<crate::search::Preset>,
+    pub(crate) plugins: Vec<crate::plugins::Plugin>,
     pub relative_to: Option<PathBuf>,
     pub(crate) ignored: Arc<crate::ignore_list::IgnoreList>,
 }
@@ -629,7 +630,10 @@ impl Worker {
 
     fn run_filtered_transfer(&mut self, req: &OpRequest, moving: bool, rules: &TransferRules) -> R<()> {
         let presets = rules.preset.as_ref().map(std::slice::from_ref).unwrap_or_default();
-        let (filter, directory_filter) = crate::search::EntryFilter::for_transfer(&rules.spec, presets)?;
+        let (filter, directory_filter) = crate::search::EntryFilter::for_transfer(&rules.spec, presets, &rules.plugins)?;
+        if filter.requires_path() && req.sources.iter().any(|source| !matches!(source, Source::Fs(_))) {
+            return Err("WDX filters require a file-system source.".into());
+        }
         if matches!(req.dest, Some(Dest::Remote { .. })) || req.sources.iter().any(|source| matches!(source, Source::Remote { .. })) {
             return self.run_filtered_remote(req, moving, rules, &filter, &directory_filter);
         }
@@ -648,6 +652,7 @@ impl Worker {
         if !req.sources.is_empty() && req.sources.iter().all(|source| matches!(source, Source::Archive { .. })) {
             return self.run_filtered_archive(req, dest, moving, rules, &filter, &directory_filter);
         }
+        let content = filter.content_matcher().map_err(|error| error.to_string())?;
         let mut planned = Vec::new();
         let mut directories = Vec::new();
         let mut targets = HashSet::new();
@@ -694,7 +699,7 @@ impl Worker {
                 } else if info.is_file()
                     && directory_filter.includes_file(&source.parent().and_then(|p| filter_base.and_then(|base| p.strip_prefix(base).ok()))
                         .unwrap_or_else(|| Path::new("")).to_string_lossy(), &source.file_name().unwrap_or_default().to_string_lossy())
-                    && filter.matches_path(&source, &info, self.sh.cancel.flag())
+                    && filter.matches_path_with(&source, &info, self.sh.cancel.flag(), Some(&content))
                     .map_err(|e| format!("{}: {e}", source.display()))?
                 {
                     let path = crate::archive::safe_join(dest, &relative.to_string_lossy()).ok_or("Unsafe filtered destination.")?;
@@ -1551,6 +1556,7 @@ impl Worker {
         directories: &crate::mask::TransferDirectories, archive: &Path, inner: &str, moving: bool) -> R<()> {
         Self::require_writable(archive)?;
         let expected = Self::pack_target_stamp(archive).map_err(|e| e.to_string())?;
+        let content = filter.content_matcher().map_err(|error| error.to_string())?;
         let mut add = Vec::new();
         let mut stamps = std::collections::HashMap::new();
         for source in &request.sources {
@@ -1573,7 +1579,7 @@ impl Worker {
                 } else {
                     let parent = relative.parent().unwrap_or(Path::new(""));
                     if !directories.includes_file(&parent.to_string_lossy(), &file)
-                        || !filter.matches_path(&path, &info, self.sh.cancel.flag()).map_err(|e| e.to_string())? { continue; }
+                        || !filter.matches_path_with(&path, &info, self.sh.cancel.flag(), Some(&content)).map_err(|e| e.to_string())? { continue; }
                     stamps.insert(path.clone(), file_stamp(&info));
                 }
                 let target = if !info.is_dir() && path == *root {
@@ -2381,7 +2387,7 @@ mod tests {
             kind: OpKind::FilteredTransfer {
                 moving: true, verify: true,
                 rules: Box::new(TransferRules {
-                    spec: "<^yes\\.txt$".into(), preset: None, relative_to: Some(source.clone()), ignored: Arc::default(),
+                    spec: "<^yes\\.txt$".into(), preset: None, plugins: Vec::new(), relative_to: Some(source.clone()), ignored: Arc::default(),
                 }),
             },
             sources: vec![Source::Fs(accepted.clone()), Source::Fs(rejected.clone()), Source::Fs(excluded.clone())],
@@ -2412,7 +2418,7 @@ mod tests {
         let ignores = format!("*.bak\n{}", hidden.display());
         let progress = run(OpRequest {
             kind: OpKind::FilteredTransfer { moving: true, verify: false, rules: Box::new(TransferRules {
-                spec: String::new(), preset: None, relative_to: None,
+                spec: String::new(), preset: None, plugins: Vec::new(), relative_to: None,
                 ignored: Arc::new(crate::ignore_list::IgnoreList::parse(&ignores)),
             }) },
             sources: vec![Source::Fs(source.clone())], dest: Some(Dest::Dir(target)), mask: "*.*".into(),
@@ -2437,7 +2443,7 @@ mod tests {
         }
         let p = run(OpRequest {
             kind: OpKind::FilteredTransfer { moving: true, verify: false, rules: Box::new(TransferRules {
-                spec: r"*.txt \choose\**\ | \ **\skip\ **\".into(), preset: None, relative_to: Some(source.clone()), ignored: Arc::default(),
+                spec: r"*.txt \choose\**\ | \ **\skip\ **\".into(), preset: None, plugins: Vec::new(), relative_to: Some(source.clone()), ignored: Arc::default(),
             }) },
             sources: ["choose", "other", "root.txt"].into_iter().map(|name| Source::Fs(source.join(name))).collect(),
             dest: Some(Dest::Dir(target.clone())), mask: "*.*".into(),
@@ -2462,7 +2468,7 @@ mod tests {
         }
         let result = run(OpRequest {
             kind: OpKind::FilteredTransfer { moving: true, verify: false, rules: Box::new(TransferRules {
-                spec: r"*.jpg > crw*.cr2 | **\".into(), preset: None, relative_to: None, ignored: Arc::default(),
+                spec: r"*.jpg > crw*.cr2 | **\".into(), preset: None, plugins: Vec::new(), relative_to: None, ignored: Arc::default(),
             }) },
             sources: vec![Source::Fs(source.clone())], mask: "*.*".into(),
             dest: Some(Dest::Archive { archive: archive.clone(), inner: "album".into() }),
@@ -2492,7 +2498,7 @@ mod tests {
         let dest = dir.path().join("out");
         let progress = run(OpRequest {
             kind: OpKind::FilteredTransfer { moving: true, verify: false, rules: Box::new(TransferRules {
-                spec: r"allowed\**\*.txt | **\".into(), preset: None, relative_to: None, ignored: Arc::default(),
+                spec: r"allowed\**\*.txt | **\".into(), preset: None, plugins: Vec::new(), relative_to: None, ignored: Arc::default(),
             }) },
             sources: vec![Source::Archive { archive: zip_path.clone(), inner: "root".into(), is_dir: true }],
             dest: Some(Dest::Dir(dest.clone())), mask: "*.*".into(),

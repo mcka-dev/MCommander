@@ -30,6 +30,8 @@ pub enum Place {
 
 pub const PROFILE: Place = Place::Folder(FOLDERID_Profile);
 pub const DESKTOP: Place = Place::Folder(FOLDERID_Desktop);
+pub const THIS_PC: Place = Place::Shell("::{20D04FE0-3AEA-1069-A2D8-08002B30309D}");
+pub const CONTROL_PANEL: Place = Place::Shell("::{26EE0668-A00A-44D7-9371-BEB064C98683}");
 
 const GALLERY: &str = "::{E88865EA-0E1C-4E20-9AA6-EDCD0212C87C}";
 pub const LINUX: &str = "::{B2B4A4D1-2754-4140-A2EB-9A76D9D7CDC6}";
@@ -45,11 +47,11 @@ const PLACES: [(&str, Place); 15] = [
     ("Pictures", Place::Folder(FOLDERID_Pictures)),
     ("Videos", Place::Folder(FOLDERID_Videos)),
     ("User profile", PROFILE),
-    ("This PC", Place::Shell("::{20D04FE0-3AEA-1069-A2D8-08002B30309D}")),
+    ("This PC", THIS_PC),
     ("Libraries", Place::Shell("::{031E4825-7B94-4DC3-B131-E946B44C8DD5}")),
     ("Network", Place::Network),
     ("Linux", Place::Shell(LINUX)),
-    ("Control Panel", Place::Shell("::{26EE0668-A00A-44D7-9371-BEB064C98683}")),
+    ("Control Panel", CONTROL_PANEL),
     ("Recycle Bin", Place::Shell(RECYCLE_BIN)),
 ];
 

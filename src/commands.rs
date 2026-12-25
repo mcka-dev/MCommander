@@ -54,6 +54,11 @@ pub enum Cmd {
     OpenPlace(Side, crate::win::places::Place),
     DriveMenu(Side),
     GotoDrive(Side, char),
+    GotoSourceDrive(char),
+    OpenSourcePlace(crate::win::places::Place),
+    MoveFileCursor(FileCursor),
+    SetWindowState(WindowState),
+    ClearCommandLine,
     GotoRemoteDrive(Side, u64),
     GotoPath(String),
     NetworkDrives,
@@ -82,6 +87,10 @@ pub enum Cmd {
     ShowPrograms,
     ShowCustom,
     ToggleHidden,
+    ToggleVisibility(Visibility),
+    SetVisibility(Visibility, bool),
+    FocusMainMenu,
+    ConfigurePage(crate::dialogs::OptionsPage),
     ToggleFileColors,
     ToggleIgnoreList,
     QuickView,
@@ -115,6 +124,7 @@ pub enum Cmd {
     SelectGroup,
     UnselectGroup,
     SelectAll,
+    MarkEntries { folders: Option<bool>, selected: Option<bool> },
     UnselectAll,
     InvertSelection,
     SelectSameExt,
@@ -298,6 +308,31 @@ pub enum PanelRef {
     Target,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum FileCursor {
+    FirstEntry(usize),
+    FirstFile(usize),
+    LastFile,
+    Relative { forward: bool, selected: bool },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum WindowState {
+    Minimized,
+    Maximized,
+    Restored,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Visibility {
+    Hidden,
+    System,
+    DriveButtons,
+    Status,
+    CommandLine,
+    FunctionKeys,
+}
+
 impl PanelRef {
     pub fn side(self, active: Side) -> Side {
         match self {
@@ -340,6 +375,10 @@ pub fn tc_commands() -> &'static [TcCommand] {
             c("cm_SeparateQuickView", 2941, QuickViewSeparate, "Separate quick view"),
             c("cm_SeparateQuickInternalOnly", 2942, QuickViewBuiltin { separate: true }, "Separate quick view without plugins"),
             c("cm_SrcOpenDrives", 331, DriveMenuSource, "Open the active drive list"),
+            c("cm_SrcTabsList", 5515, CurrentTab(TabAction::List), "List source folder tabs"),
+            c("cm_TrgTabsList", 5516, PanelCommand(PanelRef::Target, Box::new(CurrentTab(TabAction::List))), "List target folder tabs"),
+            c("cm_LeftTabsList", 5517, PanelCommand(PanelRef::Left, Box::new(CurrentTab(TabAction::List))), "List left folder tabs"),
+            c("cm_RightTabsList", 5518, PanelCommand(PanelRef::Right, Box::new(CurrentTab(TabAction::List))), "List right folder tabs"),
             c("cm_SrcPathFocus", 332, EditPath(PanelRef::Source), "Edit source path"),
             c("cm_LeftPathFocus", 132, EditPath(PanelRef::Left), "Edit left path"),
             c("cm_RightPathFocus", 232, EditPath(PanelRef::Right), "Edit right path"),
@@ -463,6 +502,45 @@ pub fn tc_commands() -> &'static [TcCommand] {
             c("cm_CompareFilesByContent", 2022, CompareContent, "Compare by content"),
             c("cm_ShowOnlySelected", 2023, ShowOnlySelected, "Show only selected files"),
             c("cm_DirBranch", 2026, BranchView, "Branch view (all files in subdirectories)"),
+            c("cm_LeftDirBranch", 2034, PanelCommand(PanelRef::Left, Box::new(BranchView)), "Branch view in the left panel"),
+            c("cm_RightDirBranch", 2035, PanelCommand(PanelRef::Right, Box::new(BranchView)), "Branch view in the right panel"),
+            c("cm_DirectoryHistoryNoThinning", 575, HistoryMenuAll, "Show all directory history"),
+            c("cm_OpenDrives", 2122, OpenSourcePlace(crate::win::places::THIS_PC), "Open This PC"),
+            c("cm_OpenControls", 2123, OpenSourcePlace(crate::win::places::CONTROL_PANEL), "Open Control Panel"),
+            c("cm_OpenNetwork", 2125, OpenSourcePlace(crate::win::places::Place::Network), "Open the network neighborhood"),
+            c("cm_OpenRecycled", 2127, OpenSourcePlace(crate::win::places::Place::Shell(crate::win::places::RECYCLE_BIN)), "Open Recycle Bin"),
+            c("cm_GoToFirstEntry", 2049, MoveFileCursor(FileCursor::FirstEntry(0)), "Go to the first folder or file"),
+            c("cm_GoToFirstFile", 2050, MoveFileCursor(FileCursor::FirstFile(0)), "Go to the first file"),
+            c("cm_GoToNextSelected", 2053, MoveFileCursor(FileCursor::Relative { forward: true, selected: true }), "Go to the next selected entry"),
+            c("cm_GoToPrevSelected", 2054, MoveFileCursor(FileCursor::Relative { forward: false, selected: true }), "Go to the previous selected entry"),
+            c("cm_GoToNext", 2055, MoveFileCursor(FileCursor::Relative { forward: true, selected: false }), "Go to the next file"),
+            c("cm_GoToPrev", 2056, MoveFileCursor(FileCursor::Relative { forward: false, selected: false }), "Go to the previous file"),
+            c("cm_GoToLast", 2057, MoveFileCursor(FileCursor::LastFile), "Go to the last file"),
+            c("cm_CustomColumnConfig", 483, ConfigureColumns, "Configure custom columns"),
+            c("cm_PluginsConfig", 484, ConfigurePlugins, "Configure plugins"),
+            c("cm_HistoryConfig", 475, ConfigurePage(crate::dialogs::OptionsPage::History), "Configure session and history"),
+            c("cm_ThumbnailsConfig", 482, ConfigurePage(crate::dialogs::OptionsPage::Thumbnails), "Configure thumbnails"),
+            c("cm_DirTabsConfig", 488, ConfigurePage(crate::dialogs::OptionsPage::FolderTabs), "Configure folder tabs"),
+            c("cm_ConfigLister", 3036, ConfigurePage(crate::dialogs::OptionsPage::Lister), "Configure Lister"),
+            c("cm_FocusMainMenu", 4011, FocusMainMenu, "Focus the main menu"),
+            c("cm_ClearCmdLine", 2004, ClearCommandLine, "Clear the command line"),
+            c("cm_Minimize", 2000, SetWindowState(WindowState::Minimized), "Minimize MCommander"),
+            c("cm_Maximize", 2015, SetWindowState(WindowState::Maximized), "Maximize MCommander"),
+            c("cm_Restore", 2016, SetWindowState(WindowState::Restored), "Restore the window size"),
+            c("cm_SwitchHid", 3013, ToggleVisibility(Visibility::Hidden), "Show or hide hidden files"),
+            c("cm_SwitchSys", 3014, ToggleVisibility(Visibility::System), "Show or hide system files"),
+            c("cm_VisDriveButtons", 2902, ToggleVisibility(Visibility::DriveButtons), "Show or hide drive buttons"),
+            c("cm_VisStatusBar", 2909, ToggleVisibility(Visibility::Status), "Show or hide status lines"),
+            c("cm_VisCmdLine", 2910, ToggleVisibility(Visibility::CommandLine), "Show or hide the command line"),
+            c("cm_VisKeyButtons", 2911, ToggleVisibility(Visibility::FunctionKeys), "Show or hide function key buttons"),
+            c("cm_SelectAllBoth", 3301, MarkEntries { folders: None, selected: Some(true) }, "Select all files and folders"),
+            c("cm_SelectAllFiles", 3302, MarkEntries { folders: Some(false), selected: Some(true) }, "Select all files"),
+            c("cm_SelectAllFolders", 3303, MarkEntries { folders: Some(true), selected: Some(true) }, "Select all folders"),
+            c("cm_ClearAllFiles", 3304, MarkEntries { folders: Some(false), selected: Some(false) }, "Clear file selection"),
+            c("cm_ClearAllFolders", 3305, MarkEntries { folders: Some(true), selected: Some(false) }, "Clear folder selection"),
+            c("cm_ExchangeSelBoth", 3321, MarkEntries { folders: None, selected: None }, "Invert file and folder selection"),
+            c("cm_ExchangeSelFiles", 3322, MarkEntries { folders: Some(false), selected: None }, "Invert file selection"),
+            c("cm_ExchangeSelFolders", 3323, MarkEntries { folders: Some(true), selected: None }, "Invert folder selection"),
             c("cm_CopyFileDetailsToClip", 2036, CopyDetails, "Copy names with all details to the clipboard"),
             c("cm_CopyNetNamesToClip", 2021, CopyListing { paths: true, network: true, details: false, headers: false }, "Copy network names"),
             c("cm_CopyFpFileDetailsToClip", 2037, CopyListing { paths: true, network: false, details: true, headers: false }, "Copy full path and details"),
@@ -560,6 +638,10 @@ pub fn tc_commands() -> &'static [TcCommand] {
                 let name: &'static str = Box::leak(format!("cm_{prefix}{suffix}CustomView").into_boxed_str());
                 entries.push(c(name, number, PanelCommand(panel, Box::new(CycleColumns(forward))), "Switch custom column set"));
             }
+        }
+        for letter in 'A'..='Z' {
+            let name: &'static str = Box::leak(format!("cm_GoToDrive{letter}").into_boxed_str());
+            entries.push(c(name, 2061 + (letter as u32 - 'A' as u32), GotoSourceDrive(letter), "Switch drive in the active panel"));
         }
         entries
     });

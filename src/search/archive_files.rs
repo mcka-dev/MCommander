@@ -17,6 +17,15 @@ pub struct Hit {
     pub member: PathBuf,
 }
 
+pub(crate) struct StagedArchive {
+    _directory: tempfile::TempDir,
+    path: PathBuf,
+}
+
+impl StagedArchive {
+    pub(crate) fn path(&self) -> &Path { &self.path }
+}
+
 impl Hit {
     pub fn display_path(&self) -> PathBuf {
         let mut path = self.archive.clone();
@@ -24,8 +33,8 @@ impl Hit {
         path.join(&self.member)
     }
 
-    pub(crate) fn stage(&self, cancel: &AtomicBool) -> io::Result<Option<tempfile::NamedTempFile>> {
-        let mut staged: Option<tempfile::NamedTempFile> = None;
+    pub(crate) fn stage(&self, cancel: &AtomicBool) -> io::Result<Option<StagedArchive>> {
+        let mut staged: Option<StagedArchive> = None;
         for name in &self.containers {
             let physical = staged.as_ref().map_or(self.archive.as_path(), |file| file.path());
             let index = crate::archive::ArchiveIndex::open(physical)?;
@@ -63,15 +72,16 @@ fn transfer(item: &crate::archive::ArchiveItem, reader: &mut dyn Read, file: &mu
     Ok(())
 }
 
-fn stage_container(item: &crate::archive::ArchiveItem, reader: &mut dyn Read, cancel: &AtomicBool) -> io::Result<tempfile::NamedTempFile> {
+fn stage_container(item: &crate::archive::ArchiveItem, reader: &mut dyn Read, cancel: &AtomicBool) -> io::Result<StagedArchive> {
     if item.size > MAX_NESTED_FILE {
         return Err(io::Error::other("Nested archive exceeds the search size limit."));
     }
-    let format = crate::archive::format_of(&item.path).ok_or(io::ErrorKind::Unsupported)?;
-    let suffix = format!(".{}", format.label().to_ascii_lowercase());
-    let mut temp = tempfile::Builder::new().prefix("mc-nested-").suffix(&suffix).tempfile()?;
-    transfer(item, reader, temp.as_file_mut(), cancel)?;
-    Ok(temp)
+    let name = item.path.rsplit('/').next().unwrap_or_default();
+    let directory = tempfile::Builder::new().prefix("mc-nested-").tempdir()?;
+    let path = crate::archive::safe_join(directory.path(), name).ok_or(io::ErrorKind::InvalidData)?;
+    let mut file = std::fs::OpenOptions::new().write(true).create_new(true).open(&path)?;
+    transfer(item, reader, &mut file, cancel)?;
+    Ok(StagedArchive { _directory: directory, path })
 }
 
 pub fn members(archive: &Path, query: &Query, cancel: &AtomicBool, scanned: &AtomicU64) -> (Vec<Hit>, u64) {

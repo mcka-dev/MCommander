@@ -12,20 +12,20 @@ pub(crate) struct Rule {
 }
 
 impl Rule {
-    fn new(spec: String, colors: [Color32; 2], presets: &[Preset]) -> Self {
+    fn new(spec: String, colors: [Color32; 2], presets: &[Preset], plugins: &[crate::plugins::Plugin]) -> Self {
         let mut rule = Self { spec, colors, filter: None };
-        rule.bind(presets);
+        rule.bind(presets, plugins);
         rule
     }
 
-    fn bind(&mut self, presets: &[Preset]) {
-        self.filter = (!self.spec.trim().is_empty()).then(|| EntryFilter::parse(&self.spec, presets).ok())
+    fn bind(&mut self, presets: &[Preset], plugins: &[crate::plugins::Plugin]) {
+        self.filter = (!self.spec.trim().is_empty()).then(|| EntryFilter::parse(&self.spec, presets, plugins).ok())
             .flatten().map(Arc::new);
     }
 }
 
-pub(crate) fn refresh(rules: &mut [Rule], presets: &[Preset]) {
-    for rule in rules { rule.bind(presets); }
+pub(crate) fn refresh(rules: &mut [Rule], presets: &[Preset], plugins: &[crate::plugins::Plugin]) {
+    for rule in rules { rule.bind(presets, plugins); }
 }
 
 fn luminance(color: Color32) -> f32 {
@@ -77,7 +77,7 @@ impl ContentCache {
             return false;
         }
         if !filter.reads_contents() { return true; }
-        if entry.is_dir || entry.attrs & 0x400 != 0 { return false; }
+        if (entry.is_dir && !filter.requires_path()) || entry.attrs & 0x400 != 0 { return false; }
         let Some(path) = path() else { return false };
         if let Some(hit) = self.results.get(&path).and_then(|list| list.iter().find(|v|
             Arc::ptr_eq(&v.filter, filter) && v.size == entry.size && v.modified == entry.modified))
@@ -87,10 +87,17 @@ impl ContentCache {
         let worker = self.worker.get_or_insert_with(|| {
             let (send, receive) = std::sync::mpsc::sync_channel::<Job>(64);
             std::thread::spawn(move || {
+                let mut last_filter: std::sync::Weak<EntryFilter> = Default::default();
+                let mut content = None;
                 while let Ok((filter, path, result, ctx)) = receive.recv() {
                     if Arc::strong_count(&result) == 1 { continue; }
-                    let matched = std::fs::File::open(path)
-                        .and_then(|mut file| filter.matches_reader(&mut file, &AtomicBool::new(false))).unwrap_or(false);
+                    if !last_filter.ptr_eq(&Arc::downgrade(&filter)) {
+                        content = filter.content_matcher().ok();
+                        last_filter = Arc::downgrade(&filter);
+                    }
+                    let matched = content.as_ref().is_some_and(|content| path.symlink_metadata().is_ok_and(|meta|
+                        filter.matches_path_with(&path, &meta, &AtomicBool::new(false), Some(content)).unwrap_or(false)
+                    ));
                     let _ = result.set(matched);
                     ctx.request_repaint();
                 }
@@ -117,13 +124,13 @@ fn to_colorref(color: Color32) -> u32 {
     u32::from_le_bytes([color.r(), color.g(), color.b(), 0])
 }
 
-pub(crate) fn read(ini: &Ini, presets: &[Preset]) -> Vec<Rule> {
+pub(crate) fn read(ini: &Ini, presets: &[Preset], plugins: &[crate::plugins::Plugin]) -> Vec<Rule> {
     (0..MAX_RULES).map_while(|i| {
         let section = format!("FileColor{i}");
         let spec = ini.get(&section, "Filter")?.to_owned();
         let light = ini.get(&section, "Light").and_then(from_colorref).unwrap_or(Color32::BLACK);
         let dark = ini.get(&section, "Dark").and_then(from_colorref).unwrap_or(Color32::WHITE);
-        Some(Rule::new(spec, [light, dark], presets))
+        Some(Rule::new(spec, [light, dark], presets, plugins))
     }).collect()
 }
 
@@ -136,7 +143,7 @@ pub(crate) fn write(ini: &mut Ini, rules: &[Rule]) {
     }
 }
 
-pub(crate) fn import_tc(ini: &Ini, presets: &[Preset], mut note: impl FnMut(&str, &str, &str)) -> Vec<Rule> {
+pub(crate) fn import_tc(ini: &Ini, presets: &[Preset], plugins: &[crate::plugins::Plugin], mut note: impl FnMut(&str, &str, &str)) -> Vec<Rule> {
     if ini.get("Configuration", "ColorFilters").is_some() {
         note("Configuration", "ColorFilters", "Read color filter switch");
     }
@@ -157,26 +164,26 @@ pub(crate) fn import_tc(ini: &Ini, presets: &[Preset], mut note: impl FnMut(&str
             let rgb = [light.r(), light.g(), light.b()].map(|channel| channel / 2 + 127);
             Color32::from_rgb(rgb[0], rgb[1], rgb[2])
         });
-        let rule = Rule::new(filter.into(), [light, dark], presets);
+        let rule = Rule::new(filter.into(), [light, dark], presets, plugins);
         note("Colors", &key, if rule.filter.is_some() { "Used file type rule" } else { "Stored rule without an applicable filter" });
         note("Colors", &light_key, "Used light color");
         Some(rule)
     }).collect()
 }
 
-pub(crate) fn draw(ui: &mut Ui, rules: &mut Vec<Rule>, presets: &[Preset]) {
+pub(crate) fn draw(ui: &mut Ui, rules: &mut Vec<Rule>, presets: &[Preset], plugins: &[crate::plugins::Plugin]) {
     let mut action = None;
     for (i, rule) in rules.iter_mut().enumerate() {
         ui.push_id(i, |ui| {
             ui.horizontal_wrapped(|ui| {
                 if ui.add(crate::text_edit::field(&mut rule.spec, 220.0).hint_text("Mask or >saved search")).changed() {
-                    rule.bind(presets);
+                    rule.bind(presets, plugins);
                 }
                 egui::ComboBox::from_id_salt("saved-color-search").selected_text("Saved searches").show_ui(ui, |ui| {
                     for preset in presets {
                         if ui.selectable_label(rule.spec.strip_prefix('>') == Some(&preset.name), &preset.name).clicked() {
                             rule.spec = format!(">{}", preset.name);
-                            rule.bind(presets);
+                            rule.bind(presets, plugins);
                         }
                     }
                 });
@@ -199,7 +206,7 @@ pub(crate) fn draw(ui: &mut Ui, rules: &mut Vec<Rule>, presets: &[Preset]) {
         if up { rules.swap(i - 1, i); } else { rules.remove(i); }
     }
     if ui.add_enabled(rules.len() < MAX_RULES, egui::Button::new("Add color rule")).clicked() {
-        rules.push(Rule::new(String::new(), [Color32::DARK_BLUE, Color32::LIGHT_BLUE], presets));
+        rules.push(Rule::new(String::new(), [Color32::DARK_BLUE, Color32::LIGHT_BLUE], presets, plugins));
     }
 }
 
@@ -214,11 +221,11 @@ mod tests {
         let presets = [Preset { name: "text".into(), start: None, criteria: crate::search::Criteria {
             pattern: "*.txt".into(), use_text: true, text: "hello".into(), ..Default::default()
         }}];
-        let rules = [Rule::new(">text".into(), [Color32::RED;2], &presets)];
+        let rules = [Rule::new(">text".into(), [Color32::RED;2], &presets, &[])];
         let mut icons = [crate::associations::Rule::default()];
         icons[0].mask = ">text".into();
         icons[0].icon = "hello.ico".into();
-        crate::associations::refresh_presets(&mut icons, &presets);
+        crate::associations::refresh_presets(&mut icons, &presets, &[]);
         let mut entry = FileEntry::parent_entry(None, 0);
         entry.name = "файл.txt".into();
         entry.is_parent = false;
@@ -247,8 +254,8 @@ mod tests {
                 assert!(contrast(readable(background, background, palette.text), background) >= 4.5);
             }
         }
-        let first = Rule::new("*.txt".into(), [Color32::DARK_BLUE; 2], &[]);
-        let second = Rule::new("*.*".into(), [Color32::BLACK; 2], &[]);
+        let first = Rule::new("*.txt".into(), [Color32::DARK_BLUE; 2], &[], &[]);
+        let second = Rule::new("*.*".into(), [Color32::BLACK; 2], &[], &[]);
         assert_eq!(color(&[first, second], false, |_| true), Some(Color32::DARK_BLUE));
     }
 
@@ -259,16 +266,16 @@ mod tests {
         criteria.advanced.min_size = "512".into();
         let presets = [Preset { name: "Big logs".into(), criteria, start: None }];
         let mut recognized = Vec::new();
-        let source = import_tc(&ini, &presets, |_, key, _| recognized.push(key.to_owned()));
+        let source = import_tc(&ini, &presets, &[], |_, key, _| recognized.push(key.to_owned()));
         assert_eq!(recognized, ["ColorFilter1ColorDark", "ColorFilter1", "ColorFilter1Color"]);
         let mut saved = Ini::default();
         write(&mut saved, &source);
-        let rules = read(&saved, &presets);
+        let rules = read(&saved, &presets, &[]);
         let mut entry = FileEntry::parent_entry(None, 0);
         entry.is_parent = false;
         entry.is_dir = false;
         entry.name = "report.log".into();
-        let color = |rules: &[Rule], entry: &FileEntry, dark| super::color(rules, dark, |f| f.matches(entry, None, &AtomicBool::new(false)).unwrap());
+        let color = |rules: &[Rule], entry: &FileEntry, dark| super::color(rules, dark, |f| f.matches(entry, None, &AtomicBool::new(false), None).unwrap());
         entry.size = 1024;
         assert_eq!(color(&rules, &entry, false), Some(Color32::RED));
         assert_eq!(color(&rules, &entry, true), Some(Color32::GREEN));

@@ -68,6 +68,78 @@ pub enum RenameResult {
     EditNames(PathBuf),
 }
 
+pub(crate) fn import_tc_profiles(source: &crate::ini::Ini, profiles: &mut crate::ini::Ini, mut note: impl FnMut(&str, &str)) {
+    let Some(section) = source.section("Rename") else { return };
+    for (key, params) in &section.entries {
+        let Some((name, suffix)) = key.rsplit_once('_') else { continue };
+        if !suffix.eq_ignore_ascii_case("params") || name.trim().is_empty() { continue; }
+        let destination = format!("RenameProfile:{name}");
+        let mask_key = format!("{name}_name");
+        let ext_key = format!("{name}_ext");
+        let mask = section.get(&mask_key);
+        let extension = section.get(&ext_key);
+        let read_mask = |value: &str| value.trim().strip_prefix('"').and_then(|value| value.strip_suffix('"'))
+            .unwrap_or(value.trim()).to_owned();
+        let mut blocks = params.trim().split('|');
+        let case = blocks.next();
+        let mut number = || blocks.next().and_then(|value| value.parse::<i32>().ok());
+        let (Some(start), Some(step), Some(digits)) = (number(), number(), number()) else {
+            note(key, "Skipped rename profile with an invalid counter");
+            continue;
+        };
+        let prefix = format!("{name}_");
+        let unsupported_fields = section.entries.iter().any(|(field, value)| {
+            let Some(head) = field.get(..prefix.len()) else { return false };
+            head.eq_ignore_ascii_case(&prefix) && !value.is_empty()
+                && ![key, &mask_key, &ext_key].iter().any(|known| field.eq_ignore_ascii_case(known))
+                && !field[prefix.len()..].rsplit_once('_').is_some_and(|(nested, _)| section.get(&format!("{prefix}{nested}_params")).is_some())
+        });
+        if case != Some("0") || !(1..=10).contains(&digits) || blocks.any(|flag| !matches!(flag, "" | "0"))
+            || unsupported_fields
+        {
+            note(key, "Skipped rename profile with unsupported search, case conversion or counter settings");
+            continue;
+        }
+        let (Some(mask), Some(extension)) = (mask.map(read_mask), extension.map(read_mask)) else {
+            note(key, "Skipped rename profile with missing name or extension mask");
+            continue;
+        };
+        if ![&mask, &extension].into_iter().all(|mask| {
+            let mut rest = mask.as_str();
+            while let Some((_, tail)) = rest.split_once('[') {
+                if let Some(after_escape) = tail.strip_prefix('[') {
+                    rest = after_escape;
+                } else if let Some((tag, after)) = tail.split_once(']')
+                    && (matches!(tag, "N" | "E" | "C" | "P" | "G" | "Y" | "M" | "D" | "h" | "m" | "s")
+                        || crate::plugins::content::Reference::parse(&format!("[{tag}]")).is_some())
+                {
+                    rest = after;
+                } else {
+                    return false;
+                }
+            }
+            true
+        }) {
+            note(key, "Skipped rename profile with unsupported mask placeholders");
+            continue;
+        }
+        if name.eq_ignore_ascii_case("<Default>") || profiles.section(&destination).is_some() {
+            note(key, "Kept existing rename profile");
+            continue;
+        }
+        let mut tool = RenameTool::new(Vec::new());
+        tool.rules.name_mask = mask;
+        tool.rules.ext_mask = extension;
+        tool.rules.counter_start = i64::from(start);
+        tool.rules.counter_step = i64::from(step);
+        tool.rules.counter_digits = digits as usize;
+        tool.save_profile(profiles, &destination);
+        note(key, "Imported rename profile");
+        note(&mask_key, "Used rename mask");
+        note(&ext_key, "Used extension mask");
+    }
+}
+
 pub struct RenameTool {
     items: Vec<(PathBuf, FileEntry)>,
     rules: Rules,

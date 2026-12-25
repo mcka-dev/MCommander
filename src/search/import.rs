@@ -122,7 +122,7 @@ mod tests {
         assert!(skipped.is_empty(), "{skipped:?}");
         let rule = &presets[0];
         let query = rule.criteria.query().unwrap();
-        let filter = super::super::EntryFilter::parse(">Afternoon", &presets).unwrap();
+        let filter = super::super::EntryFilter::parse(">Afternoon", &presets, &[]).unwrap();
         let date = NaiveDate::parse_from_str(&rule.criteria.advanced.from[..10], "%Y-%m-%d").unwrap();
         for (hour, expected) in [(11, false), (12, true), (18, true), (19, false)] {
             let time = Local.from_local_datetime(&date.and_hms_opt(hour, 0, 0).unwrap()).single().unwrap().into();

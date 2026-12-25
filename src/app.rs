@@ -192,7 +192,7 @@ pub enum BgMsg {
     DriveInfo { letter: char, label: Option<String>, space: Option<(u64, u64)> },
     Occupied { cancel: Arc<AtomicBool>, space: vfs::OccupiedSpace },
     ArchivesTested { text: String, passed: u64, errors: usize },
-    NestedPanel(Side, bool, PathBuf, std::io::Result<Option<tempfile::NamedTempFile>>),
+    NestedPanel(Side, bool, PathBuf, std::io::Result<Option<crate::search::StagedArchive>>),
     NestedViewReady(PathBuf, std::io::Result<crate::viewer::ViewerFile>),
     /// A background directory listing finished (slow drives, servers).
     Listed { tab_id: u64, generation: u64, loc: Location, resolved: Option<Location>, listing: crate::panel::Listing, focus: Option<String>, target: ListingTarget, opts: ListOptions },
@@ -257,7 +257,7 @@ pub struct App {
     pub panels: [Panel; 2],
     pub active: Side,
     pub zips: ArchiveCache,
-    nested_panels: Vec<(std::fs::File, tempfile::TempPath)>,
+    nested_panels: Vec<(std::fs::File, crate::search::StagedArchive)>,
     pub icons: IconCache,
     pub(crate) rule_cache: crate::file_colors::ContentCache,
     pub thumbs: crate::thumbs::ThumbCache,
@@ -1865,15 +1865,15 @@ impl App {
                 BgMsg::NestedPanel(side, new_tab, member, result) => {
                     use std::os::windows::fs::OpenOptionsExt;
                     let staged = result.and_then(|file| {
-                        let path = file.ok_or(std::io::ErrorKind::NotFound)?.into_temp_path();
+                        let file = file.ok_or(std::io::ErrorKind::NotFound)?;
                         // Prevent edits to a detached copy from appearing to modify the original.
-                        let lock = std::fs::OpenOptions::new().read(true).share_mode(1).open(&path)?;
-                        Ok((lock, path))
+                        let lock = std::fs::OpenOptions::new().read(true).share_mode(1).open(file.path())?;
+                        Ok((lock, file))
                     });
                     match staged {
-                        Ok((lock, path)) => {
-                            let archive = path.to_path_buf();
-                            self.nested_panels.push((lock, path));
+                        Ok((lock, file)) => {
+                            let archive = file.path().to_path_buf();
+                            self.nested_panels.push((lock, file));
                             let inner = member.to_string_lossy().into_owned();
                             if let Some((dir, name)) = (Location::Archive { archive, inner }).parent() {
                                 if new_tab { self.open_new_tab(side, dir, Some(&name), true, None); }
@@ -2816,9 +2816,7 @@ impl App {
             self.run_button_with_alias(&self.ctx_clone(), command, Vec::new(), Some(line[first.len()..].trim_start()));
             return;
         }
-        if first.to_ascii_lowercase().starts_with("em_") || crate::commands::tc_command(line).is_some() && line.starts_with(['c', 'C'])
-            || crate::buttonbar::parameterized(line).is_some()
-        {
+        if crate::buttonbar::is_internal_line(line) {
             self.run_button(&self.ctx_clone(), crate::buttonbar::BarButton::command(line), Vec::new());
             return;
         }
@@ -3533,6 +3531,27 @@ impl App {
                 self.atab_mut().move_cursor(n);
             }
             Home => self.atab_mut().set_cursor(0),
+            MoveFileCursor(movement) => {
+                use crate::commands::FileCursor;
+                let tab = self.atab_mut();
+                let entries = tab.entries.iter().enumerate();
+                let position = match movement {
+                    FileCursor::FirstEntry(offset) => entries.filter(|(_, entry)| !entry.is_parent).nth(offset).map(|(index, _)| index),
+                    FileCursor::FirstFile(offset) => entries.filter(|(_, entry)| !entry.is_dir).nth(offset).map(|(index, _)| index),
+                    FileCursor::LastFile => entries.rev().find(|(_, entry)| !entry.is_dir).map(|(index, _)| index),
+                    FileCursor::Relative { forward, selected } => {
+                        let eligible = |entry: &crate::vfs::FileEntry| if selected { entry.selected && !entry.is_parent } else { !entry.is_dir };
+                        if forward {
+                            entries.skip(tab.cursor.saturating_add(1)).find(|(_, entry)| eligible(entry)).map(|(index, _)| index)
+                        } else {
+                            entries.take(tab.cursor).rev().find(|(_, entry)| eligible(entry)).map(|(index, _)| index)
+                        }
+                    }
+                };
+                if let Some(position) = position {
+                    tab.set_cursor(position);
+                }
+            }
             End => {
                 let n = self.atab().entries.len();
                 self.atab_mut().set_cursor(n.saturating_sub(1));
@@ -3667,6 +3686,8 @@ impl App {
             }
             DriveMenu(s) => self.open_drive_menu(s),
             GotoDrive(s, letter) => self.goto_drive(s, letter),
+            GotoSourceDrive(letter) => self.goto_drive(side, letter),
+            OpenSourcePlace(place) => self.exec(ctx, OpenPlace(side, place)),
             GotoRemoteDrive(s, id) => self.goto_remote_drive(s, id),
             BrowseNetwork(s) => {
                 self.active = s;
@@ -3828,6 +3849,26 @@ impl App {
                 self.refresh_visibility();
                 self.toast(if self.cfg.show_hidden { "Showing hidden and system files" } else { "Hiding hidden and system files" });
             }
+            ToggleVisibility(item) | SetVisibility(item, _) => {
+                use crate::commands::Visibility;
+                let setting = match item {
+                    Visibility::Hidden => &mut self.cfg.show_hidden,
+                    Visibility::System => &mut self.cfg.show_system,
+                    Visibility::DriveButtons => &mut self.cfg.show_drive_buttons,
+                    Visibility::Status => &mut self.cfg.show_status,
+                    Visibility::CommandLine => &mut self.cfg.show_cmdline,
+                    Visibility::FunctionKeys => &mut self.cfg.show_fkeys,
+                };
+                let next = match cmd {
+                    SetVisibility(_, value) => value,
+                    _ => !*setting,
+                };
+                if *setting == next { return; }
+                *setting = next;
+                if matches!(item, Visibility::Hidden | Visibility::System) {
+                    self.refresh_visibility();
+                }
+            }
             SetQuickView { separate, enabled } => {
                 let current = if separate { self.separate_preview.is_some() } else { self.quick_view };
                 if current != enabled {
@@ -3982,6 +4023,13 @@ impl App {
                 self.atab_mut().select_all(true, dirs);
             }
             UnselectAll => self.atab_mut().select_all(false, true),
+            MarkEntries { folders, selected } => {
+                for entry in &mut self.atab_mut().entries {
+                    if !entry.is_parent && folders.is_none_or(|folders| folders == entry.is_dir) {
+                        entry.selected = selected.unwrap_or(!entry.selected);
+                    }
+                }
+            }
             InvertSelection => {
                 let dirs = self.cfg.num_plus_selects_dirs;
                 self.atab_mut().invert(dirs);
@@ -4481,8 +4529,31 @@ impl App {
             }
             FocusCmdLine => self.focus_command_line(ctx),
             FocusPanel => self.focus = MainFocus::Panel,
-            Options => self.dialog = Some(Dialog::Options { config: Box::new(self.cfg.clone()), font_error: None, page: Default::default() }),
-            ConfigureMainMenu => self.dialog = Some(Dialog::Options { config: Box::new(self.cfg.clone()), font_error: None, page: crate::dialogs::OptionsPage::MainMenu }),
+            ClearCommandLine => {
+                self.cmdline.clear();
+                if self.next_completion.is_some_and(|(side, _)| side.is_none()) {
+                    self.next_completion = None;
+                }
+            }
+            FocusMainMenu => {
+                self.popup = None;
+                self.menu_focus = Some(0);
+            }
+            SetWindowState(state) => {
+                use crate::commands::WindowState;
+                use egui::ViewportCommand;
+                match state {
+                    WindowState::Minimized => ctx.send_viewport_cmd(ViewportCommand::Minimized(true)),
+                    WindowState::Maximized => ctx.send_viewport_cmd(ViewportCommand::Maximized(true)),
+                    WindowState::Restored => {
+                        ctx.send_viewport_cmd(ViewportCommand::Minimized(false));
+                        ctx.send_viewport_cmd(ViewportCommand::Maximized(false));
+                    }
+                }
+            }
+            Options => self.exec(ctx, ConfigurePage(Default::default())),
+            ConfigureMainMenu => self.exec(ctx, ConfigurePage(crate::dialogs::OptionsPage::MainMenu)),
+            ConfigurePage(page) => self.dialog = Some(Dialog::Options { config: Box::new(self.cfg.clone()), font_error: None, page }),
             ConfigureStartMenu => match crate::start_menu::Editor::open(&self.user_command_file()) {
                 Ok(editor) => self.dialog = Some(Dialog::StartMenu(editor)),
                 Err(error) => self.error(format!("Could not open the Start menu settings: {error}")),
@@ -4693,7 +4764,7 @@ impl App {
                     Some('B') => vec![Side::Left, Side::Right],
                     _ => vec![side],
                 };
-                let filter = match crate::search::EntryFilter::parse(&spec, &self.cfg.search_presets) {
+                let filter = match crate::search::EntryFilter::parse(&spec, &self.cfg.search_presets, &self.cfg.plugins) {
                     Ok(filter) => filter,
                     Err(error) => { self.error(error); return; }
                 };
@@ -4702,15 +4773,16 @@ impl App {
                     return;
                 }
                 for target in targets {
-                    if filter.reads_contents() && !folders_only {
+                    if filter.reads_contents() && (!folders_only || filter.requires_path()) {
                         self.active = target;
-                        self.select_by_filter(&spec, selected, include_folders);
+                        self.select_matching_entries(filter, selected, include_folders, folders_only);
                         self.active = side;
+                        break;
                     } else {
                         let cancel = AtomicBool::new(false);
                         for item in &mut self.tab_mut(target).entries {
                             if (include_folders || !item.is_dir) && (!folders_only || item.is_dir)
-                                && filter.matches(item, None, &cancel).unwrap_or(false)
+                                && filter.matches(item, None, &cancel, None).unwrap_or(false)
                             {
                                 item.selected = selected;
                             }
@@ -4854,21 +4926,27 @@ impl App {
             self.toast(format!("{} {changed} item(s)", if select { "Selected" } else { "Unselected" }));
             return;
         }
-        let filter = match crate::search::EntryFilter::parse(spec, &self.cfg.search_presets) {
+        let filter = match crate::search::EntryFilter::parse(spec, &self.cfg.search_presets, &self.cfg.plugins) {
             Ok(filter) => filter,
             Err(error) => {
                 self.error(error);
                 return;
             }
         };
+        self.select_matching_entries(filter, select, include_dirs, false);
+    }
+
+    fn select_matching_entries(&mut self, filter: crate::search::EntryFilter, select: bool, include_dirs: bool, folders_only: bool) {
+        use std::sync::atomic::Ordering;
+        self.selection_cancel.store(true, Ordering::Relaxed);
         let cancel = Arc::new(AtomicBool::new(false));
         self.selection_cancel = cancel.clone();
         let tab = self.atab();
         if !filter.reads_contents() {
             let mut changed = 0;
             for entry in &mut self.atab_mut().entries {
-                if (include_dirs || !entry.is_dir) && entry.selected != select
-                    && filter.matches(entry, None, &cancel).unwrap_or(false)
+                if (include_dirs || !entry.is_dir) && (!folders_only || entry.is_dir) && entry.selected != select
+                    && filter.matches(entry, None, &cancel, None).unwrap_or(false)
                 {
                     entry.selected = select;
                     changed += 1;
@@ -4884,15 +4962,18 @@ impl App {
         let loc = tab.loc.clone();
         let tab_id = tab.id;
         let loaded_at = tab.loaded_at;
-        let candidates: Vec<_> = tab.entries.iter().filter(|e| !e.is_parent && !e.is_dir && e.selected != select).cloned().collect();
+        let candidates: Vec<_> = tab.entries.iter().filter(|e| !e.is_parent && e.selected != select
+            && (!folders_only || e.is_dir) && (!e.is_dir || include_dirs && filter.requires_path())).cloned().collect();
         let tx = self.bg_tx.clone();
         let ctx = self.ctx_clone();
         std::thread::spawn(move || {
+            let content = filter.content_matcher();
             let mut rows = std::collections::HashSet::new();
             let mut failures = 0;
             for entry in candidates {
                 if cancel.load(Ordering::Relaxed) { return; }
-                match filter.matches(&entry, loc.child_path(&entry).as_deref(), &cancel) {
+                match content.as_ref().map_err(|error| std::io::Error::other(error.to_string()))
+                    .and_then(|content| filter.matches(&entry, loc.child_path(&entry).as_deref(), &cancel, Some(content))) {
                     Ok(true) => { rows.insert((entry.name, entry.full_path)); }
                     Ok(false) => {}
                     Err(_) => failures += 1,
@@ -4975,7 +5056,7 @@ impl App {
                     || matches!(dest, Dest::Remote { .. }) && (all_local || all_remote)
                     || matches!(dest, Dest::Archive { .. }) && all_local);
                 let kind = if !extra.filter.trim().is_empty() || extra.keep_relative || ignored {
-                    if let Err(error) = crate::search::EntryFilter::for_transfer(&extra.filter, &self.cfg.search_presets) {
+                    if let Err(error) = crate::search::EntryFilter::for_transfer(&extra.filter, &self.cfg.search_presets, &self.cfg.plugins) {
                         self.error(error);
                         return;
                     }
@@ -4988,6 +5069,7 @@ impl App {
                         rules: Box::new(crate::ops::TransferRules {
                             spec: extra.filter,
                             preset,
+                            plugins: self.cfg.plugins.clone(),
                             relative_to: extra.branch_base.filter(|_| extra.keep_relative),
                             ignored: self.ignored.clone(),
                         }),
@@ -6860,8 +6942,8 @@ impl eframe::App for App {
                     A::Close => if root_find { ctx.send_viewport_cmd(egui::ViewportCommand::Close); } else { s.hide(&ctx); },
                     A::PresetsChanged(presets) => {
                         self.cfg.search_presets = presets;
-                        crate::associations::refresh_presets(&mut self.cfg.associations, &self.cfg.search_presets);
-                        crate::file_colors::refresh(&mut self.cfg.file_colors, &self.cfg.search_presets);
+                        crate::associations::refresh_presets(&mut self.cfg.associations, &self.cfg.search_presets, &self.cfg.plugins);
+                        crate::file_colors::refresh(&mut self.cfg.file_colors, &self.cfg.search_presets, &self.cfg.plugins);
                         self.save_config();
                     }
                     A::GoTo(dir, name, new_tab) => {

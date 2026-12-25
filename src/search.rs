@@ -4,7 +4,9 @@ mod criteria;
 mod directory;
 mod duplicates;
 mod archive_files;
-pub(crate) use archive_files::Hit as ArchiveHit;
+mod content_filter;
+pub(crate) use content_filter::ContentMatcher;
+pub(crate) use archive_files::{Hit as ArchiveHit, StagedArchive};
 #[cfg(test)]
 pub(crate) use archive_files::members as scan_archive_members;
 mod import;
@@ -66,41 +68,53 @@ pub struct Query {
 pub struct EntryFilter {
     query: Query,
     text: Option<TextMatcher>,
+    content: Vec<content_filter::Rule>,
 }
 
 impl EntryFilter {
-    pub fn parse(spec: &str, presets: &[Preset]) -> Result<Self, String> {
+    pub fn parse(spec: &str, presets: &[Preset], plugins: &[crate::plugins::Plugin]) -> Result<Self, String> {
         let query = if let Some(name) = spec.trim().strip_prefix('>') {
             let mut criteria = presets.iter().find(|p| p.name.eq_ignore_ascii_case(name.trim()))
                 .ok_or_else(|| format!("No saved search named {}", name.trim()))?.criteria.clone();
-            if criteria.active_content_rules().next().is_some() {
-                return Err("This saved search uses a WDX field. Run it from Find Files.".into());
-            }
             criteria.use_everything = false;
             criteria.depth = None;
             if criteria.pattern.trim() == ">" {
                 criteria.pattern = "*.*".into();
                 criteria.name_regex = false;
             }
-            let query = criteria.query()?;
+            let mut query = criteria.query()?;
             if query.everything.is_some() { return Err("Everything searches cannot be used as file operation filters.".into()); }
+            query.content = content_filter::resolve(&criteria, plugins)?;
             query
         } else if let Some(pattern) = spec.trim().strip_prefix('<') {
             Criteria { pattern: pattern.to_owned(), name_regex: true, ..Default::default() }.query()?
         } else {
             Query { mask: MaskSet::parse(spec), include_dirs: true, ..Default::default() }
         };
+        let mut query = query;
         let text = query.text_matcher()?;
-        Ok(Self { query, text })
+        let content = content_filter::compile(std::mem::take(&mut query.content))?;
+        Ok(Self { query, text, content })
     }
 
     pub fn reads_contents(&self) -> bool {
-        self.text.is_some()
+        self.text.is_some() || self.requires_path()
     }
 
-    pub(crate) fn for_transfer(spec: &str, presets: &[Preset]) -> Result<(Self, crate::mask::TransferDirectories), String> {
+    pub(crate) fn requires_path(&self) -> bool {
+        !self.content.is_empty()
+    }
+
+    pub(crate) fn content_matcher(&self) -> std::io::Result<ContentMatcher> {
+        ContentMatcher::new(&self.content)
+    }
+
+    pub(crate) fn for_transfer(spec: &str, presets: &[Preset], plugins: &[crate::plugins::Plugin]) -> Result<(Self, crate::mask::TransferDirectories), String> {
         if spec.trim().starts_with(['>', '<']) {
-            Ok((Self::parse(spec, presets)?, Default::default()))
+            let filter = Self::parse(spec, presets, plugins)?;
+            let mut directories = crate::mask::TransferDirectories::default();
+            directories.skip_empty = filter.requires_path();
+            Ok((filter, directories))
         } else {
             let include = spec.split('|').next().unwrap_or_default();
             if let Some((primary, related)) = include.split_once('>')
@@ -111,7 +125,7 @@ impl EntryFilter {
             }
             let mask = MaskSet::parse("*");
             let dirs = crate::mask::TransferDirectories::parse(spec);
-            Ok((Self { query: Query { mask, include_dirs: true, ..Default::default() }, text: None }, dirs))
+            Ok((Self { query: Query { mask, include_dirs: true, ..Default::default() }, text: None, content: Vec::new() }, dirs))
         }
     }
 
@@ -125,28 +139,49 @@ impl EntryFilter {
     }
 
     pub(crate) fn matches_reader(&self, reader: &mut dyn Read, cancel: &AtomicBool) -> std::io::Result<bool> {
+        if self.requires_path() { return Err(std::io::Error::other("WDX filters require a file-system source.")); }
         self.text.as_ref().map_or(Ok(true), |matcher| {
             matcher.reader_contains(reader, cancel).map(|found| found != self.query.exclude_text)
         })
     }
 
     pub fn matches_path(&self, path: &Path, meta: &std::fs::Metadata, cancel: &AtomicBool) -> std::io::Result<bool> {
+        self.matches_path_with(path, meta, cancel, None)
+    }
+
+    pub(crate) fn matches_path_with(&self, path: &Path, meta: &std::fs::Metadata, cancel: &AtomicBool, content: Option<&ContentMatcher>) -> std::io::Result<bool> {
         let Some(name) = path.file_name() else { return Ok(false); };
-        if !self.query.matches_name(&name.to_string_lossy(), meta.is_dir()) || !self.query.limits.matches(meta) {
+        if (meta.is_dir() && !self.query.include_dirs) || !self.query.matches_name(&name.to_string_lossy(), meta.is_dir())
+            || !self.query.limits.matches(meta) {
             return Ok(false);
         }
+        if self.requires_path() {
+            let matched = match content {
+                Some(content) => content.matches(&self.content, self.query.content_any, path, meta, cancel)?,
+                None => self.content_matcher()?.matches(&self.content, self.query.content_any, path, meta, cancel)?,
+            };
+            if !matched { return Ok(false); }
+        }
+        self.matches_path_text(path, cancel)
+    }
+
+    fn matches_path_text(&self, path: &Path, cancel: &AtomicBool) -> std::io::Result<bool> {
         match &self.text {
             Some(matcher) => matcher.file_contains(path, cancel).map(|found| found != self.query.exclude_text),
             None => Ok(true),
         }
     }
 
-    pub fn matches(&self, entry: &crate::vfs::FileEntry, path: Option<&Path>, cancel: &AtomicBool) -> std::io::Result<bool> {
+    pub(crate) fn matches(&self, entry: &crate::vfs::FileEntry, path: Option<&Path>, cancel: &AtomicBool, content: Option<&ContentMatcher>) -> std::io::Result<bool> {
         if entry.is_parent || entry.is_dir && !self.query.include_dirs
             || !self.query.matches_name(&entry.name, entry.is_dir)
             || !self.query.limits.matches_values(entry.size, entry.attrs, || entry.modified)
         {
             return Ok(false);
+        }
+        if self.requires_path() {
+            let path = path.ok_or_else(|| std::io::Error::other("WDX filters require a file-system source."))?;
+            return self.matches_path_with(path, &path.symlink_metadata()?, cancel, content);
         }
         match (&self.text, path) {
             (Some(matcher), Some(path)) => matcher.file_contains(path, cancel).map(|found| found != self.query.exclude_text),
@@ -408,33 +443,16 @@ impl SearchWindow {
         let location = self.location.clone();
         let duplicate_rules = self.criteria.advanced.duplicates;
         let file_system = !self.virtual_folder() && !matches!(location, Location::Results { origin: Some(_), .. });
-        for rule in self.criteria.active_content_rules() {
-            use crate::plugins::content::{Predicate, Reference};
-            if !file_system || self.criteria.search_archives || query.everything.is_some() {
-                self.status = "WDX fields require a file-system search without Search archives or Everything.".into();
-                return;
-            }
-            let Some(field) = Reference::parse(&rule.field) else {
-                self.status = "Enter a WDX field in the form [=plugin.field.unit].".into();
-                return;
-            };
-            let plugin = if field.builtin() {
-                if !field.builtin_field_supported() {
-                    self.status = "The built-in content field or unit is unavailable.".into();
-                    return;
-                }
-                None
-            } else {
-                let Some(plugin) = field.resolve(&self.plugins) else {
-                    self.status = format!("Content plugin {} is unavailable.", field.plugin);
-                    return;
-                };
-                Some(plugin.clone())
-            };
-            query.content.push(Predicate {
-                plugin, field, op: rule.op, value: rule.value.clone(),
-            });
+        if self.criteria.active_content_rules().next().is_some()
+            && (!file_system || self.criteria.search_archives || query.everything.is_some())
+        {
+            self.status = "WDX fields require a file-system search without Search archives or Everything.".into();
+            return;
         }
+        query.content = match content_filter::resolve(&self.criteria, &self.plugins) {
+            Ok(content) => content,
+            Err(error) => { self.status = error; return; }
+        };
         let archive_search = self.criteria.search_archives && query.everything.is_none() && file_system;
         let office_search = self.criteria.office_xml && query.everything.is_none() && file_system && query.text.is_some();
         if duplicate_rules != 0 && archive_search {
@@ -1077,26 +1095,8 @@ fn walk_search(roots: &[PathBuf], q: &Query, cancel: &AtomicBool, scanned: &Atom
 ) -> Result<(), String> {
     use std::os::windows::fs::MetadataExt;
     let matcher = q.text_matcher()?;
-    use crate::plugins::content::{Comparison, Reader};
-    let mut readers = std::collections::HashMap::new();
-    let mut content = Vec::new();
-    for predicate in &q.content {
-        use std::collections::hash_map::Entry;
-        if let Some(plugin) = &predicate.plugin {
-            let reader = match readers.entry(&plugin.path) {
-                Entry::Vacant(slot) => slot.insert(Reader::open(plugin).map_err(|error| error.to_string())?),
-                Entry::Occupied(slot) => slot.into_mut(),
-            };
-            if !reader.fields.iter().any(|field| field.name.eq_ignore_ascii_case(&predicate.field.field)
-                && predicate.field.unit.as_ref().is_none_or(|unit| field.units.iter().any(|known| known.eq_ignore_ascii_case(unit))))
-            {
-                return Err("The configured WDX field or unit is unavailable.".to_owned());
-            }
-        }
-        let regex = (predicate.op == Comparison::Regex).then(|| crate::tc_regex::build(&predicate.value, true)).transpose()
-            .map_err(|error| format!("Invalid content field expression: {error}"))?;
-        content.push((predicate, regex));
-    }
+    let rules = content_filter::compile(q.content.clone())?;
+    let content = ContentMatcher::new(&rules).map_err(|error| error.to_string())?;
     let office_matcher = if office {
         let mut adjusted = q.clone();
         adjusted.encodings = 0;
@@ -1140,17 +1140,7 @@ fn walk_search(roots: &[PathBuf], q: &Query, cancel: &AtomicBool, scanned: &Atom
         } else {
             q.accepts(path, meta, matcher.as_ref(), cancel)
         };
-        let mut matches = content.iter().map(|(predicate, regex)| {
-            let value = match &predicate.plugin {
-                Some(plugin) => readers[&plugin.path].get(path, &predicate.field, cancel).ok().flatten(),
-                None => predicate.field.builtin_value(path, meta),
-            };
-            value.is_some_and(|value| match regex {
-                Some(regex) => regex.is_match(&value.to_string()).unwrap_or_default(),
-                None => predicate.op.matches(&value, &predicate.value),
-            })
-        });
-        ordinary && (content.is_empty() || if q.content_any { matches.any(|matched| matched) } else { matches.all(|matched| matched) })
+        ordinary && content.matches(&rules, q.content_any, path, meta, cancel).unwrap_or(false)
     };
     for root in roots {
         if cancel.load(Ordering::Relaxed) {

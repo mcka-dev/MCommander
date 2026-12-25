@@ -706,6 +706,7 @@ impl Worker {
             }
         }
         if let Some(filter) = filtered {
+            let content = filter.entries.content_matcher().map_err(|error| error.to_string())?;
             let mut selected = Vec::new();
             let mut targets = HashSet::new();
             for mut item in plan {
@@ -719,11 +720,10 @@ impl Worker {
                 {
                     continue;
                 }
-                if !item.is_dir && filter.entries.reads_contents() {
-                    let mut input = std::fs::File::open(path).map_err(|error| error.to_string())?;
-                    if !filter.entries.matches_reader(&mut input, self.sh.cancel.flag()).map_err(|error| error.to_string())? {
-                        continue;
-                    }
+                if !item.is_dir && filter.entries.reads_contents()
+                    && !filter.entries.matches_path_with(path, &metadata, self.sh.cancel.flag(), Some(&content)).map_err(|error| error.to_string())?
+                {
+                    continue;
                 }
                 if filter.rules.relative_to.is_some() {
                     item.rel = if path == sources[item.top] {
@@ -1385,7 +1385,7 @@ mod tests {
         }
         let result = run(OpRequest {
             kind: OpKind::FilteredTransfer { moving: true, verify: false, rules: Box::new(TransferRules {
-                spec: r"*.jpg>*.cr2 | **\".into(), preset: None, relative_to: None, ignored: Arc::default(),
+                spec: r"*.jpg>*.cr2 | **\".into(), preset: None, plugins: Vec::new(), relative_to: None, ignored: Arc::default(),
             }) },
             sources: vec![remote_src(&source, "/tree", true)],
             dest: Some(Dest::Remote { conn: target, dir: "/".into() }), mask: "*.*".into(),
@@ -1411,7 +1411,7 @@ mod tests {
         std::fs::write(source.join("sub/file.txt"), b"accepted").unwrap();
         std::fs::write(source.join("sub/excluded.bak"), b"keep local").unwrap();
         let transfer = |spec: &str| OpKind::FilteredTransfer { moving: true, verify: false, rules: Box::new(TransferRules {
-            spec: spec.into(), preset: None, relative_to: None, ignored: Arc::default(),
+            spec: spec.into(), preset: None, plugins: Vec::new(), relative_to: None, ignored: Arc::default(),
         }) };
         let sent = run(OpRequest { kind: transfer(r"sub\**\*.txt | **\"),
             sources: vec![Source::Fs(source.clone())],

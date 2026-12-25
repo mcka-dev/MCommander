@@ -216,6 +216,22 @@ pub fn parse_action(cmd: &str) -> Action {
     Action::Program { program: crate::vfs::expand_env(&program), args: args.to_string(), admin }
 }
 
+pub(crate) fn is_internal_line(line: &str) -> bool {
+    let head = |step: &str| step.split(char::is_whitespace).next().unwrap_or_default().to_ascii_lowercase();
+    let named = |name: &str| (name.starts_with("cm_") || name.starts_with("em_")) && !name.contains(['.', '/', '\\']);
+    let first = line.split(|c: char| c.is_whitespace() || c == ',').next().unwrap_or_default().to_ascii_lowercase();
+    if named(&first) { return true; }
+    if line.contains(',') {
+        let steps = split_commands(line);
+        if let Some(step) = steps.first() {
+            return parameterized(step).is_some() || steps.len() > 1
+                && (crate::commands::tc_command(&head(step)).is_some()
+                    || head(step) == "cd" && named(&head(&steps[1])));
+        }
+    }
+    parameterized(line).is_some()
+}
+
 /// Splits `cd "c:\a,b",cm_SelectAll` at the commas outside quotes.
 fn split_commands(t: &str) -> Vec<String> {
     let mut out = Vec::new();
@@ -245,7 +261,7 @@ fn parse_step(s: &str) -> Step {
         return Step::Cd(crate::vfs::expand_env(arg.trim_matches('"')));
     }
     if lower == "cm_wait" {
-        return Step::Wait(arg.parse().unwrap_or(0).min(10_000));
+        return arg.parse::<u64>().map_or_else(|_| Step::Unknown(s.into()), |delay| Step::Wait(delay.min(10_000)));
     }
     if lower.starts_with("em_") {
         return Step::Cmd(Cmd::UserCommand { name: name.into(), params: arg.into() });
@@ -255,8 +271,8 @@ fn parse_step(s: &str) -> Step {
         return Step::Cmd(Cmd::QuickFilterLast);
     }
     match commands::tc_command(name) {
-        Some(c) => Step::Cmd(c.cmd.clone()),
-        None => Step::Unknown(name.to_string()),
+        Some(c) if arg.is_empty() => Step::Cmd(c.cmd.clone()),
+        _ => Step::Unknown(s.to_owned()),
     }
 }
 
@@ -287,6 +303,22 @@ pub(crate) fn parameterized(input: &str) -> Option<Cmd> {
             Cmd::PanelCommand(side, inner) => (Some(*side), inner.as_ref()),
             other => (None, other),
         };
+        if let Cmd::ToggleVisibility(item) = cmd {
+            return match parameter {
+                0 => Some(cmd.clone()),
+                -1 | 1 | 2 => Some(Cmd::SetVisibility(*item, parameter == 1)),
+                _ => None,
+            };
+        }
+        if let Cmd::MoveFileCursor(cursor) = cmd {
+            use crate::commands::FileCursor;
+            let offset = usize::try_from(parameter).ok()?;
+            return match cursor {
+                FileCursor::FirstEntry(_) => Some(Cmd::MoveFileCursor(FileCursor::FirstEntry(offset))),
+                FileCursor::FirstFile(_) => Some(Cmd::MoveFileCursor(FileCursor::FirstFile(offset))),
+                _ => None,
+            };
+        }
         if *cmd == Cmd::SyncChangeDir && matches!(parameter, -1 | 1 | 2) {
             return Some(Cmd::SetSyncChangeDir(parameter == 1));
         }
@@ -697,6 +729,21 @@ mod tests {
         assert_eq!(
             bar.buttons[5].action(),
             Action::Internal(vec![Step::Cd(r"c:\a,b".into()), Step::Cmd(Cmd::SelectAll), Step::Wait(200), Step::Unknown("cm_NoSuchThing".into())])
+        );
+    }
+
+    #[test]
+    fn command_chain_rejects_unsupported_parameters_without_dropping_them() {
+        assert_eq!(
+            parse_action("cm_ClearAll, cm_Copy /unsupported, cm_Wait typo"),
+            Action::Internal(vec![Step::Cmd(Cmd::UnselectAll), Step::Unknown("cm_Copy /unsupported".into()), Step::Unknown("cm_Wait typo".into())])
+        );
+        assert_eq!(
+            parse_action("cm_SwitchSys 1, 2909 -1"),
+            Action::Internal(vec![
+                Step::Cmd(Cmd::SetVisibility(crate::commands::Visibility::System, true)),
+                Step::Cmd(Cmd::SetVisibility(crate::commands::Visibility::Status, false)),
+            ])
         );
     }
 

@@ -43,19 +43,19 @@ impl Rule {
         }
     }
 
-    fn bind(&mut self, presets: &[Preset]) {
+    fn bind(&mut self, presets: &[Preset], plugins: &[crate::plugins::Plugin]) {
         self.saved = self.mask.trim_start().starts_with('>')
-            .then(|| EntryFilter::parse(&self.mask, presets).ok().map(Arc::new)).flatten();
+            .then(|| EntryFilter::parse(&self.mask, presets, plugins).ok().map(Arc::new)).flatten();
     }
 }
 
-pub(crate) fn refresh_presets(rules: &mut [Rule], presets: &[Preset]) {
+pub(crate) fn refresh_presets(rules: &mut [Rule], presets: &[Preset], plugins: &[crate::plugins::Plugin]) {
     for rule in rules {
-        rule.bind(presets);
+        rule.bind(presets, plugins);
     }
 }
 
-pub(crate) fn read(ini: &Ini, presets: &[Preset]) -> Vec<Rule> {
+pub(crate) fn read(ini: &Ini, presets: &[Preset], plugins: &[crate::plugins::Plugin]) -> Vec<Rule> {
     (0..1000).map_while(|i| {
         let section = format!("Association{i}");
         let mask = ini.get(&section, "Mask")?.to_owned();
@@ -73,7 +73,7 @@ pub(crate) fn read(ini: &Ini, presets: &[Preset]) -> Vec<Rule> {
             saved: None,
         };
         rule.update_mask();
-        rule.bind(presets);
+        rule.bind(presets, plugins);
         Some(rule)
     }).collect()
 }
@@ -202,14 +202,14 @@ fn invocation(command: &str, paths: &[std::path::PathBuf]) -> (String, String) {
     (program, arguments)
 }
 
-pub(crate) fn draw(ui: &mut egui::Ui, rules: &mut Vec<Rule>, presets: &[Preset]) {
+pub(crate) fn draw(ui: &mut egui::Ui, rules: &mut Vec<Rule>, presets: &[Preset], plugins: &[crate::plugins::Plugin]) {
     let mut action = None;
     for (index, rule) in rules.iter_mut().enumerate() {
         ui.push_id(index, |ui| {
             ui.horizontal_wrapped(|ui| {
                 if ui.add(crate::text_edit::field(&mut rule.mask, 160.0).hint_text("Mask or >saved search")).changed() {
                     rule.update_mask();
-                    rule.bind(presets);
+                    rule.bind(presets, plugins);
                 }
                 ui.add(crate::text_edit::field(&mut rule.viewer, 260.0).hint_text("View command"));
                 if ui.add_enabled(index > 0, egui::Button::new("Up")).clicked() { action = Some((index, true)); }
@@ -261,7 +261,7 @@ mod tests {
     #[test]
     fn internal_rules_preserve_priority_executable_defaults_and_common_context_actions() {
         let ini = Ini::parse("[Association0]\nMask=*.txt\nOpen=first.exe %1\nIcon=note.ico\nVerb0=For text\nCommand0=first.exe %2\n[Association1]\nMask=*.txt *.md *.exe\nOpen=second.exe %1\nVerb0=For both\nCommand0=second.exe %2\n");
-        let rules = read(&ini, &[]);
+        let rules = read(&ini, &[], &[]);
         assert_eq!(open_command(&rules, "note.txt", None), Some("first.exe %1"));
         assert_eq!(open_command(&rules, "real.exe", None), None);
         let mut entry = FileEntry::parent_entry(None, 0);
@@ -279,13 +279,13 @@ mod tests {
         assert_eq!(invocation(&common[0].command, &paths).1, r#""C:\One A.txt" "C:\Two.md""#);
         let mut saved = Ini::default();
         write(&mut saved, &rules);
-        assert_eq!(open_command(&read(&saved, &[]), "note.txt", None), Some("first.exe %1"));
+        assert_eq!(open_command(&read(&saved, &[], &[]), "note.txt", None), Some("first.exe %1"));
     }
 
     #[test]
     fn opening_selection_passes_percent_two_once_and_preserves_per_file_rules() {
         let ini = Ini::parse("[Association0]\nMask=*.log\nOpen=viewer.exe %2\n[Association1]\nMask=*.txt\nOpen=editor.exe %1\n");
-        let rules = read(&ini, &[]);
+        let rules = read(&ini, &[], &[]);
         let paths = ["first.log", "others.txt", "second log.log", "another.txt", "process.exe"].map(std::path::PathBuf::from);
         let groups = open_groups(&rules, &paths);
         assert_eq!(groups, vec![
@@ -307,13 +307,13 @@ mod tests {
             pattern: "*.txt".into(), use_text: true, text: "important".into(), ..Default::default()
         } };
         let ini = Ini::parse("[Association0]\nMask=>Notes\nOpen=first.exe\nEditor=edit.exe\nVerb0=Matches\nCommand0=first.exe\n[Association1]\nMask=*.txt\nOpen=fallback.exe\nVerb0=Both\nCommand0=fallback.exe\n");
-        let mut rules = read(&ini, &[preset]);
+        let mut rules = read(&ini, &[preset], &[]);
         assert_eq!(open_command(&rules, "first.txt", Some(&first)), Some("first.exe"));
         assert_eq!(choose(&rules, "first.txt", Some(&first), false, "fallback.exe"), "edit.exe");
         assert_eq!(open_command(&rules, "second.txt", Some(&second)), Some("fallback.exe"));
         assert_eq!(menu(&rules, std::slice::from_ref(&first), false)[0].title, "Matches");
         assert_eq!(menu(&rules, &[first.clone(), second], false)[0].title, "Both");
-        refresh_presets(&mut rules, &[]);
+        refresh_presets(&mut rules, &[], &[]);
         assert_eq!(open_command(&rules, "first.txt", Some(&first)), Some("fallback.exe"));
     }
 }

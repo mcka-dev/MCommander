@@ -557,6 +557,7 @@ impl Config {
         let column_sets = crate::custom_columns::read(ini);
         let view_modes = crate::view_modes::Settings::read(ini, column_sets.len());
         let search_presets = crate::search::Preset::read(ini);
+        let plugins = crate::plugins::read(ini);
         let panel = |sec: &str, def: &PanelConfig| -> PanelConfig {
             let indexed = ini.section(sec).map_or_else(Vec::new, |section| section.indexed("tab", ""));
             let selected = ini.get_i64(sec, "activetab").unwrap_or(0).max(0) as usize;
@@ -702,12 +703,12 @@ impl Config {
             language: ini.get("Configuration", "LanguageFile").filter(|p| !p.is_empty())
                 .and_then(|p| crate::language::Language::read(Path::new(p)).ok()).unwrap_or_default(),
             main_menu_file: s("Mainmenu", ""),
-            associations: crate::associations::read(ini, &search_presets),
+            associations: crate::associations::read(ini, &search_presets, &plugins),
             association_extra_actions: ini.get("Configuration", "AssociationExtraActions") == Some("1"),
             tool_profiles: Ini { sections: ini.sections.iter().filter(|section| {
                 section.name.starts_with("RenameProfile:") || section.name.starts_with("SyncProfile:")
             }).cloned().collect() },
-            file_colors: crate::file_colors::read(ini, &search_presets),
+            file_colors: crate::file_colors::read(ini, &search_presets, &plugins),
             file_colors_enabled: b("ColorFilters", true),
             terminal: s("Terminal", &d.terminal),
             font_family: ini.get("Configuration", "FontFamily").filter(|name| !name.is_empty()).unwrap_or(&d.font_family).to_string(),
@@ -746,7 +747,7 @@ impl Config {
             right: panel("Right", &d.right),
             column_sets,
             view_modes,
-            plugins: crate::plugins::read(ini),
+            plugins,
             active_right: ini.get_bool("Layout", "activeright", false),
             hotlist,
             cmd_history: list("CmdHistory"),
@@ -1219,6 +1220,12 @@ impl Config {
                 self.search_history = list;
             }
         }
+        crate::sync::import_tc_profiles(ini, &mut self.tool_profiles, |key, status| {
+            audit.note("SyncOptions", key, status);
+        });
+        crate::rename::import_tc_profiles(ini, &mut self.tool_profiles, |key, status| {
+            audit.note("Rename", key, status);
+        });
         let (presets, skipped) = crate::search::import_presets(ini);
         for incoming in presets {
             for suffix in ["SearchFor", "SearchIn", "SearchText", "SearchFlags"] {
@@ -1231,7 +1238,7 @@ impl Config {
                 self.search_presets.push(incoming);
             }
         }
-        crate::associations::refresh_presets(&mut self.associations, &self.search_presets);
+        crate::associations::refresh_presets(&mut self.associations, &self.search_presets, &self.plugins);
         if ini.get("Configuration", "ColorFilters").is_some() {
             self.file_colors_enabled = audit.boolean("Configuration", "ColorFilters");
         }
@@ -1239,11 +1246,11 @@ impl Config {
             self.sync_change_dir_mode = mode as u8;
         }
         if self.file_colors.is_empty() {
-            self.file_colors = crate::file_colors::import_tc(ini, &self.search_presets, |section, key, status| {
+            self.file_colors = crate::file_colors::import_tc(ini, &self.search_presets, &self.plugins, |section, key, status| {
                 audit.note(section, key, status);
             });
         }
-        crate::file_colors::refresh(&mut self.file_colors, &self.search_presets);
+        crate::file_colors::refresh(&mut self.file_colors, &self.search_presets, &self.plugins);
         (skipped, audit.finish())
     }
 
@@ -1288,6 +1295,39 @@ mod tests {
         assert!(!report.contains("secret") && !report.contains("Private Folder"));
         assert_eq!(cfg.left.tabs[0], r"C:\Private Folder");
         assert!(cfg.left.sort.reverse);
+    }
+
+    #[test]
+    fn tc_import_reads_sync_and_rename_profiles_and_reports_unsupported_options() {
+        let input = Ini::parse(concat!(
+            "[SyncOptions]\nWork_L=C:\\one\nWork_R=D:\\two\nWork_Wcs=*.txt\nWork_Flags=11|63|-8\n",
+            "Restricted_L=C:\\one\nRestricted_R=D:\\two\nRestricted_Wcs=>Shared\nRestricted_Flags=1|63|0|4\n",
+            "[Rename]\nNumber_name=[N]_[C]\nNumber_ext=[E]\nNumber_params=0|9|2|3|0|0|0|0|0\n",
+            "Unsupported_name=[N]_[T2]\nUnsupported_ext=[E]\nUnsupported_params=0|1|1|1\n",
+        ));
+        let mut cfg = Config::default();
+        let (_, report) = cfg.import_tc_audit(&input);
+        let profile = "SyncProfile:Work";
+        assert_eq!(cfg.tool_profiles.get(profile, "Left"), Some(r"C:\one"));
+        assert_eq!(cfg.tool_profiles.get(profile, "Right"), Some(r"D:\two"));
+        assert_eq!(cfg.tool_profiles.get(profile, "Mask"), Some("*.txt"));
+        assert!(cfg.tool_profiles.get_bool(profile, "Subdirectories", false));
+        assert!(cfg.tool_profiles.get_bool(profile, "ByContent", false));
+        assert!(cfg.tool_profiles.get_bool(profile, "Asymmetric", false));
+        assert!(cfg.tool_profiles.section("SyncProfile:Restricted").is_none());
+        assert_eq!(cfg.tool_profiles.get("RenameProfile:Number", "Name"), Some("\"[N]_[C]\""));
+        assert_eq!(cfg.tool_profiles.get_i64("RenameProfile:Number", "CounterStart"), Some(9));
+        assert_eq!(cfg.tool_profiles.get_i64("RenameProfile:Number", "CounterStep"), Some(2));
+        assert_eq!(cfg.tool_profiles.get_i64("RenameProfile:Number", "CounterDigits"), Some(3));
+        assert!(cfg.tool_profiles.section("RenameProfile:Unsupported").is_none());
+        assert!(report.contains("Restricted_Flags — Skipped synchronization profile"));
+        assert!(report.contains("Unsupported_params — Skipped rename profile"));
+
+        cfg.tool_profiles.set(profile, "Mask", "*.md");
+        let (_, report) = cfg.import_tc_audit(&input);
+        assert_eq!(cfg.tool_profiles.get(profile, "Mask"), Some("*.md"));
+        assert!(report.contains("Work_Flags — Kept existing synchronization profile"));
+        assert!(report.contains("Number_params — Kept existing rename profile"));
     }
 
     #[test]

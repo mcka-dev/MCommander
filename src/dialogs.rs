@@ -1551,6 +1551,9 @@ pub fn draw(app: &mut App, ctx: &Context) {
             match (r, esc) {
                 (Some(0), false) => {
                     app.cfg.plugins = std::mem::take(&mut editor.pending);
+                    crate::associations::refresh_presets(&mut app.cfg.associations, &app.cfg.search_presets, &app.cfg.plugins);
+                    crate::file_colors::refresh(&mut app.cfg.file_colors, &app.cfg.search_presets, &app.cfg.plugins);
+                    app.rule_cache = Default::default();
                     app.preview = None;
                     app.panel_preview.reset();
                     for viewer in &mut app.viewers {
@@ -2274,8 +2277,8 @@ fn hotlist_editor(
     result
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Default)]
-pub(crate) enum OptionsPage {
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum OptionsPage {
     #[default]
     General,
     Lister,
@@ -2652,11 +2655,11 @@ fn options_fields(ui: &mut Ui, cfg: &mut Config, font_error: &mut Option<String>
             ui.checkbox(&mut cfg.view_selected, "Browse selected files in Lister (F3)");
             egui::CollapsingHeader::new("File rules").show(ui, |ui| {
                 ui.checkbox(&mut cfg.association_extra_actions, "Load extra actions from all matching file rules");
-                crate::associations::draw(ui, &mut cfg.associations, &cfg.search_presets);
+                crate::associations::draw(ui, &mut cfg.associations, &cfg.search_presets, &cfg.plugins);
             });
             egui::CollapsingHeader::new("Colors by file type").show(ui, |ui| {
                 ui.checkbox(&mut cfg.file_colors_enabled, "Apply colors by file type");
-                crate::file_colors::draw(ui, &mut cfg.file_colors, &cfg.search_presets);
+                crate::file_colors::draw(ui, &mut cfg.file_colors, &cfg.search_presets, &cfg.plugins);
             });
             ui.checkbox(&mut cfg.ignore_enabled, "Use ignore list");
             egui::CollapsingHeader::new("Ignore patterns").show(ui, |ui| {

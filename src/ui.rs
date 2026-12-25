@@ -4937,6 +4937,77 @@ mod tests {
     }
 
     #[test]
+    fn saved_wdx_search_marks_and_copies_the_same_local_files() {
+        use crate::plugins::{Kind, Plugin, tests::build_fixture};
+        let project = tempfile::tempdir().unwrap();
+        let binaries = tempfile::tempdir().unwrap();
+        let root = project.path().join("source");
+        let target = project.path().join("target");
+        std::fs::create_dir_all(root.join("empty")).unwrap();
+        std::fs::create_dir(&target).unwrap();
+        std::fs::write(root.join("отчет.txt"), b"matched").unwrap();
+        std::fs::write(root.join("short.txt"), b"no").unwrap();
+        let (mut app, ctx) = test_app(&root, ViewMode::Brief);
+        app.cfg.plugins.push(Plugin { path: build_fixture(binaries.path()), kind: Kind::Content, enabled: true });
+        app.cfg.search_presets = crate::search::Preset::read(&crate::ini::Ini::parse(
+            "[FindPreset0]\nName=Documents\nPattern=*.txt\nWdxField=[=fixture.Label.long]\nWdxCompare=2\nWdxValue=пример\nWdxField1=[=tc.size.bytes]\nWdxCompare1=3\nWdxValue1=2",
+        ));
+        app.select_by_filter(">Documents", true, true);
+        let start = std::time::Instant::now();
+        loop {
+            draw_frame(&mut app, &ctx, vec![]);
+            let names: Vec<_> = app.atab().entries.iter().filter(|entry| entry.selected).map(|entry| entry.name.as_str()).collect();
+            if !names.is_empty() {
+                assert_eq!(names, ["отчет.txt"]);
+                break;
+            }
+            assert!(start.elapsed() < std::time::Duration::from_secs(5), "WDX selection did not finish");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+
+        app.exec(&ctx, Cmd::SelectAll);
+        let sources = app.sources(app.active);
+        app.start_transfer(false, sources, &format!("{}\\*.*", target.display()), Some(root), false,
+            crate::dialogs::TransferOptions { filter: ">Documents".into(), ..Default::default() });
+        wait_for_job(&app.jobs[0], |progress| progress.finished);
+        assert!(app.jobs[0].progress().errors.is_empty(), "{:?}", app.jobs[0].progress().errors);
+        assert_eq!(std::fs::read(target.join("отчет.txt")).unwrap(), b"matched");
+        assert_eq!(std::fs::read_dir(target).unwrap().count(), 1);
+
+        app.cfg.plugins[0].enabled = false;
+        assert!(crate::search::EntryFilter::parse(">Documents", &app.cfg.search_presets, &app.cfg.plugins).is_err());
+    }
+
+    #[test]
+    fn internal_mark_cursor_and_visibility_commands_dispatch_by_name_and_number() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join("folder")).unwrap();
+        for name in ["alpha.txt", "beta.txt"] {
+            std::fs::write(dir.path().join(name), b"").unwrap();
+        }
+        let (mut app, ctx) = test_app(dir.path(), ViewMode::Brief);
+        app.run_command_line("cm_SelectAllFolders, 3302, cm_ExchangeSelFolders, 2049", false);
+        assert_eq!(app.atab().cursor_entry().unwrap().name, "folder");
+        let listed: Vec<_> = app.atab().entries.iter().filter(|entry| entry.selected).map(|entry| entry.name.as_str()).collect();
+        assert_eq!(listed, ["alpha.txt", "beta.txt"]);
+
+        app.exec(&ctx, crate::commands::tc_command("2053").unwrap().cmd.clone());
+        assert_eq!(app.atab().cursor_entry().unwrap().name, "alpha.txt");
+        app.run_command_line("cm_GoToFirstFile 1", false);
+        assert_eq!(app.atab().cursor_entry().unwrap().name, "beta.txt");
+        app.exec(&ctx, crate::commands::tc_command("cm_GoToLast").unwrap().cmd.clone());
+        assert_eq!(app.atab().cursor_entry().unwrap().name, "beta.txt");
+        app.run_command_line("cm_ClearAll, cm_Copy /unsupported", false);
+        assert!(app.atab().entries.iter().any(|entry| entry.selected));
+        app.cfg.show_hidden = false;
+        app.cfg.show_system = true;
+        let action = crate::buttonbar::parameterized("3013 1").unwrap();
+        app.exec(&ctx, action.clone());
+        app.exec(&ctx, action);
+        assert!(app.cfg.show_hidden && app.cfg.show_system);
+    }
+
+    #[test]
     fn form_enter_uses_focused_cancel_or_submits_from_the_text_field() {
         use crate::dialogs::{Dialog, InputKind};
 

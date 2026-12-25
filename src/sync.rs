@@ -720,6 +720,55 @@ impl SyncTool {
     }
 }
 
+pub(crate) fn import_tc_profiles(source: &crate::ini::Ini, profiles: &mut crate::ini::Ini, mut note: impl FnMut(&str, &str)) {
+    let Some(section) = source.section("SyncOptions") else { return };
+    for (key, flags) in &section.entries {
+        let Some((name, suffix)) = key.rsplit_once('_') else { continue };
+        if !suffix.eq_ignore_ascii_case("Flags") || name.trim().is_empty() { continue; }
+        let destination = format!("SyncProfile:{name}");
+        let paths = ["L", "R", "Wcs"].map(|suffix| section.get(&format!("{name}_{suffix}")));
+        let mut blocks = flags.trim().split('|');
+        let compare = blocks.next().and_then(|block| block.parse::<u8>().ok());
+        let display = blocks.next().and_then(|block| block.parse::<u8>().ok());
+        let sort = blocks.next().and_then(|block| block.parse::<i32>().ok());
+        let criteria = blocks.next().map_or(Some(0), |block| block.parse::<i32>().ok());
+        let [Some(left), Some(right), mask] = paths else {
+            note(key, "Skipped synchronization profile with missing paths");
+            continue;
+        };
+        let (Some(compare), Some(display), Some(_), Some(0)) = (compare, display, sort, criteria) else {
+            note(key, "Skipped synchronization profile with invalid flags or unsupported search criteria");
+            continue;
+        };
+        let mask = mask.filter(|mask| !mask.trim().is_empty()).unwrap_or("*.*");
+        let directions = display & 13;
+        if blocks.next().is_some() || compare & !15 != 0 || display & !63 != 0
+            || display & 48 != 48 || !matches!(directions, 0 | 13)
+            || mask.trim_start().starts_with(['<', '>'])
+        {
+            note(key, "Skipped synchronization profile with unsupported compare, display or mask settings");
+            continue;
+        }
+        if profiles.section(&destination).is_some() {
+            note(key, "Kept existing synchronization profile");
+            continue;
+        }
+        for (field, value) in [("Left", left), ("Right", right), ("Mask", mask)] {
+            profiles.set(&destination, field, value);
+        }
+        for (field, bit) in [("Subdirectories", 1), ("ByContent", 2), ("IgnoreDate", 4), ("Asymmetric", 8)] {
+            profiles.set(&destination, field, u8::from(compare & bit != 0));
+        }
+        for (index, visible) in [display & 2 != 0, directions != 0, directions != 0, directions != 0].into_iter().enumerate() {
+            profiles.set(&destination, &format!("Show{index}"), u8::from(visible));
+        }
+        note(key, "Imported synchronization settings with MCommander sort order");
+        for suffix in ["L", "R", "Wcs"] {
+            note(&format!("{name}_{suffix}"), "Used synchronization profile setting");
+        }
+    }
+}
+
 impl Drop for SyncTool {
     fn drop(&mut self) {
         self.stop();
