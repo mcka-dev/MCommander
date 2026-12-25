@@ -181,6 +181,7 @@ pub enum Dialog {
     Hotlist { entries: Vec<HotlistEntry>, sel: usize, reveal: bool },
     Options { config: Box<Config>, font_error: Option<String>, page: OptionsPage },
     Shortcuts(crate::shortcuts::Editor),
+    StartMenu(crate::start_menu::Editor),
     CustomColumns(crate::custom_columns::Editor),
     Plugins(crate::plugins::Editor),
     MultiRename(Box<crate::rename::RenameTool>),
@@ -493,7 +494,7 @@ fn action_footer_height(ui: &Ui) -> f32 {
     ACTION_TOP_SPACE + ACTION_HEIGHT + ui.spacing().item_spacing.y
 }
 
-fn scroll_above_actions(ui: &mut Ui, pal: &Palette, id: &str, add: impl FnOnce(&mut Ui)) {
+pub(crate) fn scroll_above_actions(ui: &mut Ui, pal: &Palette, id: &str, add: impl FnOnce(&mut Ui)) {
     let height = (ui.available_height() - action_footer_height(ui)).max(0.0);
     scroll_panel(ui, pal, id, height, add);
 }
@@ -1527,6 +1528,23 @@ pub fn draw(app: &mut App, ctx: &Context) {
                 _ => true,
             }
         }
+        Dialog::StartMenu(editor) => {
+            let width = (ctx.content_rect().width() - 40.0).clamp(280.0, 760.0);
+            let (action, escape) = modal_layout(ctx, "dlg-start-menu", "Change Start Menu", &pal, width,
+                |ui| editor.draw(ui, &pal, &app.cfg.file));
+            match (action, escape) {
+                (Some(0), false) => match editor.save(&app.user_command_file(), &app.cfg.shortcuts) {
+                    Ok(menu) => { app.set_start_menu(menu); false }
+                    Err(error) => { editor.error = error.to_string(); true }
+                },
+                (Some(2), false) => {
+                    if let Err(error) = app.edit_user_commands() { editor.error = error; }
+                    true
+                }
+                (Some(_), _) | (_, true) => false,
+                _ => true,
+            }
+        }
         Dialog::Plugins(editor) => {
             let (r, esc) = modal(ctx, "dlg-plugins", "Plugins", &pal, 590.0, |ui| editor.draw(ui, &app.ignored));
             match (r, esc) {
@@ -1564,7 +1582,8 @@ pub fn draw(app: &mut App, ctx: &Context) {
             }
         }
         Dialog::Options { config, font_error, page } => {
-            let (r, esc) = modal_layout(ctx, "dlg-options", "Options", &pal, 560.0, |ui| options_ui(ui, &pal, config, font_error, page));
+            let title = if *page == OptionsPage::MainMenu { "Change Main Menu" } else { "Options" };
+            let (r, esc) = modal_layout(ctx, "dlg-options", title, &pal, 560.0, |ui| options_ui(ui, &pal, config, font_error, page));
             match (r, esc) {
                 (Some(2), false) => {
                     config.directory_history = app.snapshot_directory_history(&config.history_settings);
@@ -1583,6 +1602,17 @@ pub fn draw(app: &mut App, ctx: &Context) {
                         Err(error) => *font_error = Some(error.to_string()),
                     }
                     true
+                }
+                (Some(0), false) if *page == OptionsPage::MainMenu => {
+                    match crate::main_menu_file::Layout::from_setting(&config.main_menu_file, &config.file)
+                        .and_then(|menu| config.save().map(|()| menu)) {
+                        Ok(menu) => {
+                            app.custom_menu = menu;
+                            app.cfg.main_menu_file.clone_from(&config.main_menu_file);
+                            false
+                        }
+                        Err(error) => { *font_error = Some(format!("Could not change the main menu: {error}")); true }
+                    }
                 }
                 (Some(0), _) => {
                     let new = (**config).clone();
@@ -2166,6 +2196,7 @@ pub(crate) enum OptionsPage {
     General,
     Lister,
     History,
+    MainMenu,
 }
 
 fn options_ui(ui: &mut Ui, pal: &Palette, cfg: &mut Config, font_error: &mut Option<String>, page: &mut OptionsPage) -> Option<usize> {
@@ -2230,6 +2261,24 @@ fn options_ui(ui: &mut Ui, pal: &Palette, cfg: &mut Config, font_error: &mut Opt
                 let delete = ui.button("Clear saved history").clicked();
                 if save { Some(2) } else if delete { Some(3) } else { None }
             }).inner;
+        }),
+        OptionsPage::MainMenu => scroll_above_actions(ui, pal, "options-main-menu", |ui| {
+            ui.label("Main menu file (.mnu)");
+            ui.add(crate::text_edit::field(&mut cfg.main_menu_file, ui.available_width()).hint_text("Default menu"));
+            ui.horizontal(|ui| {
+                if ui.button("Browse...").clicked() {
+                    match crate::win::file_dialog::pick(&cfg.file, false) {
+                        Ok(Some(path)) => { cfg.main_menu_file = path.to_string_lossy().into_owned(); *font_error = None; }
+                        Ok(None) => {}
+                        Err(error) => *font_error = Some(error.to_string()),
+                    }
+                }
+                if ui.button("Use default menu").clicked() {
+                    cfg.main_menu_file.clear();
+                    *font_error = None;
+                }
+            });
+            if let Some(error) = font_error { ui.colored_label(ui.visuals().error_fg_color, error.as_str()); }
         }),
     }
     history_action.or_else(|| buttons(ui, &["OK", "Cancel"], Some(0)))

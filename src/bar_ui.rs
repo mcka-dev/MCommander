@@ -119,16 +119,6 @@ impl App {
         done
     }
 
-    fn icon_source(&mut self, b: &BarButton) -> IconSource {
-        let key = (b.icon.clone(), b.cmd.clone());
-        if let Some(s) = self.bar_icons.get(&key) {
-            return s.clone();
-        }
-        let s = crate::buttonbar::icon_source(b);
-        self.bar_icons.insert(key, s.clone());
-        s
-    }
-
     /// Placeholder values (`%P`, `%N`, `%S`...) from the two panels.
     pub fn param_context(&self) -> crate::params::Context {
         let info = |side: Side| {
@@ -531,15 +521,24 @@ fn quote(s: &str) -> String {
 
 /// Paints a button's picture.
 pub fn paint_button_icon(app: &mut App, painter: &egui::Painter, rect: Rect, b: &BarButton) {
-    let fg = app.pal.text;
-    let px = (rect.width() * app.ppp).round().max(16.0) as u32;
-    let tex = match app.icon_source(b) {
+    let source = cached_icon_source(&mut app.bar_icons, b);
+    paint_icon_source(&mut app.icons, painter, rect, source, app.pal.text, app.ppp);
+}
+
+pub(crate) fn cached_icon_source(cache: &mut std::collections::HashMap<(String, String), IconSource>, button: &BarButton) -> IconSource {
+    let key = (button.icon.clone(), button.cmd.clone());
+    cache.entry(key).or_insert_with(|| crate::buttonbar::icon_source(button)).clone()
+}
+
+pub(crate) fn paint_icon_source(icons: &mut crate::icons::IconCache, painter: &egui::Painter, rect: Rect, source: IconSource, fg: Color32, scale: f32) {
+    let px = (rect.width() * scale).round().max(16.0) as u32;
+    let tex = match source {
         IconSource::Painted(icon) => {
             paint_icons::paint(painter, rect, icon, fg);
             return;
         }
-        IconSource::File(path, index) => app.icons.for_resource(&path, index, px),
-        IconSource::FileType(ext) => app.icons.for_file_type(&ext, px),
+        IconSource::File(path, index) => icons.for_resource(&path, index, px),
+        IconSource::FileType(ext) => icons.for_file_type(&ext, px),
     };
     match tex {
         Some(t) => {

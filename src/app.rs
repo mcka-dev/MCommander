@@ -102,15 +102,16 @@ pub struct PopupItem {
     pub detail: String,
     pub cmd: Option<Cmd>,
     pub checked: bool,
+    pub(crate) mnemonic: Option<char>,
 }
 
 impl PopupItem {
     pub fn new(label: impl Into<String>, detail: impl Into<String>, cmd: Cmd) -> Self {
-        Self { label: label.into(), detail: detail.into(), cmd: Some(cmd), checked: false }
+        Self { label: label.into(), detail: detail.into(), cmd: Some(cmd), checked: false, mnemonic: None }
     }
 
     pub fn separator() -> Self {
-        Self { label: String::new(), detail: String::new(), cmd: None, checked: false }
+        Self { label: String::new(), detail: String::new(), cmd: None, checked: false, mnemonic: None }
     }
 
     fn drive(side: Side, letter: char, extra: Option<&DriveExtra>) -> Self {
@@ -137,6 +138,7 @@ pub struct PopupMenu {
     /// Set when the popup shows a main menu (Left/Right switch menus).
     pub menu: Option<usize>,
     pub(crate) menu_route: Vec<usize>,
+    pub(crate) start_route: Option<Vec<usize>>,
 }
 
 pub struct Toast {
@@ -243,6 +245,7 @@ pub struct App {
     pub pal: Palette,
     standalone: Option<Standalone>,
     pub(crate) custom_menu: Option<crate::main_menu_file::Layout>,
+    start_menu: crate::start_menu::Menu,
     pub panels: [Panel; 2],
     pub active: Side,
     pub zips: ArchiveCache,
@@ -500,6 +503,7 @@ impl App {
             tree_target: None,
             standalone: None,
             custom_menu: crate::main_menu_file::Layout::from_setting(&cfg.main_menu_file, &cfg.file).ok().flatten(),
+            start_menu: crate::start_menu::Menu::load(&cfg.file.with_file_name("usercmd.ini")).unwrap_or_else(|_| crate::start_menu::Menu::standard()),
             cfg,
         };
         let lo = app.list_opts();
@@ -1955,7 +1959,7 @@ impl App {
             if !in_tree {
                 let key = match rk.vk { 0x43 => Some(Key::C), 0x58 => Some(Key::X), 0x56 => Some(Key::V), _ if shift_delete => Some(Key::Delete), _ => None };
                 let mods = Modifiers { ctrl: rk.ctrl, shift: rk.shift, alt: rk.alt, ..Modifiers::NONE };
-                if let Some(command) = key.and_then(|key| crate::shortcuts::binding(&self.cfg.shortcuts, key, mods)) {
+                if let Some(command) = key.and_then(|key| self.panel_shortcut(key, mods)) {
                     self.close_quick();
                     self.pending.push(command);
                     continue;
@@ -2061,7 +2065,7 @@ impl App {
                     let key = *key;
                     if file_keys && !in_tree && !kc.editing && key != Key::Escape
                         && (!quick_open || key == Key::F2 && m.is_none())
-                        && let Some(command) = crate::shortcuts::binding(&self.cfg.shortcuts, key, *m)
+                        && let Some(command) = self.panel_shortcut(key, *m)
                         && (!quick_open || matches!(command, Cmd::OpenStartMenu | Cmd::Reread))
                     {
                         if !*repeat { cmds.push(command); }
@@ -4073,6 +4077,11 @@ impl App {
             FocusCmdLine => self.focus_command_line(ctx),
             FocusPanel => self.focus = MainFocus::Panel,
             Options => self.dialog = Some(Dialog::Options { config: Box::new(self.cfg.clone()), font_error: None, page: Default::default() }),
+            ConfigureMainMenu => self.dialog = Some(Dialog::Options { config: Box::new(self.cfg.clone()), font_error: None, page: crate::dialogs::OptionsPage::MainMenu }),
+            ConfigureStartMenu => match crate::start_menu::Editor::open(&self.user_command_file()) {
+                Ok(editor) => self.dialog = Some(Dialog::StartMenu(editor)),
+                Err(error) => self.error(format!("Could not open the Start menu settings: {error}")),
+            },
             ConfigureShortcuts => self.dialog = Some(Dialog::Shortcuts(crate::shortcuts::Editor::new(self.cfg.shortcuts.clone()))),
             ConfigureColumns => self.dialog = Some(Dialog::CustomColumns(crate::custom_columns::Editor::new(self.cfg.column_sets.clone()))),
             ConfigurePlugins => {
@@ -4175,21 +4184,10 @@ impl App {
             RunButtonAsAdministrator(button) => self.run_button_as_admin(ctx, *button),
             UserCommand { name, params } => self.run_user_command(ctx, &name, &params, Vec::new()),
             OpenStartMenu => {
-                let index = self.custom_menu.as_ref().map_or(Some(6), |menu| menu.0.iter().position(|item| item.starter));
-                if let Some(index) = index {
-                    self.menu_focus = Some(index);
-                    self.open_main_menu(index);
-                } else {
-                    self.open_popup(self.start_menu_items());
-                }
+                self.menu_focus = self.start_menu_index();
+                self.open_start_submenu(Vec::new());
             }
-            StartSubmenu(entries) => {
-                let mut items = crate::user_commands::popup_entries(entries);
-                items.push(PopupItem::separator());
-                items.push(PopupItem::new("Back to Start", "", OpenStartMenu));
-                self.open_popup(items);
-            }
-            EditUserCommands => self.edit_user_commands(),
+            StartSubmenu(route) => self.open_start_submenu(route),
             OpenNamedSite(name) => {
                 if let Some(index) = self.cfg.sites.iter().position(|site| site.name.eq_ignore_ascii_case(&name)) {
                     self.connect_site(index);
@@ -5123,7 +5121,8 @@ impl App {
                 CloseOthers | CloseDuplicates => !panel.tabs_to_close(index, action == CloseDuplicates).is_empty(),
                 _ => true,
             };
-            PopupItem { label: label.into(), detail: crate::commands::shortcut_of(&cmd).unwrap_or_default().into(), cmd: enabled.then_some(cmd), checked: false }
+            PopupItem { label: label.into(), detail: crate::commands::shortcut_of(&cmd).unwrap_or_default().into(),
+                cmd: enabled.then_some(cmd), checked: false, mnemonic: None }
         };
         let items = vec![
             item("Duplicate this tab", Duplicate),
@@ -5266,7 +5265,7 @@ impl App {
             return;
         }
         self.quick = None;
-        self.popup = Some(PopupMenu { placement, items, sel, reveal_selection: true, opened: Instant::now(), menu: None, menu_route: Vec::new() });
+        self.popup = Some(PopupMenu { placement, items, sel, reveal_selection: true, opened: Instant::now(), menu: None, menu_route: Vec::new(), start_route: None });
     }
 
     /// Shows a main menu as a keyboard-navigable popup under its title.
@@ -5284,25 +5283,53 @@ impl App {
     pub(crate) fn custom_menu_mnemonic(&self, key: Key) -> Option<Cmd> {
         let letter = letter_of(key)?.to_ascii_lowercase();
         let popup = self.popup.as_ref()?;
+        if let Some(route) = &popup.start_route { return self.start_menu.mnemonic(route, letter); }
         let rows = self.custom_menu.as_ref()?.rows(popup.menu?, &popup.menu_route)?;
         rows.iter().zip(&popup.items).find_map(|(row, item)| {
             (row.label()?.mnemonic == Some(letter)).then(|| item.cmd.clone()).flatten()
         })
     }
 
-    fn start_menu_items(&self) -> Vec<PopupItem> {
-        let mut items = crate::user_commands::popup_entries(self.user_menu());
-        items.push(PopupItem::new("Edit user commands and Start menu...", "", Cmd::EditUserCommands));
-        items
+    fn panel_shortcut(&self, key: Key, mods: Modifiers) -> Option<Cmd> {
+        crate::shortcuts::binding(&self.cfg.shortcuts, key, mods).or_else(|| self.start_menu.binding(key, mods))
+    }
+
+    pub(crate) fn reload_start_menu(&mut self) {
+        if let Ok(menu) = crate::start_menu::Menu::load(&self.user_command_file()) { self.start_menu = menu; }
+    }
+
+    pub(crate) fn set_start_menu(&mut self, menu: crate::start_menu::Menu) { self.start_menu = menu; }
+
+    fn start_menu_index(&self) -> Option<usize> {
+        self.custom_menu.as_ref().map_or(Some(6), |menu| menu.0.iter().position(|item| item.starter))
+    }
+
+    fn open_start_submenu(&mut self, route: Vec<usize>) {
+        let index = self.start_menu_index();
+        if route.is_empty() { self.reload_start_menu(); }
+        let mut items = self.start_menu.popup(&route);
+        if !items.is_empty() { items.push(PopupItem::separator()); }
+        if let Some((_, parent)) = route.split_last() {
+            items.push(PopupItem::new("Back", "←", Cmd::StartSubmenu(parent.to_vec())));
+        } else {
+            items.push(PopupItem::new("Change Start Menu...", "", Cmd::ConfigureStartMenu));
+            items.push(PopupItem::new("Change Main Menu...", "", Cmd::ConfigureMainMenu));
+        }
+        let pos = index.and_then(|i| self.menu_rects.get(i)).map(|r| r.left_bottom()).unwrap_or(egui::pos2(4.0, 22.0));
+        self.open_popup_at(items, pos);
+        if let Some(popup) = &mut self.popup {
+            popup.menu = index;
+            popup.start_route = Some(route);
+        }
     }
 
     fn open_custom_menu(&mut self, index: usize, route: Vec<usize>) {
         use crate::main_menu_file::Row;
         let Some(layout) = &self.custom_menu else { return };
         let Some(menu) = layout.0.get(index) else { return };
+        if menu.starter { self.open_start_submenu(Vec::new()); return; }
         let Some(rows) = layout.rows(index, &route) else { return };
-        let start = menu.starter;
-        let mut items: Vec<_> = rows.iter().enumerate().map(|(position, row)| match row {
+        let items: Vec<_> = rows.iter().enumerate().map(|(position, row)| match row {
             Row::Separator => PopupItem::separator(),
             Row::Popup(label, _) => {
                 let mut next = route.clone();
@@ -5314,12 +5341,9 @@ impl App {
                     command.get(..3).filter(|prefix| prefix.eq_ignore_ascii_case("em_")).map(|_| Cmd::Run(command.clone()))
                 });
                 let checked = cmd.as_ref().is_some_and(|command| crate::ui::checked(self, command) == Some(true));
-                PopupItem { label: label.text.clone(), detail: label.shortcut.clone(), cmd, checked }
+                PopupItem { label: label.text.clone(), detail: label.shortcut.clone(), cmd, checked, mnemonic: label.mnemonic }
             }
         }).collect();
-        if start {
-            items.extend(self.start_menu_items());
-        }
         let position = self.menu_rects.get(index).map(|rect| rect.left_bottom()).unwrap_or(egui::pos2(4.0, 22.0));
         self.popup = None;
         self.open_popup_at(items, position);
@@ -5337,11 +5361,11 @@ impl App {
             self.open_custom_menu(index, Vec::new());
             return;
         }
+        if index == 6 { self.open_start_submenu(Vec::new()); return; }
         let mut menus = crate::commands::main_menu();
         let items = if index < menus.len() { menus.swap_remove(index).1 } else { crate::commands::help_menu() };
         let mut items: Vec<PopupItem> = items
             .into_iter()
-            .filter(|item| item.cmd != Some(Cmd::OpenWsl) || win::wsl::launcher().is_some())
             .map(|it| match it.cmd {
                 None => PopupItem::separator(),
                 Some(cmd) => PopupItem {
@@ -5350,10 +5374,6 @@ impl App {
                 },
             })
             .collect();
-        if index == 6 {
-            items.push(PopupItem::separator());
-            items.extend(self.start_menu_items());
-        }
         if index == 4 && !self.cfg.column_sets.is_empty() {
             items.push(PopupItem::separator());
             items.extend(self.cfg.column_sets.iter().enumerate().filter(|(_, set)| !set.name.trim().is_empty()).map(|(index, set)| {
@@ -5461,6 +5481,7 @@ impl App {
             .map(|(i, l)| PopupItem {
                 label: l.display(),
                 checked: i == tab.hist_pos,
+                mnemonic: None,
                 detail: String::new(),
                 cmd: match l {
                     Location::Results { .. } => None,

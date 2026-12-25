@@ -57,6 +57,7 @@ mod tree;
 mod ui;
 mod update;
 mod user_commands;
+mod start_menu;
 mod vfs;
 mod viewer;
 mod watch;

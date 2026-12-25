@@ -11,7 +11,7 @@ pub(crate) struct Label {
 }
 
 impl Label {
-    fn parse(value: &str) -> Self {
+    pub(crate) fn parse(value: &str) -> Self {
         let (title, shortcut) = value.split_once("\\t").or_else(|| value.split_once('\t')).unwrap_or((value, ""));
         let mut text = String::new();
         let mut mnemonic = None;

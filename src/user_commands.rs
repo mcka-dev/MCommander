@@ -1,12 +1,5 @@
-use crate::{app::{App, PopupItem}, buttonbar::{Action, BarButton, Step}, commands::Cmd, ini::Ini};
+use crate::{app::App, buttonbar::{Action, BarButton, Step}, commands::Cmd, ini::Ini};
 use std::path::{Path, PathBuf};
-
-#[derive(Clone, Debug, PartialEq)]
-pub(crate) enum MenuEntry {
-    Run(String, BarButton),
-    Folder(String, Vec<MenuEntry>),
-    Separator,
-}
 
 pub(crate) fn aliases(ini: &Ini) -> Vec<(String, String)> {
     ini.section("Alias").into_iter().flat_map(|section| &section.entries)
@@ -14,7 +7,7 @@ pub(crate) fn aliases(ini: &Ini) -> Vec<(String, String)> {
         .map(|(name, command)| (name.clone(), command.clone())).collect()
 }
 
-fn button(lookup: impl Fn(&str) -> Option<String>) -> BarButton {
+pub(crate) fn button(lookup: impl Fn(&str) -> Option<String>) -> BarButton {
     BarButton {
         cmd: lookup("cmd").unwrap_or_default(),
         params: lookup("param").unwrap_or_default(),
@@ -23,44 +16,6 @@ fn button(lookup: impl Fn(&str) -> Option<String>) -> BarButton {
         tip: lookup("menu").unwrap_or_default(),
         iconic: lookup("iconic").and_then(|v| v.parse().ok()).unwrap_or_default(),
     }
-}
-
-pub(crate) fn start_menu(ini: &Ini) -> Vec<MenuEntry> {
-    let mut branch = vec![(String::new(), Vec::new())];
-    for i in 1..=999 {
-        let Some(label) = ini.get("user", &format!("menu{i}")) else { break };
-        match label {
-            "-" => branch.last_mut().unwrap().1.push(MenuEntry::Separator),
-            "--" if branch.len() > 1 => close_folder(&mut branch),
-            "--" => {}
-            label if label.starts_with('-') => {
-                if branch.len() < 32 {
-                    branch.push((label[1..].trim().to_owned(), Vec::new()));
-                }
-            }
-            label => {
-                let button = button(|k| ini.get("user", &format!("{k}{i}")).map(str::to_owned));
-                if !button.cmd.trim().is_empty() {
-                    branch.last_mut().unwrap().1.push(MenuEntry::Run(label.to_owned(), button));
-                }
-            }
-        }
-    }
-    while branch.len() > 1 { close_folder(&mut branch); }
-    branch.pop().unwrap().1
-}
-
-fn close_folder(stack: &mut Vec<(String, Vec<MenuEntry>)>) {
-    let (label, children) = stack.pop().unwrap();
-    stack.last_mut().unwrap().1.push(MenuEntry::Folder(label, children));
-}
-
-pub(crate) fn popup_entries(entries: Vec<MenuEntry>) -> Vec<PopupItem> {
-    entries.into_iter().map(|entry| match entry {
-        MenuEntry::Run(label, button) => PopupItem::new(label, "", Cmd::RunButton { button: Box::new(button), dropped: Vec::new() }),
-        MenuEntry::Folder(label, items) => PopupItem::new(label, "›", Cmd::StartSubmenu(items)),
-        MenuEntry::Separator => PopupItem::separator(),
-    }).collect()
 }
 
 fn validate(ini: &Ini, name: &str, ancestors: &mut Vec<String>) -> Result<BarButton, String> {
@@ -91,10 +46,6 @@ impl App {
         self.cfg.file.with_file_name("usercmd.ini")
     }
 
-    pub(crate) fn user_menu(&self) -> Vec<MenuEntry> {
-        Ini::load_tc(&self.user_command_file()).map(|ini| start_menu(&ini)).unwrap_or_default()
-    }
-
     pub(crate) fn run_user_command(&mut self, ctx: &egui::Context, name: &str, params: &str, dropped: Vec<PathBuf>) {
         self.run_user_command_with_alias(ctx, name, params, dropped, None);
     }
@@ -111,7 +62,7 @@ impl App {
         }
     }
 
-    pub(crate) fn edit_user_commands(&mut self) {
+    pub(crate) fn edit_user_commands(&self) -> Result<(), String> {
         let path = self.user_command_file();
         let create = || -> std::io::Result<()> {
             use std::io::Write;
@@ -124,30 +75,39 @@ impl App {
                 Err(e) => Err(e),
             }
         };
-        let result = create().map_err(|e| e.to_string()).and_then(|()| {
+        create().map_err(|e| e.to_string()).and_then(|()| {
             let editor = if self.cfg.editor.is_empty() { "notepad.exe" } else { &self.cfg.editor };
             crate::win::spawn_detached(editor, &format!("\"{}\"", path.display()), path.parent())
                 .map_err(|e| e.to_string())
-        });
-        if let Err(e) = result { self.error(e); }
+        })
     }
 
     pub(crate) fn import_user_commands(&mut self, source: &Path, profile: &Ini) {
         let target = self.user_command_file();
-        let mut local = Ini::load_tc(&target).unwrap_or_default();
-        if local.section("user").is_none() && let Some(section) = profile.section("user") {
-            local.sections.push(section.clone());
-        }
-        if let Ok(other) = Ini::load_tc(&source.with_file_name("usercmd.ini")) {
+        let import = || -> std::io::Result<()> {
+            let original = crate::start_menu::snapshot(&target)?;
+            let mut text = crate::start_menu::decode(&original);
+            let local = Ini::parse(&text);
+            let other = Ini::load_tc(&source.with_file_name("usercmd.ini")).unwrap_or_default();
+            let mut additional = Ini::default();
+            if local.section("user").is_none() && let Some(section) = profile.section("user").or_else(|| other.section("user")) {
+                additional.sections.push(section.clone());
+            }
             for section in other.sections {
-                if section.name.to_ascii_lowercase().starts_with("em_") && local.section(&section.name).is_none() {
-                    local.sections.push(section);
+                if section.name.to_ascii_lowercase().starts_with("em_") && local.section(&section.name).is_none()
+                    && additional.section(&section.name).is_none() {
+                    additional.sections.push(section);
                 }
             }
-        }
-        if !local.sections.is_empty() && let Err(e) = local.save(&target) {
+            if additional.sections.is_empty() { return Ok(()); }
+            if !text.is_empty() && !text.ends_with('\n') { text.push('\n'); }
+            text.push_str(&additional.to_string());
+            crate::start_menu::save_snapshot(&target, &original, &text)
+        };
+        if let Err(e) = import() {
             self.toast(format!("Could not import user commands: {e}"));
         }
+        self.reload_start_menu();
     }
 }
 
@@ -156,11 +116,8 @@ mod tests {
     use super::*;
 
     #[test]
-    fn start_menu_reads_submenus_and_user_command_graph_detects_cycles() {
-        let ini = Ini::parse("[user]\nmenu1=-Tools\nmenu2=Open file\ncmd2=em_open\nmenu3=-\nmenu4=--\n[em_open]\ncmd=notepad.exe\nparam=%P%N\n[em_a]\ncmd=cm_SelectAll,em_b\n[em_b]\ncmd=em_A\n");
-        let menu = start_menu(&ini);
-        assert!(matches!(&menu[..], [MenuEntry::Folder(label, items)] if label == "Tools"
-            && matches!(&items[..], [MenuEntry::Run(_, run), MenuEntry::Separator] if run.cmd == "em_open")));
+    fn user_command_graph_detects_cycles() {
+        let ini = Ini::parse("[em_open]\ncmd=notepad.exe\nparam=%P%N\n[em_a]\ncmd=cm_SelectAll,em_b\n[em_b]\ncmd=em_A\n");
         assert_eq!(validate(&ini, "EM_OPEN", &mut vec![]).unwrap().params, "%P%N");
         assert!(validate(&ini, "em_a", &mut vec![]).unwrap_err().contains("cycle"));
     }

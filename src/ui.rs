@@ -189,7 +189,7 @@ fn menu_bar(app: &mut App, ui: &mut Ui) {
     let moving = ui.input(|i| i.pointer.delta() != egui::Vec2::ZERO && !i.pointer.any_down() && !i.pointer.any_released());
     let mut target = None;
     let mut heading = |ui: &mut Ui, title, index, mnemonic| {
-        let label = accel_title(title, mnemonic, &fnt, color, show_cues);
+        let label = crate::menu::accel_title(title, if show_cues { mnemonic } else { None }, &fnt, color);
         let selected = focused == Some(index);
         let response = ui.add(egui::Button::new(label).selected(selected).frame_when_inactive(selected));
         if response.clicked() {
@@ -234,22 +234,6 @@ fn menu_bar(app: &mut App, ui: &mut Ui) {
 }
 
 /// Menu title with its Alt accelerator underlined, like Windows menus ("Sho_w").
-fn accel_title(title: &str, mnemonic: Option<char>, font: &FontId, color: Color32, show_cues: bool) -> egui::text::LayoutJob {
-    use egui::text::{LayoutJob, TextFormat};
-    let plain = TextFormat { font_id: font.clone(), color, ..Default::default() };
-    let underlined = TextFormat { underline: Stroke::new(1.0, color), ..plain.clone() };
-    let mut job = LayoutJob::default();
-    match title.char_indices().find(|(_, c)| show_cues && Some(c.to_ascii_lowercase()) == mnemonic) {
-        Some((i, c)) => {
-            job.append(&title[..i], 0.0, plain.clone());
-            job.append(&title[i..i + c.len_utf8()], 0.0, underlined);
-            job.append(&title[i + c.len_utf8()..], 0.0, plain);
-        }
-        None => job.append(title, 0.0, plain),
-    }
-    job
-}
-
 // ---- F-key bar and command line ---------------------------------------------------
 
 fn fkey_bar(app: &mut App, ui: &mut Ui) {
@@ -2491,7 +2475,7 @@ fn handle_external_drop(app: &mut App, ui: &mut Ui) {
 // ---- popup menu (hotlist, history, drives, context) --------------------------------------
 
 pub fn draw_popup(app: &mut App, ctx: &egui::Context) {
-    if app.custom_menu.is_some() && app.popup.as_ref().is_some_and(|popup| popup.menu.is_some()) {
+    if app.popup.as_ref().is_some_and(|popup| popup.start_route.is_some() || app.custom_menu.is_some() && popup.menu.is_some()) {
         let command = ctx.input(|input| input.events.iter().find_map(|event| match event {
             egui::Event::Key { key, modifiers, pressed: true, repeat: false, .. } if modifiers.is_none() => app.custom_menu_mnemonic(*key),
             _ => None,
@@ -2520,8 +2504,21 @@ pub fn draw_popup(app: &mut App, ctx: &egui::Context) {
             i.consume_key(egui::Modifiers::NONE, Key::ArrowRight),
         )
     });
+    if let Some(route) = &popup.start_route {
+        let next = if (left || esc) && !route.is_empty() {
+            Some(route[..route.len() - 1].to_vec())
+        } else if right && let Some(Cmd::StartSubmenu(next)) = popup.items.get(popup.sel).and_then(|row| row.cmd.as_ref())
+            && next.len() > route.len() && next.starts_with(route) {
+            Some(next.clone())
+        } else { None };
+        if let Some(next) = next {
+            app.popup = None;
+            app.pending.push(Cmd::StartSubmenu(next));
+            return;
+        }
+    }
     // Main menus: Left/Right move to the neighbouring menu.
-    if let (Some(m), true) = (popup.menu, left || right) {
+    if let (Some(m), true) = (popup.menu, left || right) && popup.start_route.as_ref().is_none_or(Vec::is_empty) {
         let command = if left && !popup.menu_route.is_empty() {
             let mut up = popup.menu_route.clone();
             up.pop();
@@ -2559,6 +2556,7 @@ pub fn draw_popup(app: &mut App, ctx: &egui::Context) {
     let margin = frame.total_margin().sum();
     let row_h = layout.height();
     let main_menu = popup.menu.is_some();
+    let start_menu = popup.start_route.is_some();
     let drive_menu = matches!(popup.placement, PopupPlacement::Drive(_));
     let places_menu = matches!(popup.placement, PopupPlacement::Places(_));
     if drive_menu {
@@ -2617,7 +2615,7 @@ pub fn draw_popup(app: &mut App, ctx: &egui::Context) {
                 let row = crate::menu::Row {
                     label: &item.label, detail: &item.detail, enabled: item.cmd.is_some(), checked: item.checked,
                 };
-                layout.paint(ui, r, &row);
+                layout.paint_with_mnemonic(ui, r, &row, item.mnemonic);
                 if drive_menu {
                     let color = layout.palette.text;
                     let left = r.left() + crate::menu::INSET;
@@ -2631,6 +2629,19 @@ pub fn draw_popup(app: &mut App, ctx: &egui::Context) {
                             }
                         }
                         Some(Cmd::BrowseNetwork(_) | Cmd::GotoRemoteDrive(_, _)) => paint_icons::paint(ui.painter(), icon_r, Icon::Network, color),
+                        _ => {}
+                    }
+                }
+                if start_menu {
+                    let size = 16.0;
+                    let icon = Rect::from_min_size(pos2(r.left() + crate::menu::INSET, r.center().y - size * 0.5), vec2(size, size));
+                    let color = layout.palette.text;
+                    match &item.cmd {
+                        Some(Cmd::RunButton { button, .. }) => {
+                            let source = crate::bar_ui::cached_icon_source(&mut app.bar_icons, button);
+                            crate::bar_ui::paint_icon_source(&mut app.icons, ui.painter(), icon, source, color, app.ppp);
+                        }
+                        Some(Cmd::StartSubmenu(_)) if item.detail == "›" => paint_icons::paint(ui.painter(), icon, Icon::Folder, color),
                         _ => {}
                     }
                 }
@@ -5607,11 +5618,193 @@ mod tests {
     #[test]
     fn start_menu_offers_wsl_only_when_the_launcher_and_a_distribution_are_available() {
         let dir = tempfile::tempdir().unwrap();
-        let (mut app, _) = test_app(dir.path(), ViewMode::Brief);
+        let (mut app, ctx) = test_app(dir.path(), ViewMode::Brief);
         app.open_main_menu(6);
         let items = &app.popup.as_ref().unwrap().items;
-        let wsl = items.iter().find(|item| item.cmd == Some(Cmd::OpenWsl));
+        let wsl = items.iter().find(|item| matches!(&item.cmd, Some(Cmd::RunButton { button, .. }) if button.cmd == "cm_OpenWsl"));
         assert_eq!(wsl.map(|item| item.label.as_str()), crate::win::wsl::launcher().map(|_| "Windows Subsystem for Linux"));
+        app.popup = None;
+        app.exec(&ctx, Cmd::ConfigureStartMenu);
+        let render = |app: &mut App| render_frame(app, &ctx, egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1000.0, 960.0))), ..Default::default()
+        });
+        render(&mut app);
+        let frame = render(&mut app);
+        dialog_label(&frame, "Windows Subsystem for Linux");
+    }
+
+    #[test]
+    fn start_menu_editor_saves_and_cancels_through_the_menu_and_preserves_shortcuts() {
+        use egui::Modifiers;
+
+        let dir = tempfile::tempdir().unwrap();
+        let (mut app, ctx) = test_app(dir.path(), ViewMode::Full);
+        ctx.all_styles_mut(|style| style.animation_time = 0.0);
+        std::fs::write(app.user_command_file(), "[user]\nmenu1=-&Tools\nmenu2=&Brief view\ncmd2=cm_SrcShort\nkey2=Ctrl+Shift+K\nmenu3=--\n").unwrap();
+        let open = |app: &mut App| {
+            draw_frame(app, &ctx, modified_key(Key::S, Modifiers::ALT));
+            let popup = app.popup.as_ref().expect("Start menu");
+            assert_eq!(popup.start_route, Some(vec![]));
+            assert!(popup.items.iter().any(|item| item.cmd == Some(Cmd::ConfigureMainMenu)));
+        };
+        let select = |app: &mut App, command| {
+            let popup = app.popup.as_mut().unwrap();
+            popup.sel = popup.items.iter().position(|item| item.cmd.as_ref() == Some(&command)).unwrap();
+            popup.reveal_selection = false;
+            draw_frame(app, &ctx, dialog_key(Key::Enter));
+        };
+        let render = |app: &mut App, events| render_frame(app, &ctx, egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1000.0, 960.0))), events, ..Default::default()
+        });
+        let click = |app: &mut App, label| {
+            render(app, vec![]);
+            let pos = dialog_label(&render(app, vec![]), label);
+            for pressed in [true, false] { render(app, pointer_button(pos, pressed, Modifiers::NONE)); }
+        };
+
+        open(&mut app);
+        draw_frame(&mut app, &ctx, dialog_key(Key::T));
+        assert_eq!(app.popup.as_ref().unwrap().start_route.as_deref().map(<[_]>::len), Some(1));
+        assert!(app.popup.as_ref().unwrap().items.iter().any(|item| item.detail == "Ctrl+Shift+K"));
+        draw_frame(&mut app, &ctx, dialog_key(Key::ArrowLeft));
+        assert_eq!(app.popup.as_ref().unwrap().start_route, Some(vec![]));
+        select(&mut app, Cmd::ConfigureStartMenu);
+        assert!(matches!(app.dialog, Some(crate::dialogs::Dialog::StartMenu(_))));
+
+        click(&mut app, "Command Prompt");
+        click(&mut app, "Delete item");
+        click(&mut app, "Cancel");
+        open(&mut app);
+        assert!(app.popup.as_ref().unwrap().items.iter().any(|item| item.label == "Command Prompt"));
+        select(&mut app, Cmd::ConfigureStartMenu);
+        click(&mut app, "Command Prompt");
+        click(&mut app, "Delete item");
+        click(&mut app, "OK");
+        assert!(app.dialog.is_none());
+
+        open(&mut app);
+        assert!(!app.popup.as_ref().unwrap().items.iter().any(|item| item.label == "Command Prompt"));
+        draw_frame(&mut app, &ctx, dialog_key(Key::Escape));
+        draw_frame(&mut app, &ctx, modified_key(Key::K, Modifiers::CTRL | Modifiers::SHIFT));
+        assert_eq!(app.atab().view, ViewMode::Brief);
+    }
+
+    #[test]
+    fn start_menu_changes_main_menu_file_and_restores_the_default_layout() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut app, ctx) = test_app(dir.path(), ViewMode::Full);
+        ctx.all_styles_mut(|style| style.animation_time = 0.0);
+        let click = |app: &mut App, label| {
+            draw_frame(app, &ctx, vec![]);
+            let pos = dialog_label(&draw_frame(app, &ctx, vec![]), label);
+            for pressed in [true, false] { draw_frame(app, &ctx, pointer_button(pos, pressed, egui::Modifiers::NONE)); }
+        };
+        app.open_main_menu(6);
+        let popup = app.popup.as_mut().unwrap();
+        popup.sel = popup.items.iter().position(|item| item.cmd == Some(Cmd::ConfigureMainMenu)).unwrap();
+        popup.reveal_selection = false;
+        draw_frame(&mut app, &ctx, dialog_key(Key::Enter));
+
+        let Some(crate::dialogs::Dialog::Options { config, page: crate::dialogs::OptionsPage::MainMenu, .. }) = &mut app.dialog else {
+            panic!("Expected the main menu settings");
+        };
+        config.main_menu_file = "custom.mnu".into();
+        click(&mut app, "OK");
+        assert!(app.custom_menu.is_none());
+        assert!(app.dialog.is_some());
+
+        std::fs::write(dir.path().join("custom.mnu"), "STARTMENU\nPOPUP \"&Tools\"\nMENUITEM \"&Brief\",cm_SrcShort\nEND_POPUP\n").unwrap();
+        click(&mut app, "OK");
+        assert!(app.dialog.is_none());
+        assert!(app.custom_menu.as_ref().unwrap().0[0].starter);
+        let saved = crate::config::Config::load(app.cfg.file.clone());
+        assert_eq!(saved.main_menu_file, "custom.mnu");
+
+        app.exec(&ctx, Cmd::ConfigureMainMenu);
+        click(&mut app, "Use default menu");
+        click(&mut app, "OK");
+        assert!(app.custom_menu.is_none());
+        assert!(crate::config::Config::load(app.cfg.file.clone()).main_menu_file.is_empty());
+    }
+
+    #[test]
+    fn start_menu_can_record_a_shortcut_and_drag_an_entry_into_a_submenu() {
+        use egui::{Event, Modifiers};
+
+        let dir = tempfile::tempdir().unwrap();
+        let (mut app, ctx) = test_app(dir.path(), ViewMode::Full);
+        ctx.all_styles_mut(|style| style.animation_time = 0.0);
+        std::fs::write(app.user_command_file(), "[user]\nMCommanderStartMenu=1\nmenu1=-Tools\nmenu2=--\nmenu3=Brief view\ncmd3=cm_SrcShort\n").unwrap();
+        app.exec(&ctx, Cmd::ConfigureStartMenu);
+        let render = |app: &mut App, events| render_frame(app, &ctx, egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1000.0, 960.0))), events, ..Default::default()
+        });
+        let click = |app: &mut App, label| {
+            render(app, vec![]);
+            let pos = dialog_label(&render(app, vec![]), label);
+            for pressed in [true, false] { render(app, pointer_button(pos, pressed, Modifiers::NONE)); }
+        };
+        click(&mut app, "Brief view");
+        click(&mut app, "Record shortcut");
+        render(&mut app, modified_key(Key::K, Modifiers::CTRL | Modifiers::SHIFT));
+
+        let frame = render(&mut app, vec![]);
+        let from = dialog_label(&frame, "Brief view");
+        let target = dialog_label(&frame, "▾ Tools");
+        render(&mut app, pointer_button(from, true, Modifiers::NONE));
+        render(&mut app, vec![Event::PointerMoved(target)]);
+        render(&mut app, pointer_button(target, false, Modifiers::NONE));
+        click(&mut app, "OK");
+        assert!(app.dialog.is_none());
+
+        let menu = crate::start_menu::Menu::load(&app.user_command_file()).unwrap();
+        assert_eq!(menu.popup(&[]).len(), 1);
+        let children = menu.popup(&[0]);
+        assert_eq!(children.len(), 1);
+        assert_eq!((&*children[0].label, &*children[0].detail), ("Brief view", "Ctrl+Shift+K"));
+        render(&mut app, modified_key(Key::K, Modifiers::CTRL | Modifiers::SHIFT));
+        assert_eq!(app.atab().view, ViewMode::Brief);
+    }
+
+    #[test]
+    fn start_menu_fields_fill_the_dialog_and_keep_buttons_visible_on_resize() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut app, ctx) = test_app(dir.path(), ViewMode::Full);
+        ctx.all_styles_mut(|style| style.animation_time = 0.0);
+        app.exec(&ctx, Cmd::ConfigureStartMenu);
+        let render = |app: &mut App, width, height| {
+            let mut input = egui::RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(width, height))), ..Default::default() };
+            input.viewports.get_mut(&egui::ViewportId::ROOT).unwrap().native_pixels_per_point = Some(1.5);
+            for _ in 0..3 { render_frame(app, &ctx, input.clone()); }
+            render_frame(app, &ctx, input)
+        };
+        let field = |label| ctx.read_response(egui::Id::unique(("start-menu-field", label))).unwrap().rect;
+
+        let wide = render(&mut app, 1000.0, 760.0);
+        let title = field("Title");
+        let command = field("Command");
+        assert!(title.width() > 520.0 && command.width() > 380.0, "title {title:?}, command {command:?}");
+        for label in ["Parameters", "Start path"] {
+            let rect = field(label);
+            assert!((rect.left() - title.left()).abs() < 2.0 && (rect.right() - title.right()).abs() < 2.0, "{label}: {rect:?}");
+        }
+        let choose = dialog_label(&wide, "Choose...");
+        assert!(choose.x > command.right() && (choose.y - command.center().y).abs() < 4.0, "Choose button at {choose:?}, command field {command:?}");
+        let (first, _) = painted_text(&wide, Rect::EVERYTHING).find(|(text, _)| text.galley.text() == "Command Prompt").unwrap();
+        assert!(first.pos.x < title.left(), "command list should align its labels to the left");
+
+        let short = render(&mut app, 640.0, 420.0);
+        assert!(field("Title").width() > 360.0);
+        assert!(field("Shortcut key").width() > 260.0);
+        for label in ["OK", "Cancel"] {
+            assert!(ctx.content_rect().contains(dialog_label(&short, label)), "{label} must remain on screen");
+        }
+
+        let narrow = render(&mut app, 365.0, 680.0);
+        let command = field("Command");
+        assert!(command.width() > 240.0 && (command.width() - field("Title").width()).abs() < 2.0);
+        assert!(dialog_label(&narrow, "Choose...").y > command.bottom(), "actions should fit on a separate line");
+        assert!(ctx.content_rect().contains(dialog_label(&narrow, "Cancel")));
     }
 
     #[test]

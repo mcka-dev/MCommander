@@ -237,8 +237,9 @@ pub enum Cmd {
     RunButtonAsAdministrator(Box<crate::buttonbar::BarButton>),
     UserCommand { name: String, params: String },
     OpenStartMenu,
-    StartSubmenu(Vec<crate::user_commands::MenuEntry>),
-    EditUserCommands,
+    StartSubmenu(Vec<usize>),
+    ConfigureStartMenu,
+    ConfigureMainMenu,
     ConfigureShortcuts,
     ConfigureColumns,
     ConfigurePlugins,
@@ -488,6 +489,9 @@ pub fn tc_commands() -> &'static [TcCommand] {
             c("cm_ButtonConfigVertical", 0, ConfigureBar(crate::buttonbar::BarKind::Vertical), "Change vertical button bar"),
             c("cm_ImportTcSettings", 0, ImportTc, "Import Total Commander settings"),
             c("cm_OpenStartMenu", 0, OpenStartMenu, "Open the Start menu with user commands"),
+            c("cm_ChangeStartMenu", 700, ConfigureStartMenu, "Edit the Start menu"),
+            c("cm_ConfigMainMenu", 0, ConfigureMainMenu, "Change the main menu file"),
+            c("cm_OpenWsl", 0, OpenWsl, "Open Windows Subsystem for Linux"),
         ];
         for (prefix, panel, base) in [("Left", PanelRef::Left, 100), ("Right", PanelRef::Right, 200)] {
             for (suffix, id, action) in [
@@ -856,17 +860,7 @@ pub fn main_menu() -> Vec<(&'static str, Vec<MenuItem>)> {
                 item("Save Settings", "", SaveSettings),
             ],
         ),
-        (
-            "Start",
-            vec![
-                item("Command Prompt", "", Run("cmd.exe".into())),
-                item("PowerShell", "", Run("powershell.exe".into())),
-                item("Windows Subsystem for Linux", "", OpenWsl),
-                item("Visual Studio Code Here", "", Run("code .".into())),
-                item("Explorer Here", "", OpenExplorer),
-                item("Notepad", "", Run("notepad.exe".into())),
-            ],
-        ),
+        ("Start", Vec::new()),
     ]
 }
 

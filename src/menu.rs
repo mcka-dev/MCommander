@@ -43,6 +43,10 @@ impl Layout {
     }
 
     pub fn paint(&self, ui: &Ui, rect: Rect, row: &Row<'_>) {
+        self.paint_with_mnemonic(ui, rect, row, None);
+    }
+
+    pub(crate) fn paint_with_mnemonic(&self, ui: &Ui, rect: Rect, row: &Row<'_>, mnemonic: Option<char>) {
         let pal = &self.palette;
         let color = if row.enabled { pal.text } else { pal.text_dim };
         let left = rect.left() + INSET;
@@ -55,7 +59,13 @@ impl Layout {
             let hint = ui.painter().text(pos2(rect.right() - INSET, y), Align2::RIGHT_CENTER, row.detail, self.font.clone(), color);
             clip.max.x = hint.left() - INSET;
         }
-        ui.painter().with_clip_rect(clip).text(pos2(left + self.column, y), Align2::LEFT_CENTER, row.label, self.font.clone(), color);
+        let painter = ui.painter().with_clip_rect(clip);
+        if mnemonic.is_some() {
+            let galley = ui.fonts_mut(|fonts| fonts.layout_job(accel_title(row.label, mnemonic, &self.font, color)));
+            painter.galley(pos2(left + self.column, y - galley.size().y * 0.5), galley, color);
+        } else {
+            painter.text(pos2(left + self.column, y), Align2::LEFT_CENTER, row.label, self.font.clone(), color);
+        }
     }
 
     pub fn button(&self, ui: &mut Ui, enabled: bool, label: &str, detail: &str) -> Response {
@@ -80,6 +90,21 @@ impl Layout {
         self.paint(ui, rect, &row);
         response
     }
+}
+
+pub(crate) fn accel_title(title: &str, mnemonic: Option<char>, font: &FontId, color: egui::Color32) -> egui::text::LayoutJob {
+    use egui::text::{LayoutJob, TextFormat};
+    let plain = TextFormat { font_id: font.clone(), color, ..Default::default() };
+    let mut job = LayoutJob::default();
+    if let Some((index, letter)) = title.char_indices().find(|(_, letter)| Some(letter.to_ascii_lowercase()) == mnemonic) {
+        let underlined = TextFormat { underline: Stroke::new(1.0, color), ..plain.clone() };
+        job.append(&title[..index], 0.0, plain.clone());
+        job.append(&title[index..index + letter.len_utf8()], 0.0, underlined);
+        job.append(&title[index + letter.len_utf8()..], 0.0, plain);
+    } else {
+        job.append(title, 0.0, plain);
+    }
+    job
 }
 
 pub struct Row<'a> {

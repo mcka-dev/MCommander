@@ -14,7 +14,7 @@ impl ShortcutKey {
         Self { key, ctrl: mods.ctrl, shift: mods.shift, alt: mods.alt }
     }
 
-    fn parse(value: &str) -> Option<Self> {
+    pub(crate) fn parse(value: &str) -> Option<Self> {
         let value = value.trim().to_ascii_uppercase();
         let mut parts = value.split('+').peekable();
         let mut mods = Modifiers::NONE;
@@ -38,10 +38,14 @@ impl ShortcutKey {
         Some(Self::from_event(key, mods))
     }
 
-    fn name(self) -> String {
+    pub(crate) fn name(self) -> String {
         format!("{}{}{}{}", if self.ctrl { "Ctrl+" } else { "" }, if self.alt { "Alt+" } else { "" },
             if self.shift { "Shift+" } else { "" }, self.key.name())
     }
+}
+
+pub(crate) fn is_assigned(shortcuts: &[Shortcut], key: ShortcutKey) -> bool {
+    shortcuts.iter().any(|shortcut| shortcut.key == key)
 }
 
 #[derive(Clone, Debug)]
