@@ -38,6 +38,7 @@ pub struct ConnectRequest {
 pub enum After {
     Open(PathBuf),
     View(PathBuf),
+    BuiltinView(PathBuf),
     ExternalView(PathBuf),
     Edit { local: PathBuf, conn: Arc<Connection>, remote_dir: String, new: bool },
 }
@@ -380,6 +381,7 @@ impl App {
         let tmp = stage.keep();
         let after = match what {
             "view" => After::View(local),
+            "builtin view" => After::BuiltinView(local),
             "external view" => After::ExternalView(local),
             "edit" => After::Edit { local, conn: conn.clone(), remote_dir: dir, new: false },
             _ => After::Open(local),
@@ -392,6 +394,7 @@ impl App {
         match after {
             After::Open(p) => self.shell_open(&p),
             After::View(p) => self.open_viewer(p),
+            After::BuiltinView(p) => self.open_viewer_with_mode(p, true),
             After::ExternalView(p) => self.launch_file_program(&p, true),
             After::Edit { local, conn, remote_dir, new } => {
                 let name = local.file_name().unwrap_or_default().to_string_lossy();

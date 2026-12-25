@@ -13,9 +13,54 @@ marker_exports!(
     ReadHeaderExW,
     ProcessFileW,
     CloseArchive,
-    ListLoadW,
-    ListCloseWindow,
 );
+
+type Hwnd = *mut core::ffi::c_void;
+
+#[link(name = "user32")]
+unsafe extern "system" {
+    fn CreateWindowExW(ex: u32, class: *const u16, title: *const u16, style: u32,
+        x: i32, y: i32, width: i32, height: i32, parent: Hwnd,
+        menu: Hwnd, instance: Hwnd, param: Hwnd) -> Hwnd;
+    fn DestroyWindow(window: Hwnd) -> i32;
+}
+
+static WLX_CLOSED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn ListLoadW(parent: Hwnd, path: *const u16, _: i32) -> Hwnd {
+    use std::os::windows::ffi::OsStringExt;
+    let length = (0..32768).find(|&index| unsafe { *path.add(index) == 0 });
+    let Some(length) = length else { return core::ptr::null_mut() };
+    let path = std::ffi::OsString::from_wide(unsafe { core::slice::from_raw_parts(path, length) });
+    if std::fs::read(path).is_ok_and(|bytes| bytes.starts_with(b"WLX")) {
+        let class: Vec<_> = "STATIC\0".encode_utf16().collect();
+        let caption: Vec<_> = "WLX fixture\0".encode_utf16().collect();
+        let no = core::ptr::null_mut();
+        unsafe { CreateWindowExW(0, class.as_ptr(), caption.as_ptr(), 0x50000000, 0, 0, 32, 24, parent, no, no, no) }
+    } else {
+        core::ptr::null_mut()
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn ListGetDetectString(out: *mut u8, capacity: i32) {
+    let filter = b"EXT=\"WLXTEST\"\0";
+    if capacity as usize >= filter.len() {
+        unsafe { std::ptr::copy_nonoverlapping(filter.as_ptr(), out, filter.len()) };
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn ListCloseWindow(window: Hwnd) {
+    WLX_CLOSED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    unsafe { DestroyWindow(window); }
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn FixtureClosed() -> u32 {
+    WLX_CLOSED.load(std::sync::atomic::Ordering::Relaxed)
+}
 
 #[unsafe(no_mangle)]
 pub extern "system" fn FsInitW(_: i32, _: *const (), _: *const (), _: *const ()) -> i32 { 0 }

@@ -1072,6 +1072,12 @@ fn for_each_owned_window(title: &str, mut apply: impl FnMut(HWND)) {
     }
 }
 
+pub(crate) fn owned_window(title: &str) -> Option<HWND> {
+    let mut found = None;
+    for_each_owned_window(title, |window| found = Some(window));
+    found
+}
+
 /// Starts a program without blocking; console programs get their own console.
 pub fn spawn_detached(program: &str, args_raw: &str, dir: Option<&Path>) -> std::io::Result<()> {
     const CREATE_NEW_CONSOLE: u32 = 0x10;

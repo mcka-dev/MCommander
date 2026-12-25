@@ -1551,6 +1551,11 @@ pub fn draw(app: &mut App, ctx: &Context) {
             match (r, esc) {
                 (Some(0), false) => {
                     app.cfg.plugins = std::mem::take(&mut editor.pending);
+                    app.preview = None;
+                    app.panel_preview.reset();
+                    for viewer in &mut app.viewers {
+                        viewer.set_plugins(&app.cfg.plugins, &app.cfg.file);
+                    }
                     app.content_cache = Default::default();
                     if let Some(search) = &app.search {
                         search.replace_plugins(app.cfg.plugins.clone());

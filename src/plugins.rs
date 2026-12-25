@@ -2,6 +2,7 @@
 
 pub(crate) mod content;
 mod filesystem;
+pub(crate) mod lister;
 
 use crate::ini::Ini;
 use std::io::{self, Read, Seek, SeekFrom};
@@ -97,8 +98,7 @@ impl Plugin {
         if !self.enabled {
             return Err(io::Error::other("The plugin is disabled."));
         }
-        let path = self.path.canonicalize()?;
-        check_header(&path)?;
+        let path = self.checked_path()?.canonicalize()?;
         let wide = crate::win::wide_path(&path);
         let module = Module(
             unsafe {
@@ -123,6 +123,21 @@ impl Plugin {
             }
         }
         Ok(module)
+    }
+
+    fn checked_path(&self) -> io::Result<PathBuf> {
+        match check_header(&self.path) {
+            Ok(()) => Ok(self.path.clone()),
+            Err(error) if self.kind == Kind::Lister
+                && self.path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("wlx")) =>
+            {
+                let x64 = self.path.with_extension("wlx64");
+                check_header(&x64).map(|()| x64).map_err(|fallback| {
+                    if fallback.kind() == io::ErrorKind::NotFound { error } else { fallback }
+                })
+            }
+            Err(error) => Err(error),
+        }
     }
 }
 
@@ -201,6 +216,7 @@ impl Editor {
         Self {
             pending,
             path: source
+                .filter(|path| Kind::from_path(path).is_some())
                 .unwrap_or(Path::new(""))
                 .to_string_lossy()
                 .into_owned(),
@@ -212,11 +228,22 @@ impl Editor {
     pub fn draw(&mut self, ui: &mut egui::Ui, ignore: &std::sync::Arc<crate::ignore_list::IgnoreList>) -> Option<usize> {
         ui.horizontal(|ui| {
             ui.add(crate::text_edit::field(&mut self.path, 410.0).hint_text("Full path to plugin"));
+            if ui.button("Browse…").clicked() {
+                let initial = self.pending.last().map_or_else(
+                    || std::env::current_dir().unwrap_or_default(),
+                    |plugin| plugin.path.clone(),
+                );
+                match crate::win::file_dialog::pick(&initial, false) {
+                    Ok(Some(path)) => self.path = path.to_string_lossy().into_owned(),
+                    Ok(None) => {}
+                    Err(error) => self.status = error.message(),
+                }
+            }
             if ui.button("Add").clicked() {
                 let path =
                     PathBuf::from(crate::vfs::expand_env(self.path.trim().trim_matches('"')));
-                match Plugin::from_path(path, true).and_then(|plugin| {
-                    check_header(&plugin.path)?;
+                match Plugin::from_path(path, true).and_then(|mut plugin| {
+                    plugin.path = plugin.checked_path()?;
                     if self.pending.iter().any(|existing| {
                         existing
                             .path
@@ -247,12 +274,18 @@ impl Editor {
                             ui.label(plugin.kind.label());
                             ui.label(plugin.name())
                                 .on_hover_text(plugin.path.display().to_string());
+                            if plugin.kind == Kind::Lister {
+                                ui.label("F3 / Ctrl+Q")
+                                    .on_hover_text("Save with OK, select a supported file, and press F3 or Ctrl+Q.");
+                            }
                             if ui
                                 .add_enabled(plugin.enabled, egui::Button::new("Check interface"))
                                 .on_hover_text("Load this module to check its required exports")
                                 .clicked()
                             {
                                 self.status = match plugin.load() {
+                                    Ok(_) if plugin.kind == Kind::Lister =>
+                                        "WLX interface available. Click OK, then press F3 on a supported file.".into(),
                                     Ok(_) => match crate::win::file_version(&plugin.path) {
                                         Some((hi, lo)) => format!(
                                             "Interface available. File version {}.{}.{}.{}",

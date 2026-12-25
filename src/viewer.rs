@@ -308,6 +308,8 @@ enum Action {
     Encoding(Option<u32>),
     CodePage,
     Position,
+    Plugin(usize),
+    Internal,
 }
 
 #[derive(Clone, Copy)]
@@ -662,6 +664,19 @@ fn save_file_copy(source: &Mutex<File>, target: &Path, cancel: &AtomicBool) -> i
     }
 }
 
+fn lister_menu_button(ui: &mut egui::Ui, title: &str, covered: &mut Option<Rect>, contents: impl FnOnce(&mut egui::Ui)) {
+    if let Some(popup) = egui::menu::MenuButton::new(title).ui(ui, contents).1 {
+        let rect = popup.response.rect;
+        if rect.is_positive() {
+            *covered = Some(covered.map_or(rect, |old| old.union(rect)));
+        }
+        // The popup is still painted on its closing frame.
+        if popup.response.should_close() {
+            ui.ctx().request_repaint();
+        }
+    }
+}
+
 fn caption_colors(pal: &Palette, system_theme: Option<egui::Theme>) -> Option<(Color32, Color32)> {
     let system_dark = system_theme.map(|theme| theme == egui::Theme::Dark);
     (system_dark != Some(pal.dark)).then_some((pal.face, pal.text))
@@ -671,12 +686,14 @@ fn caption_colors(pal: &Palette, system_theme: Option<egui::Theme>) -> Option<(C
 /// window repaints independently of the main window.
 pub struct ViewerWindow {
     id: ViewportId,
+    number: u64,
     state: Arc<Mutex<Viewer>>,
     title_dark: Option<bool>,
+    builtin_only: bool,
 }
 
 impl ViewerWindow {
-    pub(crate) fn show_root(&mut self, ui: &mut egui::Ui, pal: &Palette) -> bool {
+    pub(crate) fn show_root(&mut self, ui: &mut egui::Ui, pal: &Palette, hwnd: Option<windows::Win32::Foundation::HWND>) -> bool {
         let mut viewer = self.state.lock().unwrap();
         if viewer.id != ViewportId::ROOT {
             viewer.id = ViewportId::ROOT;
@@ -684,6 +701,7 @@ impl ViewerWindow {
             ui.ctx().send_viewport_cmd(egui::ViewportCommand::Title(format!("Lister - [{}]", viewer.path.display())));
         }
         viewer.pal = pal.clone();
+        viewer.native_parent = hwnd.map(|hwnd| hwnd.0 as usize);
         if !viewer.closed { viewer.ui(ui); }
         !viewer.closed
     }
@@ -698,15 +716,32 @@ impl ViewerWindow {
         viewer.mode = preferences.detect(&viewer.path, &viewer.head);
     }
 
+    pub(crate) fn set_plugins(&mut self, plugins: &[crate::plugins::Plugin], config: &Path) {
+        if !self.builtin_only { self.state.lock().unwrap().wlx.configure(plugins, config); }
+    }
+
+    pub(crate) fn use_builtin_only(&mut self) {
+        self.builtin_only = true;
+        let mut v = self.state.lock().unwrap();
+        v.preferences.show_images = false;
+        v.wlx.configure(&[], Path::new(""));
+        v.mode = v.preferences.detect(&v.path, &v.head);
+    }
+
     pub fn open(id: u64, path: PathBuf, file: ViewerFile, pal: &Palette, code_page: Option<u32>) -> ViewerWindow {
         let mut viewer = Viewer::new(ViewportId::from_hash_of(("lister", id)), path, file, pal.clone());
         viewer.set_code_page(code_page);
         viewer.encoding_changed = false;
-        ViewerWindow { id: viewer.id, state: Arc::new(Mutex::new(viewer)), title_dark: None }
+        ViewerWindow { id: viewer.id, number: id, state: Arc::new(Mutex::new(viewer)), title_dark: None, builtin_only: false }
     }
 
     pub fn viewport_id(&self) -> ViewportId {
         self.id
+    }
+
+    #[cfg(test)]
+    pub(crate) fn active_plugin(&self) -> Option<usize> {
+        self.state.lock().unwrap().wlx.active()
     }
 
     pub fn take_open_error(&self) -> Option<(PathBuf, io::Error)> {
@@ -750,7 +785,15 @@ impl ViewerWindow {
                 return false;
             }
             v.pal = pal.clone();
-            format!("Lister - [{}]", v.path.display())
+            if v.wlx.available() && v.native_parent.is_none() {
+                format!("Lister {} - [{}]", self.number, v.path.display())
+            } else {
+                let name = v.wlx.active().and_then(|index| v.wlx.plugins().nth(index)).map(|plugin| plugin.name());
+                match name {
+                    Some(name) => format!("Lister ({name}) - [{}]", v.path.display()),
+                    None => format!("Lister - [{}]", v.path.display()),
+                }
+            }
         };
         let builder = ViewportBuilder::default().with_title(title.clone()).with_inner_size([960.0, 720.0]).with_min_inner_size([320.0, 200.0]);
         let colors = caption_colors(pal, ctx.system_theme());
@@ -758,6 +801,12 @@ impl ViewerWindow {
         ctx.show_viewport_deferred(self.id, builder, move |ui, class| {
             let mut viewer = state.lock().unwrap();
             if class == egui::ViewportClass::Deferred {
+                if viewer.wlx.available() && viewer.native_parent.is_none()
+                    && let Some(hwnd) = crate::win::owned_window(&title)
+                {
+                    viewer.native_parent = Some(hwnd.0 as usize);
+                    ui.ctx().request_repaint_of(ViewportId::ROOT);
+                }
                 // The active caption can retain the system background after a theme change.
                 crate::win::set_title_bar_by_title(&title, viewer.pal.dark, colors);
             }
@@ -779,6 +828,9 @@ pub struct Viewer {
     path: PathBuf,
     sequence: Option<Vec<PathBuf>>,
     provider_sequence: Option<ProviderSequence>,
+    native_parent: Option<usize>,
+    wlx: crate::plugins::lister::View,
+    pending_wlx: Option<usize>,
     mode: Mode,
     preferences: Preferences,
     size: u64,
@@ -831,6 +883,9 @@ impl Viewer {
             path,
             sequence: None,
             provider_sequence: None,
+            native_parent: None,
+            wlx: Default::default(),
+            pending_wlx: None,
             mode: Mode::Text,
             preferences: Preferences::default(),
             size: 0,
@@ -877,6 +932,8 @@ impl Viewer {
     }
 
     fn load(&mut self, path: PathBuf, source: ViewerFile) {
+        self.wlx.clear();
+        self.pending_wlx = None;
         self.path = path;
         self.file = Arc::new(Mutex::new(source.file));
         self.set_preview(source.size, source.head);
@@ -1071,6 +1128,8 @@ impl Viewer {
         let id = self.id;
         sequence.index = index;
         sequence.load = Some(ProviderLoad { result, cancel });
+        self.wlx.clear();
+        self.pending_wlx = None;
         self.file_search = None;
         self.message = format!("Loading {}…", source.name());
         std::thread::spawn(move || {
@@ -1554,6 +1613,11 @@ impl Viewer {
     }
 
     fn action(&mut self, ctx: &egui::Context, action: Action) {
+        if self.wlx.active().is_some() && matches!(action, Action::Print | Action::Copy(_) | Action::SelectAll
+            | Action::Find | Action::FindNext { .. } | Action::Wrap | Action::Fit | Action::Position)
+        {
+            return;
+        }
         match action {
             Action::Open => self.pick_file(ctx, false),
             Action::SaveAs => self.pick_file(ctx, true),
@@ -1594,6 +1658,7 @@ impl Viewer {
             }
             Action::FindNext { backwards } => self.search_next(backwards, Some(ctx)),
             Action::Mode(mode) => {
+                self.wlx.internal();
                 let offset = self.byte_row_width().map(|width| self.top as u64 * width);
                 self.mode = mode;
                 if let Some((offset, width)) = offset.zip(self.byte_row_width()) {
@@ -1601,6 +1666,7 @@ impl Viewer {
                 }
             }
             Action::Font(font) => {
+                self.wlx.internal();
                 self.preferences.font = font;
                 if let Some(code_page) = font.code_page() {
                     self.set_code_page(Some(code_page));
@@ -1614,8 +1680,20 @@ impl Viewer {
             }
             Action::Fit => self.fit = !self.fit,
             Action::Encoding(code) => {
+                self.wlx.internal();
                 self.set_code_page(code);
                 self.mode = Mode::Text;
+                self.message.clear();
+                ctx.request_repaint_of(ViewportId::ROOT);
+            }
+            Action::Plugin(index) => {
+                self.find_open = false;
+                self.find_focus = false;
+                self.pending_wlx = Some(index);
+            }
+            Action::Internal => {
+                self.wlx.internal();
+                self.pending_wlx = None;
                 self.message.clear();
                 ctx.request_repaint_of(ViewportId::ROOT);
             }
@@ -1673,6 +1751,7 @@ impl Viewer {
     }
 
     fn close(&mut self, ctx: &egui::Context) {
+        self.wlx.clear();
         self.closed = true;
         // The main window drops the viewport on its next frame.
         ctx.request_repaint_of(ViewportId::ROOT);
@@ -1703,13 +1782,31 @@ impl Viewer {
             self.poll_text_search();
             self.poll_provider();
             self.poll_save();
+            if let Some(input) = self.wlx.take_input() {
+                use crate::plugins::lister::Input::{DismissPopup, Key};
+                match input {
+                    DismissPopup => egui::Popup::close_all(&ctx),
+                    Key(0x1B) if egui::Popup::is_any_open(&ctx) => egui::Popup::close_all(&ctx),
+                    Key(0x1B | 0x51) => self.action(&ctx, Action::Close),
+                    Key(0x4E) => self.action(&ctx, Action::NextFile(1)),
+                    Key(0x50) => self.action(&ctx, Action::NextFile(-1)),
+                    Key(0x71) => self.action(&ctx, Action::Reload),
+                    Key(0x31) => self.action(&ctx, Action::Mode(Mode::Text)),
+                    Key(0x32) => self.action(&ctx, Action::Mode(Mode::Binary)),
+                    Key(0x33) => self.action(&ctx, Action::Mode(Mode::Hex)),
+                    Key(0x34) => {
+                        if let Some(action) = self.next_plugin() { self.action(&ctx, action); }
+                    }
+                    _ => {}
+                }
+            }
             self.handle_keys(&ctx);
             if self.closed {
                 return;
             }
-            egui::Panel::top("lister-menu")
+            let popup = egui::Panel::top("lister-menu")
                 .frame(egui::Frame::new().fill(pal.bar).inner_margin(egui::Margin::symmetric(4, 2)))
-                .show(ui, |ui| self.main_menu(ui));
+                .show(ui, |ui| self.main_menu(ui)).inner;
             if self.closed {
                 return;
             }
@@ -1727,6 +1824,7 @@ impl Viewer {
             egui::CentralPanel::no_frame().show(ui, |ui| {
                 let rect = ui.max_rect();
                 ui.painter().rect_filled(rect, 0.0, pal.list_bg);
+                if self.draw_wlx(ui, rect, popup) { return; }
                 match self.mode {
                     Mode::Text => self.draw_text(ui, rect, pal),
                     Mode::Hex | Mode::Binary => self.draw_bytes(ui, rect, pal),
@@ -1742,6 +1840,37 @@ impl Viewer {
             } else if let Some(format) = copy {
                 self.action(&ctx, Action::Copy(format));
             }
+        }
+    }
+
+    fn draw_wlx(&mut self, ui: &egui::Ui, rect: egui::Rect, popup: Option<egui::Rect>) -> bool {
+        if self.input.is_some() || self.printing.is_some() || self.find_open {
+            self.wlx.hide();
+            return self.wlx.active().is_some();
+        }
+        let Some(parent) = self.native_parent.filter(|_| self.provider_sequence.is_none()) else { return false };
+        let parent = windows::Win32::Foundation::HWND(parent as _);
+        let document = || crate::plugins::lister::Document { path: &self.path, size: self.size, bytes: &self.head };
+        let before = self.wlx.active();
+        if let Some(index) = self.pending_wlx.take() {
+            self.message = self.wlx.select(index, parent, rect, ui.ctx().pixels_per_point(), document())
+                .err().map(|error| error.to_string()).unwrap_or_default();
+            ui.ctx().request_repaint();
+        }
+        let auto = self.preferences.startup.is_none() && self.preferences.show_images;
+        let shown = self.wlx.update(parent, rect, popup, ui.ctx(), document(), auto, false);
+        if self.wlx.active() != before { ui.ctx().request_repaint_of(ViewportId::ROOT); }
+        shown
+    }
+
+    fn next_plugin(&self) -> Option<Action> {
+        let count = self.wlx.plugins().count();
+        if count > 0 && self.provider_sequence.is_none() {
+            let next = self.wlx.active().map_or(0, |index| index + 1);
+            if next < count { Some(Action::Plugin(next)) }
+            else { Some(Action::Internal) }
+        } else {
+            is_image(&self.path).then_some(Action::Mode(Mode::Image))
         }
     }
 
@@ -1781,8 +1910,9 @@ impl Viewer {
             Action::Mode(Mode::Binary)
         } else if plain && pressed(Key::Num3) {
             Action::Mode(Mode::Hex)
-        } else if plain && pressed(Key::Num4) && is_image(&self.path) {
-            Action::Mode(Mode::Image)
+        } else if plain && pressed(Key::Num4) {
+            let Some(action) = self.next_plugin() else { return };
+            action
         } else if plain && pressed(Key::A) {
             Action::Font(TextFont::Ansi)
         } else if plain && pressed(Key::S) {
@@ -1809,7 +1939,7 @@ impl Viewer {
         self.action(ctx, action);
     }
 
-    fn main_menu(&mut self, ui: &mut egui::Ui) {
+    fn main_menu(&mut self, ui: &mut egui::Ui) -> Option<egui::Rect> {
         let layout = crate::menu::Layout::new(ui.ctx());
         let item = |ui: &mut egui::Ui, label: &str, detail: &str, enabled, checked, action| {
             let row = crate::menu::Row { label, detail, enabled, checked };
@@ -1821,13 +1951,15 @@ impl Viewer {
         let command = |ui: &mut egui::Ui, label: &str, detail: &str, enabled, action| {
             item(ui, label, detail, enabled, false, action)
         };
+        let mut popup = None;
         let action = egui::MenuBar::new().ui(ui, |ui| {
             let mut action = None;
-            ui.menu_button("File", |ui| {
+            let internal = self.wlx.active().is_none();
+            lister_menu_button(ui, "File", &mut popup, |ui| {
                 action = command(ui, "Open…", "Ctrl+O", true, Action::Open)
                     .or(command(ui, "Save as…", "", self.saving.is_none() && !self.provider_loading(), Action::SaveAs))
                     .or(command(ui, "Reload file", "F2", true, Action::Reload))
-                    .or(command(ui, "Print…", "Ctrl+P", self.mode == Mode::Text && !self.provider_loading(), Action::Print));
+                    .or(command(ui, "Print…", "Ctrl+P", internal && self.mode == Mode::Text && !self.provider_loading(), Action::Print));
                 ui.separator();
                 action = action
                     .or(command(ui, "Previous file", "P", true, Action::NextFile(-1)))
@@ -1835,27 +1967,27 @@ impl Viewer {
                 ui.separator();
                 action = action.or(command(ui, "Close", "Esc", true, Action::Close));
             });
-            ui.menu_button("Edit", |ui| {
+            lister_menu_button(ui, "Edit", &mut popup, |ui| {
                 let selected = match self.mode {
                     Mode::Text => self.selected_text_range().is_some(),
                     Mode::Hex | Mode::Binary => self.selected_hex_range().is_some(),
                     Mode::Image => false,
                 };
                 let select = if self.paged && self.mode == Mode::Text { "Select page" } else { "Select all" };
-                action = command(ui, "Copy as text", "Ctrl+C", selected, Action::Copy(CopyFormat::Text))
-                    .or(command(ui, "Copy as hexadecimal", "Ctrl+Shift+C", selected, Action::Copy(CopyFormat::Hex)))
-                    .or(command(ui, select, "Ctrl+A", self.mode != Mode::Image, Action::SelectAll));
+                action = command(ui, "Copy as text", "Ctrl+C", internal && selected, Action::Copy(CopyFormat::Text))
+                    .or(command(ui, "Copy as hexadecimal", "Ctrl+Shift+C", internal && selected, Action::Copy(CopyFormat::Hex)))
+                    .or(command(ui, select, "Ctrl+A", internal && self.mode != Mode::Image, Action::SelectAll));
                 ui.separator();
                 let has_query = !self.find.is_empty();
-                action = action.or(command(ui, "Find…", "F7", true, Action::Find))
-                    .or(command(ui, "Find next", "F3", has_query, Action::FindNext { backwards: false }))
-                    .or(command(ui, "Find previous", "Shift+F3", has_query, Action::FindNext { backwards: true }));
+                action = action.or(command(ui, "Find…", "F7", internal, Action::Find))
+                    .or(command(ui, "Find next", "F3", internal && has_query, Action::FindNext { backwards: false }))
+                    .or(command(ui, "Find previous", "Shift+F3", internal && has_query, Action::FindNext { backwards: true }));
             });
-            ui.menu_button("Options", |ui| {
+            lister_menu_button(ui, "Options", &mut popup, |ui| {
                 for (mode, label, key) in [(Mode::Text, "Text", "1"), (Mode::Binary, "Binary (fixed width)", "2"),
                     (Mode::Hex, "Hex", "3"), (Mode::Image, "Image", "4")] {
                     let enabled = mode != Mode::Image || is_image(&self.path);
-                    action = action.or(item(ui, label, key, enabled, self.mode == mode, Action::Mode(mode)));
+                    action = action.or(item(ui, label, key, enabled, internal && self.mode == mode, Action::Mode(mode)));
                 }
                 ui.separator();
                 for (font, label, key) in [(TextFont::Ansi, "Windows ANSI", "A"), (TextFont::Oem, "DOS OEM", "S"),
@@ -1863,11 +1995,21 @@ impl Viewer {
                     action = action.or(item(ui, label, key, true, self.preferences.font == font, Action::Font(font)));
                 }
                 ui.separator();
-                action = action.or(item(ui, "Wrap text", "W", self.mode == Mode::Text, self.wrap, Action::Wrap))
-                    .or(item(ui, "Fit image to window", "F", self.mode == Mode::Image, self.fit, Action::Fit))
-                    .or(command(ui, "Go to position…", "", self.mode != Mode::Image, Action::Position));
+                action = action.or(item(ui, "Wrap text", "W", internal && self.mode == Mode::Text, self.wrap, Action::Wrap))
+                    .or(item(ui, "Fit image to window", "F", internal && self.mode == Mode::Image, self.fit, Action::Fit))
+                    .or(command(ui, "Go to position…", "", internal && self.mode != Mode::Image, Action::Position));
             });
-            ui.menu_button("Encoding", |ui| {
+            if self.wlx.available() {
+                lister_menu_button(ui, "Plugins", &mut popup, |ui| {
+                    action = action.or(item(ui, "Internal viewer", "", true, self.wlx.active().is_none(), Action::Internal));
+                    ui.separator();
+                    for (index, plugin) in self.wlx.plugins().enumerate() {
+                        action = action.or(item(ui, plugin.name(), "", self.provider_sequence.is_none(),
+                            self.wlx.active() == Some(index), Action::Plugin(index)));
+                    }
+                });
+            }
+            lister_menu_button(ui, "Encoding", &mut popup, |ui| {
                 for &(code, name) in CODE_PAGES {
                     action = action.or(item(ui, name, "", true, self.code_page == code, Action::Encoding(code)));
                 }
@@ -1881,30 +2023,34 @@ impl Viewer {
         if let Some(action) = action {
             self.action(ui.ctx(), action);
         }
+        popup
     }
 
     fn top_bar(&mut self, ui: &mut egui::Ui) {
         ui.horizontal(|ui| {
+            let internal = self.wlx.active().is_none();
             for (mode, label) in [(Mode::Text, "1 Text"), (Mode::Binary, "2 Binary"), (Mode::Hex, "3 Hex"), (Mode::Image, "4 Image")] {
-                if (mode != Mode::Image || is_image(&self.path)) && ui.selectable_label(self.mode == mode, label).clicked() {
+                if (mode != Mode::Image || is_image(&self.path)) && ui.selectable_label(internal && self.mode == mode, label).clicked() {
                     self.action(ui.ctx(), Action::Mode(mode));
                 }
             }
             ui.separator();
-            if ui.selectable_label(self.wrap, "W Wrap").clicked() {
-                self.action(ui.ctx(), Action::Wrap);
+            if internal {
+                if ui.selectable_label(self.wrap, "W Wrap").clicked() {
+                    self.action(ui.ctx(), Action::Wrap);
+                }
+                if ui.button("F7 Find").clicked() {
+                    self.action(ui.ctx(), Action::Find);
+                }
+                ui.separator();
             }
-            if ui.button("F7 Find").clicked() {
-                self.action(ui.ctx(), Action::Find);
-            }
-            ui.separator();
             if ui.button("P Prev file").clicked() {
                 self.action(ui.ctx(), Action::NextFile(-1));
             }
             if ui.button("N Next file").clicked() {
                 self.action(ui.ctx(), Action::NextFile(1));
             }
-            if self.mode == Mode::Image && ui.selectable_label(self.fit, "F Fit").clicked() {
+            if internal && self.mode == Mode::Image && ui.selectable_label(self.fit, "F Fit").clicked() {
                 self.action(ui.ctx(), Action::Fit);
             }
         });
@@ -1912,13 +2058,16 @@ impl Viewer {
 
     fn status(&mut self, ui: &mut egui::Ui) {
         ui.horizontal(|ui| {
+            let plugin = self.wlx.active().and_then(|index| self.wlx.plugins().nth(index));
+            let internal = plugin.is_none();
+            let display = plugin.map(|p| p.name()).unwrap_or_else(|| if self.mode == Mode::Text { self.encoding.as_str() } else { "" });
             ui.label(format!(
                 "{}   {} bytes   {}",
                 self.path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default(),
                 crate::format::thousands(self.size),
-                if self.mode == Mode::Text { self.encoding.as_str() } else { "" }
+                display
             ));
-            if self.mode != Mode::Image {
+            if internal && self.mode != Mode::Image {
                 let last = self.top.saturating_add(self.last_rows);
                 let size = self.size.max(1);
                 let total = self.visual.len().max(1);
@@ -1932,7 +2081,7 @@ impl Viewer {
                     self.action(ui.ctx(), Action::Position);
                 }
             }
-            if self.paged && self.mode == Mode::Text {
+            if internal && self.paged && self.mode == Mode::Text {
                 let pages = self.size.div_ceil(TEXT_PAGE_BYTES);
                 if ui.add_enabled(self.text_page > 0, egui::Button::new("Previous page")).clicked() {
                     self.load_page(self.text_page - 1);
@@ -2417,6 +2566,92 @@ mod tests {
         }).unwrap_or_else(|| panic!("Missing control {label}"));
         draw(viewer, vec![Event::PointerMoved(point), mouse_button(point, true)]);
         draw(viewer, vec![mouse_button(point, false)])
+    }
+
+    #[test]
+    fn lister_menus_keep_the_wlx_window_visible_and_clip_only_the_popup() {
+        use crate::plugins::lister::tests::{Parent, fixture};
+        use windows::Win32::Foundation::{LPARAM, POINT, RECT, WPARAM};
+        use windows::Win32::Graphics::Gdi::{
+            CreateRectRgn, DeleteObject, GetWindowRgn, MapWindowPoints, PtInRegion, RGN_ERROR,
+        };
+        use windows::Win32::UI::WindowsAndMessaging::{
+            GWL_STYLE, GetClientRect, GetWindowLongW, PM_REMOVE, PeekMessageW, PostMessageW,
+            WM_KEYDOWN, WM_LBUTTONDOWN, WM_NULL, WS_VISIBLE,
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("sample.wlxtest");
+        std::fs::write(&path, "WLX fixture").unwrap();
+        let parent = Parent::new();
+        let mut viewer = Viewer::new(ViewportId::ROOT, path.clone(), ViewerFile::open(&path).unwrap(), Palette::light());
+        viewer.native_parent = Some(parent.0.0 as usize);
+        viewer.wlx.configure(&[fixture(dir.path())], &dir.path().join("test.ini"));
+        let ctx = egui::Context::default();
+        let scale = 1.5;
+        let screen = Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(640.0, 420.0));
+        let draw = |viewer: &mut Viewer, events| frame(viewer, &ctx, screen, scale, events);
+        draw(&mut viewer, vec![]);
+        let host = parent.container();
+        let mut origin = [POINT::default()];
+        let mut client = RECT::default();
+        unsafe {
+            MapWindowPoints(Some(host), Some(parent.0), &mut origin);
+            GetClientRect(host, &mut client).unwrap();
+        }
+        let viewport = Rect::from_min_size(
+            egui::pos2(origin[0].x as f32 / scale, origin[0].y as f32 / scale),
+            egui::vec2(client.right as f32 / scale, client.bottom as f32 / scale),
+        );
+        let region = unsafe { CreateRectRgn(0, 0, 0, 0) };
+        assert!(!region.is_invalid());
+        let native_message = |kind, key| {
+            let mut message = Default::default();
+            unsafe {
+                PostMessageW(Some(host), kind, WPARAM(key), LPARAM(0)).unwrap();
+                assert!(PeekMessageW(&mut message, Some(host), kind, kind, PM_REMOVE).as_bool());
+            }
+            message.message
+        };
+        for (menu, item) in [("Plugins", "Internal viewer"), ("File", "Open…"), ("Edit", "Find…"),
+            ("Options", "Binary (fixed width)"), ("Encoding", CODE_PAGES[0].1)] {
+            click_label(&mut viewer, &draw, menu);
+            let frame = draw(&mut viewer, vec![]);
+            let item_pos = frame.shapes.iter().find_map(|shape| match &shape.shape {
+                egui::Shape::Text(text) if text.galley.text() == item => Some(text.pos + text.galley.size() * 0.5),
+                _ => None,
+            }).unwrap_or_else(|| panic!("{menu} menu did not paint {item}"));
+            let layer = ctx.layer_id_at(item_pos).unwrap();
+            let popup = ctx.memory(|memory| memory.area_rect(layer.id)).unwrap();
+            let covered = popup.intersect(viewport);
+            assert!(covered.is_positive(), "{menu} menu must overlap the WLX window");
+            let point = covered.center();
+            let x = (point.x * scale).round() as i32 - origin[0].x;
+            let y = (point.y * scale).round() as i32 - origin[0].y;
+            unsafe {
+                assert_ne!(GetWindowLongW(host, GWL_STYLE) as u32 & WS_VISIBLE.0, 0, "{menu} hid WLX");
+                assert_ne!(GetWindowRgn(host, region), RGN_ERROR, "{menu} did not clip WLX");
+                assert!(!PtInRegion(region, x, y).as_bool(), "{menu} is covered by WLX");
+                assert!(PtInRegion(region, client.right - 2, client.bottom - 2).as_bool(), "{menu} clipped the entire viewer");
+            }
+            if menu == "Plugins" {
+                assert_eq!(native_message(WM_LBUTTONDOWN, 0), WM_NULL, "Click on WLX should dismiss the menu");
+                draw(&mut viewer, vec![]);
+            } else if menu == "File" {
+                assert_eq!(native_message(WM_KEYDOWN, 0x1B), WM_NULL, "WLX should forward Escape");
+                draw(&mut viewer, vec![]);
+            } else {
+                draw(&mut viewer, key_press(Key::Escape, Modifiers::NONE));
+            }
+            assert!(!egui::Popup::is_any_open(&ctx), "{menu} stayed open");
+            draw(&mut viewer, vec![]);
+            assert_eq!(unsafe { GetWindowRgn(host, region) }, RGN_ERROR, "{menu} left a hole in the viewer");
+            assert_eq!(viewer.wlx.active(), Some(0));
+            assert_eq!(parent.container(), host);
+        }
+        assert_eq!(native_message(WM_LBUTTONDOWN, 0), WM_LBUTTONDOWN, "WLX should receive clicks again");
+        assert!(viewer.wlx.take_input().is_none());
+        unsafe { let _ = DeleteObject(region.into()); }
     }
 
     #[test]

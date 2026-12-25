@@ -2355,6 +2355,7 @@ pub(crate) fn refresh_quick_preview(app: &mut App, ctx: &egui::Context) -> Optio
     let source = app.source_at(side, tab.cursor);
     let Some((mut source, entry)) = source.zip(entry) else {
         app.preview = None;
+        app.panel_preview.reset();
         return None;
     };
     if let Some(crate::win::wsl::WslLink::File(path) | crate::win::wsl::WslLink::Directory(path)) = entry.wsl_link.as_deref() {
@@ -2362,7 +2363,8 @@ pub(crate) fn refresh_quick_preview(app: &mut App, ctx: &egui::Context) -> Optio
     }
     let name = entry.name.clone();
     if app.preview.as_ref().is_none_or(|preview| !preview.is_current(&source, entry.modified)) {
-        app.preview = Some(crate::quick_preview::QuickPreview::start(ctx, source, entry, tab.ignored.clone()));
+        let native = crate::plugins::lister::enabled(&app.cfg.plugins).next().is_some();
+        app.preview = Some(crate::quick_preview::QuickPreview::start(ctx, source, entry, tab.ignored.clone(), native));
         app.panel_preview.reset();
     }
     Some(name)
@@ -2375,6 +2377,15 @@ fn quick_view(app: &mut App, ui: &mut Ui, rect: Rect) {
         return;
     }
     let inner = rect.shrink(6.0);
+    if !app.quick_view_builtin && app.main_input_available() && app.drag.is_none() && !egui::Popup::is_any_open(ui.ctx()) && let Some(hwnd) = app.hwnd
+        && let Some(document) = app.preview.as_mut().and_then(crate::quick_preview::QuickPreview::native_document)
+    {
+        let host = &mut app.panel_preview.wlx;
+        host.configure(&app.cfg.plugins, &app.cfg.file);
+        if host.update(hwnd, inner, None, ui.ctx(), document, true, true) { return; }
+    } else {
+        app.panel_preview.wlx.hide();
+    }
     let font = font(app);
     match app.preview.as_mut().map(crate::quick_preview::QuickPreview::get) {
         Some(Preview::Text(t)) => {
@@ -6500,6 +6511,50 @@ mod tests {
             }
         }
         unsafe { CoUninitialize() };
+    }
+
+    #[test]
+    fn wlx_uses_the_registered_plugin_from_f3_and_quick_view() {
+        use crate::plugins::lister::tests::{Parent, fixture};
+        use std::time::{Duration, Instant};
+        let dir = tempfile::tempdir().unwrap();
+        let parent = Parent::new();
+        let plugin = fixture(dir.path());
+        std::fs::write(dir.path().join("한글.wlxtest"), "WLX sample").unwrap();
+        let (mut app, ctx) = test_app(dir.path(), ViewMode::Brief);
+        app.hwnd = Some(parent.0);
+        app.cfg.plugins = vec![plugin];
+        let index = app.atab().index_of("한글.wlxtest").unwrap();
+        app.atab_mut().set_cursor(index);
+        app.exec(&ctx, Cmd::View);
+        let lister_ctx = egui::Context::default();
+        let palette = app.pal.clone();
+        let viewer = app.viewers.first_mut().unwrap();
+        let mut frame = lister_ctx.run_ui(egui::RawInput::default(), |ui| {
+            assert!(viewer.show_root(ui, &palette, Some(parent.0)));
+        });
+        frame.textures_delta.clear();
+        assert_eq!(viewer.active_plugin(), Some(0));
+        app.viewers.clear();
+        app.exec(&ctx, Cmd::ViewInternal(false));
+        let viewer = app.viewers.first_mut().unwrap();
+        lister_ctx.run_ui(egui::RawInput::default(), |ui| {
+            assert!(viewer.show_root(ui, &palette, Some(parent.0)));
+        }).textures_delta.clear();
+        assert!(viewer.active_plugin().is_none());
+        app.viewers.clear();
+        app.exec(&ctx, Cmd::QuickView);
+        let limit = Instant::now() + Duration::from_secs(3);
+        while app.panel_preview.wlx.active().is_none() {
+            draw_frame(&mut app, &ctx, vec![]);
+            assert!(Instant::now() < limit, "Quick view did not open the registered WLX");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        app.exec(&ctx, Cmd::QuickView);
+        assert!(app.panel_preview.wlx.active().is_none());
+        app.exec(&ctx, Cmd::QuickViewBuiltin { separate: false });
+        draw_frame(&mut app, &ctx, vec![]);
+        assert!(app.quick_view && app.panel_preview.wlx.active().is_none());
     }
 
     #[test]

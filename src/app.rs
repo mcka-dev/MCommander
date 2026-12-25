@@ -321,6 +321,7 @@ pub struct App {
     sync_generation: u64,
     pub(crate) separate_preview: Option<crate::quick_preview::SeparateWindow>,
     pub(crate) panel_preview: crate::quick_preview::WindowState,
+    pub(crate) quick_view_builtin: bool,
     pub(crate) preview: Option<crate::quick_preview::QuickPreview>,
     pub panel_rects: [egui::Rect; 2],
     pub list_rects: [egui::Rect; 2],
@@ -507,6 +508,7 @@ impl App {
             sync_generation: 0,
             separate_preview: None,
             panel_preview: Default::default(),
+            quick_view_builtin: false,
             preview: None,
             panel_rects: [egui::Rect::NOTHING; 2],
             list_rects: [egui::Rect::NOTHING; 2],
@@ -1296,8 +1298,17 @@ impl App {
     }
 
     pub fn open_viewer(&mut self, path: PathBuf) {
+        self.open_viewer_with_mode(path, false);
+    }
+
+    pub(crate) fn open_viewer_with_mode(&mut self, path: PathBuf, builtin_only: bool) {
         match crate::viewer::ViewerFile::open(&path) {
-            Ok(file) => self.show_viewer_file(path, file, None),
+            Ok(file) => {
+                self.show_viewer_file(path, file, None);
+                if builtin_only && let Some(viewer) = self.viewers.last_mut() {
+                    viewer.use_builtin_only();
+                }
+            }
             Err(error) => self.viewer_open_error(path, error, None),
         }
     }
@@ -1313,6 +1324,7 @@ impl App {
         self.next_viewer += 1;
         let mut viewer = crate::viewer::ViewerWindow::open(id, path, file, &self.pal, self.cfg.lister_code_page);
         viewer.set_preferences(self.cfg.lister, self.cfg.lister_code_page);
+        viewer.set_plugins(&self.cfg.plugins, &self.cfg.file);
         self.viewers.push(viewer);
     }
 
@@ -2085,6 +2097,10 @@ impl App {
             return;
         }
         if self.handle_menu_input(ctx, raw_keys) {
+            return;
+        }
+        if self.quick_view && self.panel_preview.wlx.take_input().is_some() {
+            self.exec(ctx, Cmd::QuickView);
             return;
         }
         if self.quick_view && self.main_input_available() && crate::quick_preview::WindowState::focused(ctx) {
@@ -3831,13 +3847,35 @@ impl App {
             DriveMenuSource => self.exec(ctx, DriveMenu(side)),
             QuickView => {
                 self.quick_view = !self.quick_view;
-                if !self.quick_view && self.separate_preview.is_none() { self.preview = None; }
+                self.quick_view_builtin = false;
+                if !self.quick_view {
+                    self.panel_preview.reset();
+                    if self.separate_preview.is_none() { self.preview = None; }
+                }
+            }
+            QuickViewBuiltin { separate: false } => {
+                if self.quick_view && self.quick_view_builtin {
+                    self.exec(ctx, QuickView);
+                } else {
+                    self.quick_view = true;
+                    self.quick_view_builtin = true;
+                    self.panel_preview.reset();
+                }
             }
             QuickViewSeparate => {
                 if self.separate_preview.take().is_none() {
                     self.separate_preview = Some(Default::default());
                 } else if !self.quick_view {
                     self.preview = None;
+                }
+            }
+            QuickViewBuiltin { separate: true } => {
+                if self.separate_preview.as_ref().is_some_and(|view| view.builtin_only) {
+                    self.exec(ctx, QuickViewSeparate);
+                } else {
+                    let mut view = crate::quick_preview::SeparateWindow::default();
+                    view.builtin_only = true;
+                    self.separate_preview = Some(view);
                 }
             }
             QuickFilter => self.open_quick(Some(true), None),
@@ -3998,11 +4036,12 @@ impl App {
                     self.dialog = Some(Dialog::Tree(Box::new(tree)));
                 }
             }
-            ViewInternal(selected) => if selected { self.view_selected(); } else { self.view_current(); },
+            ViewInternal(selected) => if selected { self.view_selected(true); } else { self.view_current(true); },
+            ViewLister(selected) => if selected { self.view_selected(false); } else { self.view_current(false); },
             ViewExternal => self.view_external(),
             View if self.cfg.view_external_by_default => {
                 if self.atab().cursor_entry().is_some_and(|entry| entry.is_dir) {
-                    self.view_current();
+                    self.view_current(false);
                 } else {
                     self.view_external();
                 }
@@ -4010,9 +4049,9 @@ impl App {
             ViewOtherViewer if !self.cfg.view_external_by_default => self.view_external(),
             View | ViewAlternate | ViewOtherViewer => {
                 if self.cfg.view_selected != (cmd == ViewAlternate) {
-                    self.view_selected();
+                    self.view_selected(false);
                 } else {
-                    self.view_current();
+                    self.view_current(false);
                 }
             }
             RunFileAction { command, paths } => self.run_file_action(&command, &paths),
@@ -5391,24 +5430,25 @@ impl App {
         }
     }
 
-    fn view_selected(&mut self) {
+    fn view_selected(&mut self, builtin_only: bool) {
         let tab = self.atab();
         let files: Vec<_> = tab.entries.iter().enumerate().filter(|(_, entry)| entry.selected && !entry.is_dir && !entry.is_parent)
             .filter_map(|(index, _)| self.source_at(self.active, index)).collect();
         if files.is_empty() {
-            self.view_current();
+            self.view_current(builtin_only);
         } else {
-            self.view_sources(files);
+            self.view_sources(files, builtin_only);
         }
     }
 
-    fn view_sources(&mut self, files: Vec<Source>) {
+    fn view_sources(&mut self, files: Vec<Source>, builtin_only: bool) {
         if files.iter().any(|source| !matches!(source, Source::Fs(_))) {
             let id = self.next_viewer;
             self.next_viewer += 1;
             match crate::viewer::ViewerWindow::open_provider_sequence(&self.ctx_clone(), id, files, &self.pal, self.cfg.lister_code_page) {
                 Ok(mut window) => {
                     window.set_preferences(self.cfg.lister, self.cfg.lister_code_page);
+                    if builtin_only { window.use_builtin_only(); }
                     self.viewers.push(window);
                 }
                 Err(error) => self.error(error.to_string()),
@@ -5420,7 +5460,7 @@ impl App {
         }).collect();
         let Some(first) = sequence.first().cloned() else { return };
         let count = self.viewers.len();
-        self.open_viewer(first);
+        self.open_viewer_with_mode(first, builtin_only);
         if self.viewers.len() > count {
             self.viewers.last_mut().unwrap().set_file_sequence(sequence);
         }
@@ -5447,14 +5487,14 @@ impl App {
         }
     }
 
-    fn view_current(&mut self) {
+    fn view_current(&mut self, builtin_only: bool) {
         let side = self.active;
         let c = self.atab().cursor;
         let Some(entry) = self.atab().entries.get(c).cloned() else { return };
         if let Some(link) = entry.wsl_link.as_deref() {
             use win::wsl::WslLink;
             match link {
-                WslLink::File(path) => self.open_viewer(path.clone()),
+                WslLink::File(path) => self.open_viewer_with_mode(path.clone(), builtin_only),
                 WslLink::Unavailable => self.wsl_link_unavailable(&entry.name),
                 WslLink::Directory(_) => {}
             }
@@ -5467,19 +5507,19 @@ impl App {
             return;
         }
         if let Some(source) = self.source_at(side, c) {
-            self.view_source(source);
+            self.view_source(source, builtin_only);
         }
     }
 
-    fn view_source(&mut self, source: Source) {
+    fn view_source(&mut self, source: Source, builtin_only: bool) {
         match source {
-            Source::Fs(path) => self.open_viewer(path),
+            Source::Fs(path) => self.open_viewer_with_mode(path, builtin_only),
             Source::Archive { archive, inner, .. } => {
                 if let Some(path) = self.extract_for_open(&archive, &inner) {
-                    self.open_viewer(path);
+                    self.open_viewer_with_mode(path, builtin_only);
                 }
             }
-            Source::Remote { .. } => self.fetch_source(source, "view"),
+            Source::Remote { .. } => self.fetch_source(source, if builtin_only { "builtin view" } else { "view" }),
         }
     }
 
@@ -6231,14 +6271,14 @@ impl App {
             if selected.is_empty() {
                 selected.extend(first);
             }
-            self.view_sources(selected);
+            self.view_sources(selected, false);
         } else if let Some(source) = first.or_else(|| files.next()) {
             if key == Cmd::Edit {
                 self.edit_source(source);
             } else if self.cfg.view_external_by_default {
                 self.view_external_source(source);
             } else {
-                self.view_source(source);
+                self.view_source(source, false);
             }
         }
     }
@@ -6775,6 +6815,9 @@ impl eframe::App for App {
                 tab.update_selected_visibility();
             }
         }
+        if !self.quick_view || self.dialog.is_some() || self.popup.is_some() {
+            self.panel_preview.wlx.hide();
+        }
         self.bar_hits.clear();
         self.drop_target = None;
         if self.standalone.is_none() { crate::ui::draw(self, ui); }
@@ -6784,7 +6827,7 @@ impl eframe::App for App {
         }
         if self.separate_preview.is_some() {
             let name = crate::ui::refresh_quick_preview(self, &ctx);
-            if !self.separate_preview.as_ref().unwrap().show(&ctx, name.as_deref().unwrap_or("Quick View"), self.preview.as_mut()) {
+            if !self.separate_preview.as_ref().unwrap().show(&ctx, name.as_deref().unwrap_or("Quick View"), self.preview.as_mut(), &self.cfg.plugins, &self.cfg.file) {
                 self.separate_preview = None;
                 if !self.quick_view { self.preview = None; }
             }
@@ -6795,7 +6838,7 @@ impl eframe::App for App {
         // Viewer windows.
         let pal = self.pal.clone();
         let root_lister = self.standalone == Some(Standalone::Lister);
-        self.viewers.retain_mut(|v| if root_lister { v.show_root(ui, &pal) } else { v.show(&ctx, &pal) });
+        self.viewers.retain_mut(|v| if root_lister { v.show_root(ui, &pal, self.hwnd) } else { v.show(&ctx, &pal) });
         if let Some(code_page) = self.viewers.iter().filter_map(|v| v.take_encoding_change()).last() {
             self.cfg.lister_code_page = code_page;
             self.save_config();
