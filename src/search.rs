@@ -1,6 +1,7 @@
 //! Find files (Alt+F7): a separate window that searches on a background thread.
 
 mod criteria;
+mod directory;
 mod duplicates;
 mod archive_files;
 pub(crate) use archive_files::Hit as ArchiveHit;
@@ -1112,9 +1113,18 @@ fn walk_search(roots: &[PathBuf], q: &Query, cancel: &AtomicBool, scanned: &Atom
         let es = find_es().ok_or("Everything's es.exe was not found: put it in PATH or next to MCommander (voidtools.com/downloads).")?;
         return run_everything(&es, roots, q, search, matcher.as_ref(), cancel, scanned, &mut emit);
     }
+    enum Visit {
+        Enter {
+            path: PathBuf,
+            depth: usize,
+            link: bool,
+        },
+        Leave(directory::Identity),
+    }
     let mut batch = Vec::new();
     let mut last_emit = std::time::Instant::now();
     let mut stack = Vec::new();
+    let mut ancestors = std::collections::HashSet::new();
     let mut root_error = None;
     let mut report = |path: PathBuf| {
         batch.push(path);
@@ -1154,7 +1164,7 @@ fn walk_search(roots: &[PathBuf], q: &Query, cancel: &AtomicBool, scanned: &Atom
                     continue;
                 }
             };
-            if !meta.is_dir() {
+            if !meta.is_dir() && !directory::is_directory_link(&meta) {
                 scanned.fetch_add(1, Ordering::Relaxed);
                 if meta.is_file() && meta.file_attributes() & crate::format::ATTR_REPARSE == 0 {
                     archive_candidate(root);
@@ -1165,11 +1175,29 @@ fn walk_search(roots: &[PathBuf], q: &Query, cancel: &AtomicBool, scanned: &Atom
                 continue;
             }
         }
-        stack.push((root.clone(), 0));
+        stack.push(Visit::Enter {
+            path: root.clone(),
+            depth: 0,
+            link: false,
+        });
     }
-    while let Some((dir, depth)) = stack.pop() {
+    while let Some(visit) = stack.pop() {
         if cancel.load(Ordering::Relaxed) {
             break;
+        }
+        let (dir, depth, link) = match visit {
+            Visit::Enter { path, depth, link } => (path, depth, link),
+            Visit::Leave(id) => {
+                ancestors.remove(&id);
+                continue;
+            }
+        };
+        let identity = directory::Identity::read(&dir);
+        // Only ancestors matter. A sibling link can expose the same directory under a different path.
+        if identity.as_ref().is_some_and(|id| ancestors.contains(id))
+            || link && identity.is_none()
+        {
+            continue;
         }
         let rd = match std::fs::read_dir(&dir) {
             Ok(rd) => rd,
@@ -1180,6 +1208,10 @@ fn walk_search(roots: &[PathBuf], q: &Query, cancel: &AtomicBool, scanned: &Atom
                 continue;
             }
         };
+        if let Some(id) = identity {
+            ancestors.insert(id.clone());
+            stack.push(Visit::Leave(id));
+        }
         for e in rd.flatten() {
             if cancel.load(Ordering::Relaxed) {
                 break;
@@ -1191,8 +1223,21 @@ fn walk_search(roots: &[PathBuf], q: &Query, cancel: &AtomicBool, scanned: &Atom
                 continue;
             }
             let path = e.path();
-            if meta.is_dir() && q.depth.is_none_or(|limit| depth < limit) && attrs & crate::format::ATTR_REPARSE == 0 {
-                stack.push((path.clone(), depth + 1));
+            let link = directory::is_directory_link(&meta);
+            let meta = if link {
+                match path.metadata() {
+                    Ok(target) if target.is_dir() => target,
+                    _ => continue,
+                }
+            } else {
+                meta
+            };
+            if meta.is_dir() && q.depth.is_none_or(|limit| depth < limit) {
+                stack.push(Visit::Enter {
+                    path: path.clone(),
+                    depth: depth + 1,
+                    link,
+                });
             }
             if meta.is_file() && attrs & crate::format::ATTR_REPARSE == 0 {
                 archive_candidate(&path);
@@ -1714,6 +1759,165 @@ mod tests {
         assert_eq!(run(Some(1)), [root.join("A1.txt"), selected.join("A2.txt"), sub.join("a3.TXT")]);
         assert_eq!(run(None).len(), 4);
         assert!(Criteria { pattern: "(".into(), name_regex: true, ..Default::default() }.query().is_err());
+    }
+
+    fn make_search_junction(link: &Path, destination: &Path) {
+        let output = std::process::Command::new("cmd.exe")
+            .args(["/C", "mklink", "/J"])
+            .arg(link)
+            .arg(destination)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "Cannot create junction {}: {}",
+            link.display(),
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    #[test]
+    fn filesystem_search_follows_ntfs_junctions_without_looping() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("search");
+        let target = dir.path().join("Отдельный каталог");
+        std::fs::create_dir(&root).unwrap();
+        std::fs::create_dir_all(target.join("child")).unwrap();
+        std::fs::write(root.join("local.txt"), "local").unwrap();
+        std::fs::write(target.join("mounted.txt"), "target").unwrap();
+        std::fs::write(target.join("child").join("deep.txt"), "target child").unwrap();
+        let mounted = root.join("mounted");
+        let alias = root.join("second alias");
+        for (link, destination) in [
+            (mounted.clone(), &target),
+            (alias.clone(), &target),
+            (target.join("back"), &root),
+        ] {
+            make_search_junction(&link, destination);
+        }
+
+        let run = |roots: &[PathBuf], depth, selection| {
+            let mut query = Criteria {
+                pattern: "*.txt".into(),
+                include_dirs: false,
+                depth,
+                ..Default::default()
+            }
+            .query()
+            .unwrap();
+            query.selection = selection;
+            let mut results = Vec::new();
+            run_search(roots, &query, &AtomicBool::new(false), &AtomicU64::default(), |batch| {
+                results.extend(batch);
+            }).unwrap();
+            results.sort();
+            results
+        };
+        assert_eq!(run(std::slice::from_ref(&root), Some(0), false), [root.join("local.txt")]);
+        let mut shallow = [root.join("local.txt"), mounted.join("mounted.txt"), alias.join("mounted.txt")];
+        shallow.sort();
+        assert_eq!(run(std::slice::from_ref(&root), Some(1), false), shallow);
+        let mut expected = [
+            root.join("local.txt"),
+            mounted.join("mounted.txt"),
+            mounted.join("child").join("deep.txt"),
+            alias.join("mounted.txt"),
+            alias.join("child").join("deep.txt"),
+        ];
+        expected.sort();
+        assert_eq!(run(std::slice::from_ref(&root), None, false), expected);
+        assert_eq!(run(std::slice::from_ref(&mounted), Some(0), true), [mounted.join("mounted.txt")]);
+    }
+
+    #[test]
+    fn find_files_searches_content_through_a_junction_with_a_broken_sibling() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("search");
+        let target = dir.path().join("target");
+        let missing = dir.path().join("missing");
+        for folder in [&root, &target, &missing] {
+            std::fs::create_dir(folder).unwrap();
+        }
+        std::fs::write(target.join("match.txt"), "find this marker").unwrap();
+        std::fs::write(target.join("other.txt"), "different content").unwrap();
+        let mounted = root.join("mounted");
+        make_search_junction(&mounted, &target);
+        make_search_junction(&root.join("broken"), &missing);
+        std::fs::remove_dir(&missing).unwrap();
+
+        let ctx = egui::Context::default();
+        let mut search = SearchWindow::new(Location::fs(&root), Vec::new(), Palette::light());
+        search.criteria.pattern = "*.txt".into();
+        search.criteria.use_text = true;
+        search.criteria.text = "find this marker".into();
+        search.launch_search(&ctx);
+        assert!(search.running.is_some(), "{}", search.status);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while search.running.is_some() && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+            search.poll();
+        }
+        assert!(search.running.is_none(), "Search did not finish");
+        assert_eq!(search.results, [mounted.join("match.txt")]);
+    }
+
+    #[test]
+    #[ignore = "set MCOMMANDER_TEST_NTFS_MOUNT_FILE to an existing file under an NTFS volume mounted in a folder"]
+    fn filesystem_search_finds_a_file_on_a_mounted_ntfs_volume() {
+        use std::{ffi::OsString, os::windows::ffi::OsStringExt};
+        use windows::Win32::Storage::FileSystem::{
+            GetVolumeInformationW, GetVolumeNameForVolumeMountPointW, GetVolumePathNameW,
+        };
+        use windows::core::PCWSTR;
+
+        fn volume_root(path: &Path) -> PathBuf {
+            let path = crate::win::wide_path(path);
+            let mut root = vec![0; 32_768];
+            unsafe { GetVolumePathNameW(PCWSTR(path.as_ptr()), &mut root).unwrap(); }
+            let length = root.iter().position(|&word| word == 0).unwrap();
+            PathBuf::from(OsString::from_wide(&root[..length]))
+        }
+
+        fn volume_guid(root: &Path) -> [u16; 50] {
+            let root = crate::win::wide_path(root);
+            let mut guid = [0; 50];
+            unsafe { GetVolumeNameForVolumeMountPointW(PCWSTR(root.as_ptr()), &mut guid).unwrap(); }
+            guid
+        }
+
+        let file = PathBuf::from(std::env::var_os("MCOMMANDER_TEST_NTFS_MOUNT_FILE")
+            .expect("Set MCOMMANDER_TEST_NTFS_MOUNT_FILE to a file on a mounted NTFS volume"));
+        assert!(file.is_absolute() && file.is_file(), "The fixture must be an existing absolute file path");
+        let mount = volume_root(&file);
+        let root = mount.parent().expect("The volume must be mounted in a folder");
+        assert_ne!(volume_guid(&mount), volume_guid(&volume_root(root)));
+        let mount_path = crate::win::wide_path(&mount);
+        let mut filesystem = [0; 16];
+        unsafe {
+            GetVolumeInformationW(PCWSTR(mount_path.as_ptr()), None, None, None, None, Some(&mut filesystem)).unwrap();
+        }
+        assert!(filesystem.starts_with(&[b'N' as u16, b'T' as u16, b'F' as u16, b'S' as u16, 0]));
+        let relative = file.strip_prefix(&mount).expect("Pass the file's path through the mount folder");
+        let depth = relative.components().count();
+        let file_name = file.file_name().unwrap().to_string_lossy();
+        let criteria = Criteria {
+            pattern: format!("^{}$", regex::escape(&file_name)),
+            name_regex: true,
+            include_dirs: false,
+            include_hidden: true,
+            ..Default::default()
+        };
+        let from_parent = |depth| {
+            let mut query = criteria.query().unwrap();
+            query.depth = Some(depth);
+            let mut found = false;
+            run_search(&[root.to_owned()], &query, &AtomicBool::new(false), &AtomicU64::default(), |batch| {
+                found |= batch.contains(&file);
+            }).unwrap();
+            found
+        };
+        assert!(from_parent(depth), "Search should return the path through the mount folder");
+        assert!(!from_parent(depth - 1), "The depth limit should also apply across volumes");
     }
 
     #[test]
