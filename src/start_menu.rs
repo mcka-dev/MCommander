@@ -1,4 +1,4 @@
-use crate::{app::PopupItem, buttonbar::BarButton, commands::Cmd, ini::Ini, shortcuts::ShortcutKey};
+use crate::{app::PopupItem, buttonbar::BarButton, commands::Cmd, ini::Ini, params::{WORKING_DIR, WSL_WORKING_DIR}, shortcuts::ShortcutKey};
 use std::{io::{self, Write}, path::Path};
 
 mod editor;
@@ -7,6 +7,11 @@ pub(crate) use editor::Editor;
 const MAX_ROWS: usize = 999;
 const MAX_DEPTH: usize = 31;
 const DEFAULTS_APPLIED: &str = "MCommanderStartMenu";
+const MENU_VERSION: u32 = 2;
+const WSL_TITLE: &str = "Windows Subsystem for Linux";
+const EXPLORER_TITLE: &str = "Explorer Here";
+const WSL_PROGRAM: &str = r"%SystemRoot%\System32\wsl.exe";
+const EXPLORER_PROGRAM: &str = r"%SystemRoot%\explorer.exe";
 
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) enum Entry {
@@ -28,9 +33,9 @@ fn defaults() -> Vec<Entry> {
     [
         ("Command Prompt", "cmd.exe", ""),
         ("PowerShell", "powershell.exe", ""),
-        ("Windows Subsystem for Linux", "cm_OpenWsl", ""),
+        (WSL_TITLE, WSL_PROGRAM, WSL_WORKING_DIR),
         ("Visual Studio Code Here", "code", "."),
-        ("Explorer Here", "cm_ExplorerHere", ""),
+        (EXPLORER_TITLE, EXPLORER_PROGRAM, WORKING_DIR),
         ("Notepad", "notepad.exe", ""),
     ].into_iter().map(|(title, cmd, params)| {
         Entry::Run(title.into(), BarButton { params: params.into(), ..BarButton::command(cmd) }, String::new())
@@ -75,8 +80,12 @@ fn read_entries(ini: &Ini) -> Vec<Entry> {
         }
     }
     while branch.len() > 1 { close_folder(&mut branch); }
-    let entries = branch.pop().unwrap().1;
-    if section.get(DEFAULTS_APPLIED).is_some() { return entries; }
+    let mut entries = branch.pop().unwrap().1;
+    let version = section.get(DEFAULTS_APPLIED);
+    if version.and_then(|number| number.parse::<u32>().ok()).unwrap_or(0) < MENU_VERSION {
+        migrate_builtin_launchers(&mut entries);
+    }
+    if version.is_some() { return entries; }
     let mut merged = defaults();
     merged.retain(|entry| match entry {
         Entry::Run(title, button, _) => !same_default(&entries, title, button),
@@ -84,6 +93,25 @@ fn read_entries(ini: &Ini) -> Vec<Entry> {
     });
     merged.extend(entries);
     merged
+}
+
+fn migrate_builtin_launchers(entries: &mut [Entry]) {
+    for entry in entries {
+        match entry {
+            Entry::Run(title, button, _) if button.params.is_empty() && button.path.is_empty() => {
+                let title = plain_title(title);
+                let (program, params) = if title.eq_ignore_ascii_case(WSL_TITLE) && button.cmd.eq_ignore_ascii_case("cm_OpenWsl") {
+                    (WSL_PROGRAM, WSL_WORKING_DIR)
+                } else if title.eq_ignore_ascii_case(EXPLORER_TITLE) && button.cmd.eq_ignore_ascii_case("cm_ExplorerHere") {
+                    (EXPLORER_PROGRAM, WORKING_DIR)
+                } else { continue };
+                button.cmd = program.into();
+                button.params = params.into();
+            }
+            Entry::Folder(_, entries) => migrate_builtin_launchers(entries),
+            _ => {}
+        }
+    }
 }
 
 fn close_folder(stack: &mut Vec<(String, Vec<Entry>)>) {
@@ -174,7 +202,12 @@ impl Menu {
     }
 }
 
-fn is_wsl(button: &BarButton) -> bool { button.cmd.trim().eq_ignore_ascii_case("cm_OpenWsl") }
+fn is_wsl(button: &BarButton) -> bool {
+    if button.cmd.trim().eq_ignore_ascii_case("cm_OpenWsl") { return true; }
+    if !button.params.split_whitespace().any(|arg| arg == WSL_WORKING_DIR) { return false; }
+    let (program, _) = crate::app::split_program(button.cmd.trim().trim_start_matches('*').trim_start());
+    Path::new(&program).file_name().is_some_and(|name| name.eq_ignore_ascii_case("wsl.exe") || name.eq_ignore_ascii_case("wsl"))
+}
 
 fn run(button: &BarButton) -> Cmd { Cmd::RunButton { button: Box::new(button.clone()), dropped: Vec::new() } }
 
@@ -250,7 +283,7 @@ fn owned_key(key: &str) -> bool {
 
 fn merge_rows(text: &str, entries: &[Entry]) -> String {
     let mut ini = Ini::default();
-    ini.set("user", DEFAULTS_APPLIED, 1);
+    ini.set("user", DEFAULTS_APPLIED, MENU_VERSION);
     let mut index = 1;
     write_rows(entries, &mut ini, &mut index);
     let rows = ini.to_string();
@@ -296,6 +329,29 @@ pub(crate) fn save_snapshot(path: &Path, original: &[u8], text: &str) -> io::Res
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn legacy_builtin_launchers_upgrade_to_system_programs_without_overwriting_custom_commands() {
+        let legacy = Ini::parse(concat!(
+            "[user]\nMCommanderStartMenu=1\nmenu1=-Tools\n",
+            "menu2=Explorer Here\ncmd2=cm_ExplorerHere\nkey2=Ctrl+Shift+K\nbutton2=shell32.dll,1\n",
+            "menu3=Windows Subsystem for Linux\ncmd3=cm_OpenWsl\nmenu4=--\n",
+            "menu5=Explorer Here\ncmd5=cm_ExplorerHere\npath5=D:\\Custom\n",
+        ));
+        let entries = read_entries(&legacy);
+        assert_eq!(entries.len(), 2);
+        let Some(Entry::Run(_, explorer, key)) = entry_at(&entries, &[0, 0]) else { panic!("expected Explorer"); };
+        assert_eq!((explorer.cmd.as_str(), explorer.params.as_str()), (EXPLORER_PROGRAM, WORKING_DIR));
+        assert_eq!((explorer.icon.as_str(), key.as_str()), ("shell32.dll,1", "Ctrl+Shift+K"));
+        let Some(Entry::Run(_, wsl, _)) = entry_at(&entries, &[0, 1]) else { panic!("expected WSL"); };
+        assert_eq!((wsl.cmd.as_str(), wsl.params.as_str()), (WSL_PROGRAM, WSL_WORKING_DIR));
+        assert!(is_wsl(wsl));
+        assert!(matches!(&entries[1], Entry::Run(_, custom, _) if custom.cmd == "cm_ExplorerHere" && custom.path == r"D:\Custom"));
+
+        let explicitly_internal = Ini::parse("[user]\nMCommanderStartMenu=2\nmenu1=Explorer Here\ncmd1=cm_ExplorerHere\n");
+        assert!(matches!(&read_entries(&explicitly_internal)[0], Entry::Run(_, button, _) if button.cmd == "cm_ExplorerHere"));
+        assert_eq!(read_entries(&Ini::parse(&merge_rows("", &entries))), entries);
+    }
 
     #[test]
     fn legacy_defaults_are_merged_once_and_saving_preserves_other_user_data() {

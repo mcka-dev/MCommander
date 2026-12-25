@@ -200,10 +200,7 @@ impl App {
                 }
                 let (extra, list_file, ask) = if dropped.is_empty() {
                     let context = self.param_context();
-                    let e = match alias {
-                        Some(raw) => crate::params::expand_with_alias(&b.params, &context, Some(raw)),
-                        None => crate::params::expand(&b.params, &context),
-                    };
+                    let e = crate::params::expand_for_launch(&b.params, &context, alias, dir.as_deref());
                     (e.args, e.list_file, e.ask)
                 } else {
                     // Dropped files replace the parameters, as in TC.

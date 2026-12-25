@@ -5621,7 +5621,7 @@ mod tests {
         let (mut app, ctx) = test_app(dir.path(), ViewMode::Brief);
         app.open_main_menu(6);
         let items = &app.popup.as_ref().unwrap().items;
-        let wsl = items.iter().find(|item| matches!(&item.cmd, Some(Cmd::RunButton { button, .. }) if button.cmd == "cm_OpenWsl"));
+        let wsl = items.iter().find(|item| matches!(&item.cmd, Some(Cmd::RunButton { button, .. }) if button.params == crate::params::WSL_WORKING_DIR));
         assert_eq!(wsl.map(|item| item.label.as_str()), crate::win::wsl::launcher().map(|_| "Windows Subsystem for Linux"));
         app.popup = None;
         app.exec(&ctx, Cmd::ConfigureStartMenu);
@@ -5631,6 +5631,28 @@ mod tests {
         render(&mut app);
         let frame = render(&mut app);
         dialog_label(&frame, "Windows Subsystem for Linux");
+    }
+
+    #[test]
+    fn start_explorer_launch_uses_the_system_program_and_the_configured_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        let start = dir.path().join("Другая папка");
+        std::fs::create_dir(&start).unwrap();
+        let (mut app, ctx) = test_app(dir.path(), ViewMode::Brief);
+        app.open_main_menu(6);
+        let popup = app.popup.take().unwrap();
+        let action = popup.items.into_iter().find(|item| item.label == "Explorer Here").unwrap().cmd;
+        let Some(Cmd::RunButton { mut button, dropped }) = action else { panic!("expected a program launcher"); };
+        assert_eq!(button.params, crate::params::WORKING_DIR);
+        button.params.insert_str(0, "? ");
+        button.path = start.to_string_lossy().into_owned();
+        button.iconic = -1;
+        app.exec(&ctx, Cmd::RunButton { button, dropped });
+        let Some(crate::dialogs::Dialog::RunParams(run)) = &app.dialog else { panic!("expected the parameter prompt"); };
+        assert_eq!(run.program, format!(r"{}\explorer.exe", std::env::var("SystemRoot").unwrap()));
+        assert_eq!(run.dir.as_deref(), Some(start.as_path()));
+        assert_eq!(run.args, format!("\"{}\"", start.display()));
+        assert_eq!(run.show, 3);
     }
 
     #[test]

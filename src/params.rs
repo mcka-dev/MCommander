@@ -5,6 +5,9 @@
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
+pub(crate) const WORKING_DIR: &str = "%{cwd}";
+pub(crate) const WSL_WORKING_DIR: &str = "%{wsl-cwd}";
+
 /// What a panel shows, as far as the placeholders need it.
 #[derive(Clone, Debug, Default)]
 pub struct PanelInfo {
@@ -53,12 +56,12 @@ enum ListKind {
     Utf16,
 }
 
-/// Expands the placeholders of a parameter string.
-pub fn expand(template: &str, ctx: &Context) -> Expanded {
-    expand_with_alias(template, ctx, None)
+/// Expands placeholders without a launch directory.
+pub(crate) fn expand_with_alias(template: &str, ctx: &Context, alias: Option<&str>) -> Expanded {
+    expand_for_launch(template, ctx, alias, None)
 }
 
-pub(crate) fn expand_with_alias(template: &str, ctx: &Context, alias: Option<&str>) -> Expanded {
+pub(crate) fn expand_for_launch(template: &str, ctx: &Context, alias: Option<&str>, working_dir: Option<&Path>) -> Expanded {
     let mut t = template.trim_start();
     let ask = t.starts_with('?');
     if ask {
@@ -86,6 +89,7 @@ pub(crate) fn expand_with_alias(template: &str, ctx: &Context, alias: Option<&st
         left_right: false,
         list_file: None,
         alias,
+        working_dir,
     };
     let mut out = String::new();
     let mut word = String::new();
@@ -116,6 +120,7 @@ struct State<'a> {
     left_right: bool,
     list_file: Option<PathBuf>,
     alias: Option<&'a str>,
+    working_dir: Option<&'a Path>,
 }
 
 /// One expanded piece of a word.
@@ -140,6 +145,16 @@ impl State<'_> {
     fn word(&mut self, w: &str) -> String {
         if w.is_empty() {
             return String::new();
+        }
+        if matches!(w, WORKING_DIR | WSL_WORKING_DIR) {
+            let absolute = self.working_dir.filter(|dir| !dir.is_absolute()).and_then(|dir| std::path::absolute(dir).ok());
+            let dir = absolute.as_deref().or(self.working_dir);
+            return if w == WORKING_DIR {
+                dir.map(|path| quote_if_needed(path.to_string_lossy().into_owned())).unwrap_or_default()
+            } else {
+                crate::win::wsl::directory_args(dir).into_iter()
+                    .map(|arg| quote_if_needed(arg.to_string_lossy().into_owned())).collect::<Vec<_>>().join(" ")
+            };
         }
         if let Some(inner) = w.strip_prefix('"').and_then(|value| value.strip_suffix('"'))
             && let Some(expanded) = self.quoted_selection(inner)
@@ -596,6 +611,10 @@ fn substring(s: &str, start: i64, len: Option<i64>) -> String {
 mod tests {
     use super::*;
 
+    fn expand(template: &str, context: &Context) -> Expanded {
+        expand_with_alias(template, context, None)
+    }
+
     fn ctx() -> Context {
         Context {
             source: PanelInfo {
@@ -679,6 +698,25 @@ mod tests {
         assert!(e.ask);
         assert_eq!(e.args, r#"-v "read me.txt""#);
         assert_eq!(x("%|OS|"), std::env::var("OS").unwrap_or_default());
+    }
+
+    #[test]
+    fn launch_directory_placeholders_keep_windows_and_wsl_paths_as_single_arguments() {
+        let context = ctx();
+        let windows = Path::new(r"D:\Проекты с пробелами\");
+        let explorer = expand_for_launch("? %{cwd}", &context, None, Some(windows));
+        assert!(explorer.ask);
+        assert_eq!(explorer.args, r#""D:\Проекты с пробелами\\""#);
+        let wsl = expand_for_launch("%{wsl-cwd} --exec pwd", &context, None, Some(windows));
+        assert_eq!(wsl.args, r#"--cd "D:\Проекты с пробелами\\" --exec pwd"#);
+
+        for dir in [r"\\wsl.localhost\Ubuntu Test\home\Проект 1", r"\\wsl$\Ubuntu Test\home\Проект 1"] {
+            let wsl = expand_for_launch(WSL_WORKING_DIR, &context, None, Some(Path::new(dir)));
+            assert_eq!(wsl.args, r#"--distribution "Ubuntu Test" --cd "/home/Проект 1""#);
+        }
+        assert_eq!(expand_for_launch(WSL_WORKING_DIR, &context, None, None).args, "--cd ~");
+        assert!(expand_for_launch(WORKING_DIR, &context, None, None).args.is_empty());
+        assert_eq!(expand_for_launch("%%{cwd} %1", &context, None, Some(windows)).args, "%{cwd} %1");
     }
 
     #[test]

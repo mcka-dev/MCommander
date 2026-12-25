@@ -291,19 +291,23 @@ fn linux_path(path: &str) -> String {
     format!("/{}", path.replace('\\', "/"))
 }
 
-fn command(executable: &Path, dir: Option<&Path>) -> Command {
-    let mut command = Command::new(executable);
+pub(crate) fn directory_args(dir: Option<&Path>) -> Vec<OsString> {
     if let Some(dir) = dir {
         let text = dir.to_string_lossy();
         if let Some((_, distro, path)) = unc_location(&text) {
-            command.args(["--distribution", distro, "--cd"]).arg(linux_path(path));
+            vec!["--distribution".into(), distro.into(), "--cd".into(), linux_path(path).into()]
         } else {
             // WSL translates Windows paths using the distribution's mount configuration.
-            command.arg("--cd").arg(dir);
+            vec!["--cd".into(), dir.as_os_str().to_owned()]
         }
     } else {
-        command.args(["--cd", "~"]);
+        vec!["--cd".into(), "~".into()]
     }
+}
+
+fn command(executable: &Path, dir: Option<&Path>) -> Command {
+    let mut command = Command::new(executable);
+    command.args(directory_args(dir));
     command
 }
 
