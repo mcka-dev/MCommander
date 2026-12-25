@@ -116,6 +116,7 @@ impl Editor {
                 ui.label("Drag near the middle of a submenu to move an item into it. Use Shift+Up or Shift+Down to reorder with the keyboard.");
                 ui.label("Use & before a letter for a menu mnemonic, or && for a literal ampersand.");
                 ui.label("%P inserts the source path, %N the current filename, %T the target path, and %% a percent sign. Start parameters with ? to review them before running.");
+                ui.label("Use %{cwd} for the launch directory or %{wsl-cwd} for the wsl.exe directory and distribution. Enter either placeholder as a separate argument without quotes.");
                 ui.label("Leave Start path empty to use the active panel. For a cd command, Start path changes the other panel.");
             }
             if !self.error.is_empty() { ui.colored_label(ui.visuals().error_fg_color, &self.error); }
