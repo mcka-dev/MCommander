@@ -2367,6 +2367,8 @@ fn drop_position(app: &App, ui: &Ui) -> Option<Pos2> {
     ui.input(|input| {
         if let Some(drag) = &app.drag {
             drag_release(input, drag.button).map(|(pos, _)| pos).or_else(|| input.pointer.latest_pos())
+        } else if let Some(position) = app.external_drop.as_ref().and_then(|drop| drop.position(app.ppp)) {
+            Some(position)
         } else if !input.raw.dropped_files.is_empty() || !input.raw.hovered_files.is_empty() {
             input.pointer.latest_pos()
         } else {
@@ -2530,18 +2532,54 @@ fn draw_drag_hint(app: &App, ui: &Ui, at: Pos2, label: String) {
 }
 
 fn handle_external_drop(app: &mut App, ui: &mut Ui) {
+    use crate::win::drop_target::{Payload, Receiver};
+    if let Some(event) = app.external_drop.as_ref().and_then(Receiver::take) {
+        let point = event.position(app.ppp);
+        if app.external_drop.as_ref().and_then(|drop| drop.position(app.ppp)).is_some() {
+            ui.ctx().request_repaint();
+        }
+        if !app.main_input_available() { return; }
+        match event.payload {
+            Payload::Files(paths) => handle_dropped_files(app, ui.ctx(), paths, Some(point), event.modifiers),
+            Payload::Shortcut(shortcut) => handle_web_shortcut(app, ui.ctx(), point, shortcut),
+        }
+        return;
+    }
     let dropped: Vec<std::path::PathBuf> = ui.input(|i| i.raw.dropped_files.iter().map(|f| f.path().to_path_buf()).filter(|p| !p.as_os_str().is_empty()).collect());
     if dropped.is_empty() {
         return;
     }
-    let p = ui.input(|i| i.pointer.latest_pos());
+    let (point, modifiers) = ui.input(|i| (i.pointer.latest_pos(), i.modifiers));
+    handle_dropped_files(app, ui.ctx(), dropped, point, modifiers);
+}
+
+pub(crate) fn link_drop_area(app: &App, side: Side) -> Rect {
+    let tab = app.tab(side);
+    if tab.loc.fs_path().is_none() || tab.view == ViewMode::Tree || (app.quick_view && side != app.active) {
+        Rect::NOTHING
+    } else {
+        app.list_rects[side.index()]
+    }
+}
+
+fn handle_web_shortcut(app: &mut App, ctx: &egui::Context, point: Pos2, shortcut: crate::internet_shortcut::InternetShortcut) {
+    let side = [Side::Left, Side::Right].into_iter().find(|&side| link_drop_area(app, side).contains(point));
+    let Some(directory) = side.and_then(|side| app.tab(side).loc.fs_path()).map(std::path::Path::to_path_buf) else { return };
+    let directory = match app.drop_target.take() {
+        Some(DropTarget::Unavailable) => return,
+        Some(DropTarget::Folder(loc)) => loc.fs_path().map_or(directory, std::path::Path::to_path_buf),
+        _ => directory,
+    };
+    app.drop_web_shortcut(shortcut, directory, ctx);
+}
+
+fn handle_dropped_files(app: &mut App, ctx: &egui::Context, dropped: Vec<std::path::PathBuf>, p: Option<Pos2>, modifiers: egui::Modifiers) {
     if let Some(at) = p.filter(|at| app.bar_areas.iter().any(|r| r.contains(*at))) {
-        let (ctx, shift) = (ui.ctx().clone(), ui.input(|i| i.modifiers.shift));
-        app.drop_on_bar(&ctx, at, dropped, shift);
+        app.drop_on_bar(ctx, at, dropped, modifiers.shift);
         return;
     }
     if let Some(target) = app.drop_target.take() {
-        app.drop_at_target(dropped.into_iter().map(crate::ops::Source::Fs).collect(), target, ui.input(|i| i.modifiers));
+        app.drop_at_target(dropped.into_iter().map(crate::ops::Source::Fs).collect(), target, modifiers);
         return;
     }
     if let Some(dest) = p.and_then(|at| app.tree_folder_at(at)) {
@@ -2879,6 +2917,37 @@ pub fn wheel_lines(ui: &Ui, row_h: f32, page: usize) -> isize {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn browser_shortcut_drop_uses_the_folder_under_the_inactive_panel_pointer() {
+        let root = tempfile::tempdir().unwrap();
+        let left = root.path().join("left");
+        let right = root.path().join("right");
+        let folder = right.join("links");
+        std::fs::create_dir(&left).unwrap();
+        std::fs::create_dir(&right).unwrap();
+        std::fs::create_dir(&folder).unwrap();
+        let (mut app, ctx) = test_app(&left, ViewMode::Full);
+        app.go(Side::Right, Location::fs(&right), None);
+        app.active = Side::Left;
+        draw_frame(&mut app, &ctx, vec![]);
+        let point = link_drop_area(&app, Side::Right).center();
+        app.drop_target = Some(DropTarget::Folder(Location::fs(&folder)));
+        let shortcut = crate::internet_shortcut::InternetShortcut::new("https://example.test/", "Закладка").unwrap();
+        handle_web_shortcut(&mut app, &ctx, point, shortcut);
+        let file = folder.join("Закладка.url");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        while !file.exists() {
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert_eq!(std::fs::read_to_string(file).unwrap(), "[InternetShortcut]\r\nURL=https://example.test/\r\n");
+        assert_eq!(app.active, Side::Left);
+        assert!(!left.join("Закладка.url").exists());
+        assert!(!right.join("Закладка.url").exists());
+        app.quick_view = true;
+        assert_eq!(link_drop_area(&app, Side::Right), Rect::NOTHING);
+    }
+
     use super::*;
 
     #[test]

@@ -183,6 +183,7 @@ pub struct DirSizeScan {
 
 pub enum BgMsg {
     ProfileName(String),
+    ShortcutDropped(std::io::Result<PathBuf>),
     PathCompletion { tab: u64, base: PathBuf, draft: String, automatic: bool, choices: Vec<(String, String)> },
     DirSize { scan: Arc<DirSizeScan>, index: usize, name: String, size: Option<u64> },
     DirSizesDone { scan: Arc<DirSizeScan>, error: Option<String> },
@@ -343,6 +344,7 @@ pub struct App {
     pub connecting: Option<u64>,
     pub(crate) startup_paths: VecDeque<(Side, String, bool, bool, crate::win::instance::TabOpen)>,
     pub(crate) instance: Option<crate::win::instance::Registration>,
+    pub(crate) external_drop: Option<crate::win::drop_target::Receiver>,
     pub(crate) instance_number: u16,
     pub connect_attempt: u64,
     /// Connections stay available even when both panels show other locations.
@@ -403,6 +405,7 @@ impl App {
         if let Some(h) = hwnd {
             win::install_key_hook(h, &ctx);
         }
+        let drop_receiver = hwnd.map(|h| win::drop_target::Receiver::new(h, ctx.clone())).transpose();
         let (bg_tx, bg_rx) = channel();
         let ignored = Arc::new(if cfg.ignore_enabled { crate::ignore_list::IgnoreList::parse(&cfg.ignore_text) } else { Default::default() });
         let make_panel = |pc: &crate::config::PanelConfig, override_path: Option<&String>| {
@@ -521,6 +524,7 @@ impl App {
             connecting: None,
             startup_paths: VecDeque::new(),
             instance: None,
+            external_drop: None,
             instance_number: 1,
             connect_attempt: 0,
             remote_drives: Vec::new(),
@@ -537,6 +541,10 @@ impl App {
             start_menu: crate::start_menu::Menu::load(&cfg.file.with_file_name("usercmd.ini")).unwrap_or_else(|_| crate::start_menu::Menu::standard()),
             cfg,
         };
+        match drop_receiver {
+            Ok(receiver) => app.external_drop = receiver,
+            Err(error) => app.toast(format!("Could not enable Windows drag & drop: {error}")),
+        }
         let lo = app.list_opts();
         for side in [Side::Left, Side::Right] {
             for i in 0..app.panels[side.index()].tabs.len() {
@@ -1697,6 +1705,13 @@ impl App {
         });
         while let Ok(msg) = self.bg_rx.try_recv() {
             match msg {
+                BgMsg::ShortcutDropped(result) => match result {
+                    Ok(path) => {
+                        self.refresh_all();
+                        self.toast(format!("Created {}", path.file_name().unwrap_or_default().to_string_lossy()));
+                    }
+                    Err(error) => self.error(format!("Could not create the Internet shortcut: {error}")),
+                },
                 BgMsg::PathCompletion { tab, base, draft, automatic, choices } => {
                     self.completing_path = false;
                     let next = self.next_completion.take();
@@ -6040,6 +6055,18 @@ impl App {
         }
     }
 
+    pub(crate) fn drop_web_shortcut(&self, shortcut: crate::internet_shortcut::InternetShortcut, directory: PathBuf, ctx: &egui::Context) {
+        let tx = self.bg_tx.clone();
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            let result = shortcut.save(&directory).map_err(|error| {
+                std::io::Error::new(error.kind(), format!("{} · {error}", directory.display()))
+            });
+            let _ = tx.send(BgMsg::ShortcutDropped(result));
+            ctx.request_repaint();
+        });
+    }
+
     pub(crate) fn drop_at_target(&mut self, sources: Vec<Source>, target: crate::ui::DropTarget, modifiers: Modifiers) {
         use crate::ui::DropTarget;
         if sources.is_empty() { return; }
@@ -6554,6 +6581,10 @@ impl eframe::App for App {
         self.bar_hits.clear();
         self.drop_target = None;
         if self.standalone.is_none() { crate::ui::draw(self, ui); }
+        if let Some(receiver) = &self.external_drop {
+            let link_panels = [Side::Left, Side::Right].map(|side| crate::ui::link_drop_area(self, side));
+            receiver.update(self.standalone.is_none() && self.main_input_available(), link_panels, self.ppp);
+        }
         if self.separate_preview.is_some() {
             let name = crate::ui::refresh_quick_preview(self, &ctx);
             if !self.separate_preview.as_ref().unwrap().show(&ctx, name.as_deref().unwrap_or("Quick View"), self.preview.as_mut()) {

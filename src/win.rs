@@ -2,6 +2,7 @@
 //! shell icons, property sheets and a keyboard hook on the main window.
 
 pub mod admin_listing;
+pub(crate) mod drop_target;
 pub(crate) mod file_dialog;
 pub mod file_operation;
 pub mod instance;

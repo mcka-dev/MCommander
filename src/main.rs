@@ -23,6 +23,7 @@ mod format;
 mod icons;
 mod ignore_list;
 mod ini;
+mod internet_shortcut;
 mod language;
 mod mask;
 mod menu;
@@ -379,6 +380,7 @@ fn main() -> eframe::Result {
     let mut viewport = egui::ViewportBuilder::default()
         .with_title(title)
         .with_app_id("MCommander")
+        .with_drag_and_drop(false)
         .with_inner_size(size.or(saved.map(|[_, _, w, h]| [w, h])).unwrap_or([1100.0, 820.0]))
         .with_min_inner_size([640.0, 420.0]);
     if let Some(icon) = window_icon() {
