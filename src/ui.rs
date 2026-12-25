@@ -3552,6 +3552,27 @@ mod tests {
     }
 
     #[test]
+    fn file_panel_renders_hangul_and_roman_numerals_with_system_fonts() {
+        let temp = tempfile::tempdir().unwrap();
+        let folder = "프로젝트 Ⅻ";
+        let filename = "한글 Ⅳ.txt";
+        std::fs::create_dir(temp.path().join(folder)).unwrap();
+        std::fs::write(temp.path().join(filename), b"test").unwrap();
+        let (mut app, ctx) = test_app(temp.path(), ViewMode::Brief);
+        // The native eframe integration installs this provider before App::new.
+        ctx.add_font_provider(std::sync::Arc::new(egui_system_font_provider::SystemFontProvider::new()));
+        let output = draw_frame(&mut app, &ctx, vec![]);
+        let text: Vec<_> = painted_text(&output, Rect::EVERYTHING).map(|(shape, _)| shape.galley.text()).collect();
+        assert!(text.contains(&filename));
+        assert!(text.iter().any(|label| label.contains(folder)));
+        ctx.fonts_mut(|fonts| {
+            for ch in ['한', '글', '프', 'Ⅳ', 'Ⅻ'] {
+                assert!(fonts.has_glyph(&font(&app), ch), "Missing glyph for {ch}");
+            }
+        });
+    }
+
+    #[test]
     fn standalone_tools_draw_in_the_root_window_without_the_main_menu() {
         use crate::app::Standalone;
         let dir = tempfile::tempdir().unwrap();
