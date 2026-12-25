@@ -11,7 +11,8 @@ use std::sync::{
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::Globalization::{CP_ACP, GetACP, WC_NO_BEST_FIT_CHARS, WideCharToMultiByte};
 use windows::Win32::Graphics::Gdi::{
-    CombineRgn, CreateRectRgn, DeleteObject, RGN_DIFF, RGN_ERROR, SetWindowRgn,
+    CombineRgn, CreateRectRgn, DeleteObject, RDW_ALLCHILDREN, RDW_UPDATENOW, RGN_DIFF, RGN_ERROR,
+    RedrawWindow, SetWindowRgn,
 };
 use windows::Win32::System::Threading::GetCurrentThreadId;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
@@ -236,7 +237,14 @@ impl Host {
             }
         };
         if applied {
+            let repaint = self.visible && self.popup_clip.is_some();
             self.popup_clip = clip;
+            if repaint {
+                // Paint pending updates in the plugin and its controls before the next frame.
+                unsafe {
+                    let _ = RedrawWindow(Some(window), None, None, RDW_UPDATENOW | RDW_ALLCHILDREN);
+                }
+            }
         }
     }
 

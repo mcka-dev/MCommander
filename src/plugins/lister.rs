@@ -293,16 +293,20 @@ pub(crate) mod tests {
         assert!(!view.update(parent.0, rect, None, &ctx, doc(&other), true, true));
     }
 
+    pub(crate) fn copy_peviewer(installed: &Path, destination: &Path) -> Plugin {
+        let source = installed.join(r"plugins\wlx\PEViewer");
+        for name in ["PEViewer.wlx64", "Signs.txt", "UserDB.txt"] {
+            std::fs::copy(source.join(name), destination.join(name)).unwrap();
+        }
+        Plugin::from_path(destination.join("PEViewer.wlx64"), true).unwrap()
+    }
+
     #[test]
     #[ignore = "requires the local x64 PEViewer from Total Commander"]
     fn installed_peviewer_opens_dll_and_reopens_a_second_module() {
         let installed = Path::new(r"C:\Program Files\totalcmd");
-        let source = installed.join(r"plugins\wlx\PEViewer");
         let dir = tempfile::tempdir().unwrap();
-        for name in ["PEViewer.wlx64", "Signs.txt", "UserDB.txt"] {
-            std::fs::copy(source.join(name), dir.path().join(name)).unwrap();
-        }
-        let plugin = Plugin::from_path(dir.path().join("PEViewer.wlx64"), true).unwrap();
+        let plugin = copy_peviewer(installed, dir.path());
         let parent = Parent::new();
         let ctx = egui::Context::default();
         let rect = Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(850.0, 520.0));

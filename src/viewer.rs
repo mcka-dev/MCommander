@@ -664,17 +664,13 @@ fn save_file_copy(source: &Mutex<File>, target: &Path, cancel: &AtomicBool) -> i
     }
 }
 
-fn lister_menu_button(ui: &mut egui::Ui, title: &str, covered: &mut Option<Rect>, contents: impl FnOnce(&mut egui::Ui)) {
-    if let Some(popup) = egui::menu::MenuButton::new(title).ui(ui, contents).1 {
-        let rect = popup.response.rect;
-        if rect.is_positive() {
-            *covered = Some(covered.map_or(rect, |old| old.union(rect)));
-        }
-        // The popup is still painted on its closing frame.
-        if popup.response.should_close() {
-            ui.ctx().request_repaint();
-        }
-    }
+#[derive(Clone, Copy)]
+enum ListerMenu {
+    File,
+    Edit,
+    Options,
+    Plugins,
+    Encoding,
 }
 
 fn caption_colors(pal: &Palette, system_theme: Option<egui::Theme>) -> Option<(Color32, Color32)> {
@@ -1844,6 +1840,9 @@ impl Viewer {
     }
 
     fn draw_wlx(&mut self, ui: &egui::Ui, rect: egui::Rect, popup: Option<egui::Rect>) -> bool {
+        if ui.ctx().will_discard() {
+            return self.wlx.active().is_some();
+        }
         if self.input.is_some() || self.printing.is_some() || self.find_open {
             self.wlx.hide();
             return self.wlx.active().is_some();
@@ -1940,6 +1939,50 @@ impl Viewer {
     }
 
     fn main_menu(&mut self, ui: &mut egui::Ui) -> Option<egui::Rect> {
+        use egui::Popup;
+        use ListerMenu::*;
+
+        let headings = egui::MenuBar::new().ui(ui, |ui| {
+            [
+                (File, "File", true),
+                (Edit, "Edit", true),
+                (Options, "Options", true),
+                (Plugins, "Plugins", self.wlx.available()),
+                (Encoding, "Encoding", true),
+            ].map(|(menu, title, shown)| shown.then(|| (menu, ui.button(title))))
+        }).inner;
+        let ctx = ui.ctx();
+        let open = headings.iter().flatten().find(|(_, response)| {
+            Popup::is_id_open(ctx, Popup::default_response_id(response))
+        });
+        let clicked = headings.iter().flatten().find(|(_, response)| response.clicked());
+        let hovered = open.and_then(|_| headings.iter().flatten().find(|(_, response)| response.hovered()));
+        // Resolve the heading before painting any popup, so only one popup can cover WLX.
+        let (menu, response) = clicked.or(hovered).or(open)?;
+        let popup = Popup::menu(response);
+        let popup = if open.is_some_and(|(_, previous)| previous.id != response.id) {
+            popup.open_memory(Some(true.into()))
+        } else {
+            popup
+        };
+        let popup = popup.show(|ui| {
+            if ui.is_sizing_pass() {
+                ui.ctx().request_discard("Measure Lister menu");
+            }
+            (self.menu_items(ui, *menu), ui.is_visible())
+        })?;
+        if let Some(action) = popup.inner.0 {
+            self.action(ctx, action);
+        }
+        // The popup is still painted on its closing frame.
+        if popup.response.should_close() {
+            ctx.request_repaint();
+        }
+        let rect = popup.response.rect;
+        (popup.inner.1 && rect.is_positive()).then_some(rect)
+    }
+
+    fn menu_items(&self, ui: &mut egui::Ui, menu: ListerMenu) -> Option<Action> {
         let layout = crate::menu::Layout::new(ui.ctx());
         let item = |ui: &mut egui::Ui, label: &str, detail: &str, enabled, checked, action| {
             let row = crate::menu::Row { label, detail, enabled, checked };
@@ -1951,11 +1994,10 @@ impl Viewer {
         let command = |ui: &mut egui::Ui, label: &str, detail: &str, enabled, action| {
             item(ui, label, detail, enabled, false, action)
         };
-        let mut popup = None;
-        let action = egui::MenuBar::new().ui(ui, |ui| {
-            let mut action = None;
-            let internal = self.wlx.active().is_none();
-            lister_menu_button(ui, "File", &mut popup, |ui| {
+        let mut action = None;
+        let internal = self.wlx.active().is_none();
+        match menu {
+            ListerMenu::File => {
                 action = command(ui, "Open…", "Ctrl+O", true, Action::Open)
                     .or(command(ui, "Save as…", "", self.saving.is_none() && !self.provider_loading(), Action::SaveAs))
                     .or(command(ui, "Reload file", "F2", true, Action::Reload))
@@ -1966,8 +2008,8 @@ impl Viewer {
                     .or(command(ui, "Next file", "N", true, Action::NextFile(1)));
                 ui.separator();
                 action = action.or(command(ui, "Close", "Esc", true, Action::Close));
-            });
-            lister_menu_button(ui, "Edit", &mut popup, |ui| {
+            }
+            ListerMenu::Edit => {
                 let selected = match self.mode {
                     Mode::Text => self.selected_text_range().is_some(),
                     Mode::Hex | Mode::Binary => self.selected_hex_range().is_some(),
@@ -1982,8 +2024,8 @@ impl Viewer {
                 action = action.or(command(ui, "Find…", "F7", internal, Action::Find))
                     .or(command(ui, "Find next", "F3", internal && has_query, Action::FindNext { backwards: false }))
                     .or(command(ui, "Find previous", "Shift+F3", internal && has_query, Action::FindNext { backwards: true }));
-            });
-            lister_menu_button(ui, "Options", &mut popup, |ui| {
+            }
+            ListerMenu::Options => {
                 for (mode, label, key) in [(Mode::Text, "Text", "1"), (Mode::Binary, "Binary (fixed width)", "2"),
                     (Mode::Hex, "Hex", "3"), (Mode::Image, "Image", "4")] {
                     let enabled = mode != Mode::Image || is_image(&self.path);
@@ -1998,18 +2040,16 @@ impl Viewer {
                 action = action.or(item(ui, "Wrap text", "W", internal && self.mode == Mode::Text, self.wrap, Action::Wrap))
                     .or(item(ui, "Fit image to window", "F", internal && self.mode == Mode::Image, self.fit, Action::Fit))
                     .or(command(ui, "Go to position…", "", internal && self.mode != Mode::Image, Action::Position));
-            });
-            if self.wlx.available() {
-                lister_menu_button(ui, "Plugins", &mut popup, |ui| {
-                    action = action.or(item(ui, "Internal viewer", "", true, self.wlx.active().is_none(), Action::Internal));
-                    ui.separator();
-                    for (index, plugin) in self.wlx.plugins().enumerate() {
-                        action = action.or(item(ui, plugin.name(), "", self.provider_sequence.is_none(),
-                            self.wlx.active() == Some(index), Action::Plugin(index)));
-                    }
-                });
             }
-            lister_menu_button(ui, "Encoding", &mut popup, |ui| {
+            ListerMenu::Plugins => {
+                action = item(ui, "Internal viewer", "", true, internal, Action::Internal);
+                ui.separator();
+                for (index, plugin) in self.wlx.plugins().enumerate() {
+                    action = action.or(item(ui, plugin.name(), "", self.provider_sequence.is_none(),
+                        self.wlx.active() == Some(index), Action::Plugin(index)));
+                }
+            }
+            ListerMenu::Encoding => {
                 for &(code, name) in CODE_PAGES {
                     action = action.or(item(ui, name, "", true, self.code_page == code, Action::Encoding(code)));
                 }
@@ -2017,13 +2057,9 @@ impl Viewer {
                 let other = self.code_page.filter(|code| CODE_PAGES.iter().all(|&(choice, _)| choice != Some(*code)));
                 let label = other.map_or_else(|| "Other (enter code page…)".into(), |code| format!("Other ({code})…"));
                 action = action.or(item(ui, &label, "", true, other.is_some(), Action::CodePage));
-            });
-            action
-        }).inner;
-        if let Some(action) = action {
-            self.action(ui.ctx(), action);
+            }
         }
-        popup
+        action
     }
 
     fn top_bar(&mut self, ui: &mut egui::Ui) {
@@ -2566,6 +2602,58 @@ mod tests {
         }).unwrap_or_else(|| panic!("Missing control {label}"));
         draw(viewer, vec![Event::PointerMoved(point), mouse_button(point, true)]);
         draw(viewer, vec![mouse_button(point, false)])
+    }
+
+    #[test]
+    fn lister_switches_wlx_menus_without_painting_the_previous_menu() {
+        use crate::plugins::lister::tests::fixture;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("sample.wlxtest");
+        std::fs::write(&path, "WLX fixture").unwrap();
+        assert_wlx_menu_switching(path, fixture(dir.path()), dir.path());
+    }
+
+    #[test]
+    #[ignore = "requires the local x64 PEViewer and LIBDEFLATE64.DLL from Total Commander"]
+    fn lister_switches_installed_peviewer_menus_in_one_frame() {
+        use crate::plugins::lister::tests::copy_peviewer;
+
+        let installed = Path::new(r"C:\Program Files\totalcmd");
+        let dir = tempfile::tempdir().unwrap();
+        let plugin = copy_peviewer(installed, dir.path());
+        assert_wlx_menu_switching(installed.join("LIBDEFLATE64.DLL"), plugin, dir.path());
+    }
+
+    fn assert_wlx_menu_switching(path: PathBuf, plugin: crate::plugins::Plugin, config: &Path) {
+        use crate::plugins::lister::tests::Parent;
+
+        let parent = Parent::new();
+        let file = ViewerFile::open(&path).unwrap();
+        let mut viewer = Viewer::new(ViewportId::ROOT, path, file, Palette::light());
+        viewer.native_parent = Some(parent.0.0 as usize);
+        viewer.wlx.configure(&[plugin], &config.join("test.ini"));
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(egui::Pos2::ZERO, vec2(640.0, 420.0));
+        let draw = |viewer: &mut Viewer, events| frame(viewer, &ctx, screen, 1.5, events);
+        let menus = [("File", "Open…"), ("Edit", "Find…"), ("Options", "Binary (fixed width)")];
+        let headings = draw(&mut viewer, vec![]);
+        let has_item = |frame: &egui::FullOutput, item| frame.shapes.iter().any(|clip| {
+            matches!(&clip.shape, egui::Shape::Text(text) if text.galley.text() == item)
+        });
+        assert!(has_item(&click_label(&mut viewer, &draw, menus[0].0), menus[0].1));
+        let host = parent.container();
+        for index in [1, 2, 0, 1, 2, 1, 0] {
+            let (heading, item) = menus[index];
+            let position = char_position(&headings, heading, 2);
+            let switched = draw(&mut viewer, vec![Event::PointerMoved(position)]);
+            for (_, other) in menus.into_iter().filter(|(_, other)| *other != item) {
+                assert!(!has_item(&switched, other), "{other} was still painted after switching to {heading}");
+            }
+            assert!(has_item(&switched, item), "{heading} did not paint its menu in the switch frame");
+            assert_eq!(viewer.wlx.active(), Some(0));
+            assert_eq!(parent.container(), host);
+        }
     }
 
     #[test]

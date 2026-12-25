@@ -84,7 +84,13 @@ impl Layout {
                 response.surrender_focus();
             }
         }
-        if row.enabled && response.has_focus() {
+        // A native child can hold keyboard focus while the pointer is over this menu.
+        let highlighted = if ui.input(|input| input.focused) {
+            response.has_focus()
+        } else {
+            response.hovered()
+        };
+        if row.enabled && highlighted {
             ui.painter().add(self.highlight(rect));
         }
         self.paint(ui, rect, &row);
@@ -112,4 +118,45 @@ pub struct Row<'a> {
     pub detail: &'a str,
     pub enabled: bool,
     pub checked: bool,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use egui::{Color32, Event, Pos2, RawInput, Shape};
+
+    #[test]
+    fn menu_highlights_enabled_row_when_the_window_lacks_keyboard_focus() {
+        let ctx = Context::default();
+        let frame = |pointer: Option<Pos2>| {
+            let mut rows = [Rect::NOTHING; 2];
+            let mut highlight_color = Color32::TRANSPARENT;
+            let output = ctx.run_ui(
+                RawInput {
+                    focused: false,
+                    events: pointer.into_iter().map(Event::PointerMoved).collect(),
+                    ..Default::default()
+                },
+                |ui| {
+                    let layout = Layout::new(ui.ctx());
+                    highlight_color = layout.palette.cursor_fill;
+                    rows[0] = layout.button(ui, true, "Binary (fixed width)", "2").rect;
+                    rows[1] = layout.button(ui, false, "Image", "4").rect;
+                },
+            );
+            let highlights: Vec<_> = output
+                .shapes
+                .iter()
+                .filter_map(|clip| match &clip.shape {
+                    Shape::Rect(shape) if shape.fill == highlight_color => Some(shape.rect),
+                    _ => None,
+                })
+                .collect();
+            (rows, highlights)
+        };
+
+        let (rows, _) = frame(None);
+        assert_eq!(frame(Some(rows[0].center())).1, vec![rows[0]]);
+        assert!(frame(Some(rows[1].center())).1.is_empty());
+    }
 }
