@@ -21,7 +21,7 @@ use windows::Win32::UI::Shell::{
 use windows::Win32::UI::WindowsAndMessaging::TPM_TOPALIGN;
 use windows::core::{GUID, Interface, Owned, PCWSTR, PWSTR, w};
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Place {
     Folder(GUID),
     Shell(&'static str),
@@ -185,6 +185,18 @@ fn shell_folder(name: &str) -> windows::core::Result<IShellItem> {
     unsafe { SHCreateItemFromParsingName(super::pcwstr(&super::wide(name)), None) }
 }
 
+/// Resolves an icon on the COM-initialized Shell icon loader.
+pub(crate) fn icon(place: Place) -> Option<super::IconImage> {
+    use windows::Win32::UI::Shell::{FOLDERID_NetworkFolder, SHGetKnownFolderItem};
+
+    let item: IShellItem = match place {
+        Place::Folder(id) => unsafe { SHGetKnownFolderItem(&id, KF_FLAG_DONT_VERIFY, None) },
+        Place::Network => unsafe { SHGetKnownFolderItem(&FOLDERID_NetworkFolder, KF_FLAG_DONT_VERIFY, None) },
+        Place::Shell(name) => shell_folder(name),
+    }.ok()?;
+    ShellId::from_item(&item).ok()?.icon(true)
+}
+
 pub fn title(place: Place) -> &'static str {
     PLACES.iter().find(|(_, p)| *p == place).map_or("Windows", |(label, _)| label)
 }
@@ -341,19 +353,22 @@ mod tests {
     #[test]
     fn shell_locations_supply_distinct_native_icons() {
         unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok().unwrap() };
-        let icon = |name| {
-            let item = shell_folder(name).ok()?;
-            ShellId::from_item(&item).ok()?.icon(true)
-        };
-        let computer = icon("::{20D04FE0-3AEA-1069-A2D8-08002B30309D}");
-        let recycle_bin = icon(RECYCLE_BIN);
+        let computer = icon(Place::Shell("::{20D04FE0-3AEA-1069-A2D8-08002B30309D}"));
+        let recycle_bin = icon(Place::Shell(RECYCLE_BIN));
+        let documents = icon(Place::Folder(FOLDERID_Documents));
+        let network = icon(Place::Network);
         unsafe { CoUninitialize() };
 
         let computer = computer.expect("This PC icon");
         let recycle_bin = recycle_bin.expect("Recycle Bin icon");
-        assert!(computer.rgba.as_chunks::<4>().0.iter().any(|pixel| pixel[3] != 0));
-        assert!(recycle_bin.rgba.as_chunks::<4>().0.iter().any(|pixel| pixel[3] != 0));
+        let documents = documents.expect("Documents icon");
+        let network = network.expect("Network icon");
+        for image in [&computer, &recycle_bin, &documents, &network] {
+            assert!(image.rgba.as_chunks::<4>().0.iter().any(|pixel| pixel[3] != 0));
+        }
         assert_ne!(computer.rgba, recycle_bin.rgba);
+        assert_ne!(documents.rgba, recycle_bin.rgba);
+        assert_ne!(network.rgba, computer.rgba);
     }
 
     fn menu_commands(ids: &[&ShellId], restore_test_items: bool) -> Vec<String> {

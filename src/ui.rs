@@ -29,6 +29,7 @@ const FILE_NAME_INSET: f32 = FILE_ICON_INSET + FILE_ICON_W + FILE_NAME_PAD;
 const DRAG_DISTANCE: f32 = 6.0;
 const DRIVE_ICON_SIZE: f32 = 16.0;
 const DRIVE_MENU_ICON_COLUMN: f32 = DRIVE_ICON_SIZE + 6.0;
+const PLACE_MENU_ICON_SIZE: f32 = 20.0;
 /// Gap between a separate tree and what is beside it (drag to resize).
 const TREE_SPLIT: f32 = 5.0;
 
@@ -2776,10 +2777,12 @@ pub fn draw_popup(app: &mut App, ctx: &egui::Context) {
     }
     if drive_menu {
         layout.column = DRIVE_MENU_ICON_COLUMN;
-    } else if was_history || path_completion || places_menu {
+    } else if places_menu {
+        layout.column = PLACE_MENU_ICON_SIZE + 6.0;
+    } else if was_history || path_completion {
         layout.column = 0.0;
     }
-    let row_h = layout.height();
+    let row_h = if places_menu { layout.height().max(PLACE_MENU_ICON_SIZE + 4.0) } else { layout.height() };
     let anchor = match popup.placement {
         PopupPlacement::Drive(side) => ctx.read_response(egui::Id::unique(("drivecombo", side.index()))),
         PopupPlacement::Places(side) => ctx.read_response(egui::Id::unique(("hdrplaces", side.index()))),
@@ -2834,6 +2837,14 @@ pub fn draw_popup(app: &mut App, ctx: &egui::Context) {
                     label: &item.label, detail: &item.detail, enabled: item.cmd.is_some(), checked: item.checked,
                 };
                 layout.paint_with_mnemonic(ui, r, &row, item.mnemonic);
+                if places_menu
+                    && let Some(Cmd::OpenPlace(_, place)) = item.cmd
+                    && let Some(icon) = app.icons.for_place(place)
+                {
+                    let center = pos2(r.left() + crate::menu::INSET + PLACE_MENU_ICON_SIZE * 0.5, r.center().y);
+                    let rect = Rect::from_center_size(center, egui::Vec2::splat(PLACE_MENU_ICON_SIZE));
+                    ui.painter().image(icon, rect, Rect::from_min_max(Pos2::ZERO, pos2(1.0, 1.0)), Color32::WHITE);
+                }
                 if history_icons {
                     let icon = match &item.cmd {
                         Some(Cmd::FrequentFolder(_)) => Some(Icon::Folder),
@@ -6132,6 +6143,47 @@ mod tests {
             click(&mut app, PointerButton::Extra1);
             assert_eq!(app.atab().loc, Location::fs(&second));
             draw_frame(&mut app, &ctx, dialog_key(Key::Escape));
+        }
+    }
+
+    #[test]
+    fn panel_places_draw_distinct_system_icons_to_the_left_of_labels() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut app, ctx) = test_app(dir.path(), ViewMode::Brief);
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1024.0, 760.0));
+        let draw = |app: &mut App, events| render_frame(app, &ctx, egui::RawInput {
+            screen_rect: Some(screen), events, ..Default::default()
+        });
+        draw(&mut app, vec![]);
+        let anchor = ctx.read_response(egui::Id::unique(("hdrplaces", Side::Left.index()))).unwrap();
+        for pressed in [true, false] {
+            draw(&mut app, pointer_button(anchor.rect.center(), pressed, egui::Modifiers::NONE));
+        }
+        assert!(matches!(app.popup.as_ref().map(|popup| popup.placement), Some(PopupPlacement::Places(Side::Left))));
+
+        let icon_at = |frame: &egui::FullOutput, label| {
+            let (text, _) = painted_text(frame, screen).find(|(t, _)| t.galley.text() == label)?;
+            let center_y = text.pos.y + text.galley.size().y * 0.5;
+            frame.shapes.iter().find_map(|clip| {
+                let egui::Shape::Mesh(mesh) = &clip.shape else { return None };
+                let rect = mesh.calc_bounds();
+                let spacing = text.pos.x - rect.right();
+                (clip.clip_rect.contains_rect(rect)
+                    && (rect.width() - PLACE_MENU_ICON_SIZE).abs() < 1.0
+                    && (rect.center().y - center_y).abs() < 3.0
+                    && (4.0..=8.0).contains(&spacing)).then_some(mesh.texture_id)
+            })
+        };
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(8);
+        loop {
+            let frame = draw(&mut app, vec![]);
+            if let (Some(documents), Some(recycle_bin)) = (icon_at(&frame, "Documents"), icon_at(&frame, "Recycle Bin"))
+                && documents != recycle_bin
+            {
+                break;
+            }
+            assert!(std::time::Instant::now() < deadline, "Expected distinct Shell icons in the menu's icon column");
+            std::thread::sleep(std::time::Duration::from_millis(15));
         }
     }
 

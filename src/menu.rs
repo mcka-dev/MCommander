@@ -131,7 +131,7 @@ mod tests {
         let frame = |pointer: Option<Pos2>| {
             let mut rows = [Rect::NOTHING; 2];
             let mut highlight_color = Color32::TRANSPARENT;
-            let output = ctx.run_ui(
+            let mut output = ctx.run_ui(
                 RawInput {
                     focused: false,
                     events: pointer.into_iter().map(Event::PointerMoved).collect(),
@@ -144,6 +144,7 @@ mod tests {
                     rows[1] = layout.button(ui, false, "Image", "4").rect;
                 },
             );
+            output.textures_delta.clear();
             let highlights: Vec<_> = output
                 .shapes
                 .iter()

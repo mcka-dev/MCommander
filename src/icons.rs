@@ -3,7 +3,7 @@
 
 use crate::vfs::FileEntry;
 use crate::win::wsl::WslLink;
-use crate::win::{IconImage, places::ShellId};
+use crate::win::{IconImage, places::{self, Place, ShellId}};
 use egui::{ColorImage, TextureHandle, TextureOptions};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -17,6 +17,7 @@ enum IconSource {
     File { path: PathBuf, is_dir: bool, generic: bool, large: bool },
     Resource { path: String, index: i32, size: u32 },
     Shell { id: ShellId, large: bool },
+    Place(Place),
     Shield,
 }
 
@@ -26,6 +27,7 @@ impl IconSource {
             Self::File { path, is_dir, generic, large } => crate::win::shell_icon(path, *is_dir, *generic, *large),
             Self::Resource { path, index, size } => crate::win::extract_icon(path, *index, *size),
             Self::Shell { id, large } => id.icon(*large),
+            Self::Place(place) => places::icon(*place),
             Self::Shield => crate::win::shield_icon(),
         }
     }
@@ -35,6 +37,7 @@ impl IconSource {
             Self::File { path, .. } => path.to_string_lossy(),
             Self::Resource { path, .. } => path.as_str().into(),
             Self::Shell { .. } => "Shell item icon".into(),
+            Self::Place(place) => places::title(*place).into(),
             Self::Shield => "Windows shield".into(),
         };
         let image = ColorImage::from_rgba_unmultiplied([image.width, image.height], &image.rgba);
@@ -151,6 +154,10 @@ impl IconCache {
 
     pub fn for_drive(&mut self, letter: char) -> Option<egui::TextureId> {
         self.request(IconSource::File { path: format!("{letter}:\\").into(), is_dir: true, generic: false, large: false })
+    }
+
+    pub(crate) fn for_place(&mut self, place: Place) -> Option<egui::TextureId> {
+        self.request(IconSource::Place(place)).or_else(|| self.for_folder(None))
     }
 }
 
