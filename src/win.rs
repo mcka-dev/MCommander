@@ -6,6 +6,7 @@ pub(crate) mod drop_target;
 pub(crate) mod file_dialog;
 pub mod file_operation;
 pub mod instance;
+pub(crate) mod lister_menu;
 mod menu_site;
 pub mod places;
 pub mod wsl;
@@ -892,6 +893,11 @@ unsafe extern "system" fn subclass_proc(
         if let Some(r) = forward_menu_msg(msg, wparam, lparam) {
             return r;
         }
+    }
+    if matches!(msg, WM_NCLBUTTONDOWN | WM_KEYDOWN | WM_SYSKEYDOWN | WM_KEYUP | WM_SYSKEYUP)
+        && lister_menu::is_attached(hwnd)
+    {
+        return unsafe { DefSubclassProc(hwnd, msg, wparam, lparam) };
     }
     match msg {
         WM_NCLBUTTONDOWN if wparam.0 == HTCAPTION as usize => {

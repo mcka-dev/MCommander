@@ -415,6 +415,29 @@ impl Hooks {
 unsafe extern "system" fn keys_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     if code >= 0 && wparam.0 == PM_REMOVE.0 as usize && lparam.0 != 0 {
         let message = unsafe { &mut *(lparam.0 as *mut MSG) };
+        if matches!(
+            message.message,
+            WM_KEYDOWN
+                | WM_SYSKEYDOWN
+                | WM_KEYUP
+                | WM_SYSKEYUP
+                | WM_LBUTTONDOWN
+                | WM_RBUTTONDOWN
+                | WM_MBUTTONDOWN
+        ) {
+            let root = unsafe { GetAncestor(message.hwnd, GA_ROOT) };
+            if root != message.hwnd
+                && crate::win::lister_menu::handle_message(
+                    root,
+                    message.message,
+                    message.wParam,
+                    message.lParam,
+                )
+            {
+                message.message = WM_NULL;
+                return unsafe { CallNextHookEx(None, code, wparam, lparam) };
+            }
+        }
         let input = match message.message {
             WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN => Some((Input::DismissPopup, false)),
             WM_KEYDOWN => {

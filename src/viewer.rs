@@ -781,7 +781,7 @@ impl ViewerWindow {
                 return false;
             }
             v.pal = pal.clone();
-            if v.wlx.available() && v.native_parent.is_none() {
+            if v.native_parent.is_none() {
                 format!("Lister {} - [{}]", self.number, v.path.display())
             } else {
                 let name = v.wlx.active().and_then(|index| v.wlx.plugins().nth(index)).map(|plugin| plugin.name());
@@ -797,7 +797,7 @@ impl ViewerWindow {
         ctx.show_viewport_deferred(self.id, builder, move |ui, class| {
             let mut viewer = state.lock().unwrap();
             if class == egui::ViewportClass::Deferred {
-                if viewer.wlx.available() && viewer.native_parent.is_none()
+                if viewer.native_parent.is_none()
                     && let Some(hwnd) = crate::win::owned_window(&title)
                 {
                     viewer.native_parent = Some(hwnd.0 as usize);
@@ -1758,7 +1758,16 @@ impl Viewer {
         let pal = &self.pal.clone();
         {
             let ctx = ui.ctx().clone();
-            let copy = if self.input.is_some() || self.printing.is_some() || self.find_focus || ctx.text_edit_focused() || egui::Popup::is_any_open(&ctx) {
+            use crate::win::lister_menu::{self, Input};
+            let window = self.native_parent.map(|hwnd| windows::Win32::Foundation::HWND(hwnd as _));
+            let menu_input = window.and_then(|window| lister_menu::take_input(window, &ctx));
+            let popup_open = egui::Popup::is_any_open(&ctx);
+            let open_by_key = menu_input == Some(Input::Toggle) && !popup_open
+                && self.input.is_none() && self.printing.is_none();
+            if menu_input.is_some() && popup_open {
+                egui::Popup::close_all(&ctx);
+            }
+            let copy = if menu_input.is_some() || self.input.is_some() || self.printing.is_some() || self.find_focus || ctx.text_edit_focused() || popup_open {
                 None
             } else {
                 ctx.input(|i| {
@@ -1796,13 +1805,15 @@ impl Viewer {
                     _ => {}
                 }
             }
-            self.handle_keys(&ctx);
+            if menu_input.is_none() {
+                self.handle_keys(&ctx);
+            }
             if self.closed {
                 return;
             }
             let popup = egui::Panel::top("lister-menu")
                 .frame(egui::Frame::new().fill(pal.bar).inner_margin(egui::Margin::symmetric(4, 2)))
-                .show(ui, |ui| self.main_menu(ui)).inner;
+                .show(ui, |ui| self.main_menu(ui, open_by_key)).inner;
             if self.closed {
                 return;
             }
@@ -1827,6 +1838,11 @@ impl Viewer {
                     Mode::Image => self.draw_image(ui, rect, pal),
                 }
             });
+            if let Some(window) = window
+                && !egui::Popup::is_any_open(&ctx)
+            {
+                lister_menu::restore_focus(window);
+            }
             if let Some(print) = self.printing.as_mut() {
                 if !print.draw(&ctx, pal, None) {
                     self.printing = None;
@@ -1938,7 +1954,7 @@ impl Viewer {
         self.action(ctx, action);
     }
 
-    fn main_menu(&mut self, ui: &mut egui::Ui) -> Option<egui::Rect> {
+    fn main_menu(&mut self, ui: &mut egui::Ui, open_by_key: bool) -> Option<egui::Rect> {
         use egui::Popup;
         use ListerMenu::*;
 
@@ -1956,11 +1972,33 @@ impl Viewer {
             Popup::is_id_open(ctx, Popup::default_response_id(response))
         });
         let clicked = headings.iter().flatten().find(|(_, response)| response.clicked());
-        let hovered = open.and_then(|_| headings.iter().flatten().find(|(_, response)| response.hovered()));
+        let moving = ctx.input(|input| input.pointer.delta() != egui::Vec2::ZERO);
+        let hovered = open.filter(|_| moving)
+            .and_then(|_| headings.iter().flatten().find(|(_, response)| response.hovered()));
+        let keyboard = if open_by_key {
+            headings.iter().flatten().next()
+        } else {
+            open.and_then(|(_, current)| {
+                let offset = ctx.input_mut(|input| {
+                    if input.consume_key(egui::Modifiers::NONE, Key::ArrowRight) { Some(1) }
+                    else if input.consume_key(egui::Modifiers::NONE, Key::ArrowLeft) { Some(-1) }
+                    else { None }
+                })?;
+                let mut visible = headings.iter().flatten();
+                let count = visible.clone().count() as isize;
+                let index = visible.clone().position(|(_, response)| response.id == current.id)? as isize;
+                visible.nth((index + offset).rem_euclid(count) as usize)
+            })
+        };
         // Resolve the heading before painting any popup, so only one popup can cover WLX.
-        let (menu, response) = clicked.or(hovered).or(open)?;
+        let (menu, response) = keyboard.or(clicked).or(hovered).or(open)?;
         let popup = Popup::menu(response);
-        let popup = if open.is_some_and(|(_, previous)| previous.id != response.id) {
+        let focus_first = popup.get_id().with("lister-focus-first");
+        if keyboard.is_some() {
+            ctx.memory_mut(|mem| mem.move_focus(egui::FocusDirection::None));
+            ctx.data_mut(|data| data.insert_temp(focus_first, true));
+        }
+        let popup = if keyboard.is_some() || open.is_some_and(|(_, previous)| previous.id != response.id) {
             popup.open_memory(Some(true.into()))
         } else {
             popup
@@ -1969,7 +2007,9 @@ impl Viewer {
             if ui.is_sizing_pass() {
                 ui.ctx().request_discard("Measure Lister menu");
             }
-            (self.menu_items(ui, *menu), ui.is_visible())
+            let focus_first = ui.is_visible()
+                && ui.data_mut(|data| data.remove_temp::<bool>(focus_first)).unwrap_or(false);
+            (self.menu_items(ui, *menu, focus_first), ui.is_visible())
         })?;
         if let Some(action) = popup.inner.0 {
             self.action(ctx, action);
@@ -1982,11 +2022,17 @@ impl Viewer {
         (popup.inner.1 && rect.is_positive()).then_some(rect)
     }
 
-    fn menu_items(&self, ui: &mut egui::Ui, menu: ListerMenu) -> Option<Action> {
+    fn menu_items(&self, ui: &mut egui::Ui, menu: ListerMenu, focus_first: bool) -> Option<Action> {
         let layout = crate::menu::Layout::new(ui.ctx());
+        let focus_first = std::cell::Cell::new(focus_first);
         let item = |ui: &mut egui::Ui, label: &str, detail: &str, enabled, checked, action| {
             let row = crate::menu::Row { label, detail, enabled, checked };
-            layout.row_button(ui, row).clicked().then(|| {
+            let response = layout.row_button(ui, row);
+            if enabled && focus_first.replace(false) {
+                response.request_focus();
+                ui.request_repaint();
+            }
+            response.clicked().then(|| {
                 ui.close();
                 action
             })
@@ -2602,6 +2648,77 @@ mod tests {
         }).unwrap_or_else(|| panic!("Missing control {label}"));
         draw(viewer, vec![Event::PointerMoved(point), mouse_button(point, true)]);
         draw(viewer, vec![mouse_button(point, false)])
+    }
+
+    #[test]
+    fn lister_alt_opens_menu_and_caption_press_dismisses_it() {
+        use crate::plugins::lister::tests::{Parent, fixture};
+        use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
+        use windows::Win32::UI::Input::KeyboardAndMouse::VK_MENU;
+        use windows::Win32::UI::Shell::{DefSubclassProc, SetWindowSubclass};
+        use windows::Win32::UI::WindowsAndMessaging::{
+            FindWindowExW, HTCAPTION, PM_REMOVE, PeekMessageW, PostMessageW, SendMessageW,
+            WM_NCLBUTTONDOWN, WM_NULL, WM_SYSKEYDOWN, WM_SYSKEYUP,
+        };
+        use windows::core::w;
+
+        unsafe extern "system" fn stop_move_loop(
+            hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM, _: usize, _: usize,
+        ) -> LRESULT {
+            if msg == WM_NCLBUTTONDOWN {
+                return LRESULT(0);
+            }
+            unsafe { DefSubclassProc(hwnd, msg, wparam, lparam) }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("sample.wlxtest");
+        std::fs::write(&path, "WLX fixture").unwrap();
+        let parent = Parent::new();
+        assert!(unsafe { SetWindowSubclass(parent.0, Some(stop_move_loop), 1, 0).as_bool() });
+        let file = ViewerFile::open(&path).unwrap();
+        let mut viewer = Viewer::new(ViewportId::ROOT, path, file, Palette::light());
+        viewer.native_parent = Some(parent.0.0 as usize);
+        viewer.wlx.configure(&[fixture(dir.path())], &dir.path().join("test.ini"));
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(egui::Pos2::ZERO, vec2(640.0, 420.0));
+        let draw = |viewer: &mut Viewer, events| frame(viewer, &ctx, screen, 1.5, events);
+        let has_item = |frame: &egui::FullOutput, label| frame.shapes.iter().any(|clip| {
+            matches!(&clip.shape, egui::Shape::Text(text) if text.galley.text() == label)
+        });
+        draw(&mut viewer, vec![]);
+        let child = unsafe {
+            FindWindowExW(Some(parent.container()), None, w!("STATIC"), w!("WLX fixture")).unwrap()
+        };
+        let alt = WPARAM(VK_MENU.0 as usize);
+        let mut message = Default::default();
+        for kind in [WM_SYSKEYDOWN, WM_SYSKEYUP] {
+            unsafe {
+                PostMessageW(Some(child), kind, alt, LPARAM(0)).unwrap();
+                assert!(PeekMessageW(&mut message, Some(child), kind, kind, PM_REMOVE).as_bool());
+            }
+        }
+        assert_eq!(message.message, WM_NULL);
+        assert!(has_item(&draw(&mut viewer, vec![]), "Open…"));
+        for item in ["Find…", "Binary (fixed width)"] {
+            let output = draw(&mut viewer, key_press(Key::ArrowRight, Modifiers::NONE));
+            assert!(has_item(&output, item));
+        }
+        unsafe {
+            SendMessageW(parent.0, WM_NCLBUTTONDOWN, Some(WPARAM(HTCAPTION as usize)), None);
+        }
+        draw(&mut viewer, vec![]);
+        assert!(!egui::Popup::is_any_open(&ctx));
+        assert_eq!(viewer.wlx.active(), Some(0));
+        assert!(!viewer.closed);
+
+        for kind in [WM_SYSKEYDOWN, WM_SYSKEYUP] {
+            unsafe { SendMessageW(parent.0, kind, Some(alt), None); }
+        }
+        assert!(has_item(&draw(&mut viewer, vec![]), "Open…"));
+        draw(&mut viewer, key_press(Key::Escape, Modifiers::NONE));
+        assert!(!egui::Popup::is_any_open(&ctx));
+        assert!(!viewer.closed);
     }
 
     #[test]
