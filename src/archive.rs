@@ -4,6 +4,7 @@
 
 mod shell;
 mod sevenzip_cli;
+pub(crate) mod external;
 pub(crate) mod rar_write;
 
 use crate::format::{ATTR_ARCHIVE, ATTR_DIRECTORY};
@@ -100,13 +101,14 @@ pub(crate) struct PackSettings {
     pub password: crate::remote::Secret,
     pub encrypt_headers: bool,
     pub plugin_encrypt: bool,
+    pub external: bool,
     pub wcx_output: WcxOutput,
 }
 
 impl Default for PackSettings {
     fn default() -> Self {
         Self { level: 6, method: Method::default(), word_size: None, dictionary_mib: None, threads: 1, solid_mib: None, newest_date: false, encryption: Encryption::None,
-            password: crate::remote::Secret::default(), encrypt_headers: false, plugin_encrypt: false, wcx_output: WcxOutput::Archive }
+            password: crate::remote::Secret::default(), encrypt_headers: false, plugin_encrypt: false, external: false, wcx_output: WcxOutput::Archive }
     }
 }
 
@@ -199,6 +201,7 @@ pub struct ArchiveIndex {
     pub items: Vec<ArchiveItem>,
     pub modified: Option<SystemTime>,
     native: bool,
+    cli: Option<PathBuf>,
     password: Option<crate::remote::Secret>,
     packer: Option<(crate::plugins::Plugin, PathBuf)>,
 }
@@ -223,7 +226,7 @@ fn archive_password(path: &Path) -> Option<crate::remote::Secret> {
 pub(crate) fn unlock(path: &Path, password: crate::remote::Secret, cancel: &AtomicBool) -> io::Result<()> {
     let path = path.canonicalize()?;
     let stamp = crate::archive_edit::Stamp::read(&path)?;
-    let index = ArchiveIndex::open_with_password(&path, Some(password.clone()))?;
+    let index = ArchiveIndex::open_with_password(&path, Some(password.clone()), None)?;
     let copy_checked = |reader: &mut dyn Read| -> io::Result<()> {
         let mut buffer = vec![0; 128 * 1024];
         loop {
@@ -261,7 +264,18 @@ pub(crate) fn unlock(path: &Path, password: crate::remote::Secret, cancel: &Atom
                 if !checked { return Err(io::Error::other("No encrypted stream to check.")); }
             }
         }
-        _ => return Err(io::Error::other("Password entry is available for ZIP and 7z archives.")),
+        Format::Rar => {
+            let mut encrypted = false;
+            for entry in rar_archive(&path, Some(&password)).open_for_listing().map_err(other)? {
+                if entry.map_err(other)?.is_encrypted() {
+                    encrypted = true;
+                    break;
+                }
+            }
+            if !encrypted { return Err(io::Error::other("This RAR contains no password-protected files.")); }
+            verify(&index, cancel)?;
+        }
+        _ => return Err(io::Error::other("Password entry is available for ZIP, 7z and RAR archives.")),
     }
     if cancel.load(Ordering::Relaxed) { return Err(io::ErrorKind::Interrupted.into()); }
     if crate::archive_edit::Stamp::read(&path)? != stamp {
@@ -296,6 +310,13 @@ fn other(e: impl std::fmt::Display) -> io::Error {
     io::Error::other(e.to_string())
 }
 
+fn rar_archive<'a>(path: &'a Path, password: Option<&'a crate::remote::Secret>) -> unrar::Archive<'a> {
+    match password {
+        Some(password) => unrar::Archive::with_password(path, password.0.as_bytes()),
+        None => unrar::Archive::new(path),
+    }
+}
+
 /// Decompressing reader for a tar archive.
 fn tar_reader(path: &Path, c: Compression) -> io::Result<tar::Archive<Box<dyn Read>>> {
     let mut tar = tar::Archive::new(decompressed(path, c)?);
@@ -327,47 +348,65 @@ impl ArchiveIndex {
         Ok(Self {
             path: path.to_owned(), format: Format::Wcx, items,
             modified: path.metadata().and_then(|meta| meta.modified()).ok(),
-            native: false, password: None, packer: Some((plugin, ini)),
+            native: false, cli: None, password: None, packer: Some((plugin, ini)),
         })
     }
 
     /// Opens an archive by its extension; unknown extensions are tried as ZIP
     /// (Ctrl+PgDn on a self-extracting or renamed archive).
     pub fn open(path: &Path) -> io::Result<ArchiveIndex> {
-        Self::open_with_password(path, archive_password(path))
+        Self::open_with_password(path, archive_password(path), None)
     }
 
-    fn open_with_password(path: &Path, password: Option<crate::remote::Secret>) -> io::Result<ArchiveIndex> {
+    fn open_with_password(path: &Path, password: Option<crate::remote::Secret>, cli: Option<&Path>) -> io::Result<ArchiveIndex> {
         let format = format_of(&path.to_string_lossy()).unwrap_or(Format::Zip);
         if password.is_none() && matches!(format, Format::Windows(_) | Format::Rar | Format::SevenZ) {
             match shell::list(path) {
                 Ok(items) => {
                     let modified = path.metadata().and_then(|meta| meta.modified()).ok();
-                    return Ok(ArchiveIndex { path: path.to_owned(), format, items, modified, native: true, password, packer: None });
+                    return Ok(ArchiveIndex { path: path.to_owned(), format, items, modified, native: true, cli: None, password, packer: None });
                 }
-                Err(error) if matches!(format, Format::Windows(_)) => return Err(error),
+                Err(shell_error) if matches!(format, Format::Windows(_)) => {
+                    return Self::open_cli(path, format, cli).map_err(|error| {
+                        if cli.is_none() && error.kind() == io::ErrorKind::NotFound { shell_error } else { error }
+                    });
+                }
                 Err(_) => {}
             }
         }
+        if matches!(format, Format::Legacy(_)) { return Self::open_cli(path, format, cli); }
         Self::open_builtin(path, format, password)
     }
 
-    pub(crate) fn for_unpack(path: &Path, code_page: Option<u32>) -> io::Result<ArchiveIndex> {
+    pub(crate) fn for_unpack(path: &Path, code_page: Option<u32>, cli: Option<&Path>) -> io::Result<ArchiveIndex> {
         if code_page.is_some() && format_of(&path.to_string_lossy()).unwrap_or(Format::Zip) == Format::Zip {
             return Self::open_encoded(path, Format::Zip, archive_password(path), code_page);
         }
-        Self::open(path)
+        Self::open_with_password(path, archive_password(path), cli)
     }
 
     fn open_builtin(path: &Path, format: Format, password: Option<crate::remote::Secret>) -> io::Result<ArchiveIndex> {
         Self::open_encoded(path, format, password, None)
     }
 
+    fn open_cli(path: &Path, format: Format, program: Option<&Path>) -> io::Result<ArchiveIndex> {
+        let program = program.map_or_else(sevenzip_cli::installed, |program| {
+            if program.is_absolute() && program.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("exe")) {
+                program.canonicalize()
+            } else {
+                Err(io::Error::new(io::ErrorKind::InvalidInput, "Choose an absolute path to the 7-Zip executable."))
+            }
+        })?;
+        let items = sevenzip_cli::list(&program, &std::path::absolute(path)?, format)?;
+        let modified = path.metadata().and_then(|meta| meta.modified()).ok();
+        Ok(ArchiveIndex { path: path.to_owned(), format, items, modified, native: false, cli: Some(program), password: None, packer: None })
+    }
+
     fn open_encoded(path: &Path, format: Format, password: Option<crate::remote::Secret>, code_page: Option<u32>) -> io::Result<ArchiveIndex> {
         let mut items = Vec::new();
         match format {
             Format::Windows(_) | Format::Wcx => return Err(io::ErrorKind::Unsupported.into()),
-            Format::Legacy(_) => items = sevenzip_cli::list(&std::path::absolute(path)?)?,
+            Format::Legacy(_) => return Self::open_cli(path, format, None),
             Format::Zip => {
                 let mut zip = open_archive(path)?;
                 for i in 0..zip.len() {
@@ -431,7 +470,7 @@ impl ArchiveIndex {
                 }
             }
             Format::Rar => {
-                let listing = unrar::Archive::new(path).open_for_listing().map_err(other)?;
+                let listing = rar_archive(path, password.as_ref()).open_for_listing().map_err(other)?;
                 for (i, header) in listing.enumerate() {
                     let header = header.map_err(other)?;
                     let Some(norm) = normalize_inner(&header.filename.to_string_lossy()) else { continue };
@@ -446,7 +485,7 @@ impl ArchiveIndex {
             }
         }
         let modified = std::fs::metadata(path).and_then(|m| m.modified()).ok();
-        Ok(ArchiveIndex { path: path.to_path_buf(), format, items, modified, native: false, password, packer: None })
+        Ok(ArchiveIndex { path: path.to_path_buf(), format, items, modified, native: false, cli: None, password, packer: None })
     }
 
     /// Direct children of `inner` (empty = root), including directories that
@@ -534,11 +573,13 @@ pub fn for_each_entry(
     if index.native {
         return shell::read(&index.path, &index.items, wanted, f, cancel);
     }
+    if let Some(program) = &index.cli {
+        return sevenzip_cli::read(program, &std::path::absolute(&index.path)?, index.format, &index.items, wanted, f, cancel);
+    }
     let by_path: HashMap<&str, &ArchiveItem> = index.items.iter().filter(|i| !i.is_dir).map(|i| (i.path.as_str(), i)).collect();
     let stopped = || io::Error::new(io::ErrorKind::Interrupted, "cancelled");
     match index.format {
-        Format::Windows(_) | Format::Wcx => return Err(io::ErrorKind::Unsupported.into()),
-        Format::Legacy(_) => return sevenzip_cli::read(&std::path::absolute(&index.path)?, &index.items, wanted, f, cancel),
+        Format::Windows(_) | Format::Wcx | Format::Legacy(_) => return Err(io::ErrorKind::Unsupported.into()),
         Format::Zip => {
             let mut zip = open_archive(&index.path)?;
             for item in index.items.iter().filter(|i| !i.is_dir && wanted(&i.path)) {
@@ -611,7 +652,7 @@ pub fn for_each_entry(
             // unrar extracts to files: go through a temporary file per entry.
             let tmp_dir = tempfile::Builder::new().prefix("mc-rar-").tempdir()?;
             let tmp = tmp_dir.path().join("entry.bin");
-            let mut archive = unrar::Archive::new(&index.path).open_for_processing().map_err(other)?;
+            let mut archive = rar_archive(&index.path, index.password.as_ref()).open_for_processing().map_err(other)?;
             let result = (|| -> io::Result<()> {
                 while let Some(header) = archive.read_header().map_err(other)? {
                     if cancel.load(Ordering::Relaxed) {
@@ -669,7 +710,7 @@ pub fn test_archive(path: &Path) -> io::Result<usize> {
     verify(&index, &AtomicBool::new(false))
 }
 
-fn verify(index: &ArchiveIndex, cancel: &AtomicBool) -> io::Result<usize> {
+pub(crate) fn verify(index: &ArchiveIndex, cancel: &AtomicBool) -> io::Result<usize> {
     if cancel.load(Ordering::Relaxed) { return Err(io::ErrorKind::Interrupted.into()); }
     validate_tree(index.items.iter().map(|item| (item.path.as_str(), item.is_dir)))?;
     let mut n = 0;
@@ -1488,7 +1529,7 @@ mod tests {
         assert_eq!(offsets.len(), 2);
         for i in offsets { bytes[i..i+4].copy_from_slice(&[0xf2, 0xe5, 0xf1, 0xf2]); }
         std::fs::write(&path, bytes).unwrap();
-        let index = ArchiveIndex::for_unpack(&path, Some(1251)).unwrap();
+        let index = ArchiveIndex::for_unpack(&path, Some(1251), None).unwrap();
         let output = root.path().join("out");
         extract_one(&index, "тест.txt", &output).unwrap();
         assert_eq!(std::fs::read(output).unwrap(), b"payload");

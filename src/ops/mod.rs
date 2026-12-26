@@ -385,13 +385,14 @@ pub(crate) struct CopyPolicy {
     pub confirm_protected_delete: bool,
     pub confirm_nonempty_delete: bool,
     pub packers: crate::plugins::packer::Packers,
+    pub external_packers: archive::external::Profiles,
 }
 
 impl Default for CopyPolicy {
     fn default() -> Self {
         Self { preserve_folder_times: true, unbuffered_large_copy: false,
             confirm_protected_overwrite: true, confirm_protected_delete: true,
-            confirm_nonempty_delete: true, packers: Default::default() }
+            confirm_nonempty_delete: true, packers: Default::default(), external_packers: Default::default() }
     }
 }
 
@@ -764,7 +765,6 @@ impl Worker {
         let dest = match &req.dest {
             Some(Dest::Dir(dir)) => dir,
             Some(Dest::Archive { archive, inner }) if req.sources.iter().all(|s| matches!(s, Source::Fs(_))) => {
-                self.require_writable(archive)?;
                 let roots = req.sources.iter().filter_map(|s| match s {
                     Source::Fs(path) => Some(path.clone()), _ => None,
                 }).collect::<Vec<_>>();
@@ -988,7 +988,8 @@ impl Worker {
                 if !zip_sources.is_empty() {
                     return Err("Copying between archives is not supported; unpack first.".into());
                 }
-                self.add_to_zip(&archive, &inner, &fs_sources, &req.mask, is_move, &archive::PackSettings::default())?;
+                let settings = self.destination_pack_settings(&archive);
+                self.add_to_zip(&archive, &inner, &fs_sources, &req.mask, is_move, &settings)?;
             }
         }
         Ok(())
@@ -1690,9 +1691,20 @@ impl Worker {
         }
     }
 
+    fn destination_pack_settings(&self, path: &Path) -> archive::PackSettings {
+        let external = !self.copy_policy.packers.handles(path)
+            && match archive::format_of(&path.to_string_lossy()) {
+                Some(archive::Format::Rar | archive::Format::Legacy(_)) => true,
+                Some(archive::Format::Zip) => self.copy_policy.external_packers.prefer_external_zip,
+                _ => false,
+            };
+        archive::PackSettings { external, ..Default::default() }
+    }
+
     fn filtered_zip(&mut self, request: &OpRequest, rules: &TransferRules, filter: &crate::search::EntryFilter,
         directories: &crate::mask::TransferDirectories, archive: &Path, inner: &str, moving: bool) -> R<()> {
-        self.require_writable(archive)?;
+        let settings = self.destination_pack_settings(archive);
+        if !settings.external { self.require_writable(archive)?; }
         let expected = Self::pack_target_stamp(archive).map_err(|e| e.to_string())?;
         let content = filter.content_matcher().map_err(|error| error.to_string())?;
         let mut add = Vec::new();
@@ -1732,7 +1744,7 @@ impl Worker {
                 || crate::mask::TransferDirectories::selected_path(&selected, &item.source));
         }
         let mut skipped = HashSet::new();
-        let written = self.write_zip_entries(archive, add, &archive::PackSettings::default(), expected, &mut skipped)?;
+        let written = self.write_zip_entries(archive, add, &settings, expected, &mut skipped)?;
         // Never remove a whole source tree after filtering or skipping a conflict.
         for item in written.iter().rev() {
             if self.cancelled() { return Err(CANCELLED.into()); }
@@ -1757,7 +1769,7 @@ impl Worker {
     }
 
     fn add_to_zip(&mut self, archive_path: &Path, inner: &str, sources: &[PathBuf], mask: &str, moving: bool, settings: &archive::PackSettings) -> R<()> {
-        self.require_writable(archive_path)?;
+        if !settings.external { self.require_writable(archive_path)?; }
         let expected = Self::pack_target_stamp(archive_path).map_err(|error| error.to_string())?;
         Self::validate_pack_sources(archive_path, sources)?;
         let mut add = archive::expand_sources(sources, inner).map_err(|e| e.to_string())?;
@@ -1882,6 +1894,11 @@ impl Worker {
             if self.cancelled() || e.kind() == std::io::ErrorKind::Interrupted { CANCELLED.to_string() }
             else { format!("{}: {e}", settings.wcx_output.destination(path).display()) }
         };
+        if settings.external {
+            let format = archive::format_of(&path.to_string_lossy()).ok_or("Choose a supported external archive format.")?;
+            let program = self.copy_policy.external_packers.program(format).map_err(error)?;
+            return archive::external::update(&program, path, add, expected, settings, self.sh.cancel.flag()).map_err(error);
+        }
         if settings.wcx_output != archive::WcxOutput::Archive {
             return self.copy_policy.packers.create_special(path, add, settings.wcx_output, settings.plugin_encrypt, self.sh.cancel.flag()).map_err(error);
         }
@@ -1943,6 +1960,9 @@ impl Worker {
 
     fn run_pack(&mut self, sources: &[Source], archive_path: &Path, move_files: bool, settings: &archive::PackSettings) -> R<()> {
         let special = settings.wcx_output != archive::WcxOutput::Archive;
+        if settings.external && (special || sources.iter().any(|source| !matches!(source, Source::Fs(_)))) {
+            return Err("Choose file-system sources and the external archive mode.".into());
+        }
         if special && (!self.copy_policy.packers.has_registered_packer(archive_path) || sources.iter().any(|source| !matches!(source, Source::Fs(_)))) {
             return Err("Choose a registered Unicode WCX packer and file-system sources.".into());
         }
@@ -1954,6 +1974,9 @@ impl Worker {
             p.bytes_total = bytes;
         });
         if self.cancelled() { return Err(CANCELLED.into()); }
+        if settings.external {
+            return self.add_to_zip(archive_path, "", &fs, "*.*", move_files, settings);
+        }
         if !special && self.copy_policy.packers.handles(archive_path) {
             if move_files && archive_path.file_stem().is_some_and(|name|Path::new(name).extension().is_some_and(|e|e.eq_ignore_ascii_case("tar"))){
                 return Err("Keep the original files when creating a compressed TAR with a plugin.".into());

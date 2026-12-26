@@ -15,7 +15,31 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 
 /// Archive formats offered by the pack dialog.
-const PACK_FORMATS: [&str; 7] = [".zip", ".7z", ".tar", ".tar.gz", ".tar.xz", ".tar.bz2", ".tar.zst"];
+const PACK_FORMATS: [&str; 10] = [".zip", ".7z", ".tar", ".tar.gz", ".tar.xz", ".tar.bz2", ".tar.zst", ".rar", ".arj", ".lzh"];
+
+fn pack_target(text: &str) -> (PathBuf, Option<bool>) {
+    let text = text.trim().trim_matches('"');
+    let (path, extension, external) = match text.split_once(':') {
+        Some((prefix, path)) => match prefix.to_ascii_lowercase().as_str() {
+            "ext" => (path, Some("zip"), Some(true)),
+            "int" => (path, Some("zip"), Some(false)),
+            "rar" => (path, Some("rar"), Some(true)),
+            "arj" => (path, Some("arj"), Some(true)),
+            "lha" | "lzh" => (path, Some("lzh"), Some(true)),
+            "zip" => (path, Some("zip"), None),
+            "7z" => (path, Some("7z"), None),
+            _ => (text, None, None),
+        },
+        None => (text, None, None),
+    };
+    let mut path = PathBuf::from(crate::vfs::expand_env(path.trim().trim_matches('"')));
+    if let Some(ext) = extension {
+        path.set_extension(ext);
+    } else if path.extension().is_none() {
+        path.set_extension("zip");
+    }
+    (path, external)
+}
 
 /// The archive extension at the end of `name` (".tar.gz" before ".gz"), or "".
 fn archive_suffix<'a>(name: &'a str, packers: &crate::plugins::packer::Packers) -> &'a str {
@@ -26,6 +50,7 @@ fn archive_suffix<'a>(name: &'a str, packers: &crate::plugins::packer::Packers) 
             best = ext;
         }
     }
+    if lower.ends_with(".lha") { best = ".lha"; }
     if best.is_empty() && packers.handles(std::path::Path::new(name))
         && let Some((_, ext)) = name.rsplit_once('.') {
         return &name[name.len() - ext.len() - 1..];
@@ -1413,17 +1438,21 @@ pub fn draw(app: &mut App, ctx: &Context) {
                 // Format choice rewrites the extension (like TC's packer radio buttons).
                 ui.horizontal_wrapped(|ui| {
                     ui.label("Packer:");
-                    let current = archive_suffix(target, packers).trim_start_matches('.').to_ascii_lowercase();
+                    let (resolved, _) = pack_target(target);
+                    let name = resolved.to_string_lossy();
+                    let suffix = archive_suffix(&name, packers);
+                    let current = suffix.trim_start_matches('.');
                     for ext in PACK_FORMATS.map(|ext| ext.trim_start_matches('.')).into_iter().chain(packers.extensions()) {
                         if ui.radio(current.eq_ignore_ascii_case(ext), ext.to_uppercase()).clicked() {
-                            let stem_len = target.len() - archive_suffix(target, packers).len();
-                            target.truncate(stem_len);
+                            let stem_len = name.len() - suffix.len();
+                            *target = name[..stem_len].to_string();
                             target.push('.');
                             target.push_str(ext);
                         }
                     }
                 });
-                let path = std::path::Path::new(target);
+                let (resolved, external_prefix) = pack_target(target);
+                let path = resolved.as_path();
                 if packers.has_registered_packer(path) {
                     ui.horizontal_wrapped(|ui| {
                         ui.selectable_value(&mut settings.wcx_output, WcxOutput::Archive, "Archive");
@@ -1435,8 +1464,17 @@ pub fn draw(app: &mut App, ctx: &Context) {
                     settings.wcx_output = WcxOutput::Archive;
                 }
                 let format = if settings.wcx_output != WcxOutput::Archive || packers.handles(path) { Format::Wcx }
-                    else { crate::archive::format_of(target).unwrap_or(Format::Zip) };
-                if !matches!(format, Format::Wcx | Format::Tar(crate::archive::Compression::None)) {
+                    else { crate::archive::format_of(&resolved.to_string_lossy()).unwrap_or(Format::Zip) };
+                match format {
+                    Format::Zip | Format::SevenZ => {
+                        if let Some(external) = external_prefix { settings.external = external; }
+                        ui.add_enabled(external_prefix.is_none(), egui::Checkbox::new(&mut settings.external, "Use external 7-Zip"));
+                    }
+                    Format::Rar | Format::Legacy(_) => settings.external = true,
+                    _ => settings.external = false,
+                }
+                if matches!(format, Format::Zip | Format::SevenZ)
+                    || !settings.external && !matches!(format, Format::Wcx | Format::Tar(crate::archive::Compression::None)) {
                     ui.horizontal(|ui| {
                         ui.label("Compression level");
                         if format == Format::Tar(crate::archive::Compression::Zstd) {
@@ -1447,7 +1485,7 @@ pub fn draw(app: &mut App, ctx: &Context) {
                         }
                     });
                 }
-                if format == Format::SevenZ && settings.level > 0 {
+                if format == Format::SevenZ && settings.level > 0 && !settings.external {
                     use crate::archive::Method;
                     ui.horizontal(|ui| {
                         for (method, name) in [(Method::Lzma2, "LZMA2"), (Method::Lzma, "LZMA"), (Method::Ppmd, "PPMd"), (Method::Bzip2, "BZip2")] {
@@ -1490,8 +1528,8 @@ pub fn draw(app: &mut App, ctx: &Context) {
                         ui.add(egui::DragValue::new(&mut settings.threads).range(1..=8));
                     });
                 }
-                if matches!(format, Format::Zip | Format::SevenZ) {
-                    if format == Format::SevenZ && matches!(settings.encryption, Encryption::Aes128 | Encryption::Aes192) {
+                if matches!(format, Format::Zip | Format::SevenZ | Format::Rar) {
+                    if format != Format::Zip && matches!(settings.encryption, Encryption::Aes128 | Encryption::Aes192) {
                         settings.encryption = Encryption::Aes256;
                     }
                     ui.horizontal(|ui| {
@@ -1509,7 +1547,7 @@ pub fn draw(app: &mut App, ctx: &Context) {
                     if settings.encryption != Encryption::None {
                         ui.label("Password");
                         ui.add(crate::text_edit::field(&mut settings.password.0, f32::INFINITY).password());
-                        if format == Format::SevenZ {
+                        if matches!(format, Format::SevenZ | Format::Rar) {
                             ui.checkbox(&mut settings.encrypt_headers, "Encrypt file names");
                         }
                     }
@@ -1536,6 +1574,10 @@ pub fn draw(app: &mut App, ctx: &Context) {
                             ui.label(format!("Output: {}", name.to_string_lossy()));
                         }
                     }
+                } else if settings.external {
+                    ui.checkbox(&mut settings.newest_date, "Set archive date to newest file date");
+                    ui.checkbox(move_files, "Move to archive (delete originals after verification)");
+                    ui.label(RichText::new("Program paths are configured in Options > Archive tools.").weak().small());
                 } else {
                     ui.checkbox(&mut settings.newest_date, "Set archive date to newest file date");
                     ui.checkbox(move_files, "Move to archive (delete originals)");
@@ -1549,13 +1591,10 @@ pub fn draw(app: &mut App, ctx: &Context) {
                     true
                 }
                 (Some(0), false) => {
-                    let mut archive = PathBuf::from(crate::vfs::expand_env(target.trim().trim_matches('"')));
+                    let (archive, _) = pack_target(target);
                     if archive.file_name().is_none() {
                         app.error("No archive name specified.");
                         return;
-                    }
-                    if archive.extension().is_none() {
-                        archive.set_extension("zip");
                     }
                     let req = OpRequest {
                         kind: OpKind::Pack { archive: src_dir.join(archive), move_files: *move_files, settings: std::mem::take(settings) },
@@ -1855,7 +1894,8 @@ pub fn draw(app: &mut App, ctx: &Context) {
                         let refresh_network = filesystem_plugins(&app.cfg.plugins) != filesystem_plugins(&editor.pending);
                         app.cfg.plugins = std::mem::take(&mut editor.pending);
                         app.thumbs.set_plugins(&app.cfg.plugins, &app.cfg.file);
-                        app.zips.set_packers(crate::plugins::packer::Packers::new(&app.cfg.plugins, &app.cfg.file));
+                        app.zips.set_packers(crate::plugins::packer::Packers::new(&app.cfg.plugins, &app.cfg.file)
+                            .with_external_reader(app.cfg.external_packers.reader_override()));
                         crate::associations::refresh_presets(&mut app.cfg.associations, &app.cfg.search_presets, &app.cfg.plugins);
                         crate::file_colors::refresh(&mut app.cfg.file_colors, &app.cfg.search_presets, &app.cfg.plugins);
                         app.rule_cache = Default::default();
@@ -2008,6 +2048,12 @@ pub fn draw(app: &mut App, ctx: &Context) {
                         let tree_changed = new.separate_tree != app.cfg.separate_tree;
                         let refresh_changed = new.refresh != app.cfg.refresh;
                         let directory_sort_changed = new.directory_sort != app.cfg.directory_sort;
+                        if new.external_packers.seven_zip != app.cfg.external_packers.seven_zip {
+                            let reader = new.external_packers.reader_override();
+                            app.zips.set_packers(crate::plugins::packer::Packers::new(&new.plugins, &new.file)
+                                .with_external_reader(reader.clone()));
+                            if let Some(search) = &app.search { search.set_external_archive_reader(reader); }
+                        }
                         app.cfg = new;
                         app.thumbs.configure(&app.cfg.thumbnails, &app.cfg.file);
                         if directory_sort_changed {
@@ -2304,8 +2350,9 @@ fn finish_input(app: &mut App, ctx: &Context, kind: InputKind, value: String, op
                     });
                 }
                 crate::vfs::Location::Archive { archive, inner } => {
+                    let profiles = app.cfg.external_packers.clone();
                     app.dialog = Some(FileChange::start(ctx, "Create archive folder", crate::operation_log::ARCHIVES, move |cancel| {
-                        match create_archive_dirs(&archive, &inner, &names, cancel) {
+                        match create_archive_dirs(&archive, &inner, &names, &profiles, cancel) {
                             Ok(()) => ("Archive updated.".into(), false, false),
                             Err(error) => (error.to_string(), true, error.kind() == std::io::ErrorKind::Interrupted),
                         }
@@ -2409,7 +2456,8 @@ pub(crate) fn search_filter_choices(ui: &mut Ui, id: &str, spec: &mut String, pr
     }).inner.unwrap_or(false)
 }
 
-fn create_archive_dirs(archive: &std::path::Path, inner: &str, names: &[String], cancel: &AtomicBool) -> std::io::Result<()> {
+fn create_archive_dirs(archive: &std::path::Path, inner: &str, names: &[String], profiles: &crate::archive::external::Profiles,
+    cancel: &AtomicBool) -> std::io::Result<()> {
     let stamp = crate::archive_edit::Stamp::read(archive)?;
     let index = crate::archive::ArchiveIndex::open(archive)?;
     let tar = match index.format {
@@ -2445,7 +2493,7 @@ fn create_archive_dirs(archive: &std::path::Path, inner: &str, names: &[String],
     if let Some(compression) = tar {
         crate::archive::append_tar_directories(archive, compression, &items, cancel, check_destination)
     } else if rar {
-        crate::archive::rar_write::add_directories(archive, &items, cancel, check_destination)
+        crate::archive::rar_write::add_directories(profiles, archive, &items, stamp, cancel, check_destination)
     } else {
         crate::archive::rebuild_checked(archive, &|_| true, &items, &mut |_, _| true, cancel, check_destination)
     }
@@ -2606,6 +2654,7 @@ pub enum OptionsPage {
     FolderTabs,
     FileList,
     Thumbnails,
+    Archivers,
     MainMenu,
 }
 
@@ -2613,7 +2662,7 @@ fn options_ui(ui: &mut Ui, pal: &Palette, cfg: &mut Config, font_error: &mut Opt
     let mut history_action = None;
     match page {
         OptionsPage::General => scroll_above_actions(ui, pal, "options-fields", |ui| {
-            options_fields(ui, cfg, font_error);
+            options_fields(ui, cfg, font_error, page);
             ui.add_space(4.0);
             ui.horizontal(|ui| {
                 if ui.small_button("Lister display").clicked() { *page = OptionsPage::Lister; }
@@ -2623,6 +2672,27 @@ fn options_ui(ui: &mut Ui, pal: &Palette, cfg: &mut Config, font_error: &mut Opt
                 if ui.small_button("Thumbnails").clicked() { *page = OptionsPage::Thumbnails; }
                 ui.add(egui::Label::new(RichText::new(format!("Settings file: {}", cfg.file.display())).weak().small()).truncate());
             });
+        }),
+        OptionsPage::Archivers => scroll_above_actions(ui, pal, "options-archivers", |ui| {
+            if ui.button("Back to general options").clicked() { *page = OptionsPage::General; }
+            let profiles = &mut cfg.external_packers;
+            ui.checkbox(&mut profiles.prefer_external_zip, "Use external 7-Zip for ZIP by default");
+            for (label, path, hint) in [
+                ("7-Zip (ZIP and 7z)", &mut profiles.seven_zip, "Use installed 7z.exe"),
+                ("RAR", &mut profiles.rar, "Use installed Rar.exe"),
+                ("ARJ", &mut profiles.arj, "Full path to arj.exe or arj32.exe"),
+                ("LHA", &mut profiles.lha, "Full path to LHa for Windows (lha.exe)"),
+            ] {
+                ui.label(label);
+                ui.horizontal(|ui| {
+                    ui.add(crate::text_edit::field(path, (ui.available_width() - 112.0).max(64.0)).hint_text(hint));
+                    if ui.button("Browse...").clicked()
+                        && let Ok(Some(exe)) = crate::win::file_dialog::pick(std::path::Path::new(path), false)
+                    {
+                        *path = exe.to_string_lossy().into_owned();
+                    }
+                });
+            }
         }),
         OptionsPage::FileList => scroll_above_actions(ui, pal, "options-panel-formats", |ui| {
             if ui.button("Back to general options").clicked() { *page = OptionsPage::General; }
@@ -2810,7 +2880,7 @@ fn options_ui(ui: &mut Ui, pal: &Palette, cfg: &mut Config, font_error: &mut Opt
     history_action.or_else(|| buttons(ui, &["OK", "Cancel"], Some(0)))
 }
 
-fn options_fields(ui: &mut Ui, cfg: &mut Config, font_error: &mut Option<String>) {
+fn options_fields(ui: &mut Ui, cfg: &mut Config, font_error: &mut Option<String>, page: &mut OptionsPage) {
     egui::Grid::new("opts").num_columns(2).spacing([20.0, 6.0]).show(ui, |ui| {
         ui.label(RichText::new("Display").strong());
         ui.end_row();
@@ -2913,6 +2983,7 @@ fn options_fields(ui: &mut Ui, cfg: &mut Config, font_error: &mut Option<String>
         });
         ui.end_row();
         ui.label(RichText::new("Programs").strong());
+        if ui.link("Archive tools").clicked() { *page = OptionsPage::Archivers; }
         ui.end_row();
         let label = ui.label("Viewer (F3)").on_hover_text("Alt+F3 uses the other viewer.");
         ui.horizontal(|ui| {
@@ -3311,6 +3382,18 @@ fn draw_job(app: &mut App, ctx: &Context) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pack_target_recognizes_external_and_internal_zip_without_consuming_the_drive_letter() {
+        for (input, expected, external) in [
+            (r#"EXT:"C:\new folder\архив.zip""#, r"C:\new folder\архив.zip", Some(true)),
+            (r"int:D:\archive", r"D:\archive.zip", Some(false)),
+            (r"lha:E:\older", r"E:\older.lzh", Some(true)),
+            (r"E:\work\name.7z", r"E:\work\name.7z", None),
+        ] {
+            assert_eq!(pack_target(input), (PathBuf::from(expected), external));
+        }
+    }
 
     #[test]
     fn modal_uses_the_shared_scroll_track_when_its_content_overflows() {

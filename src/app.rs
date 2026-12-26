@@ -458,7 +458,8 @@ impl App {
             active: if cfg.active_right { Side::Right } else { Side::Left },
             zips: {
                 let mut cache = ArchiveCache::default();
-                cache.set_packers(crate::plugins::packer::Packers::new(&cfg.plugins, &cfg.file));
+                cache.set_packers(crate::plugins::packer::Packers::new(&cfg.plugins, &cfg.file)
+                    .with_external_reader(cfg.external_packers.reader_override()));
                 cache
             },
             nested_panels: Vec::new(),
@@ -1739,6 +1740,7 @@ impl App {
             confirm_protected_delete: self.cfg.confirm_protected_delete,
             confirm_nonempty_delete: self.cfg.confirm_nonempty_delete,
             packers: self.zips.packers.clone(),
+            external_packers: self.cfg.external_packers.clone(),
         };
         let job = Job::start_controlled(id, req, self.ctx_clone(), self.hwnd, control, policy);
         self.jobs.push(job);
@@ -5807,7 +5809,10 @@ impl App {
             target: base.join(name).to_string_lossy().into_owned(),
             src_dir,
             move_files: moving,
-            settings: crate::archive::PackSettings::default(),
+            settings: crate::archive::PackSettings {
+                external: self.cfg.external_packers.prefer_external_zip,
+                ..Default::default()
+            },
             init: true,
         });
     }
@@ -5822,8 +5827,8 @@ impl App {
                 _ => return,
             },
         };
-        if !matches!(format_of(&path.to_string_lossy()), Some(Format::Zip | Format::SevenZ)) {
-            self.toast("Password entry is available for ZIP and 7z archives.");
+        if !matches!(format_of(&path.to_string_lossy()), Some(Format::Zip | Format::SevenZ | Format::Rar)) {
+            self.toast("Password entry is available for ZIP, 7z and RAR archives.");
             return;
         }
         self.dialog = Some(Dialog::ArchivePassword {

@@ -235,6 +235,7 @@ impl SearchHandle {
         w.presets = cfg.search_presets.clone();
         w.config_file=cfg.file.clone();
         w.plugins = cfg.plugins.clone();
+        w.external_archive_reader = cfg.external_packers.reader_override();
         w.everything_instance.clone_from(&cfg.everything_instance);
         SearchHandle { id: w.id, state: Arc::new(Mutex::new(w)) }
     }
@@ -266,6 +267,11 @@ impl SearchHandle {
         }
     }
 
+    pub(crate) fn set_external_archive_reader(&self, reader: Option<PathBuf>) {
+        let mut state = self.state.lock().unwrap();
+        state.cancel();
+        state.external_archive_reader = reader;
+    }
     /// Keeps the window alive and returns the actions the user triggered.
     /// The window is hidden rather than destroyed when closed: destroying its
     /// GL context crashes some Intel graphics drivers.
@@ -333,6 +339,7 @@ pub struct SearchWindow {
     presets: Vec<Preset>,
     wfx:Option<(crate::plugins::filesystem::Runtime,crate::plugins::filesystem::Prompt,Arc<crate::ignore_list::IgnoreList>)>,
     config_file:PathBuf,
+    external_archive_reader: Option<PathBuf>,
     plugins: Vec<crate::plugins::Plugin>,
     content_fields: Option<ContentFields>,
     loading_content_fields: Option<Receiver<ContentFields>>,
@@ -368,6 +375,7 @@ impl SearchWindow {
             presets: Vec::new(),
             wfx:None,
             config_file:crate::config::default_config_path(),
+            external_archive_reader: None,
             plugins: Vec::new(),
             content_fields: None,
             loading_content_fields: None,
@@ -466,7 +474,8 @@ impl SearchWindow {
         };
         let archive_search = self.criteria.search_archives && query.everything.is_none() && file_system;
         if archive_search || matches!(location, Location::Archive{..}) {
-            query.packers=std::sync::Arc::new(crate::plugins::packer::Packers::new(&self.plugins,&self.config_file));
+            query.packers=std::sync::Arc::new(crate::plugins::packer::Packers::new(&self.plugins,&self.config_file)
+                .with_external_reader(self.external_archive_reader.clone()));
         }
         let office_search = self.criteria.office_xml && query.everything.is_none() && file_system && query.text.is_some();
         if duplicate_rules != 0 && archive_search {

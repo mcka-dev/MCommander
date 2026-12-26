@@ -15,6 +15,7 @@ use std::sync::{
 pub(crate) struct Packers {
     plugins: Vec<Plugin>,
     ini: PathBuf,
+    external_reader: Option<PathBuf>,
 }
 
 impl Packers {
@@ -30,9 +31,14 @@ impl Packers {
                 .cloned()
                 .collect(),
             ini: config.with_file_name("wcx.ini"),
+            external_reader: None,
         }
     }
 
+    pub fn with_external_reader(mut self, reader: Option<PathBuf>) -> Self {
+        self.external_reader = reader;
+        self
+    }
     fn find(&self, path: &Path) -> Option<&Plugin> {
         if crate::archive::is_archive_name(path.to_str()?) {
             return None;
@@ -98,13 +104,18 @@ impl Packers {
                 self.ini.clone(),
                 cancel,
             ),
-            None => crate::archive::ArchiveIndex::for_unpack(path, code_page),
+            None => crate::archive::ArchiveIndex::for_unpack(path, code_page, self.external_reader.as_deref()),
         }
     }
 
     pub fn test(&self, path: &Path) -> io::Result<usize> {
         match self.configured_reader(path).or_else(|| self.detect(path)) {
             Some(plugin) => test(plugin, &self.ini, path),
+            None if self.external_reader.is_some() && matches!(crate::archive::format_of(&path.to_string_lossy()),
+                Some(crate::archive::Format::Legacy(_) | crate::archive::Format::Windows(_))) => {
+                let index = crate::archive::ArchiveIndex::for_unpack(path, None, self.external_reader.as_deref())?;
+                crate::archive::verify(&index, &AtomicBool::new(false))
+            }
             None => crate::archive::test_archive(path),
         }
     }

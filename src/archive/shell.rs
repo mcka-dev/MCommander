@@ -151,7 +151,7 @@ pub(super) fn read(path: &Path, entries: &[ArchiveItem], wanted: &dyn Fn(&str) -
 mod tests {
     use super::*;
     #[test]
-    #[ignore = "requires Windows ArchiveFolder, CABFolder, makecab and bsdtar"]
+    #[ignore = "requires Windows ArchiveFolder, CABFolder, makecab, bsdtar and 7-Zip"]
     fn native_archive_cab_cpio_and_compressed_streams() {
         let dir = tempfile::tempdir().unwrap();
         let data = b"standalone content";
@@ -176,6 +176,15 @@ mod tests {
             crate::archive::extract_one(&index, &index.items[0].path, &output).unwrap_or_else(|e| panic!("{name} read: {e}"));
             assert_eq!(std::fs::read(output).unwrap(), data, "{name}");
             assert_eq!(crate::archive::test_archive(&path).unwrap(), 1);
+            if matches!(index.format, crate::archive::Format::Windows(_)) {
+                let fallback = crate::archive::ArchiveIndex::open_cli(&path, index.format, None)
+                    .unwrap_or_else(|e| panic!("{name} CLI list: {e}"));
+                assert!(fallback.cli.is_some() && !fallback.native);
+                let output = dir.path().join(format!("{name}.cli"));
+                crate::archive::extract_one(&fallback, &fallback.items[0].path, &output)
+                    .unwrap_or_else(|e| panic!("{name} CLI read: {e}"));
+                assert_eq!(std::fs::read(output).unwrap(), data);
+            }
         }
     }
 

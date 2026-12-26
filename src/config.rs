@@ -297,6 +297,7 @@ pub struct Config {
     pub(crate) column_sets: Vec<crate::custom_columns::Set>,
     pub(crate) view_modes: crate::view_modes::Settings,
     pub(crate) plugins: Vec<crate::plugins::Plugin>,
+    pub(crate) external_packers: crate::archive::external::Profiles,
     /// Left panel share of the width (0..1).
     pub divider: f32,
     pub stacked_panels: bool,
@@ -407,6 +408,7 @@ impl Default for Config {
             column_sets: Vec::new(),
             view_modes: Default::default(),
             plugins: Vec::new(),
+            external_packers: Default::default(),
             divider: 0.5,
             stacked_panels: false,
             sync_change_dir_mode: 2,
@@ -783,6 +785,7 @@ impl Config {
                 }).take(10_000).collect(),
             everything_instance: s("UseEverythingInstance", ""),
             search_presets,
+            external_packers: crate::archive::external::Profiles::read(ini),
             imported_from: ini.get("Configuration", "ImportedFrom").map(str::to_string),
             sftp_profiles_imported: b("SftpProfilesImported", false),
             sites: crate::remote::sites::from_ini(ini),
@@ -966,6 +969,7 @@ impl Config {
         crate::custom_columns::write(&mut ini, &self.column_sets);
         self.view_modes.write(&mut ini);
         crate::plugins::write(&mut ini, &self.plugins);
+        self.external_packers.write(&mut ini);
         ini
     }
 

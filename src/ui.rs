@@ -5974,6 +5974,35 @@ mod tests {
     }
 
     #[test]
+    fn external_packer_prefix_uses_the_configured_profile_from_alt_f5() {
+        let dir = tempfile::tempdir().unwrap();
+        let source_folder = dir.path().join("source");
+        std::fs::create_dir(&source_folder).unwrap();
+        let source = source_folder.join("input.txt");
+        std::fs::write(&source, b"preserve input").unwrap();
+        let archive = dir.path().join("new archive.zip");
+        let (mut app, ctx) = test_app(&source_folder, ViewMode::Brief);
+        app.cfg.external_packers.seven_zip = dir.path().join("missing 7z.exe").to_string_lossy().into_owned();
+        let sample = app.atab().index_of("input.txt").unwrap();
+        app.atab_mut().set_cursor(sample);
+        app.exec(&ctx, Cmd::Pack);
+        let Some(crate::dialogs::Dialog::Pack { target, move_files, .. }) = &mut app.dialog else { panic!("Expected pack dialog") };
+        *target = format!("EXT:\"{}\"", archive.display());
+        *move_files = true;
+        draw_frame(&mut app, &ctx, vec![]);
+        let frame = draw_frame(&mut app, &ctx, vec![]);
+        let at = dialog_label(&frame, "OK");
+        for pressed in [true, false] {
+            draw_frame(&mut app, &ctx, pointer_button(at, pressed, egui::Modifiers::NONE));
+        }
+        let job = app.jobs.last().unwrap();
+        wait_for_job(job, |progress| progress.finished);
+        assert!(job.progress().errors.iter().any(|e| e.contains("Options > Archive tools")));
+        assert!(!archive.exists());
+        assert_eq!(std::fs::read(source).unwrap(), b"preserve input");
+    }
+
+    #[test]
     fn pack_dialog_starts_a_wcx_sfx_job_for_a_registered_7z_packer() {
         pack_dialog_starts_special_wcx_job(crate::archive::WcxOutput::Sfx);
     }
@@ -7690,6 +7719,7 @@ mod tests {
         assert!(label_rect(&frame, tall, "Theme").is_some());
         assert!(label_rect(&frame, tall, "Viewer (F3)").is_some());
         assert!(label_rect(&frame, tall, "Command prompt").is_some());
+        assert!(label_rect(&frame, tall, "Archive tools").is_some());
         let (settings_file, _) = painted_text(&frame, tall)
             .find(|(text, _)| text.galley.text().starts_with("Settings file:")).unwrap();
         let content_end = settings_file.pos.y + settings_file.galley.size().y;
