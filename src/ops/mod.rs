@@ -86,6 +86,7 @@ pub struct TransferRules {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Decision {
     AsAdministrator,
+    VolumeFolder(PathBuf),
     Overwrite,
     OverwriteAll,
     ConfirmChange { change: Change, path: String },
@@ -139,6 +140,7 @@ pub struct Progress {
     pub cur_total: u64,
     pub conflict: Option<Conflict>,
     pub(crate) confirmation: Option<(Change, String)>,
+    pub(crate) volume: Option<crate::plugins::packer::VolumePrompt>,
     pub admin_request: Option<String>,
     pub shell_active: bool,
     pub errors: Vec<String>,
@@ -200,6 +202,7 @@ impl Job {
                 cur_total: 0,
                 conflict: None,
                 confirmation: None,
+                volume: None,
                 admin_request: None,
                 shell_active: false,
                 errors: Vec::new(),
@@ -301,24 +304,70 @@ pub(crate) struct MoveSource {
     path: PathBuf,
     stamp: (u64, u64, u64, u32),
     directory: bool,
+    media_identity: Option<(u32, u32, u32)>,
 }
 
 impl MoveSource {
     pub(crate) fn capture(path: &Path) -> R<Self> {
         let meta = path.symlink_metadata().map_err(|e| format!("{}: {e}", path.display()))?;
-        if crate::safe_output::is_reparse(&meta) { return Err(format!("Cannot move a link: {}", path.display())); }
-        Ok(Self { path: path.into(), stamp: file_stamp(&meta), directory: meta.is_dir() })
+        Self::from_metadata(path, &meta, None)
+    }
+
+    fn capture_for_media_swap(path: &Path) -> R<Self> {
+        let capture = || -> std::io::Result<_> {
+            let file = Self::open_for_media_swap(path, false)?;
+            Ok((file.metadata()?, Self::media_identity(&file)?))
+        };
+        let (meta, identity) = capture().map_err(|error| format!("{}: {error}", path.display()))?;
+        Self::from_metadata(path, &meta, Some(identity))
+    }
+
+    fn from_metadata(path: &Path, meta: &std::fs::Metadata, media_identity: Option<(u32, u32, u32)>) -> R<Self> {
+        if crate::safe_output::is_reparse(meta) { return Err(format!("Cannot move a link: {}", path.display())); }
+        Ok(Self { path: path.into(), stamp: file_stamp(meta), directory: meta.is_dir(), media_identity })
     }
 
     pub(crate) fn remove_unchanged(&self) -> R<()> {
         let path = &self.path;
-        let meta = path.symlink_metadata().map_err(|e| format!("{}: {e}", path.display()))?;
+        let error = |e| format!("{}: {e}", path.display());
+        let file = self.media_identity.map(|_| Self::open_for_media_swap(path, true)).transpose().map_err(error)?;
+        let meta = file.as_ref().map_or_else(|| path.symlink_metadata(), std::fs::File::metadata).map_err(error)?;
+        let identity = file.as_ref().map(Self::media_identity).transpose().map_err(error)?;
         if crate::safe_output::is_reparse(&meta) || meta.is_dir() != self.directory ||
-            (!self.directory && file_stamp(&meta) != self.stamp) {
+            identity != self.media_identity || (!self.directory && file_stamp(&meta) != self.stamp) {
             return Err(format!("{} changed during transfer and was kept.", path.display()));
         }
-        if self.directory { std::fs::remove_dir(path) } else { std::fs::remove_file(path) }
-            .map_err(|e| format!("{}: {e}", path.display()))
+        match file {
+            Some(file) => crate::safe_output::remove_open(&file),
+            None if self.directory => std::fs::remove_dir(path),
+            None => std::fs::remove_file(path),
+        }.map_err(error)
+    }
+
+    fn open_for_media_swap(path: &Path, delete: bool) -> std::io::Result<std::fs::File> {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows::Win32::Storage::FileSystem::{
+            DELETE, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES,
+            FILE_SHARE_READ,
+        };
+        let access = FILE_READ_ATTRIBUTES.0 | if delete { DELETE.0 } else { 0 };
+        std::fs::File::options()
+            .access_mode(access)
+            .share_mode(FILE_SHARE_READ.0)
+            .custom_flags((FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT).0)
+            .open(path)
+    }
+
+    fn media_identity(file: &std::fs::File) -> std::io::Result<(u32, u32, u32)> {
+        use std::os::windows::io::AsRawHandle;
+        use windows::Win32::{Foundation::HANDLE, Storage::FileSystem::GetFileInformationByHandle};
+        let mut info = Default::default();
+        unsafe { GetFileInformationByHandle(HANDLE(file.as_raw_handle()), &mut info) }
+            .map_err(std::io::Error::from)?;
+        if info.nFileIndexHigh == 0 && info.nFileIndexLow == 0 {
+            return Err(std::io::Error::other("Windows could not identify the source file for a safe move."));
+        }
+        Ok((info.dwVolumeSerialNumber, info.nFileIndexHigh, info.nFileIndexLow))
     }
 }
 
@@ -434,6 +483,7 @@ impl Worker {
             p.finished = true;
             p.cancelled = cancelled;
             p.conflict = None;
+            p.volume = None;
             p.admin_request = None;
         });
         self.ctx.request_repaint();
@@ -696,7 +746,7 @@ impl Worker {
                 self.rename_all = true;
                 Choice::Rename
             }
-            Decision::Cancel | Decision::AsAdministrator | Decision::ConfirmChange { .. } => Choice::Cancel,
+            Decision::Cancel | Decision::AsAdministrator | Decision::ConfirmChange { .. } | Decision::VolumeFolder(_) => Choice::Cancel,
         }
     }
 
@@ -1792,6 +1842,40 @@ impl Worker {
         Ok(())
     }
 
+    fn pack_on_media(&self, path: &Path, add: &[AddItem], sources: &[PathBuf], encrypt: bool) -> R<()> {
+        let mut published = 0;
+        let mut choose = |prompt: crate::plugins::packer::VolumePrompt| {
+            let name = prompt.suggested.file_name().unwrap().to_owned();
+            *self.sh.decision.lock().unwrap() = None;
+            self.update(|p| {
+                p.files_done = (prompt.number - 1) as u64;
+                p.files_total = prompt.total as u64;
+                p.volume = Some(prompt);
+            });
+            let decision = self.wait_decision();
+            self.update(|p| p.volume = None);
+            match decision {
+                Decision::VolumeFolder(folder) if !self.cancelled() => {
+                    let target = folder.join(name);
+                    Self::validate_pack_sources(&target, sources).map_err(std::io::Error::other)?;
+                    self.update(|p| p.target = target.display().to_string());
+                    Ok(folder)
+                }
+                _ => Err(std::io::ErrorKind::Interrupted.into()),
+            }
+        };
+        let result = self.copy_policy.packers.create_on_media(path, add, encrypt, self.sh.cancel.flag(), &mut choose, &mut published);
+        if result.is_err() && published > 0 {
+            self.update(|p| p.errors.push(format!("Already saved volumes ({published}) and all source files were kept.")));
+        } else if result.is_ok() {
+            self.update(|p| p.files_done = p.files_total);
+        }
+        result.map_err(|error| {
+            if self.cancelled() || error.kind() == std::io::ErrorKind::Interrupted { CANCELLED.to_string() }
+            else { format!("{}: {error}", path.display()) }
+        })
+    }
+
     fn pack_archive(&self, path: &Path, add: &[AddItem], settings: &archive::PackSettings,
         expected: Option<crate::archive_edit::Stamp>) -> R<()> {
         let error = |e: std::io::Error| {
@@ -1888,8 +1972,16 @@ impl Worker {
         Self::validate_pack_sources(&destination, &fs)?;
         self.update(|p| p.target = destination.to_string_lossy().into_owned());
         let add = archive::expand_sources(&fs, "").map_err(|e| e.to_string())?;
-        let manifest = Self::pack_manifest(&add, move_files)?;
-        self.pack_archive(archive_path, &add, settings, None)?;
+        let manifest = if move_files && settings.wcx_output == archive::WcxOutput::Media {
+            add.iter().map(|item| MoveSource::capture_for_media_swap(&item.source)).collect::<R<Vec<_>>>()?
+        } else {
+            Self::pack_manifest(&add, move_files)?
+        };
+        if settings.wcx_output == archive::WcxOutput::Media {
+            self.pack_on_media(archive_path, &add, &fs, settings.plugin_encrypt)?;
+        } else {
+            self.pack_archive(archive_path, &add, settings, None)?;
+        }
         self.finish_pack(&fs, &manifest, &HashSet::new())
     }
 
@@ -2349,6 +2441,20 @@ pub(crate) fn copy_file_with_progress(src: &Path, dst: &Path, cancel: &AtomicBoo
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn wcx_media_move_keeps_a_replacement_directory_at_the_source_path() {
+        let directory = tempfile::tempdir().unwrap();
+        let source = directory.path().join("source");
+        let original = directory.path().join("original");
+        std::fs::create_dir(&source).unwrap();
+        let move_source = MoveSource::capture_for_media_swap(&source).unwrap();
+        std::fs::rename(&source, &original).unwrap();
+        std::fs::create_dir(&source).unwrap();
+        let error = move_source.remove_unchanged().unwrap_err();
+        assert!(error.contains("changed during transfer"));
+        assert!(source.is_dir() && original.is_dir());
+    }
     use std::io::Write;
     use std::time::Duration;
 

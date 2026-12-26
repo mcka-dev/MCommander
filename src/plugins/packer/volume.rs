@@ -150,6 +150,22 @@ impl Set {
         target: &Path,
         cancel: &AtomicBool,
     ) -> io::Result<()> {
+        self.flush(requested, cancel)?;
+        running(cancel)?;
+        // A single same-volume rename publishes the complete set without replacing anything.
+        move_new(requested.parent().unwrap(), target)
+    }
+
+    pub(super) fn into_parts(
+        self,
+        requested: &Path,
+        cancel: &AtomicBool,
+    ) -> io::Result<Vec<(usize, PathBuf, Stamp)>> {
+        self.flush(requested, cancel)?;
+        Ok(self.0)
+    }
+
+    fn flush(&self, requested: &Path, cancel: &AtomicBool) -> io::Result<()> {
         for (_, part, _) in &self.0 {
             running(cancel)?;
             let file = File::options()
@@ -167,14 +183,12 @@ impl Set {
                 io::Error::new(error.kind(), format!("{}: {error}", part.display()))
             })?;
         }
-        if Self::collect(requested, cancel)? != self {
+        if &Self::collect(requested, cancel)? != self {
             return Err(io::Error::other(
                 "The volume set changed after verification.",
             ));
         }
-        running(cancel)?;
-        // A single same-volume rename publishes the complete set without replacing anything.
-        move_new(requested.parent().unwrap(), target)
+        Ok(())
     }
 }
 

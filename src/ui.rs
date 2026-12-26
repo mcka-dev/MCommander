@@ -5978,6 +5978,11 @@ mod tests {
         pack_dialog_starts_special_wcx_job(crate::archive::WcxOutput::Sfx);
     }
 
+    #[test]
+    fn pack_dialog_prompts_for_each_wcx_media_destination() {
+        pack_dialog_starts_special_wcx_job(crate::archive::WcxOutput::Media);
+    }
+
     fn pack_dialog_starts_special_wcx_job(mode: crate::archive::WcxOutput) {
         use crate::archive::WcxOutput;
         use crate::dialogs::Dialog;
@@ -5985,6 +5990,7 @@ mod tests {
 
         let (fixture_cfg, option) = match mode {
             WcxOutput::Volumes => ("wcx_volumes", "Save WCX volumes in a new folder"),
+            WcxOutput::Media => ("wcx_volumes", "Volumes on different media"),
             WcxOutput::Sfx => ("wcx_sfx", "Self-extracting (.exe)"),
             WcxOutput::Archive => unreachable!(),
         };
@@ -6019,6 +6025,29 @@ mod tests {
         let at = dialog_label(&frame, "OK");
         for pressed in [true, false] {
             draw_frame(&mut app, &ctx, pointer_button(at, pressed, egui::Modifiers::NONE));
+        }
+        if mode == WcxOutput::Media {
+            let second = dir.path().join("второй носитель");
+            std::fs::create_dir(&second).unwrap();
+            for number in [1_usize, 2] {
+                let job = app.jobs.last().expect("The pack dialog should start the job");
+                wait_for_job(job, |progress| progress.volume.as_ref().is_some_and(|p| p.number == number));
+                if number == 2 {
+                    let id = egui::Id::unique(("wcx-media-folder", job.id, number));
+                    ctx.data_mut(|data| data.insert_temp(id, second.to_string_lossy().into_owned()));
+                }
+                draw_frame(&mut app, &ctx, vec![]);
+                let frame = draw_frame(&mut app, &ctx, vec![]);
+                let save = dialog_label(&frame, "Save volume");
+                for pressed in [true, false] {
+                    draw_frame(&mut app, &ctx, pointer_button(save, pressed, egui::Modifiers::NONE));
+                }
+            }
+            wait_for_job(app.jobs.last().unwrap(), |p| p.finished);
+            assert!(app.jobs.last().unwrap().progress().errors.is_empty());
+            assert!(dir.path().join("архив.7z.001").is_file());
+            assert!(second.join("архив.7z.002").is_file());
+            return;
         }
         let job = app.jobs.last().expect("The pack dialog should start the job");
         wait_for_job(job, |progress| progress.finished);

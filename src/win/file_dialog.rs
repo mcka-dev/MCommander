@@ -3,11 +3,19 @@ use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::path::{Path, PathBuf};
 use windows::Win32::Foundation::ERROR_CANCELLED;
 use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize};
-use windows::Win32::UI::Shell::{FOS_FORCEFILESYSTEM, FileOpenDialog, FileSaveDialog, IFileDialog, IShellItem, SHCreateItemFromParsingName, SIGDN_FILESYSPATH};
+use windows::Win32::UI::Shell::{FOS_FORCEFILESYSTEM, FOS_PICKFOLDERS, FileOpenDialog, FileSaveDialog, IFileDialog, IShellItem, SHCreateItemFromParsingName, SIGDN_FILESYSPATH};
 use windows::Win32::UI::Input::KeyboardAndMouse::GetActiveWindow;
 use windows::core::PCWSTR;
 
 pub(crate) fn pick(current: &Path, save: bool) -> windows::core::Result<Option<PathBuf>> {
+    pick_path(current, save, false)
+}
+
+pub(crate) fn pick_folder(current: &Path) -> windows::core::Result<Option<PathBuf>> {
+    pick_path(current, false, true)
+}
+
+fn pick_path(current: &Path, save: bool, folder_only: bool) -> windows::core::Result<Option<PathBuf>> {
     struct Apartment;
     impl Drop for Apartment {
         fn drop(&mut self) {
@@ -20,8 +28,10 @@ pub(crate) fn pick(current: &Path, save: bool) -> windows::core::Result<Option<P
         let _apartment = Apartment;
         let class = if save { FileSaveDialog } else { FileOpenDialog };
         let dialog: IFileDialog = CoCreateInstance(&class, None, CLSCTX_INPROC_SERVER)?;
-        dialog.SetOptions(dialog.GetOptions()? | FOS_FORCEFILESYSTEM)?;
-        if let Some(parent) = current.parent().filter(|path| path.is_absolute()) {
+        let options = dialog.GetOptions()? | FOS_FORCEFILESYSTEM;
+        dialog.SetOptions(if folder_only { options | FOS_PICKFOLDERS } else { options })?;
+        let parent = if folder_only { Some(current) } else { current.parent() };
+        if let Some(parent) = parent.filter(|path| path.is_absolute()) {
             let folder = super::wide_path(parent);
             if let Ok(item) = SHCreateItemFromParsingName::<_, _, IShellItem>(PCWSTR(folder.as_ptr()), None) {
                 let _ = dialog.SetDefaultFolder(&item);

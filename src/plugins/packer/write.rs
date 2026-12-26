@@ -22,7 +22,7 @@ fn multisz(buf: &mut Vec<u16>, name: &str, dir: bool) {
     buf.push(0);
 }
 
-fn fingerprint(reader: &mut dyn Read, cancel: &AtomicBool) -> io::Result<blake3::Hash> {
+pub(super) fn fingerprint(reader: &mut dyn Read, cancel: &AtomicBool) -> io::Result<blake3::Hash> {
     let mut hash = blake3::Hasher::new();
     let mut block = [0; 32768];
     loop {
@@ -35,9 +35,10 @@ fn fingerprint(reader: &mut dyn Read, cancel: &AtomicBool) -> io::Result<blake3:
     }
 }
 
-struct WriteOptions {
+struct WriteOptions<'a> {
     encrypt: bool,
     output: WcxOutput,
+    choose_media: Option<media::Destinations<'a>>,
 }
 
 impl Packers {
@@ -60,6 +61,7 @@ impl Packers {
                     WriteOptions {
                         encrypt,
                         output: WcxOutput::Archive,
+                        choose_media: None,
                     },
                     cancel,
                 )
@@ -78,7 +80,7 @@ impl Packers {
         let access = match output {
             WcxOutput::Volumes => volume::Access::Check,
             WcxOutput::Sfx => volume::Access::Single,
-            WcxOutput::Archive => return Err(io::ErrorKind::InvalidInput.into()),
+            WcxOutput::Archive | WcxOutput::Media => return Err(io::ErrorKind::InvalidInput.into()),
         };
         STAGED.with(|mode| {
             scoped(mode, access, || {
@@ -87,7 +89,38 @@ impl Packers {
                     entries,
                     None,
                     None,
-                    WriteOptions { encrypt, output },
+                    WriteOptions {
+                        encrypt,
+                        output,
+                        choose_media: None,
+                    },
+                    cancel,
+                )
+            })
+        })
+    }
+
+    pub fn create_on_media<'a>(
+        &self,
+        path: &Path,
+        entries: &[AddItem],
+        encrypt: bool,
+        cancel: &AtomicBool,
+        choose: &'a mut media::ChooseFolder<'a>,
+        written: &'a mut usize,
+    ) -> io::Result<()> {
+        STAGED.with(|mode| {
+            scoped(mode, volume::Access::Check, || {
+                self.update_staged(
+                    path,
+                    entries,
+                    None,
+                    None,
+                    WriteOptions {
+                        encrypt,
+                        output: WcxOutput::Media,
+                        choose_media: Some(media::Destinations { choose, written }),
+                    },
                     cancel,
                 )
             })
@@ -100,16 +133,17 @@ impl Packers {
         entries: &[AddItem],
         removed: Option<&HashSet<String>>,
         stamp: Option<Stamp>,
-        options: WriteOptions,
+        options: WriteOptions<'_>,
         cancel: &AtomicBool,
     ) -> io::Result<()> {
         check(cancel)?;
         let WriteOptions {
             encrypt,
             output: format,
+            choose_media,
         } = options;
         let special = format != WcxOutput::Archive;
-        let volumes = format == WcxOutput::Volumes;
+        let volumes = matches!(format, WcxOutput::Volumes | WcxOutput::Media);
         let plugin = if special {
             self.registered(path)
         } else {
@@ -122,7 +156,7 @@ impl Packers {
                 "A numbered WCX volume set cannot be updated in place.",
             ));
         }
-        if special {
+        if special && choose_media.is_none() {
             match path.symlink_metadata() {
                 Err(error) if error.kind() == io::ErrorKind::NotFound => {}
                 Err(error) => return Err(error),
@@ -154,9 +188,15 @@ impl Packers {
         };
         verify_target()?;
         archive::validate_tree(entries.iter().map(|e| (e.name.as_str(), e.source.is_dir())))?;
-        let stage = tempfile::Builder::new()
-            .prefix("mc-wcx-")
-            .tempdir_in(path.parent().unwrap_or(Path::new(".")))?;
+        let parent = path.parent().ok_or(io::ErrorKind::InvalidInput)?;
+        let mut builder = tempfile::Builder::new();
+        builder.prefix("mc-wcx-");
+        let stage = if choose_media.is_some() {
+            // The complete set stays available while destination media are swapped.
+            builder.tempdir()?
+        } else {
+            builder.tempdir_in(parent)?
+        };
         let volumes_dir = stage.path().join("volumes");
         let output_dir = if volumes {
             std::fs::create_dir(&volumes_dir)?;
@@ -448,6 +488,10 @@ impl Packers {
             )?;
         }
         if let Some(set) = set {
+            if let Some(choose) = choose_media {
+                let final_archive = media::publish(set, &output, parent, cancel, choose)?;
+                return credential.commit_as(Some(&final_archive));
+            }
             let final_archive = path.join(set.primary().file_name().unwrap());
             set.publish(&output, path, cancel)?;
             return credential.commit_as(Some(&final_archive));

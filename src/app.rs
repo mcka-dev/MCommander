@@ -1768,7 +1768,7 @@ impl App {
         let mut finished = Vec::new();
         for (i, job) in self.jobs.iter_mut().enumerate() {
             let p = job.progress();
-            if p.admin_request.is_some() || p.conflict.is_some() || p.confirmation.is_some() {
+            if p.admin_request.is_some() || p.conflict.is_some() || p.confirmation.is_some() || p.volume.is_some() {
                 job.background = false;
             }
             if p.finished {

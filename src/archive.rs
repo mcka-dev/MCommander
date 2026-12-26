@@ -74,6 +74,7 @@ pub(crate) enum WcxOutput {
     #[default]
     Archive,
     Volumes,
+    Media,
     Sfx,
 }
 

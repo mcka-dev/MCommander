@@ -10,9 +10,8 @@ use windows::Win32::{
     Security::{self as security, ACL, OBJECT_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID},
     Storage::FileSystem::{
         BY_HANDLE_FILE_INFORMATION, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
-        FILE_READ_ATTRIBUTES, FILE_RENAME_INFO, FILE_RENAME_INFO_0, FILE_SHARE_DELETE,
-        FILE_SHARE_READ, FILE_SHARE_WRITE, FileRenameInfo, GetFileInformationByHandle,
-        GetVolumeInformationByHandleW, READ_CONTROL, SetFileInformationByHandle,
+        FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
+        GetFileInformationByHandle, GetVolumeInformationByHandleW, READ_CONTROL,
     },
     System::{
         SystemServices::{ACCESS_SYSTEM_SECURITY, FILE_PERSISTENT_ACLS, MAXIMUM_ALLOWED},
@@ -379,33 +378,6 @@ impl Descriptor {
     pub(crate) fn restore_access(&self, file: &File) -> io::Result<()> {
         self.apply(file, security::DACL_SECURITY_INFORMATION)
     }
-}
-
-pub(crate) fn rename(file: &File, target: &Path, replace: bool) -> io::Result<()> {
-    let absolute = std::path::absolute(target)?;
-    let name = crate::win::wide_path(&absolute);
-    let offset = std::mem::offset_of!(FILE_RENAME_INFO, FileName);
-    let bytes = offset + name.len() * size_of::<u16>();
-    let mut storage = vec![
-        0u64;
-        bytes
-            .max(size_of::<FILE_RENAME_INFO>())
-            .div_ceil(size_of::<u64>())
-    ];
-    let info = storage.as_mut_ptr().cast::<FILE_RENAME_INFO>();
-    unsafe {
-        (*info).Anonymous = FILE_RENAME_INFO_0 {
-            ReplaceIfExists: replace,
-        };
-        (*info).FileNameLength = (bytes - offset - size_of::<u16>()) as u32;
-        std::ptr::copy_nonoverlapping(
-            name.as_ptr(),
-            storage.as_mut_ptr().cast::<u8>().add(offset).cast(),
-            name.len(),
-        );
-        SetFileInformationByHandle(handle(file), FileRenameInfo, info.cast(), bytes as u32)
-    }
-    .map_err(native)
 }
 
 #[cfg(test)]

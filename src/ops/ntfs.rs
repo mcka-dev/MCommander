@@ -56,7 +56,7 @@ impl Stage {
             self.changed.clear();
         }
         let result = publish_copy(target, mode, |replace| {
-            security::rename(&root, target, replace)
+            crate::safe_output::rename_open(&root, target, replace)
         });
         if result.is_err() && directory {
             let _ = self.private.restore_access(&root);

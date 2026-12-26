@@ -2,6 +2,7 @@ use super::*;
 use crate::plugins::tests::build_fixture_with;
 use std::time::{Duration, Instant};
 
+mod media;
 mod sfx;
 mod volumes;
 
@@ -192,15 +193,7 @@ fn total7zip_creates_numbered_unicode_volume_set() -> io::Result<()> {
         let packers = total7zip(dir.path(), "7z")?;
         let name = "данные 한글.bin";
         let source = dir.path().join(name);
-        let mut state = 0x482f57ac_u32;
-        let bytes: Vec<_> = (0..512 * 1024)
-            .map(|_| {
-                state ^= state << 13;
-                state ^= state >> 17;
-                state ^= state << 5;
-                state as u8
-            })
-            .collect();
+        let bytes = volume_sample();
         std::fs::write(&source, &bytes)?;
         let folder = dir.path().join("тома.7z");
         let gui = std::fs::canonicalize(dir.path().join("plugin"))?;
@@ -235,6 +228,106 @@ fn total7zip_creates_numbered_unicode_volume_set() -> io::Result<()> {
         assert_eq!(std::fs::read(source)?, bytes);
         Ok(())
     })
+}
+
+fn volume_sample() -> Vec<u8> {
+    let mut state = 0x482f57ac_u32;
+    (0..512 * 1024)
+        .map(|_| {
+            state ^= state << 13;
+            state ^= state >> 17;
+            state ^= state << 5;
+            state as u8
+        })
+        .collect()
+}
+
+#[test]
+#[ignore = "requires Total7zip x64, 7-Zip, an interactive desktop and a second writable Windows volume"]
+fn total7zip_writes_correct_volumes_to_two_windows_media() -> io::Result<()> {
+    isolated_total7zip_test(
+        "total7zip_writes_correct_volumes_to_two_windows_media",
+        || {
+            use std::os::windows::io::AsRawHandle;
+            use windows::Win32::{
+                Foundation::HANDLE, Storage::FileSystem::GetVolumeInformationByHandleW,
+            };
+
+            fn volume_serial(path: &Path) -> io::Result<u32> {
+                let file = File::open(path)?;
+                let mut serial = 0;
+                unsafe {
+                    GetVolumeInformationByHandleW(
+                        HANDLE(file.as_raw_handle()),
+                        None,
+                        Some(&mut serial),
+                        None,
+                        None,
+                        None,
+                    )
+                }
+                .map_err(io::Error::from)?;
+                Ok(serial)
+            }
+
+            let cli =
+                std::env::var_os("MCOMMANDER_TEST_7ZIP_EXE").expect("Set MCOMMANDER_TEST_7ZIP_EXE");
+            let second_root = std::env::var_os("MCOMMANDER_TEST_WCX_MEDIA")
+                .expect("Set MCOMMANDER_TEST_WCX_MEDIA");
+            let first = tempfile::tempdir()?;
+            let second = tempfile::tempdir_in(second_root)?;
+            let joined = tempfile::tempdir()?;
+            let packers = total7zip(first.path(), "7z")?;
+            let name = "данные 한글.bin";
+            let source = first.path().join(name);
+            let bytes = volume_sample();
+            std::fs::write(&source, &bytes)?;
+            let base = first.path().join("набор.7z");
+            let gui = std::fs::canonicalize(first.path().join("plugin"))?;
+            let mut written = 0;
+            let mut parts = Vec::new();
+            with_total7zip_input(Some(&gui), Total7zipInput::Volumes, || {
+                packers.create_on_media(
+                    &base,
+                    &[AddItem {
+                        source: source.clone(),
+                        name: name.into(),
+                    }],
+                    true,
+                    &AtomicBool::new(false),
+                    &mut |prompt| {
+                        if let Some(error) = prompt.error {
+                            return Err(io::Error::other(error));
+                        }
+                        let folder = if prompt.number == 1 {
+                            first.path()
+                        } else {
+                            second.path()
+                        };
+                        parts.push(folder.join(prompt.suggested.file_name().unwrap()));
+                        Ok(folder.to_owned())
+                    },
+                    &mut written,
+                )
+            })?;
+            assert!(written >= 2 && written == parts.len());
+            assert_ne!(volume_serial(&parts[0])?, volume_serial(&parts[1])?);
+            for part in &parts {
+                std::fs::copy(part, joined.path().join(part.file_name().unwrap()))?;
+            }
+            let output = std::process::Command::new(cli)
+                .args(["t", "-pmc-wcx-test-secret"])
+                .arg(joined.path().join(parts[0].file_name().unwrap()))
+                .output()?;
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            assert_eq!(std::fs::read(source)?, bytes);
+            Ok(())
+        },
+    )
 }
 
 #[test]

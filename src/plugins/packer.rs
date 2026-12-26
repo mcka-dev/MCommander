@@ -213,6 +213,8 @@ pub(super) fn configure(plugin: &Plugin, config: &Path) -> io::Result<()> {
 #[cfg(test)]
 mod tests;
 mod volume;
+mod media;
+pub(crate) use media::VolumePrompt;
 mod write;
 
 type Handle = *mut c_void;

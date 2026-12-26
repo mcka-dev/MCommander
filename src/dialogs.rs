@@ -1428,6 +1428,7 @@ pub fn draw(app: &mut App, ctx: &Context) {
                     ui.horizontal_wrapped(|ui| {
                         ui.selectable_value(&mut settings.wcx_output, WcxOutput::Archive, "Archive");
                         ui.selectable_value(&mut settings.wcx_output, WcxOutput::Volumes, "Save WCX volumes in a new folder");
+                        ui.selectable_value(&mut settings.wcx_output, WcxOutput::Media, "Volumes on different media");
                         ui.selectable_value(&mut settings.wcx_output, WcxOutput::Sfx, "Self-extracting (.exe)");
                     });
                 } else {
@@ -1525,6 +1526,7 @@ pub fn draw(app: &mut App, ctx: &Context) {
                     let help = match settings.wcx_output {
                         WcxOutput::Archive => "The plugin controls compression and password prompts.",
                         WcxOutput::Volumes => "Set the volume size in the packer. All volumes are saved in a folder named after the archive.",
+                        WcxOutput::Media => "Set the volume size in the packer. Choose a folder for each volume after verification.",
                         WcxOutput::Sfx => "The selected plugin must support SFX. Choose a new name for the executable.",
                     };
                     ui.label(RichText::new(help).weak().small());
@@ -3106,6 +3108,47 @@ fn draw_job(app: &mut App, ctx: &Context) {
                 ui.label("Waiting for Windows...");
             });
         });
+        return;
+    }
+    if let Some(volume) = &p.volume {
+        let id = egui::Id::unique(("wcx-media-folder", app.jobs[idx].id, volume.number));
+        let suggested = volume.suggested.parent().unwrap().to_string_lossy();
+        let name = volume.suggested.file_name().unwrap().to_string_lossy();
+        let (decision, escape) = modal(ctx, "dlg-wcx-media", "Save archive volume", &pal, 520.0, |ui| {
+            ui.label(format!("Volume {} of {} · {name}", volume.number, volume.total));
+            if let Some(error) = &volume.error {
+                ui.add(egui::Label::new(RichText::new(error).color(pal.error)).wrap());
+                ui.label("Choose another destination to retry this volume.");
+            } else {
+                ui.label(if volume.number == 1 {
+                "Choose a folder on the destination medium."
+                } else {
+                    "The previous volume is saved. Insert or select the next medium."
+                });
+            }
+            let mut folder = ui.data_mut(|data| data.get_temp::<String>(id)).unwrap_or_else(|| suggested.into_owned());
+            ui.horizontal(|ui| {
+                let width = (ui.available_width() - 112.0).max(64.0);
+                ui.add(crate::text_edit::field(&mut folder, width).id(id).hint_text("Destination folder"));
+                if ui.button("Browse...").clicked()
+                    && let Ok(Some(path)) = crate::win::file_dialog::pick_folder(std::path::Path::new(&folder))
+                {
+                    folder = path.to_string_lossy().into_owned();
+                }
+            });
+            let path = PathBuf::from(crate::vfs::expand_env(folder.trim().trim_matches('"')));
+            ui.data_mut(|data| data.insert_temp(id, folder));
+            match buttons(ui, &["Save volume", "Cancel"], Some(0)) {
+                Some(0) if path.is_absolute() => Some(Decision::VolumeFolder(path)),
+                Some(1) => Some(Decision::Cancel),
+                _ => None,
+            }
+        });
+        if escape || decision == Some(Decision::Cancel) {
+            app.jobs[idx].cancel();
+        } else if let Some(decision) = decision {
+            app.jobs[idx].decide(decision);
+        }
         return;
     }
     if let Some((change, path)) = &p.confirmation {
