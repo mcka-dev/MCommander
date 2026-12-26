@@ -36,6 +36,7 @@ pub const CONTROL_PANEL: Place = Place::Shell("::{26EE0668-A00A-44D7-9371-BEB064
 const GALLERY: &str = "::{E88865EA-0E1C-4E20-9AA6-EDCD0212C87C}";
 pub const LINUX: &str = "::{B2B4A4D1-2754-4140-A2EB-9A76D9D7CDC6}";
 pub const RECYCLE_BIN: &str = "::{645FF040-5081-101B-9F08-00AA002F954E}";
+pub(crate) const LOCAL_NETWORK: &str = "::{F02C1A0D-BE21-4350-88B0-7367FC96EF3C}";
 const PLACES: [(&str, Place); 15] = [
     // The Quick Access namespace also resolves to Home on Windows 11.
     ("Home", Place::Shell("shell:::{679F85CB-0220-4080-B29B-5540CC05AAB6}")),

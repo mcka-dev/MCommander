@@ -70,8 +70,12 @@ pub fn draw(app: &mut App, ui: &mut Ui) {
             .frame(egui::Frame::new().fill(pal.bar).inner_margin(egui::Margin::symmetric(4, 3)))
             .show(ui, |ui| crate::bar_ui::draw_main(app, ui));
     }
-    if let Some((conn, _)) = app.atab().loc.remote() {
-        let endpoint = conn.url_prefix();
+    let endpoint = app.atab().loc.remote().map(|(conn, _)| conn.url_prefix())
+        .or_else(|| app.wfx_connection().and_then(|(side, path)| {
+            let Location::Wfx { title, .. } = &app.tab(side).loc else { return None };
+            Some(format!(r"{title}  ·  CONNECT {path}"))
+        }));
+    if let Some(endpoint) = endpoint {
         egui::Panel::top("remote-connection")
             .frame(egui::Frame::new().fill(pal.face).inner_margin(egui::Margin::symmetric(8, 4)))
             .show(ui, |ui| {
@@ -660,6 +664,7 @@ fn info_line(app: &mut App, ui: &mut Ui, rect: Rect, side: Side) {
             "No network computers found".into()
         }
         (Location::Network(_), _) => loc.caption(),
+        (Location::Wfx { title, .. }, _) => format!("{title} [WFX]"),
         (Location::Remote { conn, .. }, _) => {
             let who = if conn.params.user.is_empty() { "anonymous".to_string() } else { conn.params.user.clone() };
             let name = if conn.name == conn.params.host { String::new() } else { format!("  -  {}", conn.name) };
@@ -734,7 +739,7 @@ fn tab_bar(app: &mut App, ui: &mut Ui, rect: Rect, side: Side, max_rows: usize) 
                 icon
             } else {
                 match &tab.loc {
-                    Location::Remote { .. } | Location::Network(_) => Icon::Network,
+                    Location::Remote { .. } | Location::Network(_) | Location::Wfx { .. } => Icon::Network,
                     Location::Archive { .. } => Icon::Pack,
                     _ => icon,
                 }
@@ -1227,7 +1232,8 @@ fn entry_name(e: &FileEntry, dir_brackets: bool) -> String {
 }
 
 fn entry_size_text(entry: &FileEntry, formats: &crate::panel_format::Settings) -> String {
-    if entry.is_dir && entry.dir_size.is_none() { "<DIR>".into() }
+    if entry.is_link() && entry.mode.is_some_and(|mode| mode & 0xf000 == 0xa000) { "<LNK>".into() }
+    else if entry.is_dir && entry.dir_size.is_none() { "<DIR>".into() }
     else { formats.size(entry.effective_size(), false) }
 }
 
@@ -1279,12 +1285,20 @@ fn brief_column_width(app: &App, ui: &Ui, side: Side, font: &FontId, available: 
     width.min(available)
 }
 
-fn draw_icon(app: &mut App, ui: &Ui, r: Rect, e: &FileEntry, full: Option<std::path::PathBuf>, network_root: bool) {
+fn draw_icon(app: &mut App, ui: &Ui, r: Rect, e: &FileEntry, full: Option<std::path::PathBuf>, loc: &Location) {
     if e.is_parent {
         paint_icons::paint(ui.painter(), r, Icon::ParentDir, app.pal.text);
         return;
     }
-    if network_root {
+    let plugin_icon = match loc {
+        Location::Wfx { module, dir, .. } => app.wfx.icon(module, dir, e, ui.ctx()),
+        Location::Network(None) => e.navigation().and_then(|target| match target {
+            Location::Wfx { module, .. } => app.icons.for_resource(module, 0, 16),
+            _ => None,
+        }),
+        _ => None,
+    };
+    if matches!(loc, Location::Network(None)) && plugin_icon.is_none() {
         paint_icons::paint(ui.painter(), r, Icon::Network, app.pal.text);
         return;
     }
@@ -1295,14 +1309,14 @@ fn draw_icon(app: &mut App, ui: &Ui, r: Rect, e: &FileEntry, full: Option<std::p
     let custom = (!e.is_dir).then(|| crate::associations::icon(&app.cfg.associations, e, |filter|
         app.rule_cache.matches(filter, e, || full.clone(), ui.ctx()))).flatten()
         .and_then(|path| app.icons.for_resource(std::path::Path::new(path), 0, 16));
-    match custom.or_else(|| app.icons.for_entry(e, full)) {
+    match plugin_icon.or(custom).or_else(|| app.icons.for_entry(e, full)) {
         Some(tex) => {
             let tint = if e.is_hidden() { Color32::from_white_alpha(140) } else { Color32::WHITE };
             ui.painter().image(tex, r, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), tint);
         }
         None => paint_icons::paint(ui.painter(), r, if e.is_dir { Icon::Folder } else { Icon::File }, app.pal.text),
     }
-    if e.wsl_link.is_some() {
+    if e.wsl_link.is_some() || (matches!(loc, Location::Wfx { .. }) && e.is_link() && plugin_icon.is_none()) {
         paint_icons::paint(ui.painter(), r, Icon::LinkBadge, app.pal.text);
     }
 }
@@ -1714,7 +1728,7 @@ fn file_list(app: &mut App, ui: &mut Ui, body: Rect, side: Side) {
         let name_left = row_rect.left() - offset as f32;
         let icon_r = Rect::from_min_size(pos2(name_left + FILE_ICON_INSET, row_rect.center().y - FILE_ICON_W / 2.0), vec2(FILE_ICON_W, FILE_ICON_W));
         if icon_r.intersects(list_rect) {
-            draw_icon(app, ui, icon_r, &e, loc.child_path(&e), matches!(loc, Location::Network(None)));
+            draw_icon(app, ui, icon_r, &e, loc.child_path(&e), &loc);
         }
         let name_x = name_left + FILE_NAME_INSET;
         if renaming == Some(i) {
@@ -2107,7 +2121,7 @@ fn draw_thumb_cell(app: &mut App, ui: &Ui, painter: &egui::Painter, r: Rect, e: 
         None => {
             // Still loading (or no preview): the small icon, centred.
             let icon = Rect::from_center_size(image_box.center(), vec2(32.0, 32.0));
-            draw_icon(app, ui, icon, e, full.clone(), matches!(loc, Location::Network(None)));
+            draw_icon(app, ui, icon, e, full.clone(), loc);
         }
     }
     if renaming {
@@ -2487,7 +2501,7 @@ fn entry_drop_location(loc: &Location, entry: &FileEntry) -> Option<Location> {
         return loc.parent().map(|(parent, _)| parent).filter(writable_drop_location);
     }
     if let Some(directory) = loc.entry_dir(entry) {
-        return Some(directory);
+        return (!matches!(directory, Location::Wfx { .. })).then_some(directory);
     }
     let path = loc.child_path(entry)?;
     crate::archive::format_of(&entry.name).filter(|format| format.writable())
@@ -2850,7 +2864,7 @@ pub fn draw_popup(app: &mut App, ctx: &egui::Context) {
                         Some(Cmd::FrequentFolder(_)) => Some(Icon::Folder),
                         Some(Cmd::HistoryGoto(index)) => app.panels[app.active.index()].tab().history.get(*index).map(|location| {
                             match location {
-                                Location::Remote { .. } | Location::Network(_) => Icon::Network,
+                                Location::Remote { .. } | Location::Network(_) | Location::Wfx { .. } => Icon::Network,
                                 Location::Archive { .. } => Icon::Pack,
                                 _ => Icon::Folder,
                             }
@@ -3880,6 +3894,27 @@ mod tests {
 
     fn draw_frame(app: &mut App, ctx: &egui::Context, events: Vec<egui::Event>) -> egui::FullOutput {
         render_frame(app, ctx, egui::RawInput { events, ..Default::default() })
+    }
+
+    #[test]
+    fn wfx_password_uses_dialog_width_and_esc_cancels() {
+        let temp = tempfile::tempdir().unwrap();
+        let (mut app, ctx) = test_app(temp.path(), ViewMode::Brief);
+        let (reply, result) = std::sync::mpsc::sync_channel(1);
+        app.wfx_requests.push_back(crate::plugins::filesystem::Request {
+            kind: 2, title: "SFTP password".into(), message: String::new(),
+            text: String::new(), limit: 64, reply,
+        });
+        draw_frame(&mut app, &ctx, vec![]);
+        let frame = draw_frame(&mut app, &ctx, vec![egui::Event::Text("hidden-value".into())]);
+        let field = ctx.read_response(egui::Id::unique("wfx-request-text")).unwrap();
+        assert!(field.has_focus());
+        // The text response excludes the frame and horizontal padding.
+        assert!(field.rect.width() >= 440.0, "{:?}", field.rect);
+        dialog_label(&frame, "Password:");
+        assert!(!painted_text(&frame, Rect::EVERYTHING).any(|(text, _)| text.galley.text().contains("hidden-value")));
+        draw_frame(&mut app, &ctx, dialog_key(Key::Escape));
+        assert_eq!(result.try_recv().unwrap(), None);
     }
 
     #[test]
@@ -5823,7 +5858,7 @@ mod tests {
 
         for (generation, path) in [(1, r"\\Old\Data"), (2, r"\\Office\Data")] {
             let entries = crate::panel::network_entries(None, [path]);
-            app.bg_tx.send(BgMsg::NetworkSeed { tab_id, generation, entries }).unwrap();
+            app.bg_tx.send(BgMsg::NetworkSeed { tab_id, generation, entries, focus: None }).unwrap();
             draw_frame(&mut app, &ctx, vec![]);
         }
         assert!(app.atab().index_of("Old").is_none());

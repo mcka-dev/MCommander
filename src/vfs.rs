@@ -26,6 +26,8 @@ pub enum Location {
     Shell { title: String, name: String, parent: Option<Arc<Location>> },
     /// Windows Network, or the shared folders on a selected computer.
     Network(Option<String>),
+    /// A read-only directory provided by an installed WFX plugin.
+    Wfx { module: Arc<PathBuf>, title: Arc<str>, dir: String },
     /// A directory on an FTP/SFTP server; `path` is absolute and uses `/`.
     Remote { conn: Arc<crate::remote::Connection>, path: String },
 }
@@ -70,6 +72,7 @@ impl Location {
             },
             Location::Network(None) => r"\\Network\".into(),
             Location::Network(Some(host)) => format!("\\\\{host}\\"),
+            Location::Wfx { title, dir, .. } => format!(r"\\Network\{title}{dir}"),
             Location::Remote { conn, path } => format!("{}{}", conn.url_prefix(), if path.ends_with('/') { path.clone() } else { format!("{path}/") }),
         }
     }
@@ -88,6 +91,8 @@ impl Location {
             },
             Location::Results { title, .. } | Location::Shell { title, .. } => title.clone(),
             Location::Network(host) => host.clone().unwrap_or_else(|| "Network".into()),
+            Location::Wfx { title, dir, .. } => dir.trim_end_matches('\\').rsplit('\\')
+                .next().filter(|name| !name.is_empty()).unwrap_or(title).to_owned(),
             Location::Remote { conn, path } => match crate::remote::split(path) {
                 Some((_, name)) => name,
                 None => conn.params.host.clone(),
@@ -178,7 +183,7 @@ impl Location {
         match self {
             Location::Fs(p) | Location::FsAlias { target: p, .. } => Some(p.clone()),
             Location::Archive { archive, .. } => archive.parent().map(Path::to_path_buf),
-            Location::Results { .. } | Location::Shell { .. } | Location::Network(_) | Location::Remote { .. } => None,
+            Location::Results { .. } | Location::Shell { .. } | Location::Network(_) | Location::Wfx { .. } | Location::Remote { .. } => None,
         }
     }
 
@@ -241,6 +246,13 @@ impl Location {
             Location::Network(None) => None,
             Location::Shell { title, parent, .. } => Some((parent.as_deref()?.clone(), title.clone())),
             Location::Network(Some(host)) => Some((Location::Network(None), host.clone())),
+            Location::Wfx { module, title, dir } => {
+                if dir == "\\" {
+                    return Some((Location::Network(None), title.to_string()));
+                }
+                let (parent, name) = dir.trim_end_matches('\\').rsplit_once('\\')?;
+                Some((Location::Wfx { module: module.clone(), title: title.clone(), dir: format!("{parent}\\") }, name.to_owned()))
+            }
             Location::Remote { conn, path } => {
                 let (up, name) = crate::remote::split(path)?;
                 Some((Location::Remote { conn: conn.clone(), path: up }, name))
@@ -258,6 +270,7 @@ impl Location {
             Location::Results { .. } => self.clone(),
             Location::Shell { parent, .. } => parent.as_ref().map_or_else(|| self.clone(), |p| p.root()),
             Location::Network(_) => Location::Network(None),
+            Location::Wfx { module, title, .. } => Location::Wfx { module: module.clone(), title: title.clone(), dir: "\\".into() },
             Location::Remote { conn, .. } => Location::Remote { conn: conn.clone(), path: "/".into() },
         }
     }
@@ -289,6 +302,9 @@ impl Location {
             Location::Results { .. } | Location::Shell { .. } => self.clone(),
             Location::Network(None) => Location::Network(Some(name.to_owned())),
             Location::Network(Some(host)) => Location::fs(format!(r"\\{host}\{name}\")),
+            Location::Wfx { module, title, dir } => Location::Wfx {
+                module: module.clone(), title: title.clone(), dir: format!("{dir}{name}\\"),
+            },
             Location::Remote { conn, path } => Location::Remote { conn: conn.clone(), path: crate::remote::join(path, name) },
         }
     }

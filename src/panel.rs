@@ -223,8 +223,38 @@ pub fn read_network(host: Option<&str>, mapped: &[String]) -> Listing {
     Ok((entries, None))
 }
 
+pub(crate) fn read_wfx(
+    runtime: &crate::plugins::filesystem::Runtime, plugin: crate::plugins::Plugin, config: PathBuf,
+    prompt: crate::plugins::filesystem::Prompt, dir: String, ignore: Arc<crate::ignore_list::IgnoreList>, opts: ListOptions,
+) -> Listing {
+    let name = plugin.name().to_owned();
+    let context = format!("{name}: {dir}");
+    let rows = runtime.run(plugin, config, Some(prompt), move |session|
+        crate::plugins::filesystem::list_session(session, &name, &dir, &ignore))
+        .map_err(|error| format!("{context}: {error}"))?;
+    let mut entries = Vec::with_capacity(rows.len() + 1);
+    entries.push(FileEntry::parent_entry(None, crate::format::ATTR_DIRECTORY));
+    entries.extend(rows.into_iter().filter(|row| opts.shows(row.attrs)));
+    Ok((entries, None))
+}
+
 pub fn network_entries<'a>(host: Option<&str>, paths: impl IntoIterator<Item = &'a str>) -> Vec<FileEntry> {
     network_rows(host, paths.into_iter().map(|path| (path, None)))
+}
+
+pub(crate) fn local_network_entry() -> FileEntry {
+    let name = "Local Network".to_owned();
+    let mut entry = FileEntry::parent_entry(None, crate::format::ATTR_DIRECTORY);
+    entry.is_parent = false;
+    entry.name = name.clone();
+    entry.shell = Some(Arc::new(vfs::ShellTarget {
+        id: None, original_path: None,
+        navigation: Some(Location::Shell {
+            title: name, name: crate::win::places::LOCAL_NETWORK.into(),
+            parent: Some(Arc::new(Location::Network(None))),
+        }),
+    }));
+    entry
 }
 
 fn network_rows<'a>(host: Option<&str>, paths: impl IntoIterator<Item = (&'a str, Option<crate::win::places::ShellId>)>) -> Vec<FileEntry> {
@@ -405,6 +435,7 @@ impl Tab {
             Location::Results { items, origin: None, .. } => Ok((vfs::list_results(items), None)),
             Location::Shell { .. } => read_shell(loc, opts),
             Location::Network(host) => read_network(host.as_deref(), &[]),
+            Location::Wfx { .. } => Err("WFX directories must be listed on a background worker.".to_owned().into()),
             Location::Remote { conn, path } => read_remote(conn, path, opts),
         }
     }

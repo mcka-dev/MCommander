@@ -489,7 +489,7 @@ impl Cache {
     }
 }
 
-fn ansi_text(buffer: &[u8]) -> String {
+pub(super) fn ansi_text(buffer: &[u8]) -> String {
     use windows::Win32::Globalization::{
         CP_ACP, MULTI_BYTE_TO_WIDE_CHAR_FLAGS, MultiByteToWideChar,
     };

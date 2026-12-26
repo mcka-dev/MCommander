@@ -182,6 +182,8 @@ pub struct DirSizeScan {
 }
 
 pub enum BgMsg {
+    WfxRequest(crate::plugins::filesystem::Request),
+    WfxDone { side: Side, tab: u64, location: Location, cancel: Arc<AtomicBool>, action: std::io::Result<crate::plugins::filesystem::Execution> },
     ProfileName(String),
     ShortcutDropped(std::io::Result<PathBuf>),
     FtpReply { connection: u64, reply: std::io::Result<(u32, String)> },
@@ -197,7 +199,7 @@ pub enum BgMsg {
     /// A background directory listing finished (slow drives, servers).
     Listed { tab_id: u64, generation: u64, loc: Location, resolved: Option<Location>, listing: crate::panel::Listing, focus: Option<String>, target: ListingTarget, opts: ListOptions },
     /// Mapped resources found while Windows is still discovering the network.
-    NetworkSeed { tab_id: u64, generation: u64, entries: Vec<vfs::FileEntry> },
+    NetworkSeed { tab_id: u64, generation: u64, entries: Vec<vfs::FileEntry>, focus: Option<String> },
     BranchListed { tab_id: u64, generation: u64, loc: Location, opts: ListOptions, entries: Vec<vfs::FileEntry>, incomplete: bool },
     /// A connection attempt finished (session and login directory).
     Connected {
@@ -308,6 +310,8 @@ pub struct App {
     frequent_folders: HashMap<String, (String, u64)>,
     last_counted_folder: [Option<PathBuf>; 2],
     pub bg_tx: Sender<BgMsg>,
+    pub(crate) wfx: crate::plugins::filesystem::Runtime,
+    pub(crate) wfx_requests: std::collections::VecDeque<crate::plugins::filesystem::Request>,
     bg_rx: Receiver<BgMsg>,
     watcher: DirWatcher,
     pub(crate) update_check: Option<crate::update::Check>,
@@ -495,6 +499,8 @@ impl App {
             frequent_folders: cfg.frequent_folders.iter().map(|(path, count)| (path.to_lowercase(), (path.clone(), *count))).collect(),
             last_counted_folder: [None, None],
             bg_tx,
+            wfx: crate::plugins::filesystem::Runtime::new(hwnd),
+            wfx_requests: Default::default(),
             bg_rx,
             update_check: None,
             next_update_check: Instant::now() + crate::update::INITIAL_DELAY,
@@ -582,6 +588,7 @@ impl App {
         app.thumbs.configure(&app.cfg.thumbnails, &app.cfg.file);
         app.update_watches();
         app.load_bars();
+        app.import_sftp_profiles();
         if let Some(src) = app.cfg.imported_from.clone().filter(|_| !app.cfg.file.exists()) {
             // First start: Total Commander's button bars come along.
             if let Ok((ini, _)) = crate::ini::Ini::load_tc_profile(Path::new(&src)) {
@@ -739,7 +746,7 @@ impl App {
     /// Locations whose listing may take long (network shares, removable and
     /// optical drives); these are read on a worker thread.
     pub fn is_slow(&self, loc: &Location) -> bool {
-        if matches!(loc, Location::Remote { .. } | Location::Shell { .. } | Location::Results { origin: Some(_), .. }) || loc.is_windows_network() {
+        if matches!(loc, Location::Remote { .. } | Location::Wfx { .. } | Location::Shell { .. } | Location::Results { origin: Some(_), .. }) || loc.is_windows_network() {
             return true;
         }
         if loc.fs_path().is_none() {
@@ -754,7 +761,7 @@ impl App {
 
     /// Reads `loc` for tab `index` of `side` in the background.
     fn spawn_listing(&mut self, side: Side, index: usize, loc: Location, focus: Option<String>, target: ListingTarget) {
-        if loc.fs_path().is_none() && !matches!(loc, Location::Remote { .. } | Location::Network(_) | Location::Shell { .. } | Location::Results { origin: Some(_), .. }) {
+        if loc.fs_path().is_none() && !matches!(loc, Location::Remote { .. } | Location::Network(_) | Location::Wfx { .. } | Location::Shell { .. } | Location::Results { origin: Some(_), .. }) {
             return;
         }
         let mapped: Vec<char> = if matches!(loc, Location::Network(_)) {
@@ -762,6 +769,15 @@ impl App {
         } else {
             Vec::new()
         };
+        let plugins = match &loc {
+            Location::Network(None) => self.cfg.plugins.iter().filter(|plugin|
+                plugin.enabled && plugin.kind == crate::plugins::Kind::FileSystem).cloned().collect(),
+            Location::Wfx { module, .. } => self.cfg.plugins.iter().filter(|plugin|
+                plugin.enabled && plugin.kind == crate::plugins::Kind::FileSystem && plugin.path == **module).cloned().collect(),
+            _ => Vec::new(),
+        };
+        let ignored = self.ignored.clone();
+        let wfx = matches!(&loc, Location::Wfx { .. }).then(|| self.wfx_context());
         let opts = self.list_opts();
         let tab = &mut self.panels[side.index()].tabs[index];
         let new_tab = matches!(target, ListingTarget::NewTab { .. });
@@ -794,14 +810,27 @@ impl App {
                 }
                 Location::Shell { .. } => crate::panel::read_shell(&loc, opts),
                 Location::Results { origin: Some(origin), items, .. } => crate::search::read_provider_results(origin, items, opts),
+                Location::Wfx { title, dir, .. } => {
+                    plugins.first().ok_or_else(|| crate::panel::ListingError::from(format!("{title}: The WFX plugin is disabled or removed.")))
+                        .and_then(|plugin| {
+                            let (runtime, config, prompt) = wfx.expect("WFX listing context");
+                            crate::panel::read_wfx(&runtime, plugin.clone(), config, prompt, dir.clone(), ignored, opts)
+                        })
+                }
                 Location::Network(host) => {
                     let mapped: Vec<String> = mapped.into_iter().filter_map(win::mapped_drive_path).collect();
-                    let entries = crate::panel::network_entries(host.as_deref(), mapped.iter().map(String::as_str));
+                    let mut roots = crate::plugins::filesystem::network_roots(&plugins, &ignored);
+                    if host.is_none() { roots.push(crate::panel::local_network_entry()); }
+                    let mut entries = crate::panel::network_entries(host.as_deref(), mapped.iter().map(String::as_str));
+                    entries.extend(roots.iter().cloned());
                     if !new_tab && entries.len() > 1 {
-                        let _ = tx.send(BgMsg::NetworkSeed { tab_id, generation, entries });
+                        let _ = tx.send(BgMsg::NetworkSeed { tab_id, generation, entries, focus: focus.clone() });
                         ctx.request_repaint();
                     }
-                    crate::panel::read_network(host.as_deref(), &mapped)
+                    crate::panel::read_network(host.as_deref(), &mapped).map(|(mut entries, archive)| {
+                        entries.extend(roots);
+                        (entries, archive)
+                    })
                 }
                 _ => return,
             };
@@ -833,7 +862,7 @@ impl App {
                 tab.loading = None;
                 return;
             }
-            if opts != lo && (loc.fs_path().is_some() || matches!(loc, Location::Remote { .. } | Location::Shell { .. } | Location::Results { origin: Some(_), .. })) {
+            if opts != lo && (loc.fs_path().is_some() || matches!(loc, Location::Remote { .. } | Location::Wfx { .. } | Location::Shell { .. } | Location::Results { origin: Some(_), .. })) {
                 self.spawn_listing(side, index, loc, focus, target);
                 return;
             }
@@ -1096,6 +1125,130 @@ impl App {
         self.refresh_panel(side, ListingTarget::Refresh);
     }
 
+    fn import_sftp_profiles(&mut self) {
+        match crate::plugins::filesystem::import_connections(&mut self.cfg) {
+            Ok(0) => {}
+            Ok(n) => self.toast(format!("Imported {n} Secure FTP connection(s) without passwords.")),
+            Err(error) => self.toast(format!("Could not import Secure FTP connections: {error}")),
+        }
+    }
+
+    pub(crate) fn refresh_network_plugins(&mut self) {
+        self.import_sftp_profiles();
+        self.wfx.retain(&self.cfg.plugins);
+        for side in [Side::Left, Side::Right] {
+            let panel = &self.panels[side.index()];
+            if panel.tab().loc == Location::Network(None) && panel.tab().loading.as_ref().is_none_or(|loc| *loc == Location::Network(None)) {
+                self.spawn_listing(side, panel.active, Location::Network(None), None, ListingTarget::Refresh);
+            }
+        }
+    }
+
+    pub(crate) fn wfx_connection(&self) -> Option<(Side, Arc<str>)> {
+        if self.atab().loc.remote().is_some() { return None; }
+        let side = if matches!(self.atab().loc, Location::Wfx { .. }) { self.active } else { self.active.other() };
+        let tab = self.tab(side);
+        let Location::Wfx { module, dir, .. } = &tab.loc else { return None };
+        let cursor = tab.cursor_entry().map(|entry| entry.name.as_str());
+        self.wfx.connection(module, dir, cursor).map(|path| (side, path))
+    }
+
+    fn finish_wfx_disconnect(&mut self, module: &Path, connection: &str) {
+        let closed = |loc: &Location| matches!(loc, Location::Wfx { module: path, dir, .. }
+            if path.as_path() == module && crate::plugins::filesystem::in_connection(dir, connection));
+        for side in [Side::Left, Side::Right] {
+            for index in 0..self.panels[side.index()].tabs.len() {
+                let tab = &mut self.panels[side.index()].tabs[index];
+                if tab.loading.as_ref().is_some_and(closed) { tab.loading = None; }
+                if !closed(&tab.loc) { continue; }
+                let root = tab.loc.root();
+                let focus = connection.trim_matches('\\').split('\\').next().map(str::to_owned);
+                tab.locked_root = None;
+                tab.locked_name = None;
+                let _ = tab.finish_go(root.clone(), Ok((Vec::new(), None)), None, None);
+                self.spawn_listing(side, index, root, focus, ListingTarget::Navigate(None));
+            }
+        }
+    }
+
+    fn wfx_context(&self) -> (
+        crate::plugins::filesystem::Runtime, PathBuf, crate::plugins::filesystem::Prompt,
+    ) {
+        let tx = self.bg_tx.clone();
+        let ctx = self.ctx_clone();
+        (self.wfx.clone(), self.cfg.file.clone(), Arc::new(move |request| {
+            let _ = tx.send(BgMsg::WfxRequest(request));
+            ctx.request_repaint();
+        }))
+    }
+
+    fn wfx_action(&mut self, side: Side, module: &Path,
+        action: impl FnOnce(&crate::plugins::filesystem::Session) -> std::io::Result<crate::plugins::filesystem::Execution> + Send + 'static,
+    ) {
+        let Some(plugin) = self.cfg.plugins.iter().find(|plugin| plugin.path == module
+            && plugin.kind == crate::plugins::Kind::FileSystem && plugin.enabled).cloned() else {
+            self.error("The WFX plugin is disabled or removed.");
+            return;
+        };
+        let (runtime, config, prompt) = self.wfx_context();
+        let tab = self.tab(side);
+        let (id, location) = (tab.id, tab.loc.clone());
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.dialog = Some(Dialog::WfxBusy(cancel.clone()));
+        let tx = self.bg_tx.clone();
+        let ctx = self.ctx_clone();
+        std::thread::spawn(move || {
+            let action = runtime.run_cancellable(plugin, config, Some(prompt), Some(cancel.clone()), action);
+            let _ = tx.send(BgMsg::WfxDone { side, tab: id, location, cancel, action });
+            ctx.request_repaint();
+        });
+    }
+
+    fn wfx_execute(&mut self, side: Side, location: Location, entry: Option<vfs::FileEntry>, verb: &str) {
+        let Location::Wfx { module, mut dir, .. } = location else { return };
+        if let Some(entry) = &entry { dir.push_str(&entry.name); }
+        let verb = verb.to_owned();
+        let hwnd = self.hwnd.map_or(0, |hwnd| hwnd.0 as usize);
+        self.wfx_action(side, &module, move |session| {
+            let action = match session.execute(hwnd, &dir, &verb) {
+                Err(error) if verb == "open" && error.kind() == std::io::ErrorKind::Unsupported => crate::plugins::filesystem::Execution::Download,
+                result => result?,
+            };
+            if matches!(action, crate::plugins::filesystem::Execution::Download)
+                && verb == "open" && let Some(entry) = entry {
+                return session.fetch_temp(&dir, &entry, None);
+            }
+            Ok(action)
+        });
+    }
+
+    pub(crate) fn wfx_mkdir(&mut self, side: Side, names: Vec<String>) {
+        let Location::Wfx { module, dir, .. } = self.tab(side).loc.clone() else { return };
+        if names.iter().any(|name| matches!(name.as_str(), "" | "." | "..") || name.contains(['/', '\\', '\0'])) {
+            self.error("Enter a folder or connection name.");
+            return;
+        }
+        self.wfx_action(side, &module, move |session| {
+            for name in names { session.mkdir(&format!("{dir}{name}"))?; }
+            Ok(crate::plugins::filesystem::Execution::Refresh)
+        });
+    }
+
+    pub(crate) fn wfx_transfer(&mut self, transfer: crate::plugins::filesystem::Transfer) {
+        let Some(module) = transfer.module() else { return };
+        self.wfx_action(self.active, &module, move |session| transfer.run(session));
+    }
+
+    pub(crate) fn wfx_delete(&mut self, side: Side, module: &Path, dir: String, entries: Vec<vfs::FileEntry>) {
+        self.wfx_action(side, module, move |session| {
+            for entry in entries {
+                if crate::plugins::filesystem::cancelled() { return Err(std::io::ErrorKind::Interrupted.into()); }
+                session.delete(&format!("{dir}{}", entry.name), entry.is_dir && !entry.is_link())?;
+            }
+            Ok(crate::plugins::filesystem::Execution::Refresh)
+        });
+    }
+
     fn refresh_panel(&mut self, side: Side, target: ListingTarget) {
         self.clear_directory_comparison();
         let lo = self.list_opts();
@@ -1236,6 +1389,10 @@ impl App {
             self.go_parent(side);
             return;
         }
+        if matches!(loc, Location::Wfx { .. }) && (!entry.is_dir || entry.is_link()) {
+            self.wfx_execute(side, loc, Some(entry), "open");
+            return;
+        }
         if let Some(next) = loc.entry_dir(&entry) {
             self.go(side, next, None);
             return;
@@ -1293,6 +1450,7 @@ impl App {
                     self.toast("Windows cannot open this item.");
                 }
             }
+            Location::Wfx { .. } => {}
             Location::Results { .. } | Location::Network(_) => {}
         }
     }
@@ -1473,7 +1631,7 @@ impl App {
                 conn: conn.clone(), path: crate::remote::join(path, &entry.name), is_dir: entry.is_dir,
                 is_link: entry.is_link(), size: entry.size, modified: entry.modified,
             }),
-            Location::Results { .. } | Location::Network(_) | Location::Shell { .. } => None,
+            Location::Results { .. } | Location::Network(_) | Location::Wfx { .. } | Location::Shell { .. } => None,
         }
     }
 
@@ -1732,6 +1890,33 @@ impl App {
         });
         while let Ok(msg) = self.bg_rx.try_recv() {
             match msg {
+                BgMsg::WfxRequest(request) => self.wfx_requests.push_back(request),
+                BgMsg::WfxDone { side, tab, location, cancel, action } => {
+                    use crate::plugins::filesystem::Execution;
+                    if matches!(&self.dialog, Some(Dialog::WfxBusy(current)) if Arc::ptr_eq(current, &cancel)) { self.dialog = None; }
+                    match action {
+                        Ok(Execution::Disconnected(connection)) => {
+                            if let Location::Wfx { module, .. } = &location {
+                                self.finish_wfx_disconnect(module, &connection);
+                            }
+                        }
+                        _ if self.tab(side).id != tab || self.tab(side).loc != location => continue,
+                        Ok(Execution::Refresh) => self.refresh(side),
+                        Ok(Execution::RefreshBoth) => self.refresh_all(),
+                        Ok(Execution::Navigate(path)) => match crate::plugins::filesystem::execution_target(&location, &path) {
+                            Some(target) => self.go(side, target, None),
+                            None => self.error("The WFX plugin returned an invalid destination."),
+                        },
+                        Ok(Execution::Download) => self.error("This WFX command needs a local copy of the file."),
+                        Ok(Execution::LocalFile { stage, path, view }) => {
+                            let _ = stage.keep();
+                            if let Some(builtin) = view { self.open_viewer_with_mode(path, builtin); }
+                            else { self.shell_open(&path); }
+                        }
+                        Err(error) if error.kind() == std::io::ErrorKind::Interrupted => self.toast("WFX operation cancelled."),
+                        Err(error) => self.error(error.to_string()),
+                    }
+                }
                 BgMsg::FtpReply { connection, reply } => {
                     if self.atab().loc.remote().is_some_and(|(active, _)| active.id == connection) {
                         match reply {
@@ -1832,13 +2017,16 @@ impl App {
                     self.dialog = Some(Dialog::Message { title: title.into(), text, error: errors != 0 });
                 }
                 BgMsg::Listed { tab_id, generation, loc, resolved, listing, focus, target, opts } => self.finish_listing((tab_id, generation), loc, (listing, resolved), focus, target, opts),
-                BgMsg::NetworkSeed { tab_id, generation, entries } => {
+                BgMsg::NetworkSeed { tab_id, generation, entries, focus } => {
                     let opts = self.list_opts();
                     if let Some(tab) = self.panels.iter_mut().flat_map(|panel| &mut panel.tabs).find(|tab| tab.id == tab_id)
                         && tab.listing_generation == generation && tab.loading.as_ref() == Some(&tab.loc)
                         && tab.entries.iter().all(|e| e.is_parent)
                     {
                         tab.finish_refresh(Ok((entries, None)), opts, &mut self.zips);
+                        if let Some(index) = focus.as_deref().and_then(|name| tab.index_of(name)) {
+                            tab.set_cursor(index);
+                        }
                     }
                 }
                 BgMsg::BranchListed { tab_id, generation, loc, opts, entries, incomplete } => {
@@ -2820,6 +3008,10 @@ impl App {
             self.run_button(&self.ctx_clone(), crate::buttonbar::BarButton::command(line), Vec::new());
             return;
         }
+        if matches!(self.atab().loc, Location::Wfx { .. }) {
+            self.wfx_execute(self.active, self.atab().loc.clone(), None, &format!("quote {line}"));
+            return;
+        }
         if let Some((conn, dir)) = self.atab().loc.remote().map(|(c, d)| (c.clone(), d.to_string())) {
             let lower = line.to_lowercase();
             match lower.strip_prefix("cd").filter(|r| r.is_empty() || r.starts_with([' ', '/', '.'])) {
@@ -3428,7 +3620,7 @@ impl App {
                     match &tab.loc {
                     Location::Fs(p) | Location::FsAlias { path: p, .. } => p.to_string_lossy().into_owned(),
                     // Server connections aren't restored; keep the last local folder.
-                    Location::Remote { .. } | Location::Network(_) | Location::Shell { .. } => tab.history
+                    Location::Remote { .. } | Location::Network(_) | Location::Wfx { .. } | Location::Shell { .. } => tab.history
                         .iter().take(tab.hist_pos + 1).rev().filter(|loc| cfg.refresh.remembers(loc))
                         .find_map(|loc| loc.logical_fs_path().map(|p| p.to_string_lossy().into_owned()))
                         .unwrap_or_else(|| "C:\\".into()),
@@ -4226,7 +4418,13 @@ impl App {
                 if matches!(tab.loc, Location::Results { .. } | Location::Network(_) | Location::Shell { .. }) {
                     return;
                 }
-                let name = tab.cursor_entry().filter(|e| !e.is_parent).map_or_else(String::new, |e| e.name.clone());
+                let name = tab.cursor_entry().filter(|e| !e.is_parent).map_or_else(String::new, |e| {
+                    if matches!(tab.loc, Location::Wfx { .. }) {
+                        crate::format::split_ext(&e.name, e.is_dir).0.to_owned()
+                    } else {
+                        e.name.clone()
+                    }
+                });
                 let kind = if cmd == MkDirOther { InputKind::MkDirOther } else { InputKind::MkDir };
                 self.dialog = Some(Dialog::input(kind, "New folder (directory):", name, Vec::new()));
             }
@@ -4252,6 +4450,15 @@ impl App {
             TestArchive => self.test_archives(),
             Properties => {
                 let tab = self.atab();
+                if matches!(tab.loc, Location::Wfx { .. }) {
+                    let entry = tab.cursor_entry().filter(|entry| !entry.is_parent).cloned();
+                    self.wfx_execute(side, tab.loc.clone(), entry, "properties");
+                    return;
+                }
+                if let Some(location @ Location::Wfx { .. }) = tab.cursor_entry().and_then(vfs::FileEntry::navigation) {
+                    self.wfx_execute(side, location.clone(), None, "properties");
+                    return;
+                }
                 if let Some((conn, dir)) = tab.loc.remote() {
                     let path = match tab.cursor_entry() {
                         Some(entry) if !entry.is_parent => crate::remote::join(dir, &entry.name),
@@ -4335,7 +4542,7 @@ impl App {
             }
             Search => {
                 let tab = self.atab();
-                if matches!(tab.loc, Location::Network(_) | Location::Shell { .. }) {
+                if matches!(tab.loc, Location::Network(_) | Location::Wfx { .. } | Location::Shell { .. }) {
                     self.error("Open a folder before starting a search.");
                     return;
                 }
@@ -4632,6 +4839,12 @@ impl App {
                         }
                         let sites = self.import_tc_sites();
                         self.cfg.imported_from = Some(path.to_string_lossy().into_owned());
+                        self.cfg.sftp_profiles_imported = false;
+                        let sftp = match crate::plugins::filesystem::import_connections(&mut self.cfg) {
+                            Ok(0) => String::new(),
+                            Ok(n) => format!("\n- {n} new Secure FTP connection(s) without passwords"),
+                            Err(e) => format!("\n- Secure FTP import failed: {e}"),
+                        };
                         self.applied_dark = None;
                         let (l, r) = (self.cfg.left.clone(), self.cfg.right.clone());
                         for (s, pc) in [(Side::Left, l), (Side::Right, r)] {
@@ -4648,7 +4861,7 @@ impl App {
                         self.dialog = Some(Dialog::Message {
                             title: "Import".into(),
                             text: format!(
-                                "Imported from {}:\n\n- {} hotlist entries\n- {} command line history entries\n- {} saved searches available\n- {sites} new FTP connection(s){bars}\n- panel paths, sort order, quick search mode, mouse mode, theme and hidden-file setting\n\nUnmapped Total Commander settings remain in the original INI.{}{}\n\nProfile settings\n{audit}",
+                                "Imported from {}:\n\n- {} hotlist entries\n- {} command line history entries\n- {} saved searches available\n- {sites} new FTP connection(s){sftp}{bars}\n- panel paths, sort order, quick search mode, mouse mode, theme and hidden-file setting\n\nUnmapped Total Commander settings remain in the original INI.{}{}\n\nProfile settings\n{audit}",
                                 path.display(),
                                 self.cfg.hotlist.len(),
                                 self.cfg.cmd_history.len(),
@@ -4897,7 +5110,17 @@ impl App {
             CustomMenuBranch(index, route) => self.open_custom_menu(index, route),
             FtpConnect => self.dialog = Some(Dialog::Sites { sel: 0 }),
             FtpNew => self.dialog = Some(Dialog::QuickConnect { text: self.cfg.ftp_history.first().cloned().unwrap_or_default(), error: None, init: true }),
-            FtpDisconnect => self.disconnect(side),
+            FtpDisconnect => {
+                if let Some((side, connection)) = self.wfx_connection()
+                    && let Location::Wfx { module, .. } = self.tab(side).loc.clone() {
+                    self.wfx_action(side, &module, move |session| {
+                        session.disconnect(&connection)?;
+                        Ok(crate::plugins::filesystem::Execution::Disconnected(connection))
+                    });
+                } else {
+                    self.disconnect(side);
+                }
+            }
             FtpDownloadList => {
                 let Some(base) = self.atab().loc.fs_path().or_else(|| self.tab(side.other()).loc.fs_path()) else {
                     self.error("Open a local destination folder before importing a download list.");
@@ -4997,6 +5220,31 @@ impl App {
 
     fn transfer_dialog(&mut self, mv: bool, same_dir: bool) {
         let side = self.active;
+        if !same_dir && (matches!(self.tab(side).loc, Location::Wfx { .. }) || matches!(self.tab(side.other()).loc, Location::Wfx { .. })) {
+            let source = self.tab(side);
+            let transfer = crate::plugins::filesystem::Transfer {
+                source: source.loc.clone(), target: self.tab(side.other()).loc.clone(), moving: mv,
+                entries: source.targets().into_iter().map(|index| source.entries[index].clone()).collect(),
+                ignore: self.ignored.clone(),
+            };
+            if transfer.entries.is_empty() { return; }
+            if transfer.module().is_none() {
+                self.error("Choose a local folder or another folder in the same WFX plugin.");
+                return;
+            }
+            let within = matches!((&transfer.source, &transfer.target), (Location::Wfx { .. }, Location::Wfx { .. }));
+            if !within && (mv || transfer.entries.iter().any(vfs::FileEntry::is_link)) {
+                self.error("Use Copy for files and directories between WFX and a local folder.");
+                return;
+            }
+            let verb = if mv { "Move" } else { "Copy" };
+            self.dialog = Some(Dialog::Confirm {
+                title: verb.into(),
+                text: format!("{verb} {} item(s) to {}?", transfer.entries.len(), transfer.target.display()),
+                action: ConfirmAction::WfxTransfer(transfer),
+            });
+            return;
+        }
         if same_dir && matches!(self.atab().loc, Location::Shell { .. }) {
             return;
         }
@@ -5011,7 +5259,7 @@ impl App {
         } else {
             match &self.tab(side.other()).loc {
                 Location::Results { .. } | Location::Network(_) => self.atab().loc.transfer_path(),
-                Location::Shell { .. } => return,
+                Location::Shell { .. } | Location::Wfx { .. } => return,
                 other => other.transfer_path(),
             }
         };
@@ -5137,7 +5385,7 @@ impl App {
 
     fn rename_current(&mut self, allow_dialog: bool) {
         let tab = self.atab();
-        if (tab.loc.fs_path().is_none() && !matches!(tab.loc, Location::Remote { .. }))
+        if (tab.loc.fs_path().is_none() && !matches!(tab.loc, Location::Remote { .. } | Location::Wfx { .. }))
             || tab.entries.iter().filter(|e| e.selected).nth(1).is_some()
         {
             if allow_dialog {
@@ -5151,7 +5399,7 @@ impl App {
     fn start_inline_rename(&mut self, index: usize) {
         let side = self.active;
         let tab = self.tab(side);
-        if tab.loc.fs_path().is_none() && tab.loc.remote().is_none() { return; }
+        if tab.loc.fs_path().is_none() && tab.loc.remote().is_none() && !matches!(tab.loc, Location::Wfx { .. }) { return; }
         let Some(entry) = tab.entries.get(index).filter(|entry| !entry.is_parent && entry.full_path.is_none()) else { return };
         self.rename = Some(InlineRename {
             side, tab_id: tab.id, location: tab.loc.clone(), is_dir: entry.is_dir,
@@ -5167,6 +5415,20 @@ impl App {
         }
         let tab = self.tab(r.side);
         if tab.id != r.tab_id || tab.loc != r.location { return; }
+        if let Location::Wfx { module, dir, .. } = r.location {
+            let name = r.text.trim();
+            if matches!(name, "." | "..") || name.contains(['\\', '/', '\r', '\n', '\0']) {
+                self.error("Enter a single file or folder name.");
+                return;
+            }
+            let Some(entry) = tab.entries.iter().find(|entry| entry.name == r.original).cloned() else { return };
+            let (source, target) = (format!("{dir}{}", r.original), format!("{dir}{name}"));
+            self.wfx_action(r.side, &module, move |session| {
+                session.rename(&source, &target, &entry, true)?;
+                Ok(crate::plugins::filesystem::Execution::Refresh)
+            });
+            return;
+        }
         if let Some((_, dir)) = r.location.remote() {
             let new = r.text.trim().to_string();
             if new.contains(['/', '\r', '\n', '\0']) || matches!(new.as_str(), "." | "..") {
@@ -5197,6 +5459,17 @@ impl App {
 
     fn delete_dialog(&mut self, permanent: bool) {
         let side = self.active;
+        let tab = self.tab(side);
+        if let Location::Wfx { module, dir, .. } = &tab.loc {
+            let entries: Vec<_> = tab.targets().into_iter().map(|index| tab.entries[index].clone()).collect();
+            if entries.is_empty() { return; }
+            self.dialog = Some(Dialog::Confirm {
+                title: "Delete".into(),
+                text: format!("Permanently delete {} item(s) from {}?", entries.len(), tab.loc.display()),
+                action: ConfirmAction::WfxDelete { side, module: module.clone(), dir: dir.clone(), entries },
+            });
+            return;
+        }
         let sources = self.sources(side);
         if sources.is_empty() {
             return;
@@ -5573,6 +5846,12 @@ impl App {
         let side = self.active;
         let c = self.atab().cursor;
         let Some(entry) = self.atab().entries.get(c).cloned() else { return };
+        if let Location::Wfx { module, dir, .. } = self.atab().loc.clone() {
+            if !entry.is_dir {
+                self.wfx_action(side, &module, move |session| session.fetch_temp(&format!("{dir}{}", entry.name), &entry, Some(builtin_only)));
+            }
+            return;
+        }
         if let Some(link) = entry.wsl_link.as_deref() {
             use win::wsl::WslLink;
             match link {
@@ -7279,6 +7558,116 @@ pub fn setup_font_style(ctx: &egui::Context, size: f32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn enabled_wfx_is_visible_in_network_and_navigates_without_local_file_operations() {
+        use crate::plugins::{Kind, Plugin, tests::build_fixture};
+
+        let dir = tempfile::tempdir().unwrap();
+        let dll = build_fixture(dir.path());
+        let module = dir.path().join("sftpplug.wfx64");
+        std::fs::copy(dll, &module).unwrap();
+        let mut cfg = Config { file: dir.path().join("mcommander.ini"), ..Default::default() };
+        let tc = tempfile::tempdir().unwrap();
+        std::fs::write(tc.path().join("sftpplug.ini"), "[Server.andrei]\r\nserver=example.invalid\r\n").unwrap();
+        cfg.imported_from = Some(tc.path().join("wincmd.ini").display().to_string());
+        std::fs::write(&cfg.file, "").unwrap();
+        cfg.left.tabs = vec![dir.path().to_string_lossy().into_owned()];
+        cfg.right.tabs = cfg.left.tabs.clone();
+        cfg.plugins = vec![Plugin { path: module.clone(), kind: Kind::FileSystem, enabled: true },
+            Plugin { path: dir.path().join("Disabled.wfx64"), kind: Kind::FileSystem, enabled: false }];
+        let opts = Options { config: cfg.file.clone(), left: None, right: None, steps: Default::default() };
+        let ctx = egui::Context::default();
+        let mut app = App::new(&eframe::CreationContext::_new_kittest(ctx.clone()), cfg, opts);
+        let wait = |app: &mut App, done: fn(&Tab) -> bool| {
+            let deadline = Instant::now() + Duration::from_secs(8);
+            while !done(app.tab(Side::Right)) {
+                assert!(Instant::now() < deadline, "WFX listing stalled in {:?}", app.atab().loc);
+                app.poll_background(&ctx);
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        };
+        app.exec(&ctx, Cmd::BrowseNetwork(Side::Right));
+        wait(&mut app, |tab| tab.index_of("Fixture filesystem").is_some());
+        assert_eq!(app.active, Side::Right);
+        assert!(app.atab().entries.iter().any(|entry| matches!(entry.navigation(),
+            Some(Location::Shell { name, .. }) if name == win::places::LOCAL_NETWORK)));
+        assert!(app.atab().index_of("Disabled").is_none());
+        let root = app.atab().index_of("Fixture filesystem").unwrap();
+        app.atab_mut().set_cursor(root);
+        app.exec(&ctx, Cmd::Open);
+        wait(&mut app, |tab| tab.index_of("cache").is_some());
+        assert!(matches!(&app.atab().loc, Location::Wfx { module: path, dir, .. } if **path == module && dir == "\\"));
+        let profile_icon = |app: &App| {
+            let index = app.atab().index_of("Server.andrei").unwrap();
+            app.wfx.icon(&module, "\\", &app.atab().entries[index], &ctx)
+        };
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while profile_icon(&app).is_none() {
+            assert!(Instant::now() < deadline, "Missing initial profile icon");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let file = app.atab().index_of("данные.txt").unwrap();
+        app.atab_mut().set_cursor(file);
+        app.exec(&ctx, Cmd::MkDir);
+        assert!(matches!(&app.dialog, Some(Dialog::Input { kind: InputKind::MkDir, text, init: true, .. }) if text == "данные"));
+        app.dialog = None;
+        app.wfx_mkdir(Side::Right, vec!["New connection".into()]);
+        wait(&mut app, |tab| tab.index_of("New connection").is_some());
+        for (name, kind, title, label) in [
+            ("Server.andrei", 2, "SFTP password", "Password"),
+            ("file.tmp", 7, "Quick Connection", "Host"),
+        ] {
+            let index = app.atab().index_of(name).expect("missing WFX connection");
+            app.atab_mut().set_cursor(index);
+            app.exec(&ctx, Cmd::Open);
+            let deadline = Instant::now() + Duration::from_secs(8);
+            let request = loop {
+                app.poll_background(&ctx);
+                if let Some(request) = app.wfx_requests.pop_front() { break request; }
+                assert!(Instant::now() < deadline, "WFX did not request {label}");
+                std::thread::sleep(Duration::from_millis(5));
+            };
+            assert_eq!((request.kind, request.title.as_str(), request.message.as_str()), (kind, title, label));
+            assert!(request.text.is_empty());
+            // While the worker waits for input, a refresh must keep the previous icon.
+            let icon = profile_icon(&app).expect("Lost the profile icon during login");
+            assert_eq!(profile_icon(&app), Some(icon));
+            request.reply.send(Some("fixture.invalid".into())).unwrap();
+            wait(&mut app, |tab| tab.index_of("вложенный.txt").is_some());
+            assert_eq!(app.wfx_connection().unwrap().1.as_ref(), "\\cache");
+            app.exec(&ctx, if kind == 2 { Cmd::FtpDisconnect } else { Cmd::Parent });
+            wait(&mut app, |tab| tab.index_of("cache").is_some());
+            assert_eq!(app.atab().cursor_entry().unwrap().name, "cache");
+            if kind == 7 {
+                assert_eq!(app.wfx_connection().unwrap().1.as_ref(), "\\cache");
+                app.exec(&ctx, Cmd::FtpDisconnect);
+                let deadline = Instant::now() + Duration::from_secs(8);
+                while app.dialog.is_some() {
+                    app.poll_background(&ctx);
+                    assert!(Instant::now() < deadline, "Disconnect stalled");
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+            }
+            assert!(app.wfx_connection().is_none());
+        }
+        let folder = app.atab().index_of("cache").unwrap();
+        app.atab_mut().set_cursor(folder);
+        app.exec(&ctx, Cmd::Open);
+        wait(&mut app, |tab| tab.index_of("вложенный.txt").is_some());
+        assert!(app.atab().loc.fs_path().is_none());
+        let file = app.atab().index_of("вложенный.txt").unwrap();
+        assert!(app.source_at(Side::Right, file).is_none());
+        app.exec(&ctx, Cmd::Parent);
+        wait(&mut app, |tab| tab.cursor_entry().is_some_and(|entry| entry.name == "cache"));
+        app.exec(&ctx, Cmd::Parent);
+        wait(&mut app, |tab| tab.cursor_entry().is_some_and(|entry| entry.name == "Fixture filesystem"));
+        assert_eq!(app.atab().loc, Location::Network(None));
+        app.cfg.plugins[0].enabled = false;
+        app.refresh_network_plugins();
+        wait(&mut app, |tab| tab.loading.is_none());
+        assert!(app.atab().index_of("Fixture filesystem").is_none());
+    }
 
     #[test]
     fn keyboard_context_menu_handles_releases_consumed_by_the_shell() {

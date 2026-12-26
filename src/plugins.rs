@@ -1,8 +1,10 @@
 //! Configuration and compatibility checks for native Total Commander modules.
 
 pub(crate) mod content;
-mod filesystem;
+pub(crate) mod filesystem;
 pub(crate) mod lister;
+#[cfg(test)]
+mod official_tests;
 
 use crate::ini::Ini;
 use std::io::{self, Read, Seek, SeekFrom};
@@ -225,7 +227,9 @@ impl Editor {
         }
     }
 
-    pub fn draw(&mut self, ui: &mut egui::Ui, ignore: &std::sync::Arc<crate::ignore_list::IgnoreList>) -> Option<usize> {
+    pub fn draw(&mut self, ui: &mut egui::Ui, ignore: &std::sync::Arc<crate::ignore_list::IgnoreList>,
+        runtime: &filesystem::Runtime, config: &Path,
+    ) -> Option<usize> {
         ui.horizontal(|ui| {
             ui.add(crate::text_edit::field(&mut self.path, 410.0).hint_text("Full path to plugin"));
             if ui.button("Browse…").clicked() {
@@ -303,7 +307,9 @@ impl Editor {
                             }
                             if plugin.kind == Kind::FileSystem && plugin.enabled
                                 && ui.add_enabled(self.browser.is_none(), egui::Button::new("Browse")).clicked() {
-                                self.browser = Some(filesystem::Browser::open(plugin.clone(), "\\".into(), ignore.clone(), ui.ctx().clone()));
+                                self.browser = Some(filesystem::Browser::open(
+                                    plugin.clone(), "\\".into(), ignore.clone(), ui.ctx().clone(), runtime.clone(), config.to_owned(),
+                                ));
                             }
                             if ui.button("Remove").clicked() {
                                 remove = Some(i);

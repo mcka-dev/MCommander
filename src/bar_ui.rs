@@ -554,7 +554,7 @@ fn button_state(app: &App, b: &BarButton) -> (bool, bool) {
                 let enabled = match c {
                     Cmd::HistoryBack => app.atab().can_go_back(),
                     Cmd::HistoryForward => app.atab().can_go_forward(),
-                    Cmd::FtpDisconnect => app.atab().loc.remote().is_some(),
+                    Cmd::FtpDisconnect => app.atab().loc.remote().is_some() || app.wfx_connection().is_some(),
                     _ => true,
                 };
                 (on, enabled)

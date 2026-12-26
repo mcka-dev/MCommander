@@ -597,7 +597,7 @@ pub fn shell_thumbnail(path: &Path, size: i32) -> Option<IconImage> {
     }
 }
 
-fn icon_to_rgba(icon: HICON) -> Option<IconImage> {
+pub(crate) fn icon_to_rgba(icon: HICON) -> Option<IconImage> {
     unsafe {
         let mut ii = ICONINFO::default();
         GetIconInfo(icon, &mut ii).ok()?;

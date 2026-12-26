@@ -326,6 +326,7 @@ pub struct Config {
     pub(crate) everything_instance: String,
     pub search_presets: Vec<crate::search::Preset>,
     pub imported_from: Option<String>,
+    pub(crate) sftp_profiles_imported: bool,
     /// Saved FTP/SFTP connections.
     pub sites: Vec<crate::remote::sites::Site>,
     /// URLs typed into "new connection".
@@ -427,6 +428,7 @@ impl Default for Config {
             everything_instance: String::new(),
             search_presets: Vec::new(),
             imported_from: None,
+            sftp_profiles_imported: false,
             sites: Vec::new(),
             ftp_history: Vec::new(),
         }
@@ -772,6 +774,7 @@ impl Config {
             everything_instance: s("UseEverythingInstance", ""),
             search_presets,
             imported_from: ini.get("Configuration", "ImportedFrom").map(str::to_string),
+            sftp_profiles_imported: b("SftpProfilesImported", false),
             sites: crate::remote::sites::from_ini(ini),
             ftp_history: list("FtpHistory"),
         }
@@ -849,6 +852,7 @@ impl Config {
         ini.set(c, "FontSize", self.font_size);
         if let Some(src) = &self.imported_from {
             ini.set(c, "ImportedFrom", src);
+            ini.set(c, "SftpProfilesImported", self.sftp_profiles_imported as u8);
         }
         let l = "Layout";
         ini.set(l, "columns", self.columns.iter().map(|w| format!("{w:.0}")).collect::<Vec<_>>().join(","));

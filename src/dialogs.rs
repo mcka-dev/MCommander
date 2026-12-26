@@ -30,6 +30,8 @@ fn archive_suffix(name: &str) -> &str {
 }
 
 pub enum ConfirmAction {
+    WfxTransfer(crate::plugins::filesystem::Transfer),
+    WfxDelete { side: Side, module: Arc<PathBuf>, dir: String, entries: Vec<crate::vfs::FileEntry> },
     CloseTab(Side, u64),
     Delete(Vec<Source>, bool),
     DeleteIncludingIgnored(Vec<Source>),
@@ -136,6 +138,8 @@ pub(crate) struct TransferOptions {
 }
 
 pub enum Dialog {
+    WfxRequest { request: crate::plugins::filesystem::Request, first: bool, resume: Option<Box<Dialog>> },
+    WfxBusy(Arc<AtomicBool>),
     Message { title: String, text: String, error: bool },
     AdminView {
         path: PathBuf,
@@ -642,7 +646,12 @@ pub(crate) fn open_help(app: &mut App) {
 
 pub fn draw(app: &mut App, ctx: &Context) {
     app.poll_update(ctx);
-    if app.dialog.is_some() && ctx.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::F1)) {
+    if matches!(app.dialog, None | Some(Dialog::WfxBusy(_))) && let Some(request) = app.wfx_requests.pop_front() {
+        let resume = app.dialog.take().map(Box::new);
+        app.dialog = Some(Dialog::WfxRequest { request, first: true, resume });
+    }
+    if app.dialog.as_ref().is_some_and(|dialog| !matches!(dialog, Dialog::WfxBusy(_) | Dialog::WfxRequest { .. }))
+        && ctx.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::F1)) {
         open_help(app);
     }
     if app.dialog.is_none() {
@@ -652,6 +661,43 @@ pub fn draw(app: &mut App, ctx: &Context) {
     let pal = app.pal.clone();
     let mut dialog = app.dialog.take().unwrap();
     let keep = match &mut dialog {
+        Dialog::WfxBusy(cancel) => {
+            let (action, escape) = modal(ctx, "wfx-progress", "WFX operation", &pal, 360.0, |ui| {
+                ui.spinner();
+                ui.label(if cancel.load(Ordering::Relaxed) { "Waiting for the plugin to cancel..." } else { "Waiting for the plugin..." });
+                buttons(ui, &["Cancel"], None)
+            });
+            if escape || action == Some(0) { cancel.store(true, Ordering::Relaxed); }
+            true
+        }
+        Dialog::WfxRequest { request, first, resume } => {
+            let title = if request.title.is_empty() { "WFX plugin" } else { &request.title };
+            let width = (ctx.content_rect().width() - 48.0).clamp(180.0, 460.0);
+            let (action, escape) = modal(ctx, "wfx-request", title, &pal, width, |ui| {
+                let password = matches!(request.kind, 2 | 5);
+                ui.label(if password && request.message.is_empty() { "Password:" } else { &request.message });
+                if request.kind < 8 {
+                    let id = egui::Id::unique("wfx-request-text");
+                    let field = egui::TextEdit::singleline(&mut request.text).id(id)
+                        .desired_width(ui.available_width()).password(password).char_limit(request.limit);
+                    let response = ui.add(field);
+                    if *first { response.request_focus(); }
+                    *first = false;
+                }
+                let labels: &[&str] = match request.kind {
+                    8 => &["OK"], 9 => &["Yes", "No"], _ => &["OK", "Cancel"],
+                };
+                buttons(ui, labels, Some(usize::from(request.kind == 9)))
+            });
+            if escape || action.is_some() {
+                let reply = (!escape && action == Some(0)).then(|| std::mem::take(&mut request.text));
+                let _ = request.reply.send(reply);
+                app.dialog = resume.take().map(|dialog| *dialog);
+                false
+            } else {
+                true
+            }
+        }
         Dialog::AdminView { path, target, result } => {
             if let Some(rx) = result {
                 match rx.try_recv() {
@@ -1071,6 +1117,17 @@ pub fn draw(app: &mut App, ctx: &Context) {
             match (r, esc) {
                 (Some((0, permanent)), false) => {
                     match action {
+                        ConfirmAction::WfxTransfer(transfer) => {
+                            let transfer = crate::plugins::filesystem::Transfer {
+                                source: transfer.source.clone(), target: transfer.target.clone(),
+                                entries: std::mem::take(&mut transfer.entries), moving: transfer.moving,
+                                ignore: transfer.ignore.clone(),
+                            };
+                            app.wfx_transfer(transfer);
+                        }
+                        ConfirmAction::WfxDelete { side, module, dir, entries } => {
+                            app.wfx_delete(*side, module, std::mem::take(dir), std::mem::take(entries));
+                        }
                         ConfirmAction::CloseTab(side, id) => app.close_tab(*side, *id),
                         ConfirmAction::Delete(sources, recycle) => {
                             app.delete_confirmed(std::mem::take(sources), *recycle && !permanent);
@@ -1547,9 +1604,14 @@ pub fn draw(app: &mut App, ctx: &Context) {
             }
         }
         Dialog::Plugins(editor) => {
-            let (r, esc) = modal(ctx, "dlg-plugins", "Plugins", &pal, 590.0, |ui| editor.draw(ui, &app.ignored));
+            let (r, esc) = modal(ctx, "dlg-plugins", "Plugins", &pal, 590.0, |ui|
+                editor.draw(ui, &app.ignored, &app.wfx, &app.cfg.file));
             match (r, esc) {
                 (Some(0), false) => {
+                    let filesystem_plugins = |plugins: &[crate::plugins::Plugin]| plugins.iter()
+                        .filter(|plugin| plugin.kind == crate::plugins::Kind::FileSystem && plugin.enabled)
+                        .map(|plugin| plugin.path.clone()).collect::<Vec<_>>();
+                    let refresh_network = filesystem_plugins(&app.cfg.plugins) != filesystem_plugins(&editor.pending);
                     app.cfg.plugins = std::mem::take(&mut editor.pending);
                     crate::associations::refresh_presets(&mut app.cfg.associations, &app.cfg.search_presets, &app.cfg.plugins);
                     crate::file_colors::refresh(&mut app.cfg.file_colors, &app.cfg.search_presets, &app.cfg.plugins);
@@ -1563,6 +1625,7 @@ pub fn draw(app: &mut App, ctx: &Context) {
                     if let Some(search) = &app.search {
                         search.replace_plugins(app.cfg.plugins.clone());
                     }
+                    if refresh_network { app.refresh_network_plugins(); }
                     app.save_config();
                     false
                 }
@@ -1956,6 +2019,7 @@ fn finish_input(app: &mut App, ctx: &Context, kind: InputKind, value: String, op
                 Err(e) => { app.error(e); return; }
             };
             match app.tab(side).loc.clone() {
+                crate::vfs::Location::Wfx { .. } => app.wfx_mkdir(side, names),
                 crate::vfs::Location::Fs(dir) | crate::vfs::Location::FsAlias { target: dir, .. } => {
                     let mut paths = names.iter().map(|name| crate::vfs::resolve_input_path(&dir, name));
                     if names.len() == 1 {

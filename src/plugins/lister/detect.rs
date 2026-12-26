@@ -115,9 +115,10 @@ impl<'a> Parser<'a> {
         } else {
             return None;
         };
-        if field.eq_ignore_ascii_case("MULTIMEDIA") && !self.input.starts_with(['=', '<', '>', '!'])
+        if (field.eq_ignore_ascii_case("MULTIMEDIA") || field.eq_ignore_ascii_case("FORCE"))
+            && !self.input.starts_with(['=', '<', '>', '!'])
         {
-            return Some(true);
+            return Some(value != 0);
         }
         let op = self.operator()?;
         Some(op(value, self.number()?))
@@ -187,4 +188,7 @@ fn detect_filters_combine_file_metadata_and_file_signatures() {
     assert!(!matches(r#"EXT="DLL" & [22]=0"#, &doc));
     assert!(!matches(r#"EXT="DLL" & UNKNOWN=1"#, &doc));
     assert!(!matches("FORCE=1", &doc));
+    assert!(!matches("FORCE", &doc));
+    assert!(matches(r#"force | (ext="DLL" & FIND("MZ"))"#, &doc));
+    assert!(!matches(r#"force | (ext="CPP" & FIND("{"))"#, &doc));
 }
