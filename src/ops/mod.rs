@@ -1795,8 +1795,12 @@ impl Worker {
     fn pack_archive(&self, path: &Path, add: &[AddItem], settings: &archive::PackSettings,
         expected: Option<crate::archive_edit::Stamp>) -> R<()> {
         let error = |e: std::io::Error| {
-            if self.cancelled() { CANCELLED.to_string() } else { format!("{}: {e}", path.display()) }
+            if self.cancelled() || e.kind() == std::io::ErrorKind::Interrupted { CANCELLED.to_string() }
+            else { format!("{}: {e}", path.display()) }
         };
+        if settings.plugin_volumes {
+            return self.copy_policy.packers.create_volumes(path, add, settings.plugin_encrypt, self.sh.cancel.flag()).map_err(error);
+        }
         if self.copy_policy.packers.handles(path) {
             return self.copy_policy.packers.update(path,add,None,expected,settings.plugin_encrypt,self.sh.cancel.flag()).map_err(error);
         }
@@ -1854,6 +1858,9 @@ impl Worker {
     }
 
     fn run_pack(&mut self, sources: &[Source], archive_path: &Path, move_files: bool, settings: &archive::PackSettings) -> R<()> {
+        if settings.plugin_volumes && (!self.copy_policy.packers.handles_volumes(archive_path) || sources.iter().any(|source| !matches!(source, Source::Fs(_)))) {
+            return Err("Choose a Unicode WCX packer and file-system sources to create a volume set.".into());
+        }
         let fs: Vec<PathBuf> = sources.iter().filter_map(|s| if let Source::Fs(p) = s { Some(p.clone()) } else { None }).collect();
         let (files, bytes) = self.count_fs(&fs);
         self.update(|p| {
@@ -1861,18 +1868,19 @@ impl Worker {
             p.files_total = files;
             p.bytes_total = bytes;
         });
-        if self.copy_policy.packers.handles(archive_path) {
+        if self.cancelled() { return Err(CANCELLED.into()); }
+        if !settings.plugin_volumes && self.copy_policy.packers.handles(archive_path) {
             if move_files && archive_path.file_stem().is_some_and(|name|Path::new(name).extension().is_some_and(|e|e.eq_ignore_ascii_case("tar"))){
                 return Err("Keep the original files when creating a compressed TAR with a plugin.".into());
             }
             return self.add_to_zip(archive_path, "", &fs, "*.*", move_files, settings);
         }
         let format = archive::format_of(&archive_path.to_string_lossy()).unwrap_or(archive::Format::Zip);
-        if format.writable() {
+        if !settings.plugin_volumes && format.writable() {
             return self.add_to_zip(archive_path, "", &fs, "*.*", move_files, settings);
         }
         // 7z and tar archives are written in one go.
-        if archive_path.try_exists().map_err(|e| format!("{}: {e}", archive_path.display()))? {
+        if !settings.plugin_volumes && archive_path.try_exists().map_err(|e| format!("{}: {e}", archive_path.display()))? {
             return Err(format!("{} already exists and {} archives cannot be updated; choose a new name.", archive_path.display(), format.label()));
         }
         Self::validate_pack_sources(archive_path, &fs)?;
@@ -2294,7 +2302,7 @@ fn publish_copy(dst: &Path, publish: Publication, rename: impl FnOnce(bool) -> s
 }
 
 /// CopyFileExW with a progress callback and cancellation.
-fn copy_file_with_progress(src: &Path, dst: &Path, cancel: &AtomicBool, unbuffered: bool, copying_permissions: bool, mut progress: impl FnMut(u64)) -> std::io::Result<()> {
+pub(crate) fn copy_file_with_progress(src: &Path, dst: &Path, cancel: &AtomicBool, unbuffered: bool, create_new: bool, mut progress: impl FnMut(u64)) -> std::io::Result<()> {
     use windows::Win32::Foundation::HANDLE;
     use windows::Win32::Storage::FileSystem::{
         COPY_FILE_ALLOW_DECRYPTED_DESTINATION, COPY_FILE_FAIL_IF_EXISTS, COPY_FILE_NO_BUFFERING, COPYPROGRESSROUTINE_PROGRESS, CopyFileExW, LPPROGRESS_ROUTINE_CALLBACK_REASON,
@@ -2322,7 +2330,7 @@ fn copy_file_with_progress(src: &Path, dst: &Path, cancel: &AtomicBool, unbuffer
     let s = crate::win::wide_path(src);
     let d = crate::win::wide_path(dst);
     let mut ctx = Ctx { progress: &mut progress, cancel };
-    let flags = if copying_permissions { COPY_FILE_FAIL_IF_EXISTS } else { COPY_FILE_ALLOW_DECRYPTED_DESTINATION };
+    let flags = if create_new { COPY_FILE_FAIL_IF_EXISTS } else { COPY_FILE_ALLOW_DECRYPTED_DESTINATION };
     unsafe {
         CopyFileExW(
             windows::core::PCWSTR(s.as_ptr()),

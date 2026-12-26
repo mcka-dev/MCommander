@@ -82,12 +82,13 @@ pub(crate) struct PackSettings {
     pub password: crate::remote::Secret,
     pub encrypt_headers: bool,
     pub plugin_encrypt: bool,
+    pub plugin_volumes: bool,
 }
 
 impl Default for PackSettings {
     fn default() -> Self {
         Self { level: 6, method: Method::default(), word_size: None, dictionary_mib: None, threads: 1, solid_mib: None, newest_date: false, encryption: Encryption::None,
-            password: crate::remote::Secret::default(), encrypt_headers: false, plugin_encrypt: false }
+            password: crate::remote::Secret::default(), encrypt_headers: false, plugin_encrypt: false, plugin_volumes: false }
     }
 }
 

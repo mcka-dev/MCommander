@@ -19,7 +19,7 @@ enum Change {
 
 struct ArchiveCredential {
     id: i32,
-    staged: PathBuf,
+    staged: Mutex<Vec<PathBuf>>,
     target: String,
     change: Mutex<Change>,
 }
@@ -36,7 +36,7 @@ pub(super) fn stage_archive(
     let name = archive.to_str().ok_or(io::ErrorKind::InvalidInput)?;
     let entry = Arc::new(ArchiveCredential {
         id,
-        staged: std::path::absolute(staged)?,
+        staged: Mutex::new(vec![std::path::absolute(staged)?]),
         target: target_name(scope_hash(id).unwrap(), name),
         change: Mutex::new(Change::Unchanged),
     });
@@ -45,9 +45,20 @@ pub(super) fn stage_archive(
 }
 
 impl StagedCredential {
+    pub(super) fn include(&self, alias: &Path) {
+        self.0.staged.lock().unwrap().push(alias.to_owned());
+    }
+
     pub(super) fn commit(self) -> io::Result<()> {
+        self.commit_as(None)
+    }
+
+    pub(super) fn commit_as(self, path: Option<&Path>) -> io::Result<()> {
         let change = std::mem::replace(&mut *self.0.change.lock().unwrap(), Change::Unchanged);
-        let target = &self.0.target;
+        let name = path
+            .and_then(Path::to_str)
+            .map(|name| target_name(scope_hash(self.0.id).unwrap(), name));
+        let target = name.as_deref().unwrap_or(&self.0.target);
         let ok = match change {
             Change::Unchanged => true,
             Change::Save(secret) => write_credential(target, "MCommander", &secret).is_ok(),
@@ -105,7 +116,7 @@ impl Credential {
             {
                 entries
                     .iter()
-                    .find(|entry| entry.id == id && entry.staged == path)
+                    .find(|entry| entry.id == id && entry.staged.lock().unwrap().contains(&path))
                     .cloned()
             } else {
                 None
@@ -346,6 +357,21 @@ fn wcx_staged_password_rollback_and_commit() -> io::Result<()> {
     store(&staged_key, "second 한글");
     pending.commit()?;
     assert_eq!(load(&staged_key), None);
+    assert_eq!(load(&archive_key).as_deref(), Some("second 한글"));
+
+    let first = staged.with_extension("enc.001");
+    let first_key = crate::win::wide_path(&first);
+    let published = archive.join("данные.enc.001");
+    let published_key = crate::win::wide_path(&published);
+    let _published_cleanup = RemoveOnDrop(target_name(hash, published.to_str().unwrap()));
+    let pending = stage_archive(&plugin, &ini, &staged, &archive)?;
+    pending.include(&first);
+    store(&staged_key, "volumes");
+    assert_eq!(load(&first_key).as_deref(), Some("volumes"));
+    assert_eq!(load(&published_key), None);
+    pending.commit_as(Some(&published))?;
+    assert_eq!(load(&first_key), None);
+    assert_eq!(load(&published_key).as_deref(), Some("volumes"));
     assert_eq!(load(&archive_key).as_deref(), Some("second 한글"));
     Ok(())
 }

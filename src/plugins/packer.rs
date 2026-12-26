@@ -37,6 +37,10 @@ impl Packers {
         if crate::archive::is_archive_name(path.to_str()?) {
             return None;
         }
+        self.registered(path)
+    }
+
+    fn registered(&self, path: &Path) -> Option<&Plugin> {
         let extension = path.extension()?.to_str()?;
         self.plugins.iter().find(|plugin| {
             plugin
@@ -47,6 +51,27 @@ impl Packers {
 
     pub fn handles(&self, path: &Path) -> bool {
         self.find(path).is_some()
+    }
+
+    pub fn handles_volumes(&self, path: &Path) -> bool {
+        self.registered(path).is_some()
+    }
+
+    fn configured_reader(&self, path: &Path) -> Option<&Plugin> {
+        self.find(path).or_else(|| {
+            let (base, 1) = volume::numbered(path)? else {
+                return None;
+            };
+            let extension = Path::new(base).extension()?.to_str()?;
+            self.plugins.iter().find(|plugin| {
+                plugin.archive_extensions().any(|ext| {
+                    ext.eq_ignore_ascii_case(extension)
+                        || ext
+                            .rsplit_once('_')
+                            .is_some_and(|(_, ext)| ext.eq_ignore_ascii_case(extension))
+                })
+            })
+        })
     }
 
     pub fn open(
@@ -66,7 +91,7 @@ impl Packers {
         if cancel.load(Ordering::Relaxed) {
             return Err(io::ErrorKind::Interrupted.into());
         }
-        match self.find(path).or_else(|| self.detect(path)) {
+        match self.configured_reader(path).or_else(|| self.detect(path)) {
             Some(plugin) => crate::archive::ArchiveIndex::open_wcx(
                 path,
                 plugin.clone(),
@@ -78,7 +103,7 @@ impl Packers {
     }
 
     pub fn test(&self, path: &Path) -> io::Result<usize> {
-        match self.find(path).or_else(|| self.detect(path)) {
+        match self.configured_reader(path).or_else(|| self.detect(path)) {
             Some(plugin) => test(plugin, &self.ini, path),
             None => crate::archive::test_archive(path),
         }
@@ -92,18 +117,20 @@ impl Packers {
     }
 
     pub fn can_enter(&self, path: &Path) -> bool {
-        self.find(path)
+        self.configured_reader(path)
             .is_some_and(|p| caps(p, &self.ini) & 256 == 0)
     }
 
     pub fn searchable(&self, path: &Path) -> bool {
-        self.find(path)
+        self.configured_reader(path)
             .is_none_or(|p| caps(p, &self.ini) & 128 != 0)
     }
 
     pub fn writable(&self, path: &Path) -> bool {
-        self.find(path)
-            .is_some_and(|p| caps(p, &self.ini) & (2 | 8) != 0)
+        volume::numbered(path).is_none()
+            && self
+                .find(path)
+                .is_some_and(|p| caps(p, &self.ini) & (2 | 8) != 0)
     }
 
     fn detect(&self, path: &Path) -> Option<&Plugin> {
@@ -185,6 +212,7 @@ pub(super) fn configure(plugin: &Plugin, config: &Path) -> io::Result<()> {
 
 #[cfg(test)]
 mod tests;
+mod volume;
 mod write;
 
 type Handle = *mut c_void;
@@ -260,7 +288,7 @@ fn reader(plugin: &Plugin, ini: &Path) -> io::Result<(Module, Guard)> {
 
 thread_local! {
     static ACTIVE: Cell<*const Call> = const { Cell::new(std::ptr::null()) };
-    static STAGED: Cell<bool> = const { Cell::new(false) };
+    static STAGED: Cell<volume::Access> = const { Cell::new(volume::Access::External) };
     static CLEANUP: Cell<bool> = const { Cell::new(false) };
     #[cfg(test)]
     static PICK_VOLUME: Cell<Option<fn(&Path) -> Option<PathBuf>>> = const { Cell::new(None) };
@@ -348,24 +376,33 @@ extern "system" fn change_volume(name: *mut u16, mode: i32) -> i32 {
     }
     active_call(|call| {
         let Some(call) = call else { return 0 };
-        if STAGED.get() {
-            call.staged_volume_request.set(true);
-            return 0;
-        }
+        let access = STAGED.get();
         const CAPACITY: usize = 260;
         let resolve = || -> Option<Vec<u16>> {
             let len = (0..CAPACITY).find(|i| unsafe { *name.add(*i) == 0 })?;
             let old = String::from_utf16(unsafe { std::slice::from_raw_parts(name, len) }).ok()?;
             let hint = call.archive.parent()?;
-            let path = pick_volume(&hint.join(old))?;
-            if !path.is_absolute() || !path.is_file() || progress(name, 0) == 0 {
+            let path = match access {
+                volume::Access::External => {
+                    volume::answer(volume::Access::Check, &call.archive, Path::new(&old))
+                        .or_else(|| pick_volume(&hint.join(old)))
+                        .filter(|path| path.is_absolute() && path.is_file())?
+                }
+                volume::Access::Single => return None,
+                _ => volume::answer(access, &call.archive, Path::new(&old))?,
+            };
+            if progress(name, 0) == 0 {
                 return None;
             }
             let wide = crate::win::wide_path(&path);
             (wide.len() <= CAPACITY).then_some(wide)
         };
         let Some(path) = resolve() else {
-            call.aborted.set(true);
+            if access == volume::Access::External {
+                call.aborted.set(true);
+            } else {
+                call.staged_volume_request.set(true);
+            }
             return 0;
         };
         unsafe { std::ptr::copy_nonoverlapping(path.as_ptr(), name, path.len()) };

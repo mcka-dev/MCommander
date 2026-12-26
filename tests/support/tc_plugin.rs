@@ -675,7 +675,7 @@ pub struct WcxCursor {
     #[cfg(wcx_volumes)]
     next_volume: Option<VolumeCallback>,
     #[cfg(wcx_volumes)]
-    split: bool,
+    split: Option<String>,
 }
 
 #[cfg(wcx_volumes)]
@@ -685,15 +685,52 @@ type VolumeCallback = extern "system" fn(*mut u16, i32) -> i32;
 static PACK_VOLUME: std::sync::OnceLock<VolumeCallback> = std::sync::OnceLock::new();
 
 #[cfg(wcx_volumes)]
-fn read_volume(callback: VolumeCallback) -> Option<String> {
+fn volume_path(callback: VolumeCallback, name: &str) -> Option<String> {
     let mut buffer = [0u16; 260];
-    for (out, unit) in buffer.iter_mut().zip("данные.vol2".encode_utf16()) {
+    for (out, unit) in buffer.iter_mut().zip(name.encode_utf16()) {
         *out = unit;
     }
-    if callback(buffer.as_mut_ptr(), 0) != 1 || callback(buffer.as_mut_ptr(), 1) != 1 {
-        return None;
+    (callback(buffer.as_mut_ptr(), 0) == 1 && callback(buffer.as_mut_ptr(), 1) == 1)
+        .then(|| unsafe { wfx_string(buffer.as_ptr()) })
+}
+
+#[cfg(wcx_volumes)]
+fn write_volumes(path: &std::path::Path, inputs: &std::path::Path, files: &[String]) -> i32 {
+    use std::{fs, time::{Duration, Instant}};
+    let Some((first, rest)) = files.split_first() else { return 15 };
+    if rest.is_empty() { return 15; }
+    let base = path.file_name().unwrap().to_string_lossy();
+    let contains = |wanted: &str| files.iter().any(|name| {
+        std::path::Path::new(name).file_name().is_some_and(|name| name == wanted)
+    });
+    let first_path = path.with_file_name(format!("{base}.001"));
+    if fs::write(&first_path, first).is_err() { return 19; }
+    let staging = path.parent().unwrap().parent().unwrap();
+    if contains("wait.txt") {
+        if fs::write(staging.join("fixture-ready"), b"").is_err() { return 19; }
+        let start = Instant::now();
+        while !staging.join("fixture-continue").exists() {
+            if WCX_PROGRESS.get().unwrap()(std::ptr::null_mut(), 1) == 0 { return 21; }
+            if start.elapsed() > Duration::from_secs(8) { return 19; }
+            std::thread::sleep(Duration::from_millis(5));
+        }
     }
-    std::fs::read_to_string(unsafe { wfx_string(buffer.as_ptr()) }).ok()
+    let next_name = if contains("gap.txt") {
+        format!("{base}.003")
+    } else if contains("redirect.txt") {
+        format!("..\\{base}.002")
+    } else {
+        format!("{base}.001")
+    };
+    let Some(next) = PACK_VOLUME.get().and_then(|callback| volume_path(*callback, &next_name)) else { return 19 };
+    if contains("write-error.txt") && fs::create_dir(&next).is_err() {
+        return 19;
+    }
+    if contains("write-error.txt") && fs::remove_file(inputs.join(first)).is_err() {
+        return 15;
+    }
+    if fs::write(next, rest.join("\n")).is_err() { return 19; }
+    0
 }
 
 #[unsafe(no_mangle)]
@@ -709,7 +746,7 @@ pub unsafe extern "system" fn OpenArchiveW(data: *mut WcxOpen) -> *mut WcxCursor
             #[cfg(wcx_volumes)]
             next_volume: None,
             #[cfg(wcx_volumes)]
-            split: false,
+            split: None,
         }));
     }
     match std::fs::read_to_string(&path) {
@@ -721,7 +758,11 @@ pub unsafe extern "system" fn OpenArchiveW(data: *mut WcxOpen) -> *mut WcxCursor
             #[cfg(wcx_volumes)]
             next_volume: None,
             #[cfg(wcx_volumes)]
-            split: path.ends_with(".seg"),
+            split: if path.ends_with(".seg") {
+                Some("данные.vol2".into())
+            } else if path.ends_with(".mvol.001") || path.ends_with(".7z.001") {
+                Some(std::path::Path::new(&path).with_extension("002").file_name().unwrap().to_string_lossy().into_owned())
+            } else { None },
         })),
         Err(_) => {
             data.result = 15;
@@ -734,9 +775,9 @@ pub unsafe extern "system" fn OpenArchiveW(data: *mut WcxOpen) -> *mut WcxCursor
 pub unsafe extern "system" fn ReadHeaderExW(handle: *mut WcxCursor, header: *mut WcxHeader) -> i32 {
     let cursor = unsafe { &mut *handle };
     #[cfg(wcx_volumes)]
-    if cursor.split && cursor.position == cursor.items.len() {
-        cursor.split = false;
-        let Some(text) = cursor.next_volume.and_then(read_volume) else {
+    if cursor.position == cursor.items.len() && let Some(next) = cursor.split.take() {
+        let Some(text) = cursor.next_volume.and_then(|callback| volume_path(callback, &next))
+            .and_then(|path| std::fs::read_to_string(path).ok()) else {
             return 18;
         };
         cursor.items.extend(text.lines().map(str::to_owned));
@@ -805,7 +846,7 @@ pub unsafe extern "system" fn CloseArchive(handle: *mut WcxCursor) -> i32 {
 
 #[unsafe(no_mangle)]
 pub extern "system" fn GetPackerCaps() -> i32 {
-    if cfg!(extended) { 1023 } else { 1 | 4 }
+    if cfg!(wcx_volumes) { 1023 & !256 } else if cfg!(extended) { 1023 } else { 1 | 4 }
 }
 
 static WCX_PROGRESS: std::sync::OnceLock<extern "system" fn(*mut u16, i32) -> i32> =
@@ -852,7 +893,11 @@ pub unsafe extern "system" fn PackFilesW(
     let path = unsafe { wfx_string(archive) };
     #[cfg(wcx_volumes)]
     if path.ends_with(".seg") {
-        let _ = PACK_VOLUME.get().copied().and_then(read_volume);
+        let _ = PACK_VOLUME.get().copied().and_then(|callback| volume_path(callback, "данные.vol2"));
+    }
+    #[cfg(wcx_volumes)]
+    if path.ends_with(".mvol") || path.ends_with(".7z") {
+        return write_volumes(std::path::Path::new(&path), std::path::Path::new(&base), &list);
     }
     if cfg!(extended)
         && let Ok(old) = std::fs::read_to_string(&path)

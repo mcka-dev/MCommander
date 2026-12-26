@@ -1423,7 +1423,13 @@ pub fn draw(app: &mut App, ctx: &Context) {
                         }
                     }
                 });
-                let format = if packers.handles(std::path::Path::new(target)) { Format::Wcx }
+                let path = std::path::Path::new(target);
+                if packers.handles_volumes(path) {
+                    ui.checkbox(&mut settings.plugin_volumes, "Save WCX volumes in a new folder");
+                } else {
+                    settings.plugin_volumes = false;
+                }
+                let format = if settings.plugin_volumes || packers.handles(path) { Format::Wcx }
                     else { crate::archive::format_of(target).unwrap_or(Format::Zip) };
                 if !matches!(format, Format::Wcx | Format::Tar(crate::archive::Compression::None)) {
                     ui.horizontal(|ui| {
@@ -1512,7 +1518,12 @@ pub fn draw(app: &mut App, ctx: &Context) {
                     settings.newest_date = false;
                     ui.checkbox(&mut settings.plugin_encrypt,"Request encryption from the plugin");
                     ui.checkbox(move_files,"Move to archive (delete originals after verification)");
-                    ui.label(RichText::new("The plugin controls compression and password prompts.").weak().small());
+                    let help = if settings.plugin_volumes {
+                        "Set the volume size in the packer. All volumes are saved in a folder named after the archive."
+                    } else {
+                        "The plugin controls compression and password prompts."
+                    };
+                    ui.label(RichText::new(help).weak().small());
                 } else {
                     ui.checkbox(&mut settings.newest_date, "Set archive date to newest file date");
                     ui.checkbox(move_files, "Move to archive (delete originals)");

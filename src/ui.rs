@@ -5969,6 +5969,50 @@ mod tests {
     }
 
     #[test]
+    fn pack_dialog_starts_a_wcx_volume_job_for_a_registered_7z_packer() {
+        use crate::dialogs::Dialog;
+        use crate::plugins::{Kind, Plugin, packer::Packers, tests::build_fixture_with};
+
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("source");
+        std::fs::create_dir(&source).unwrap();
+        for name in ["данные.txt", "第二.txt"] {
+            std::fs::write(source.join(name), b"sample").unwrap();
+        }
+        let (mut app, ctx) = test_app(&source, ViewMode::Brief);
+        let mut plugin = Plugin::new(
+            build_fixture_with(dir.path(), &["--cfg", "extended", "--cfg", "wcx_volumes"]),
+            Kind::Packer,
+            true,
+        );
+        plugin.archive_extension = "7z".into();
+        app.zips.packers = Packers::new(&[plugin], &dir.path().join("config.ini"));
+        app.exec(&ctx, Cmd::SelectAll);
+        app.exec(&ctx, Cmd::Pack);
+        let target_folder = dir.path().join("тома.7z");
+        let Some(Dialog::Pack { target, .. }) = &mut app.dialog else { panic!("Expected pack dialog") };
+        *target = target_folder.to_string_lossy().into_owned();
+        draw_frame(&mut app, &ctx, vec![]);
+        let frame = draw_frame(&mut app, &ctx, vec![]);
+        let at = dialog_label(&frame, "Save WCX volumes in a new folder");
+        for pressed in [true, false] {
+            draw_frame(&mut app, &ctx, pointer_button(at, pressed, egui::Modifiers::NONE));
+        }
+        assert!(matches!(&app.dialog, Some(Dialog::Pack { settings, .. }) if settings.plugin_volumes));
+        let frame = draw_frame(&mut app, &ctx, vec![]);
+        let at = dialog_label(&frame, "OK");
+        for pressed in [true, false] {
+            draw_frame(&mut app, &ctx, pointer_button(at, pressed, egui::Modifiers::NONE));
+        }
+        let job = app.jobs.last().expect("The pack dialog should start the job");
+        wait_for_job(job, |progress| progress.finished);
+        let progress = job.progress();
+        assert!(progress.errors.is_empty(), "{progress:?}");
+        assert_eq!(app.zips.packers.test(&target_folder.join("тома.7z.001")).unwrap(), 2);
+        assert!(target_folder.join("тома.7z.002").exists());
+    }
+
+    #[test]
     fn overwrite_dialog_defaults_to_skip_and_right_selects_skip_all_without_tab() {
         for use_arrow in [false, true] {
             let dir = tempfile::tempdir().unwrap();

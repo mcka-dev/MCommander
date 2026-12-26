@@ -1,6 +1,8 @@
 use super::*;
 use crate::plugins::tests::build_fixture_with;
 
+mod volumes;
+
 fn volume_fixture(dir: &Path, extension: &str) -> Packers {
     let mut plugin = Plugin::new(
         build_fixture_with(dir, &["--cfg", "extended", "--cfg", "wcx_volumes"]),
@@ -148,6 +150,60 @@ fn total7zip_packs_encrypted_unicode_archive() -> io::Result<()> {
     )
 }
 
+#[test]
+#[ignore = "requires Total7zip x64, the 7-Zip CLI and an interactive Windows desktop"]
+fn total7zip_creates_numbered_unicode_volume_set() -> io::Result<()> {
+    isolated_total7zip_test("total7zip_creates_numbered_unicode_volume_set", || {
+        let exe =
+            std::env::var_os("MCOMMANDER_TEST_7ZIP_EXE").expect("Set MCOMMANDER_TEST_7ZIP_EXE");
+        let dir = tempfile::tempdir()?;
+        let packers = total7zip(dir.path(), "7z")?;
+        let name = "данные 한글.bin";
+        let source = dir.path().join(name);
+        let mut state = 0x482f57ac_u32;
+        let bytes: Vec<_> = (0..512 * 1024)
+            .map(|_| {
+                state ^= state << 13;
+                state ^= state >> 17;
+                state ^= state << 5;
+                state as u8
+            })
+            .collect();
+        std::fs::write(&source, &bytes)?;
+        let folder = dir.path().join("тома.7z");
+        let gui = std::fs::canonicalize(dir.path().join("plugin"))?;
+        with_total7zip_input(Some(&gui), true, || {
+            packers.create_volumes(
+                &folder,
+                &[AddItem {
+                    source: source.clone(),
+                    name: name.into(),
+                }],
+                true,
+                &AtomicBool::new(false),
+            )
+        })?;
+        let first = folder.join("тома.7z.001");
+        assert!(first.is_file() && folder.join("тома.7z.002").is_file());
+        assert!(packers.can_enter(&first));
+        let check = |password| {
+            std::process::Command::new(&exe)
+                .args(["t", password])
+                .arg(&first)
+                .output()
+        };
+        assert!(!check("-pwrong-test-password")?.status.success());
+        let check = check("-pmc-wcx-test-secret")?;
+        assert!(
+            check.status.success(),
+            "{}",
+            String::from_utf8_lossy(&check.stderr)
+        );
+        assert_eq!(std::fs::read(source)?, bytes);
+        Ok(())
+    })
+}
+
 fn isolated_total7zip_test(name: &str, run: impl FnOnce() -> io::Result<()>) -> io::Result<()> {
     const CHILD: &str = "MCOMMANDER_TOTAL7ZIP_TEST_CHILD";
     if std::env::var(CHILD).as_deref() == Ok(name) {
@@ -161,6 +217,8 @@ fn isolated_total7zip_test(name: &str, run: impl FnOnce() -> io::Result<()>) -> 
     let zip = std::fs::canonicalize(
         std::env::var_os("MCOMMANDER_TEST_7ZIP_EXE").expect("Set MCOMMANDER_TEST_7ZIP_EXE"),
     )?;
+    let stdout = dir.path().join("stdout");
+    let stderr = dir.path().join("stderr");
     let mut child = std::process::Command::new(std::env::current_exe()?)
         .current_dir(dir.path())
         .env(CHILD, name)
@@ -172,8 +230,8 @@ fn isolated_total7zip_test(name: &str, run: impl FnOnce() -> io::Result<()>) -> 
             "--ignored",
             "--nocapture",
         ])
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped())
+        .stdout(File::create(&stdout)?)
+        .stderr(File::create(&stderr)?)
         .spawn()?;
     let start = std::time::Instant::now();
     while child.try_wait()?.is_none() {
@@ -182,17 +240,19 @@ fn isolated_total7zip_test(name: &str, run: impl FnOnce() -> io::Result<()>) -> 
             let _ = child.wait();
             return Err(io::Error::new(
                 io::ErrorKind::TimedOut,
-                "Total7zip test process timed out",
+                format!(
+                    "Total7zip test process timed out: {}",
+                    std::fs::read_to_string(&stderr)?
+                ),
             ));
         }
         std::thread::sleep(std::time::Duration::from_millis(25));
     }
-    let output = child.wait_with_output()?;
-    if !output.status.success() {
+    if !child.wait()?.success() {
         return Err(io::Error::other(format!(
             "{}{}",
-            String::from_utf8_lossy(&output.stdout),
-            String::from_utf8_lossy(&output.stderr)
+            std::fs::read_to_string(stdout)?,
+            std::fs::read_to_string(stderr)?
         )));
     }
     Ok(())
@@ -308,6 +368,14 @@ fn with_total7zip_password(
     gui_dir: Option<&Path>,
     verify: impl FnOnce() -> io::Result<()>,
 ) -> io::Result<()> {
+    with_total7zip_input(gui_dir, false, verify)
+}
+
+fn with_total7zip_input(
+    gui_dir: Option<&Path>,
+    volumes: bool,
+    verify: impl FnOnce() -> io::Result<()>,
+) -> io::Result<()> {
     use windows::Win32::{
         Foundation::{CloseHandle, HWND, LPARAM, WPARAM},
         System::Threading::{
@@ -322,15 +390,28 @@ fn with_total7zip_password(
         answered: Vec<HWND>,
         expired: bool,
         gui_dir: Option<&'a Path>,
+        volumes: bool,
     }
 
     unsafe extern "system" fn answer(dialog: HWND, data: LPARAM) -> BOOL {
         let dialogs = unsafe { &mut *(data.0 as *mut Dialogs<'_>) };
-        if !unsafe { IsWindowVisible(dialog) }.as_bool() || dialogs.answered.contains(&dialog) {
+        if !unsafe { IsWindowVisible(dialog) }.as_bool() {
             return true.into();
         }
         if dialogs.expired {
+            let mut title = [0; 120];
+            let len = unsafe { GetWindowTextW(dialog, &mut title) };
+            if len > 0 && !dialogs.answered.contains(&dialog) {
+                eprintln!(
+                    "Total7zip dialog timed out: {}",
+                    String::from_utf16_lossy(&title[..len as usize])
+                );
+                dialogs.answered.push(dialog);
+            }
             let _ = unsafe { PostMessageW(Some(dialog), WM_CLOSE, WPARAM(0), LPARAM(0)) };
+            return true.into();
+        }
+        if dialogs.answered.contains(&dialog) {
             return true.into();
         }
         let Ok(ok) = (unsafe { GetDlgItem(Some(dialog), IDOK.0) }) else {
@@ -338,6 +419,25 @@ fn with_total7zip_password(
         };
         let mut previous = None;
         let mut filled = false;
+        if dialogs.volumes
+            && let Ok(combo) = unsafe { GetDlgItem(Some(dialog), 105) }
+            && let Ok(edit) = unsafe { FindWindowExW(Some(combo), None, w!("Edit"), None) }
+        {
+            // IDC_COMPRESS_VOLUME in 7-Zip's public CompressDialogRes.h.
+            let size = w!("128k");
+            let result = unsafe {
+                SendMessageTimeoutW(
+                    edit,
+                    WM_SETTEXT,
+                    WPARAM(0),
+                    LPARAM(size.as_ptr() as isize),
+                    SMTO_ABORTIFHUNG,
+                    1000,
+                    None,
+                )
+            };
+            filled |= result.0 != 0;
+        }
         while let Ok(edit) = unsafe { FindWindowExW(Some(dialog), previous, w!("Edit"), None) } {
             previous = Some(edit);
             if unsafe { GetWindowLongW(edit, GWL_STYLE) } & ES_PASSWORD as i32 == 0 {
@@ -410,6 +510,7 @@ fn with_total7zip_password(
                 answered: Vec::new(),
                 expired: false,
                 gui_dir,
+                volumes,
             };
             let start = std::time::Instant::now();
             let mut showed_prompt = false;

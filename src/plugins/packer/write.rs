@@ -32,6 +32,11 @@ fn fingerprint(reader: &mut dyn Read, cancel: &AtomicBool) -> io::Result<blake3:
     }
 }
 
+struct WriteOptions {
+    encrypt: bool,
+    volumes: bool,
+}
+
 impl Packers {
     pub fn update(
         &self,
@@ -43,8 +48,42 @@ impl Packers {
         cancel: &AtomicBool,
     ) -> io::Result<()> {
         STAGED.with(|mode| {
-            scoped(mode, true, || {
-                self.update_staged(path, entries, removed, stamp, encrypt, cancel)
+            scoped(mode, volume::Access::Single, || {
+                self.update_staged(
+                    path,
+                    entries,
+                    removed,
+                    stamp,
+                    WriteOptions {
+                        encrypt,
+                        volumes: false,
+                    },
+                    cancel,
+                )
+            })
+        })
+    }
+
+    pub fn create_volumes(
+        &self,
+        path: &Path,
+        entries: &[AddItem],
+        encrypt: bool,
+        cancel: &AtomicBool,
+    ) -> io::Result<()> {
+        STAGED.with(|mode| {
+            scoped(mode, volume::Access::Check, || {
+                self.update_staged(
+                    path,
+                    entries,
+                    None,
+                    None,
+                    WriteOptions {
+                        encrypt,
+                        volumes: true,
+                    },
+                    cancel,
+                )
             })
         })
     }
@@ -55,12 +94,35 @@ impl Packers {
         entries: &[AddItem],
         removed: Option<&HashSet<String>>,
         stamp: Option<Stamp>,
-        encrypt: bool,
+        options: WriteOptions,
         cancel: &AtomicBool,
     ) -> io::Result<()> {
         check(cancel)?;
         let path = &std::path::absolute(path)?;
-        let plugin = self.find(path).ok_or(io::ErrorKind::Unsupported)?;
+        let WriteOptions { encrypt, volumes } = options;
+        let plugin = if volumes {
+            self.registered(path)
+        } else {
+            self.find(path)
+        }
+        .ok_or(io::ErrorKind::Unsupported)?;
+        if stamp.is_some() && volume::numbered(path).is_some() {
+            return Err(io::Error::other(
+                "A numbered WCX volume set cannot be updated in place.",
+            ));
+        }
+        if volumes {
+            match path.symlink_metadata() {
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error),
+                Ok(_) => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::AlreadyExists,
+                        "The volume folder already exists.",
+                    ));
+                }
+            }
+        }
         let verify_target = || -> io::Result<()> {
             if let Some(stamp) = stamp {
                 let meta = path.symlink_metadata()?;
@@ -80,11 +142,23 @@ impl Packers {
         let stage = tempfile::Builder::new()
             .prefix("mc-wcx-")
             .tempdir_in(path.parent().unwrap_or(Path::new(".")))?;
-        let output = stage
-            .path()
-            .join(path.file_name().ok_or(io::ErrorKind::InvalidInput)?);
+        let volumes_dir = stage.path().join("volumes");
+        let output_dir = if volumes {
+            std::fs::create_dir(&volumes_dir)?;
+            volumes_dir.as_path()
+        } else {
+            stage.path()
+        };
+        let output = output_dir.join(path.file_name().ok_or(io::ErrorKind::InvalidInput)?);
         let credential =
             super::super::credentials::stage_archive(&plugin.path, &self.ini, &output, path)?;
+        if volumes {
+            credential.include(&volume::first(&output));
+            if let Some(alternate) = volume::alias(&output) {
+                credential.include(&alternate);
+                credential.include(&volume::first(&alternate));
+            }
+        }
         let mut archive = crate::win::wide_path(&output);
         let mut expected = HashMap::new();
         let mut files = Vec::new();
@@ -136,7 +210,7 @@ impl Packers {
             .path()
             .join(path.file_stem().ok_or(io::ErrorKind::InvalidInput)?);
         if mempack {
-            if stamp.is_some() || encrypt || removed.is_some() {
+            if stamp.is_some() || encrypt || removed.is_some() || volumes {
                 return Err(io::ErrorKind::Unsupported.into());
             }
             archive::write_pack_with(
@@ -201,11 +275,13 @@ impl Packers {
                     )
                 };
                 let inputs = tempfile::tempdir_in(stage.path())?;
-                // Only materialize a second copy for renamed, mixed-root or nested targets.
+                // A volume packer's dialog may remove inputs. Keep its file list isolated.
                 let base = entries
                     .first()
                     .and_then(|e| e.source.parent())
-                    .filter(|base| entries.iter().all(|e| base.join(&e.name) == e.source));
+                    .filter(|base| {
+                        !volumes && entries.iter().all(|e| base.join(&e.name) == e.source)
+                    });
                 let mut count = 0;
                 for item in entries {
                     check(cancel)?;
@@ -226,7 +302,18 @@ impl Packers {
                             std::fs::create_dir_all(dest)?;
                         } else {
                             std::fs::create_dir_all(dest.parent().unwrap())?;
-                            std::fs::copy(&item.source, dest)?;
+                            if volumes {
+                                crate::ops::copy_file_with_progress(
+                                    &item.source,
+                                    &dest,
+                                    cancel,
+                                    false,
+                                    true,
+                                    |_| {},
+                                )?;
+                            } else {
+                                std::fs::copy(&item.source, dest)?;
+                            }
                         }
                     }
                     expected.insert(item.name.clone(), (meta.len(), meta.is_dir()));
@@ -242,56 +329,36 @@ impl Packers {
                 if !source.ends_with(&[92, 0]) {
                     source.insert(source.len() - 1, 92);
                 }
-                call(&output, cancel, || {
-                    result(unsafe {
-                        pack(
-                            archive.as_mut_ptr(),
-                            std::ptr::null_mut(),
-                            source.as_mut_ptr(),
-                            files.as_mut_ptr(),
-                            if encrypt { 6 } else { 2 },
-                        )
+                let mut run = || {
+                    call(&output, cancel, || {
+                        result(unsafe {
+                            pack(
+                                archive.as_mut_ptr(),
+                                std::ptr::null_mut(),
+                                source.as_mut_ptr(),
+                                files.as_mut_ptr(),
+                                if encrypt { 6 } else { 2 },
+                            )
+                        })
                     })
-                })?;
+                };
+                if volumes {
+                    STAGED.with(|mode| scoped(mode, volume::Access::Write, run))?;
+                } else {
+                    run()?;
+                }
             }
         }
         drop(module);
         check(cancel)?;
-        // Some WCX modules replace an extension such as "7zip_zip" with "zip".
-        let alias_output = output
-            .extension()
-            .and_then(|ext| ext.to_str())
-            .and_then(|ext| ext.rsplit_once('_'))
-            .map(|(_, ext)| output.with_extension(ext))
-            .filter(|candidate| candidate.to_str().is_some_and(archive::is_archive_name));
-        let mut alternate = None;
-        // Publishing only the first volume of a multi-file output would lose data.
-        for child in stage.path().read_dir()? {
-            let path = child?.path();
-            if path == output || mempack && path == tar {
-                continue;
-            }
-            if stamp.is_none() && !mempack && alias_output.as_ref() == Some(&path) {
-                alternate = Some(path);
-            } else {
-                return Err(io::Error::other(
-                    "The packer produced additional files. The archive was not replaced.",
-                ));
-            }
-        }
-        if let Some(alternate) = alternate {
-            let meta = alternate.symlink_metadata()?;
-            if !meta.is_file() || crate::safe_output::is_reparse(&meta) {
-                return Err(io::ErrorKind::InvalidData.into());
-            }
-            // move_new rejects a second output at the requested path.
-            crate::safe_output::move_new(&alternate, &output)?;
-        }
-        let meta = output.symlink_metadata()?;
-        if !meta.is_file() || crate::safe_output::is_reparse(&meta) {
-            return Err(io::ErrorKind::InvalidData.into());
-        }
-        let packed = list_with_cancel(plugin, &self.ini, &output, cancel)?;
+        let set = if volumes {
+            Some(volume::Set::collect(&output, cancel)?)
+        } else {
+            finish_single_output(&output, stamp.is_none(), mempack.then_some(tar.as_path()))?;
+            None
+        };
+        let primary = set.as_ref().map_or(output.as_path(), volume::Set::primary);
+        let packed = list_with_cancel(plugin, &self.ini, primary, cancel)?;
         archive::validate_tree(packed.iter().map(|e| (e.path.as_str(), e.is_dir)))?;
         if mempack {
             if packed.len() != 1 || packed[0].is_dir || packed[0].size != tar.metadata()?.len() {
@@ -313,12 +380,12 @@ impl Packers {
                 return Err(io::Error::other("The packer omitted archive members."));
             }
         }
-        test_with_cancel(plugin, &self.ini, &output, cancel)?;
+        test_with_cancel(plugin, &self.ini, primary, cancel)?;
         {
             read(
                 plugin,
                 &self.ini,
-                &output,
+                primary,
                 &packed,
                 &|_| true,
                 &mut |item, reader| {
@@ -356,6 +423,11 @@ impl Packers {
                 cancel,
             )?;
         }
+        if let Some(set) = set {
+            let final_archive = path.join(set.primary().file_name().unwrap());
+            set.publish(&output, path, cancel)?;
+            return credential.commit_as(Some(&final_archive));
+        }
         File::options().write(true).open(&output)?.sync_all()?;
         check(cancel)?;
         verify_target()?;
@@ -366,6 +438,38 @@ impl Packers {
         }
         credential.commit()
     }
+}
+
+fn finish_single_output(output: &Path, is_new: bool, tar: Option<&Path>) -> io::Result<()> {
+    // Some WCX modules replace an extension such as "7zip_zip" with "zip".
+    let alias_output = volume::alias(output);
+    let mut alternate = None;
+    for child in output.parent().unwrap().read_dir()? {
+        let path = child?.path();
+        if path == output || tar == Some(path.as_path()) {
+            continue;
+        }
+        if is_new && tar.is_none() && alias_output.as_ref() == Some(&path) {
+            alternate = Some(path);
+        } else {
+            return Err(io::Error::other(
+                "The packer produced additional files. The archive was not replaced.",
+            ));
+        }
+    }
+    if let Some(alternate) = alternate {
+        ordinary(&alternate)?;
+        crate::safe_output::move_new(&alternate, output)?;
+    }
+    ordinary(output)
+}
+
+fn ordinary(path: &Path) -> io::Result<()> {
+    let meta = path.symlink_metadata()?;
+    if !meta.is_file() || crate::safe_output::is_reparse(&meta) {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
+    Ok(())
 }
 
 fn pack_tar(module: &Module, tar: &Path, output: &Path, cancel: &AtomicBool) -> io::Result<()> {
