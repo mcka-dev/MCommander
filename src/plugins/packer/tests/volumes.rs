@@ -2,7 +2,6 @@ use super::*;
 use crate::ops::{Job, OpKind, OpRequest, Source};
 use std::fs;
 use std::os::windows::fs::OpenOptionsExt;
-use std::time::{Duration, Instant};
 use windows::Win32::Storage::FileSystem::FILE_SHARE_READ;
 
 struct JobFixture {
@@ -35,7 +34,7 @@ impl JobFixture {
                 archive: self.target.clone(),
                 move_files: moving,
                 settings: crate::archive::PackSettings {
-                    plugin_volumes: true,
+                    wcx_output: crate::archive::WcxOutput::Volumes,
                     ..Default::default()
                 },
             },
@@ -64,33 +63,7 @@ impl JobFixture {
     }
 
     fn wait_for_first_volume(&self, job: &Job) -> PathBuf {
-        let start = Instant::now();
-        loop {
-            for entry in self.temporary.path().read_dir().unwrap() {
-                let ready = entry.unwrap().path().join("fixture-ready");
-                if ready.is_file() {
-                    return ready.parent().unwrap().to_owned();
-                }
-            }
-            let progress = job.progress();
-            assert!(
-                !progress.finished && start.elapsed() < Duration::from_secs(8),
-                "{progress:?}"
-            );
-            std::thread::sleep(Duration::from_millis(5));
-        }
-    }
-}
-
-fn finish(job: &Job) -> crate::ops::Progress {
-    let start = Instant::now();
-    loop {
-        let progress = job.progress();
-        if progress.finished {
-            return progress;
-        }
-        assert!(start.elapsed() < Duration::from_secs(8), "{progress:?}");
-        std::thread::sleep(Duration::from_millis(5));
+        wait_for_staged_write(self.temporary.path(), job)
     }
 }
 

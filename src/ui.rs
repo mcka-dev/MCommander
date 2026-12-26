@@ -5970,9 +5970,24 @@ mod tests {
 
     #[test]
     fn pack_dialog_starts_a_wcx_volume_job_for_a_registered_7z_packer() {
+        pack_dialog_starts_special_wcx_job(crate::archive::WcxOutput::Volumes);
+    }
+
+    #[test]
+    fn pack_dialog_starts_a_wcx_sfx_job_for_a_registered_7z_packer() {
+        pack_dialog_starts_special_wcx_job(crate::archive::WcxOutput::Sfx);
+    }
+
+    fn pack_dialog_starts_special_wcx_job(mode: crate::archive::WcxOutput) {
+        use crate::archive::WcxOutput;
         use crate::dialogs::Dialog;
         use crate::plugins::{Kind, Plugin, packer::Packers, tests::build_fixture_with};
 
+        let (fixture_cfg, option) = match mode {
+            WcxOutput::Volumes => ("wcx_volumes", "Save WCX volumes in a new folder"),
+            WcxOutput::Sfx => ("wcx_sfx", "Self-extracting (.exe)"),
+            WcxOutput::Archive => unreachable!(),
+        };
         let dir = tempfile::tempdir().unwrap();
         let source = dir.path().join("source");
         std::fs::create_dir(&source).unwrap();
@@ -5981,7 +5996,7 @@ mod tests {
         }
         let (mut app, ctx) = test_app(&source, ViewMode::Brief);
         let mut plugin = Plugin::new(
-            build_fixture_with(dir.path(), &["--cfg", "extended", "--cfg", "wcx_volumes"]),
+            build_fixture_with(dir.path(), &["--cfg", "extended", "--cfg", fixture_cfg]),
             Kind::Packer,
             true,
         );
@@ -5989,16 +6004,17 @@ mod tests {
         app.zips.packers = Packers::new(&[plugin], &dir.path().join("config.ini"));
         app.exec(&ctx, Cmd::SelectAll);
         app.exec(&ctx, Cmd::Pack);
-        let target_folder = dir.path().join("тома.7z");
+        let requested = dir.path().join("архив.7z");
         let Some(Dialog::Pack { target, .. }) = &mut app.dialog else { panic!("Expected pack dialog") };
-        *target = target_folder.to_string_lossy().into_owned();
+        *target = requested.to_string_lossy().into_owned();
         draw_frame(&mut app, &ctx, vec![]);
         let frame = draw_frame(&mut app, &ctx, vec![]);
-        let at = dialog_label(&frame, "Save WCX volumes in a new folder");
+        let at = dialog_label(&frame, option);
         for pressed in [true, false] {
             draw_frame(&mut app, &ctx, pointer_button(at, pressed, egui::Modifiers::NONE));
         }
-        assert!(matches!(&app.dialog, Some(Dialog::Pack { settings, .. }) if settings.plugin_volumes));
+        assert!(matches!(&app.dialog, Some(Dialog::Pack { settings, .. })
+            if settings.wcx_output == mode));
         let frame = draw_frame(&mut app, &ctx, vec![]);
         let at = dialog_label(&frame, "OK");
         for pressed in [true, false] {
@@ -6008,8 +6024,14 @@ mod tests {
         wait_for_job(job, |progress| progress.finished);
         let progress = job.progress();
         assert!(progress.errors.is_empty(), "{progress:?}");
-        assert_eq!(app.zips.packers.test(&target_folder.join("тома.7z.001")).unwrap(), 2);
-        assert!(target_folder.join("тома.7z.002").exists());
+        let output = if mode == WcxOutput::Volumes {
+            assert!(requested.join("архив.7z.002").exists());
+            requested.join("архив.7z.001")
+        } else {
+            assert!(!requested.exists());
+            requested.with_extension("exe")
+        };
+        assert_eq!(app.zips.packers.test(&output).unwrap(), 2);
     }
 
     #[test]

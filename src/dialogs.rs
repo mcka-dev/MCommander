@@ -1398,7 +1398,7 @@ pub fn draw(app: &mut App, ctx: &Context) {
             }
         }
         Dialog::Pack { label, sources, target, src_dir, move_files, settings, init } => {
-            use crate::archive::{Encryption, Format};
+            use crate::archive::{Encryption, Format, WcxOutput};
             let first = std::mem::take(init);
             let (r, esc) = modal(ctx, "dlg-pack", "Pack files", &pal, 520.0, |ui| {
                 ui.label(label.as_str());
@@ -1424,12 +1424,16 @@ pub fn draw(app: &mut App, ctx: &Context) {
                     }
                 });
                 let path = std::path::Path::new(target);
-                if packers.handles_volumes(path) {
-                    ui.checkbox(&mut settings.plugin_volumes, "Save WCX volumes in a new folder");
+                if packers.has_registered_packer(path) {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.selectable_value(&mut settings.wcx_output, WcxOutput::Archive, "Archive");
+                        ui.selectable_value(&mut settings.wcx_output, WcxOutput::Volumes, "Save WCX volumes in a new folder");
+                        ui.selectable_value(&mut settings.wcx_output, WcxOutput::Sfx, "Self-extracting (.exe)");
+                    });
                 } else {
-                    settings.plugin_volumes = false;
+                    settings.wcx_output = WcxOutput::Archive;
                 }
-                let format = if settings.plugin_volumes || packers.handles(path) { Format::Wcx }
+                let format = if settings.wcx_output != WcxOutput::Archive || packers.handles(path) { Format::Wcx }
                     else { crate::archive::format_of(target).unwrap_or(Format::Zip) };
                 if !matches!(format, Format::Wcx | Format::Tar(crate::archive::Compression::None)) {
                     ui.horizontal(|ui| {
@@ -1518,12 +1522,18 @@ pub fn draw(app: &mut App, ctx: &Context) {
                     settings.newest_date = false;
                     ui.checkbox(&mut settings.plugin_encrypt,"Request encryption from the plugin");
                     ui.checkbox(move_files,"Move to archive (delete originals after verification)");
-                    let help = if settings.plugin_volumes {
-                        "Set the volume size in the packer. All volumes are saved in a folder named after the archive."
-                    } else {
-                        "The plugin controls compression and password prompts."
+                    let help = match settings.wcx_output {
+                        WcxOutput::Archive => "The plugin controls compression and password prompts.",
+                        WcxOutput::Volumes => "Set the volume size in the packer. All volumes are saved in a folder named after the archive.",
+                        WcxOutput::Sfx => "The selected plugin must support SFX. Choose a new name for the executable.",
                     };
                     ui.label(RichText::new(help).weak().small());
+                    if settings.wcx_output == WcxOutput::Sfx {
+                        let output = WcxOutput::Sfx.destination(path);
+                        if let Some(name) = output.file_name() {
+                            ui.label(format!("Output: {}", name.to_string_lossy()));
+                        }
+                    }
                 } else {
                     ui.checkbox(&mut settings.newest_date, "Set archive date to newest file date");
                     ui.checkbox(move_files, "Move to archive (delete originals)");

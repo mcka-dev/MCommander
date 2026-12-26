@@ -1,7 +1,39 @@
 use super::*;
 use crate::plugins::tests::build_fixture_with;
+use std::time::{Duration, Instant};
 
+mod sfx;
 mod volumes;
+
+fn wait_for_staged_write(root: &Path, job: &crate::ops::Job) -> PathBuf {
+    let start = Instant::now();
+    loop {
+        for entry in root.read_dir().unwrap() {
+            let stage = entry.unwrap().path();
+            if stage.join("fixture-ready").is_file() {
+                return stage;
+            }
+        }
+        let progress = job.progress();
+        assert!(
+            !progress.finished && start.elapsed() < Duration::from_secs(8),
+            "{progress:?}"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+fn finish(job: &crate::ops::Job) -> crate::ops::Progress {
+    let start = Instant::now();
+    loop {
+        let progress = job.progress();
+        if progress.finished {
+            return progress;
+        }
+        assert!(start.elapsed() < Duration::from_secs(8), "{progress:?}");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
 
 fn volume_fixture(dir: &Path, extension: &str) -> Packers {
     let mut plugin = Plugin::new(
@@ -172,13 +204,14 @@ fn total7zip_creates_numbered_unicode_volume_set() -> io::Result<()> {
         std::fs::write(&source, &bytes)?;
         let folder = dir.path().join("тома.7z");
         let gui = std::fs::canonicalize(dir.path().join("plugin"))?;
-        with_total7zip_input(Some(&gui), true, || {
-            packers.create_volumes(
+        with_total7zip_input(Some(&gui), Total7zipInput::Volumes, || {
+            packers.create_special(
                 &folder,
                 &[AddItem {
                     source: source.clone(),
                     name: name.into(),
                 }],
+                crate::archive::WcxOutput::Volumes,
                 true,
                 &AtomicBool::new(false),
             )
@@ -199,6 +232,68 @@ fn total7zip_creates_numbered_unicode_volume_set() -> io::Result<()> {
             "{}",
             String::from_utf8_lossy(&check.stderr)
         );
+        assert_eq!(std::fs::read(source)?, bytes);
+        Ok(())
+    })
+}
+
+#[test]
+#[ignore = "requires Total7zip x64, the 7-Zip CLI and an interactive Windows desktop"]
+fn total7zip_creates_and_runs_unicode_sfx() -> io::Result<()> {
+    isolated_total7zip_test("total7zip_creates_and_runs_unicode_sfx", || {
+        let cli =
+            std::env::var_os("MCOMMANDER_TEST_7ZIP_EXE").expect("Set MCOMMANDER_TEST_7ZIP_EXE");
+        let dir = tempfile::tempdir()?;
+        let packers = total7zip(dir.path(), "7z")?;
+        let name = "данные 한글.txt";
+        let source = dir.path().join(name);
+        let bytes = b"Total7zip SFX round trip";
+        std::fs::write(&source, bytes)?;
+        let path = dir.path().join("самораспаковка.7z");
+        let gui = std::fs::canonicalize(dir.path().join("plugin"))?;
+        with_total7zip_input(Some(&gui), Total7zipInput::Sfx, || {
+            packers.create_special(
+                &path,
+                &[AddItem {
+                    source: source.clone(),
+                    name: name.into(),
+                }],
+                crate::archive::WcxOutput::Sfx,
+                false,
+                &AtomicBool::new(false),
+            )
+        })?;
+        let executable = path.with_extension("exe");
+        let check = std::process::Command::new(cli)
+            .arg("t")
+            .arg(&executable)
+            .output()?;
+        assert!(
+            check.status.success(),
+            "{}",
+            String::from_utf8_lossy(&check.stderr)
+        );
+        let output = dir.path().join("извлечено");
+        std::fs::create_dir(&output)?;
+        let mut extractor = std::process::Command::new(executable)
+            .current_dir(&output)
+            .arg("-y")
+            .arg(format!("-o{}", output.display()))
+            .spawn()?;
+        let start = Instant::now();
+        let result = loop {
+            if let Some(result) = extractor.try_wait()? {
+                break result;
+            }
+            if start.elapsed() > Duration::from_secs(8) {
+                let _ = extractor.kill();
+                let _ = extractor.wait();
+                return Err(io::Error::other("The test SFX did not finish extracting."));
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        };
+        assert!(result.success(), "{result}");
+        assert_eq!(std::fs::read(output.join(name))?, bytes);
         assert_eq!(std::fs::read(source)?, bytes);
         Ok(())
     })
@@ -320,6 +415,9 @@ fn total7zip(dir: &Path, extension: &str) -> io::Result<Packers> {
             isolated.join(Path::new(binary).file_name().unwrap()),
         )?;
     }
+    if base.join("7z.sfx").is_file() {
+        std::fs::copy(base.join("7z.sfx"), isolated.join("7z.sfx"))?;
+    }
     let mut plugin = Plugin::from_path(local, true).unwrap();
     assert_eq!(plugin.kind, Kind::Packer);
     plugin.archive_extension = extension.into();
@@ -368,12 +466,19 @@ fn with_total7zip_password(
     gui_dir: Option<&Path>,
     verify: impl FnOnce() -> io::Result<()>,
 ) -> io::Result<()> {
-    with_total7zip_input(gui_dir, false, verify)
+    with_total7zip_input(gui_dir, Total7zipInput::Password, verify)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Total7zipInput {
+    Password,
+    Volumes,
+    Sfx,
 }
 
 fn with_total7zip_input(
     gui_dir: Option<&Path>,
-    volumes: bool,
+    input: Total7zipInput,
     verify: impl FnOnce() -> io::Result<()>,
 ) -> io::Result<()> {
     use windows::Win32::{
@@ -390,7 +495,7 @@ fn with_total7zip_input(
         answered: Vec<HWND>,
         expired: bool,
         gui_dir: Option<&'a Path>,
-        volumes: bool,
+        input: Total7zipInput,
     }
 
     unsafe extern "system" fn answer(dialog: HWND, data: LPARAM) -> BOOL {
@@ -419,8 +524,10 @@ fn with_total7zip_input(
         };
         let mut previous = None;
         let mut filled = false;
-        if dialogs.volumes
-            && let Ok(combo) = unsafe { GetDlgItem(Some(dialog), 105) }
+        let volume_control = unsafe { GetDlgItem(Some(dialog), 105) };
+        // The size control identifies 7-Zip's compression dialog.
+        if dialogs.input == Total7zipInput::Volumes
+            && let Ok(combo) = volume_control
             && let Ok(edit) = unsafe { FindWindowExW(Some(combo), None, w!("Edit"), None) }
         {
             // IDC_COMPRESS_VOLUME in 7-Zip's public CompressDialogRes.h.
@@ -437,6 +544,9 @@ fn with_total7zip_input(
                 )
             };
             filled |= result.0 != 0;
+        }
+        if dialogs.input == Total7zipInput::Sfx && volume_control.is_ok() {
+            filled = true;
         }
         while let Ok(edit) = unsafe { FindWindowExW(Some(dialog), previous, w!("Edit"), None) } {
             previous = Some(edit);
@@ -510,7 +620,7 @@ fn with_total7zip_input(
                 answered: Vec::new(),
                 expired: false,
                 gui_dir,
-                volumes,
+                input,
             };
             let start = std::time::Instant::now();
             let mut showed_prompt = false;
@@ -532,9 +642,11 @@ fn with_total7zip_input(
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(verify));
         done.store(true, Ordering::Release);
         let (expired, showed_prompt) = ui.join().unwrap();
-        assert!(!expired, "Total7zip password dialog timed out");
+        assert!(!expired, "Total7zip dialog timed out");
         result.unwrap_or_else(|panic| std::panic::resume_unwind(panic))?;
-        assert!(showed_prompt, "Total7zip did not request the test password");
+        if input != Total7zipInput::Sfx {
+            assert!(showed_prompt, "Total7zip did not open the expected dialog");
+        }
         Ok(())
     })
 }

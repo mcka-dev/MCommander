@@ -69,6 +69,23 @@ impl Encryption {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) enum Method { #[default] Lzma2, Lzma, Ppmd, Bzip2 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum WcxOutput {
+    #[default]
+    Archive,
+    Volumes,
+    Sfx,
+}
+
+impl WcxOutput {
+    pub fn destination(self, archive: &Path) -> PathBuf {
+        match self {
+            Self::Sfx => archive.with_extension("exe"),
+            _ => archive.to_path_buf(),
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct PackSettings {
     pub level: u8,
@@ -82,13 +99,13 @@ pub(crate) struct PackSettings {
     pub password: crate::remote::Secret,
     pub encrypt_headers: bool,
     pub plugin_encrypt: bool,
-    pub plugin_volumes: bool,
+    pub wcx_output: WcxOutput,
 }
 
 impl Default for PackSettings {
     fn default() -> Self {
         Self { level: 6, method: Method::default(), word_size: None, dictionary_mib: None, threads: 1, solid_mib: None, newest_date: false, encryption: Encryption::None,
-            password: crate::remote::Secret::default(), encrypt_headers: false, plugin_encrypt: false, plugin_volumes: false }
+            password: crate::remote::Secret::default(), encrypt_headers: false, plugin_encrypt: false, wcx_output: WcxOutput::Archive }
     }
 }
 

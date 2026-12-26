@@ -268,7 +268,21 @@ pub(crate) mod tests {
         let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/support/tc_plugin.rs");
         let source = super::official_tests::trace_fixture(source,dir);
         let rustc = std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into());
-        let result = std::process::Command::new(rustc)
+        let mut compiler = std::process::Command::new(&rustc);
+        if args.contains(&"wcx_sfx") {
+            let stub = dir.join("sfx_stub.rs");
+            let exe = dir.join("sfx_stub.exe");
+            std::fs::write(&stub, "fn main() {}").expect("write fixture stub");
+            let result = std::process::Command::new(&rustc)
+                .arg(&stub)
+                .arg("-o")
+                .arg(&exe)
+                .output()
+                .expect("compile fixture stub");
+            assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
+            compiler.env("MCOMMANDER_WCX_TEST_SFX_STUB", exe);
+        }
+        let result = compiler
             .args(["--crate-type=cdylib", "--edition=2024"])
             .args(args)
             .arg(source)

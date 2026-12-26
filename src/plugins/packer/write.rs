@@ -1,5 +1,8 @@
 use super::*;
-use crate::{archive, archive_edit::Stamp};
+use crate::{
+    archive::{self, WcxOutput},
+    archive_edit::Stamp,
+};
 use std::collections::{HashMap, HashSet};
 use std::io::{Seek, SeekFrom, Write};
 
@@ -34,7 +37,7 @@ fn fingerprint(reader: &mut dyn Read, cancel: &AtomicBool) -> io::Result<blake3:
 
 struct WriteOptions {
     encrypt: bool,
-    volumes: bool,
+    output: WcxOutput,
 }
 
 impl Packers {
@@ -56,7 +59,7 @@ impl Packers {
                     stamp,
                     WriteOptions {
                         encrypt,
-                        volumes: false,
+                        output: WcxOutput::Archive,
                     },
                     cancel,
                 )
@@ -64,24 +67,27 @@ impl Packers {
         })
     }
 
-    pub fn create_volumes(
+    pub fn create_special(
         &self,
         path: &Path,
         entries: &[AddItem],
+        output: WcxOutput,
         encrypt: bool,
         cancel: &AtomicBool,
     ) -> io::Result<()> {
+        let access = match output {
+            WcxOutput::Volumes => volume::Access::Check,
+            WcxOutput::Sfx => volume::Access::Single,
+            WcxOutput::Archive => return Err(io::ErrorKind::InvalidInput.into()),
+        };
         STAGED.with(|mode| {
-            scoped(mode, volume::Access::Check, || {
+            scoped(mode, access, || {
                 self.update_staged(
                     path,
                     entries,
                     None,
                     None,
-                    WriteOptions {
-                        encrypt,
-                        volumes: true,
-                    },
+                    WriteOptions { encrypt, output },
                     cancel,
                 )
             })
@@ -98,27 +104,36 @@ impl Packers {
         cancel: &AtomicBool,
     ) -> io::Result<()> {
         check(cancel)?;
-        let path = &std::path::absolute(path)?;
-        let WriteOptions { encrypt, volumes } = options;
-        let plugin = if volumes {
+        let WriteOptions {
+            encrypt,
+            output: format,
+        } = options;
+        let special = format != WcxOutput::Archive;
+        let volumes = format == WcxOutput::Volumes;
+        let plugin = if special {
             self.registered(path)
         } else {
             self.find(path)
         }
         .ok_or(io::ErrorKind::Unsupported)?;
+        let path = &std::path::absolute(format.destination(path))?;
         if stamp.is_some() && volume::numbered(path).is_some() {
             return Err(io::Error::other(
                 "A numbered WCX volume set cannot be updated in place.",
             ));
         }
-        if volumes {
+        if special {
             match path.symlink_metadata() {
                 Err(error) if error.kind() == io::ErrorKind::NotFound => {}
                 Err(error) => return Err(error),
                 Ok(_) => {
                     return Err(io::Error::new(
                         io::ErrorKind::AlreadyExists,
-                        "The volume folder already exists.",
+                        if volumes {
+                            "The volume folder already exists."
+                        } else {
+                            "The self-extracting archive already exists."
+                        },
                     ));
                 }
             }
@@ -201,11 +216,13 @@ impl Packers {
             let caps = flags(&module, b"GetPackerCaps\0");
             (module, caps)
         };
-        let mempack = path.file_stem().is_some_and(|s| {
-            Path::new(s)
-                .extension()
-                .is_some_and(|e| e.eq_ignore_ascii_case("tar"))
-        }) && caps & 32 != 0;
+        let mempack = format != WcxOutput::Sfx
+            && path.file_stem().is_some_and(|s| {
+                Path::new(s)
+                    .extension()
+                    .is_some_and(|e| e.eq_ignore_ascii_case("tar"))
+            })
+            && caps & 32 != 0;
         let tar = stage
             .path()
             .join(path.file_stem().ok_or(io::ErrorKind::InvalidInput)?);
@@ -275,12 +292,12 @@ impl Packers {
                     )
                 };
                 let inputs = tempfile::tempdir_in(stage.path())?;
-                // A volume packer's dialog may remove inputs. Keep its file list isolated.
+                // Special modes let the packer control its options. Isolate its input files.
                 let base = entries
                     .first()
                     .and_then(|e| e.source.parent())
                     .filter(|base| {
-                        !volumes && entries.iter().all(|e| base.join(&e.name) == e.source)
+                        !special && entries.iter().all(|e| base.join(&e.name) == e.source)
                     });
                 let mut count = 0;
                 for item in entries {
@@ -302,7 +319,7 @@ impl Packers {
                             std::fs::create_dir_all(dest)?;
                         } else {
                             std::fs::create_dir_all(dest.parent().unwrap())?;
-                            if volumes {
+                            if special {
                                 crate::ops::copy_file_with_progress(
                                     &item.source,
                                     &dest,
@@ -358,6 +375,13 @@ impl Packers {
             None
         };
         let primary = set.as_ref().map_or(output.as_path(), volume::Set::primary);
+        let sfx_stamp = if format == WcxOutput::Sfx {
+            let stamp = Stamp::read(primary)?;
+            verify_sfx_executable(primary)?;
+            Some(stamp)
+        } else {
+            None
+        };
         let packed = list_with_cancel(plugin, &self.ini, primary, cancel)?;
         archive::validate_tree(packed.iter().map(|e| (e.path.as_str(), e.is_dir)))?;
         if mempack {
@@ -429,15 +453,47 @@ impl Packers {
             return credential.commit_as(Some(&final_archive));
         }
         File::options().write(true).open(&output)?.sync_all()?;
+        if let Some(stamp) = sfx_stamp {
+            ordinary(&output)?;
+            if Stamp::read(&output)? != stamp {
+                return Err(io::Error::other(
+                    "The self-extracting archive changed after verification.",
+                ));
+            }
+        }
         check(cancel)?;
         verify_target()?;
         if stamp.is_some() {
             crate::safe_output::replace(&output, path)?;
         } else {
-            crate::safe_output::move_new(&output, path)?;
+            crate::safe_output::move_new(&output, path).map_err(|error| {
+                if format == WcxOutput::Sfx && error.kind() == io::ErrorKind::AlreadyExists {
+                    io::Error::new(error.kind(), "The self-extracting archive already exists.")
+                } else {
+                    error
+                }
+            })?;
         }
         credential.commit()
     }
+}
+
+fn verify_sfx_executable(path: &Path) -> io::Result<()> {
+    use windows::Win32::Storage::FileSystem::GetBinaryTypeW;
+    use windows::Win32::System::WindowsProgramming::{SCS_32BIT_BINARY, SCS_64BIT_BINARY};
+    use windows::core::PCWSTR;
+
+    let path = crate::win::wide_path(&path.canonicalize()?);
+    let mut binary_type = 0;
+    if unsafe { GetBinaryTypeW(PCWSTR(path.as_ptr()), &mut binary_type) }.is_ok()
+        && matches!(binary_type, SCS_32BIT_BINARY | SCS_64BIT_BINARY)
+    {
+        return Ok(());
+    }
+    Err(io::Error::new(
+        io::ErrorKind::InvalidData,
+        "The packer did not create a Windows self-extracting executable.",
+    ))
 }
 
 fn finish_single_output(output: &Path, is_new: bool, tar: Option<&Path>) -> io::Result<()> {

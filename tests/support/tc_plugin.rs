@@ -733,6 +733,67 @@ fn write_volumes(path: &std::path::Path, inputs: &std::path::Path, files: &[Stri
     0
 }
 
+#[cfg(wcx_sfx)]
+const SFX_STUB: &[u8] = include_bytes!(env!("MCOMMANDER_WCX_TEST_SFX_STUB"));
+
+#[cfg(wcx_sfx)]
+fn write_sfx(path: &std::path::Path, inputs: &std::path::Path, files: &[String]) -> i32 {
+    use std::{fs, io::Write, path::Path, time::{Duration, Instant}};
+    let contains = |wanted: &str| files.iter().any(|name| {
+        Path::new(name).file_name().is_some_and(|name| name == wanted)
+    });
+    if contains("plain.txt") {
+        return if fs::write(path, files.join("\n")).is_ok() { 0 } else { 19 };
+    }
+
+    // The fixture uses a real PE followed by the synthetic WCX file list.
+    if fs::write(path, SFX_STUB).is_err() { return 19; }
+
+    if contains("wait.txt") {
+        let stage = path.parent().unwrap();
+        let ready = stage.join("fixture-ready");
+        let resume = stage.join("fixture-continue");
+        if fs::write(&ready, b"").is_err() { return 19; }
+        let start = Instant::now();
+        while !resume.exists() {
+            if WCX_PROGRESS.get().unwrap()(std::ptr::null_mut(), 1) == 0 { return 21; }
+            if start.elapsed() > Duration::from_secs(8) { return 19; }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        if fs::remove_file(ready).and_then(|_| fs::remove_file(resume)).is_err() {
+            return 19;
+        }
+    }
+    let mut output = match fs::OpenOptions::new().append(true).open(path) {
+        Ok(file) => file,
+        Err(_) => return 19,
+    };
+    if let Some(name) = files.iter().find(|name| {
+        Path::new(name).file_name().is_some_and(|name| name == "write-error.txt")
+    }) {
+        if fs::remove_file(inputs.join(name)).is_err() { return 15; }
+        drop(output);
+        // The plugin cannot finish writing its already incomplete output.
+        use std::os::windows::fs::OpenOptionsExt;
+        let Ok(_lock) = fs::OpenOptions::new().read(true).share_mode(1).open(path) else { return 15 };
+        return if fs::OpenOptions::new().append(true).open(path).is_err() { 19 } else { 15 };
+    }
+    if output.write_all(files.join("\n").as_bytes()).is_ok() { 0 } else { 19 }
+}
+
+fn read_wcx_list(path: &str) -> std::io::Result<String> {
+    #[cfg(wcx_sfx)]
+    if path.ends_with(".exe") {
+        let bytes = std::fs::read(path)?;
+        return String::from_utf8(if let Some(contents) = bytes.strip_prefix(SFX_STUB) {
+            contents.to_vec()
+        } else {
+            bytes
+        }).map_err(std::io::Error::other);
+    }
+    std::fs::read_to_string(path)
+}
+
 #[unsafe(no_mangle)]
 pub unsafe extern "system" fn OpenArchiveW(data: *mut WcxOpen) -> *mut WcxCursor {
     let data = unsafe { &mut *data };
@@ -749,7 +810,7 @@ pub unsafe extern "system" fn OpenArchiveW(data: *mut WcxOpen) -> *mut WcxCursor
             split: None,
         }));
     }
-    match std::fs::read_to_string(&path) {
+    match read_wcx_list(&path) {
         Ok(text) => Box::into_raw(Box::new(WcxCursor {
             items: text.lines().map(str::to_owned).collect(),
             position: 0,
@@ -891,6 +952,10 @@ pub unsafe extern "system" fn PackFilesW(
         return 15;
     }
     let path = unsafe { wfx_string(archive) };
+    #[cfg(wcx_sfx)]
+    if path.ends_with(".exe") {
+        return write_sfx(std::path::Path::new(&path), std::path::Path::new(&base), &list);
+    }
     #[cfg(wcx_volumes)]
     if path.ends_with(".seg") {
         let _ = PACK_VOLUME.get().copied().and_then(|callback| volume_path(callback, "данные.vol2"));
@@ -1046,7 +1111,8 @@ mod extended {
     pub extern "system" fn ConfigurePacker(_: Hwnd, _: Hwnd) {}
     #[unsafe(no_mangle)]
     pub unsafe extern "system" fn CanYouHandleThisFileW(path: *const u16) -> i32 {
-        i32::from(unsafe { wfx_string(path) }.ends_with(".unknown"))
+        let path = unsafe { wfx_string(path) };
+        i32::from(path.ends_with(".unknown") || cfg!(wcx_sfx) && path.ends_with(".exe"))
     }
     #[unsafe(no_mangle)]
     pub unsafe extern "system" fn DeleteFilesW(path: *const u16, files: *const u16) -> i32 {

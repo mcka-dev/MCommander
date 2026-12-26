@@ -53,7 +53,7 @@ impl Packers {
         self.find(path).is_some()
     }
 
-    pub fn handles_volumes(&self, path: &Path) -> bool {
+    pub fn has_registered_packer(&self, path: &Path) -> bool {
         self.registered(path).is_some()
     }
 
