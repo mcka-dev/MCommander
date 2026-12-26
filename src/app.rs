@@ -847,7 +847,7 @@ impl App {
                     if host.is_none() { roots.push(crate::panel::local_network_entry()); }
                     let mut entries = crate::panel::network_entries(host.as_deref(), mapped.iter().map(String::as_str));
                     entries.extend(roots.iter().cloned());
-                    if !new_tab && entries.len() > 1 {
+                    if !new_tab && entries.iter().any(|entry| !entry.is_parent) {
                         let _ = tx.send(BgMsg::NetworkSeed { tab_id, generation, entries, focus: focus.clone() });
                         ctx.request_repaint();
                     }
@@ -1121,9 +1121,11 @@ impl App {
                 tab.ignored = self.ignored.clone();
                 panel.insert_tab_after(panel.active, tab, true);
             }
-            if network && (panel.tab().loc != loc || panel.tab().entries.is_empty()) {
+            if let Location::Network(host) = &loc
+                && (panel.tab().loc != loc || panel.tab().entries.is_empty())
+            {
                 // Start in the requested view while Windows discovers resources.
-                let entries = crate::panel::network_entries(None, []);
+                let entries = crate::panel::network_entries(host.as_deref(), []);
                 let _ = panel.tab_mut().finish_go(loc.clone(), Ok((entries, None)), None, filter.as_ref());
             }
             let target = if network { ListingTarget::Refresh } else { ListingTarget::Navigate(filter) };
@@ -7784,6 +7786,7 @@ mod tests {
         app.exec(&ctx, Cmd::BrowseNetwork(Side::Right));
         wait(&mut app, |tab| tab.index_of("Fixture filesystem").is_some());
         assert_eq!(app.active, Side::Right);
+        assert!(app.atab().entries.iter().all(|entry| !entry.is_parent));
         assert!(app.atab().entries.iter().any(|entry| matches!(entry.navigation(),
             Some(Location::Shell { name, .. }) if name == win::places::LOCAL_NETWORK)));
         assert!(app.atab().index_of("Disabled").is_none());
@@ -7791,6 +7794,7 @@ mod tests {
         app.atab_mut().set_cursor(root);
         app.exec(&ctx, Cmd::Open);
         wait(&mut app, |tab| tab.index_of("cache").is_some());
+        assert!(app.atab().entries[0].is_parent);
         assert!(matches!(&app.atab().loc, Location::Wfx { module: path, dir, .. } if **path == module && dir == "\\"));
         let profile_icon = |app: &App| {
             let index = app.atab().index_of("Server.andrei").unwrap();
@@ -7857,6 +7861,7 @@ mod tests {
         app.exec(&ctx, Cmd::Parent);
         wait(&mut app, |tab| tab.cursor_entry().is_some_and(|entry| entry.name == "Fixture filesystem"));
         assert_eq!(app.atab().loc, Location::Network(None));
+        assert!(app.atab().index_of("..").is_none());
         app.cfg.plugins[0].enabled = false;
         app.refresh_network_plugins();
         wait(&mut app, |tab| tab.loading.is_none());

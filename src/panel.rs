@@ -267,7 +267,10 @@ pub(crate) fn local_network_entry() -> FileEntry {
 
 fn network_rows<'a>(host: Option<&str>, paths: impl IntoIterator<Item = (&'a str, Option<crate::win::places::ShellId>)>) -> Vec<FileEntry> {
     let mut names = HashSet::new();
-    let mut entries = vec![FileEntry::parent_entry(None, crate::format::ATTR_DIRECTORY)];
+    let mut entries = Vec::new();
+    if host.is_some() {
+        entries.push(FileEntry::parent_entry(None, crate::format::ATTR_DIRECTORY));
+    }
     for (path, id) in paths {
         let Some((computer, child)) = vfs::unc_parts(path) else { continue };
         let name = match host {
@@ -1174,7 +1177,8 @@ mod tests {
     fn network_entries_include_mapped_computers_and_only_the_selected_computers_shares() {
         let paths = [r"\\Office", r"\\office\Documents\subdir", r"\\Office\Documents", r"\\Office\Images", r"\\Backup\Data", "::{shell-folder}"];
         let names = |host| network_entries(host, paths).into_iter().map(|e| e.name).collect::<Vec<_>>();
-        assert_eq!(names(None), ["..", "Office", "Backup"]);
+        assert!(network_entries(None, []).is_empty());
+        assert_eq!(names(None), ["Office", "Backup"]);
         assert_eq!(names(Some("Office")), ["..", "Documents", "Images"]);
     }
 
