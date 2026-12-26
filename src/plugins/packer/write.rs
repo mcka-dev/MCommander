@@ -42,13 +42,35 @@ impl Packers {
         encrypt: bool,
         cancel: &AtomicBool,
     ) -> io::Result<()> {
+        STAGED.with(|mode| {
+            scoped(mode, true, || {
+                self.update_staged(path, entries, removed, stamp, encrypt, cancel)
+            })
+        })
+    }
+
+    fn update_staged(
+        &self,
+        path: &Path,
+        entries: &[AddItem],
+        removed: Option<&HashSet<String>>,
+        stamp: Option<Stamp>,
+        encrypt: bool,
+        cancel: &AtomicBool,
+    ) -> io::Result<()> {
         check(cancel)?;
+        let path = &std::path::absolute(path)?;
         let plugin = self.find(path).ok_or(io::ErrorKind::Unsupported)?;
         let verify_target = || -> io::Result<()> {
             if let Some(stamp) = stamp {
                 let meta = path.symlink_metadata()?;
-                if !meta.is_file() || crate::safe_output::is_reparse(&meta) || Stamp::read(path)? != stamp {
-                    return Err(io::Error::other("The archive changed during the operation."));
+                if !meta.is_file()
+                    || crate::safe_output::is_reparse(&meta)
+                    || Stamp::read(path)? != stamp
+                {
+                    return Err(io::Error::other(
+                        "The archive changed during the operation.",
+                    ));
                 }
             }
             Ok(())
@@ -61,17 +83,23 @@ impl Packers {
         let output = stage
             .path()
             .join(path.file_name().ok_or(io::ErrorKind::InvalidInput)?);
+        let credential =
+            super::super::credentials::stage_archive(&plugin.path, &self.ini, &output, path)?;
         let mut archive = crate::win::wide_path(&output);
         let mut expected = HashMap::new();
         let mut files = Vec::new();
-        let sources: HashMap<_, _> = entries.iter().map(|a| (a.name.as_str(), &a.source)).collect();
+        let sources: HashMap<_, _> = entries
+            .iter()
+            .map(|a| (a.name.as_str(), &a.source))
+            .collect();
         let mut retained = HashMap::new();
         if stamp.is_some() {
             std::fs::copy(path, &output)?;
-            let original = list(plugin, &self.ini, &output)?;
+            let original = list_with_cancel(plugin, &self.ini, &output, cancel)?;
             archive::validate_tree(original.iter().map(|e| (e.path.as_str(), e.is_dir)))?;
-            let deleted =
-                |name: &str| removed.is_some_and(|set| set.iter().any(|r| archive::within(name, r)));
+            let deleted = |name: &str| {
+                removed.is_some_and(|set| set.iter().any(|r| archive::within(name, r)))
+            };
             // A successful WCX test alone cannot detect an unintended same-size replacement.
             read(
                 plugin,
@@ -119,7 +147,7 @@ impl Packers {
                 cancel,
                 &Default::default(),
             )?;
-            pack_tar(&module, &tar, &output, cancel)?;
+            call(&output, cancel, || pack_tar(&module, &tar, &output, cancel))?;
         } else {
             let _guard = guard(
                 &module,
@@ -150,17 +178,27 @@ impl Packers {
                             .ok_or(io::ErrorKind::Unsupported)?,
                     )
                 };
-                check(cancel)?;
-                let prev = CANCEL.replace(cancel);
-                let rc = unsafe { delete(archive.as_mut_ptr(), files.as_mut_ptr()) };
-                CANCEL.set(prev);
-                result(rc)?;
+                call(&output, cancel, || {
+                    result(unsafe { delete(archive.as_mut_ptr(), files.as_mut_ptr()) })
+                })?;
             } else {
                 if caps & (if stamp.is_some() { 2 } else { 1 }) == 0 || encrypt && caps & 512 == 0 {
-                    return Err(io::Error::other("The packer does not support this operation."));
+                    return Err(io::Error::other(
+                        "The packer does not support this operation.",
+                    ));
                 }
-                let pack: unsafe extern "system" fn(*mut u16, *mut u16, *mut u16, *mut u16, i32) -> i32 = unsafe {
-                    std::mem::transmute(module.symbol(b"PackFilesW\0").ok_or(io::ErrorKind::Unsupported)?)
+                let pack: unsafe extern "system" fn(
+                    *mut u16,
+                    *mut u16,
+                    *mut u16,
+                    *mut u16,
+                    i32,
+                ) -> i32 = unsafe {
+                    std::mem::transmute(
+                        module
+                            .symbol(b"PackFilesW\0")
+                            .ok_or(io::ErrorKind::Unsupported)?,
+                    )
                 };
                 let inputs = tempfile::tempdir_in(stage.path())?;
                 // Only materialize a second copy for renamed, mixed-root or nested targets.
@@ -199,41 +237,61 @@ impl Packers {
                     return Err(io::ErrorKind::Unsupported.into());
                 }
                 files.push(0);
-                let mut source = crate::win::wide_path(&std::path::absolute(base.unwrap_or(inputs.path()))?);
+                let mut source =
+                    crate::win::wide_path(&std::path::absolute(base.unwrap_or(inputs.path()))?);
                 if !source.ends_with(&[92, 0]) {
                     source.insert(source.len() - 1, 92);
                 }
-                check(cancel)?;
-                let prev = CANCEL.replace(cancel);
-                let rc = unsafe {
-                    pack(
-                        archive.as_mut_ptr(),
-                        std::ptr::null_mut(),
-                        source.as_mut_ptr(),
-                        files.as_mut_ptr(),
-                        if encrypt { 6 } else { 2 },
-                    )
-                };
-                CANCEL.set(prev);
-                result(rc)?;
+                call(&output, cancel, || {
+                    result(unsafe {
+                        pack(
+                            archive.as_mut_ptr(),
+                            std::ptr::null_mut(),
+                            source.as_mut_ptr(),
+                            files.as_mut_ptr(),
+                            if encrypt { 6 } else { 2 },
+                        )
+                    })
+                })?;
             }
         }
         drop(module);
         check(cancel)?;
+        // Some WCX modules replace an extension such as "7zip_zip" with "zip".
+        let alias_output = output
+            .extension()
+            .and_then(|ext| ext.to_str())
+            .and_then(|ext| ext.rsplit_once('_'))
+            .map(|(_, ext)| output.with_extension(ext))
+            .filter(|candidate| candidate.to_str().is_some_and(archive::is_archive_name));
+        let mut alternate = None;
         // Publishing only the first volume of a multi-file output would lose data.
         for child in stage.path().read_dir()? {
             let path = child?.path();
-            if path != output && !(mempack && path == tar) {
+            if path == output || mempack && path == tar {
+                continue;
+            }
+            if stamp.is_none() && !mempack && alias_output.as_ref() == Some(&path) {
+                alternate = Some(path);
+            } else {
                 return Err(io::Error::other(
                     "The packer produced additional files. The archive was not replaced.",
                 ));
             }
         }
+        if let Some(alternate) = alternate {
+            let meta = alternate.symlink_metadata()?;
+            if !meta.is_file() || crate::safe_output::is_reparse(&meta) {
+                return Err(io::ErrorKind::InvalidData.into());
+            }
+            // move_new rejects a second output at the requested path.
+            crate::safe_output::move_new(&alternate, &output)?;
+        }
         let meta = output.symlink_metadata()?;
         if !meta.is_file() || crate::safe_output::is_reparse(&meta) {
             return Err(io::ErrorKind::InvalidData.into());
         }
-        let packed = list(plugin, &self.ini, &output)?;
+        let packed = list_with_cancel(plugin, &self.ini, &output, cancel)?;
         archive::validate_tree(packed.iter().map(|e| (e.path.as_str(), e.is_dir)))?;
         if mempack {
             if packed.len() != 1 || packed[0].is_dir || packed[0].size != tar.metadata()?.len() {
@@ -244,7 +302,11 @@ impl Packers {
                 match expected.remove(&item.path) {
                     Some((len, dir)) if dir == item.is_dir && (dir || len == item.size) => {}
                     None if item.is_dir && removed.is_none() => {}
-                    _ => return Err(io::Error::other("Unexpected member in the staged WCX archive.")),
+                    _ => {
+                        return Err(io::Error::other(
+                            "Unexpected member in the staged WCX archive.",
+                        ));
+                    }
                 }
             }
             if !expected.is_empty() {
@@ -284,7 +346,9 @@ impl Packers {
                         }
                         reader.read_exact(&mut b[..n])?;
                         if n == 0 || a[..n] != b[..n] {
-                            return Err(io::Error::other("The packed data differs from the original."));
+                            return Err(io::Error::other(
+                                "The packed data differs from the original.",
+                            ));
                         }
                     }
                     Ok(true)
@@ -296,16 +360,25 @@ impl Packers {
         check(cancel)?;
         verify_target()?;
         if stamp.is_some() {
-            crate::safe_output::replace(&output, path)
+            crate::safe_output::replace(&output, path)?;
         } else {
-            crate::safe_output::move_new(&output, path)
+            crate::safe_output::move_new(&output, path)?;
         }
+        credential.commit()
     }
 }
 
 fn pack_tar(module: &Module, tar: &Path, output: &Path, cancel: &AtomicBool) -> io::Result<()> {
-    type Pump =
-        unsafe extern "system" fn(Handle, *mut u8, i32, *mut i32, *mut u8, i32, *mut i32, *mut i32) -> i32;
+    type Pump = unsafe extern "system" fn(
+        Handle,
+        *mut u8,
+        i32,
+        *mut i32,
+        *mut u8,
+        i32,
+        *mut i32,
+        *mut i32,
+    ) -> i32;
     let _guard = guard(module, 4, CALLS.read().unwrap());
     let symbol = |name| module.symbol(name).ok_or(io::ErrorKind::Unsupported);
     let start: unsafe extern "system" fn(i32, *mut u16) -> Handle =
@@ -412,7 +485,8 @@ fn wcx_optional_exports_search_modify_delete_and_partial_memory_input() -> io::R
     let mut q = crate::search::Criteria::default().query().unwrap();
     q.packers = std::sync::Arc::new(packers.clone());
     q.text = Some("sample".into());
-    let (hits, errors) = crate::search::scan_archive_members(&path, &q, &cancel, &Default::default());
+    let (hits, errors) =
+        crate::search::scan_archive_members(&path, &q, &cancel, &Default::default());
     assert_eq!((hits.len(), errors), (2, 0));
     hits[0].read(&cancel)?;
     let removed = HashSet::from(["new".to_owned()]);
@@ -438,7 +512,14 @@ fn wcx_optional_exports_search_modify_delete_and_partial_memory_input() -> io::R
     };
     assert!(
         packers
-            .update(&path, &[add], None, Some(Stamp::read(&path)?), false, &cancel)
+            .update(
+                &path,
+                &[add],
+                None,
+                Some(Stamp::read(&path)?),
+                false,
+                &cancel
+            )
             .is_err()
     );
     assert_eq!(std::fs::read_to_string(&path)?, "keep.txt");
@@ -447,7 +528,14 @@ fn wcx_optional_exports_search_modify_delete_and_partial_memory_input() -> io::R
         name: "corrupt-other.txt".into(),
     };
     let error = packers
-        .update(&path, &[add], None, Some(Stamp::read(&path)?), false, &cancel)
+        .update(
+            &path,
+            &[add],
+            None,
+            Some(Stamp::read(&path)?),
+            false,
+            &cancel,
+        )
         .unwrap_err();
     assert!(error.to_string().contains("unselected"));
     assert_eq!(std::fs::read_to_string(&path)?, "keep.txt");

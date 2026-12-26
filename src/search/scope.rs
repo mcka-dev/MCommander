@@ -103,7 +103,7 @@ pub(super) fn run(
         }),
         Location::Archive { archive, inner } => (|| {
             if query.selection || roots.is_empty() { return search.archive(archive, inner); }
-            let index = query.packers.open(archive,None)?;
+            let index = query.packers.open_cancellable(archive, None, cancel)?;
             roots.iter().take_while(|_| !cancel.load(Ordering::Relaxed))
                 .try_for_each(|root| search.archive_index(&index, &root.to_string_lossy()))
         })(),
@@ -215,7 +215,7 @@ impl Search<'_> {
     }
 
     fn archive(&mut self, path: &Path, inner: &str) -> io::Result<()> {
-        let index = self.query.packers.open(path,None)?;
+        let index = self.query.packers.open_cancellable(path, None, self.cancel)?;
         self.archive_index(&index, inner)
     }
 

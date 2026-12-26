@@ -34,7 +34,7 @@ use windows::Win32::System::DataExchange::{
 use windows::Win32::System::Memory::{GHND, GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock};
 use windows::Win32::System::Ole::{CF_HDROP, CF_UNICODETEXT};
 use windows::Win32::System::SystemServices::{APPCOMMAND_BROWSER_BACKWARD, APPCOMMAND_BROWSER_FORWARD};
-use windows::Win32::System::WindowsProgramming::DRIVE_FIXED;
+use windows::Win32::System::WindowsProgramming::{DRIVE_FIXED, DRIVE_REMOTE};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetActiveWindow, GetKeyState, VK_ADD, VK_APPS, VK_BROWSER_BACK, VK_BROWSER_FORWARD, VK_CONTROL, VK_DELETE, VK_DIVIDE, VK_F10, VK_MENU, VK_MULTIPLY, VK_SHIFT, VK_SUBTRACT,
 };
@@ -198,15 +198,59 @@ pub fn volume_label(root: &Path) -> Option<String> {
 /// Allocation unit of the volume containing a directory (including mount points).
 pub fn cluster_size(dir: &Path) -> Option<u64> {
     use windows::Win32::Storage::FileSystem::{GetDiskFreeSpaceW, GetVolumePathNameW};
-    let path = wide_path(dir);
-    let mut root = vec![0u16; path.len().max(261) + 1];
+    let remote_root = unc_share_root(dir).map(|p| wide_path(&p));
+    let root = if let Some(root) = remote_root {
+        root
+    } else {
+        let path = wide_path(dir);
+        let mut root = vec![0u16; path.len().max(261) + 1];
+        if unsafe { GetVolumePathNameW(pcwstr(&path), &mut root) }.is_err() {
+            let prefix = match dir.components().next()? {
+                std::path::Component::Prefix(prefix) => prefix,
+                _ => return None,
+            };
+            if !matches!(prefix.kind(), std::path::Prefix::Disk(_) | std::path::Prefix::VerbatimDisk(_)) {
+                return None;
+            }
+            root = wide_path(&Path::new(prefix.as_os_str()).join("\\"));
+            if unsafe { GetDriveTypeW(pcwstr(&root)) } != DRIVE_REMOTE {
+                return None;
+            }
+        }
+        root
+    };
     let (mut sectors, mut bytes) = (0, 0);
     unsafe {
-        GetVolumePathNameW(pcwstr(&path), &mut root).ok()?;
         GetDiskFreeSpaceW(pcwstr(&root), Some(&mut sectors), Some(&mut bytes), None, None).ok()?;
     }
     let size = u64::from(sectors) * u64::from(bytes);
     (size != 0).then_some(size)
+}
+
+fn unc_share_root(path: &Path) -> Option<PathBuf> {
+    use std::path::{Component, Prefix};
+    let Component::Prefix(prefix) = path.components().next()? else { return None };
+    match prefix.kind() {
+        Prefix::UNC(server, share) | Prefix::VerbatimUNC(server, share)
+            if !server.is_empty() && !share.is_empty() =>
+        {
+            Some(Path::new(prefix.as_os_str()).join("\\"))
+        }
+        _ => None,
+    }
+}
+
+#[test]
+fn allocation_queries_use_the_unc_share_root_with_a_trailing_separator() {
+    for (path, root) in [
+        (r"\\server\share\folder\child", r"\\server\share\"),
+        (r"\\?\UNC\server\share\folder", r"\\?\UNC\server\share\"),
+    ] {
+        assert_eq!(unc_share_root(Path::new(path)).unwrap().as_os_str(), root);
+    }
+    for path in [r"\\server", r"C:\folder", r"folder\child"] {
+        assert_eq!(unc_share_root(Path::new(path)), None);
+    }
 }
 
 /// (free bytes available to the caller, total bytes).

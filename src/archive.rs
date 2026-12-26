@@ -302,8 +302,8 @@ pub(crate) fn dos_time(dos: u32) -> Option<SystemTime> {
 }
 
 impl ArchiveIndex {
-    pub(crate) fn open_wcx(path: &Path, plugin: crate::plugins::Plugin, ini: PathBuf) -> io::Result<Self> {
-        let items = crate::plugins::packer::list(&plugin, &ini, path)?;
+    pub(crate) fn open_wcx(path: &Path, plugin: crate::plugins::Plugin, ini: PathBuf, cancel: &AtomicBool) -> io::Result<Self> {
+        let items = crate::plugins::packer::list_with_cancel(&plugin, &ini, path, cancel)?;
         validate_tree(items.iter().map(|item| (item.path.as_str(), item.is_dir)))?;
         Ok(Self {
             path: path.to_owned(), format: Format::Wcx, items,

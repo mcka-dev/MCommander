@@ -1380,6 +1380,63 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "set MCOMMANDER_TEST_NTFS_MOUNT_FOLDER and MCOMMANDER_TEST_NTFS_MOUNT_FILE"]
+    fn occupied_space_uses_cluster_size_inside_a_real_volume_mount() {
+        use std::{os::windows::fs::MetadataExt, sync::atomic::AtomicBool};
+        use windows::Win32::Storage::FileSystem::{GetDiskFreeSpaceW, GetVolumeNameForVolumeMountPointW};
+        use windows::core::PCWSTR;
+
+        let mount = PathBuf::from(std::env::var_os("MCOMMANDER_TEST_NTFS_MOUNT_FOLDER").unwrap());
+        let mount: PathBuf = mount.components().collect();
+        let relative = PathBuf::from(std::env::var_os("MCOMMANDER_TEST_NTFS_MOUNT_FILE").unwrap());
+        assert!(relative.components().all(|part| matches!(part, std::path::Component::Normal(_))));
+        let file = mount.join(relative);
+        let metadata = file.symlink_metadata().unwrap();
+        assert!(metadata.is_file() && metadata.file_attributes() & ATTR_REPARSE == 0);
+        assert_ne!(metadata.len(), 0);
+        let wide = crate::win::wide_path(&mount.join(""));
+        let (mut sectors, mut bytes) = (0, 0);
+        let mut guid = [0; 50];
+        unsafe {
+            GetVolumeNameForVolumeMountPointW(PCWSTR(wide.as_ptr()), &mut guid).unwrap();
+            GetDiskFreeSpaceW(PCWSTR(guid.as_ptr()), Some(&mut sectors), Some(&mut bytes), None, None).unwrap();
+        }
+        let unit = u64::from(sectors) * u64::from(bytes);
+        let result = occupied_space(&[file], Some(&mount), &AtomicBool::new(false), &Default::default());
+        assert!(!result.incomplete);
+        assert_eq!((result.bytes, result.files, result.dirs), (metadata.len(), 1, 0));
+        let rounded = Some(metadata.len().div_ceil(unit) * unit);
+        assert_eq!((result.source, result.target), (rounded, rounded));
+    }
+
+    #[test]
+    #[ignore = "set MCOMMANDER_TEST_SMB_FILE to a regular nonempty file on an SMB share"]
+    fn occupied_space_on_a_real_smb_share() {
+        use std::{os::windows::fs::MetadataExt, path::{Component, Prefix}, sync::atomic::AtomicBool};
+        use windows::Win32::Storage::FileSystem::GetDiskFreeSpaceW;
+        use windows::core::PCWSTR;
+
+        let file = PathBuf::from(std::env::var_os("MCOMMANDER_TEST_SMB_FILE").unwrap());
+        let Some(Component::Prefix(prefix)) = file.components().next() else { panic!("Expected an SMB UNC path") };
+        assert!(matches!(prefix.kind(), Prefix::UNC(..) | Prefix::VerbatimUNC(..)));
+        let root = Path::new(prefix.as_os_str()).join("\\");
+        let metadata = file.symlink_metadata().unwrap();
+        assert!(metadata.is_file() && metadata.file_attributes() & ATTR_REPARSE == 0);
+        assert_ne!(metadata.len(), 0);
+        let wide = crate::win::wide_path(&root);
+        let (mut sectors, mut bytes) = (0, 0);
+        unsafe {
+            GetDiskFreeSpaceW(PCWSTR(wide.as_ptr()), Some(&mut sectors), Some(&mut bytes), None, None).unwrap();
+        }
+        let unit = u64::from(sectors) * u64::from(bytes);
+        let result = occupied_space(&[file], Some(&root), &AtomicBool::new(false), &Default::default());
+        assert!(!result.incomplete);
+        assert_eq!((result.bytes, result.files), (metadata.len(), 1));
+        let rounded = Some(metadata.len().div_ceil(unit) * unit);
+        assert_eq!((result.source, result.target), (rounded, rounded));
+    }
+
+    #[test]
     fn lists_real_directory() {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join("a.txt"), b"hello").unwrap();

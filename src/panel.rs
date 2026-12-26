@@ -335,7 +335,7 @@ pub struct Tab {
     comparison_hidden: Option<HashSet<String>>,
     pub branch: bool,
     pub branch_incomplete: bool,
-    pub branch_cancel: Option<Arc<std::sync::atomic::AtomicBool>>,
+    pub listing_cancel: Option<Arc<std::sync::atomic::AtomicBool>>,
     pub(crate) ignored: Arc<crate::ignore_list::IgnoreList>,
     pub history: Vec<Location>,
     pub hist_pos: usize,
@@ -385,7 +385,7 @@ impl Tab {
             comparison_hidden: None,
             branch: false,
             branch_incomplete: false,
-            branch_cancel: None,
+            listing_cancel: None,
             ignored: Arc::default(),
             hist_pos: 0,
             visits: HashMap::new(),
@@ -672,8 +672,8 @@ impl Tab {
         self.finish_refresh(listing, opts, zips)
     }
 
-    pub fn cancel_branch_listing(&mut self) -> bool {
-        let Some(cancel) = self.branch_cancel.take() else { return false; };
+    pub fn cancel_listing(&mut self) -> bool {
+        let Some(cancel) = self.listing_cancel.take() else { return false; };
         cancel.store(true, std::sync::atomic::Ordering::Relaxed);
         self.loading = None;
         true

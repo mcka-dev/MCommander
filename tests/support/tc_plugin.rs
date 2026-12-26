@@ -672,6 +672,28 @@ pub struct WcxCursor {
     position: usize,
     pending: Vec<String>,
     tar: Option<String>,
+    #[cfg(wcx_volumes)]
+    next_volume: Option<VolumeCallback>,
+    #[cfg(wcx_volumes)]
+    split: bool,
+}
+
+#[cfg(wcx_volumes)]
+type VolumeCallback = extern "system" fn(*mut u16, i32) -> i32;
+
+#[cfg(wcx_volumes)]
+static PACK_VOLUME: std::sync::OnceLock<VolumeCallback> = std::sync::OnceLock::new();
+
+#[cfg(wcx_volumes)]
+fn read_volume(callback: VolumeCallback) -> Option<String> {
+    let mut buffer = [0u16; 260];
+    for (out, unit) in buffer.iter_mut().zip("данные.vol2".encode_utf16()) {
+        *out = unit;
+    }
+    if callback(buffer.as_mut_ptr(), 0) != 1 || callback(buffer.as_mut_ptr(), 1) != 1 {
+        return None;
+    }
+    std::fs::read_to_string(unsafe { wfx_string(buffer.as_ptr()) }).ok()
 }
 
 #[unsafe(no_mangle)]
@@ -684,14 +706,22 @@ pub unsafe extern "system" fn OpenArchiveW(data: *mut WcxOpen) -> *mut WcxCursor
             position: 0,
             pending: Vec::new(),
             tar: Some(path),
+            #[cfg(wcx_volumes)]
+            next_volume: None,
+            #[cfg(wcx_volumes)]
+            split: false,
         }));
     }
-    match std::fs::read_to_string(path) {
+    match std::fs::read_to_string(&path) {
         Ok(text) => Box::into_raw(Box::new(WcxCursor {
             items: text.lines().map(str::to_owned).collect(),
             position: 0,
             pending: Vec::new(),
             tar: None,
+            #[cfg(wcx_volumes)]
+            next_volume: None,
+            #[cfg(wcx_volumes)]
+            split: path.ends_with(".seg"),
         })),
         Err(_) => {
             data.result = 15;
@@ -702,7 +732,15 @@ pub unsafe extern "system" fn OpenArchiveW(data: *mut WcxOpen) -> *mut WcxCursor
 
 #[unsafe(no_mangle)]
 pub unsafe extern "system" fn ReadHeaderExW(handle: *mut WcxCursor, header: *mut WcxHeader) -> i32 {
-    let cursor = unsafe { &*handle };
+    let cursor = unsafe { &mut *handle };
+    #[cfg(wcx_volumes)]
+    if cursor.split && cursor.position == cursor.items.len() {
+        cursor.split = false;
+        let Some(text) = cursor.next_volume.and_then(read_volume) else {
+            return 18;
+        };
+        cursor.items.extend(text.lines().map(str::to_owned));
+    }
     let Some(name) = cursor.items.get(cursor.position) else {
         return 10;
     };
@@ -812,6 +850,10 @@ pub unsafe extern "system" fn PackFilesW(
         return 15;
     }
     let path = unsafe { wfx_string(archive) };
+    #[cfg(wcx_volumes)]
+    if path.ends_with(".seg") {
+        let _ = PACK_VOLUME.get().copied().and_then(read_volume);
+    }
     if cfg!(extended)
         && let Ok(old) = std::fs::read_to_string(&path)
     {
@@ -820,6 +862,16 @@ pub unsafe extern "system" fn PackFilesW(
                 list.push(line.to_owned());
             }
         }
+    }
+    #[cfg(wcx_volumes)]
+    if path.ends_with(".plugin_zip") {
+        let output = std::path::Path::new(&path).with_extension("zip");
+        if list.iter().any(|name| name == "extra.txt")
+            && std::fs::write(output.with_extension("z01"), b"additional volume").is_err()
+        {
+            return 19;
+        }
+        return if std::fs::write(output, list.join("\n")).is_ok() { 0 } else { 19 };
     }
     if std::fs::write(path, list.join("\n")).is_ok() {
         0
@@ -878,10 +930,18 @@ mod extended {
         }
     }
     #[unsafe(no_mangle)]
-    pub extern "system" fn SetChangeVolProcW(_: Hwnd, cb: extern "system" fn(*mut u16, i32) -> i32) {
+    pub extern "system" fn SetChangeVolProcW(handle: Hwnd, cb: extern "system" fn(*mut u16, i32) -> i32) {
         if cb(std::ptr::null_mut(), 1) == 1 {
             EVENTS.fetch_or(4, Ordering::Relaxed);
         }
+        #[cfg(wcx_volumes)]
+        if handle as isize == -1 {
+            let _ = PACK_VOLUME.set(cb);
+        } else {
+            unsafe { (*handle.cast::<WcxCursor>()).next_volume = Some(cb) };
+        }
+        #[cfg(not(wcx_volumes))]
+        let _ = handle;
     }
     #[unsafe(no_mangle)]
     pub extern "system" fn FsSetCryptCallbackW(

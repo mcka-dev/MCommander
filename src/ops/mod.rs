@@ -504,6 +504,17 @@ impl Worker {
         }
     }
 
+    fn open_archive(&self, path: &Path, code_page: Option<u32>) -> R<archive::ArchiveIndex> {
+        self.copy_policy.packers.open_cancellable(path, code_page, self.sh.cancel.flag())
+            .map_err(|error| {
+                if error.kind() == std::io::ErrorKind::Interrupted {
+                    CANCELLED.into()
+                } else {
+                    format!("{}: {error}", path.display())
+                }
+            })
+    }
+
     // ---- counting ------------------------------------------------------
 
     fn count_fs(&self, paths: &[PathBuf]) -> (u64, u64) {
@@ -857,7 +868,7 @@ impl Worker {
                 self.require_writable(archive)?;
                 zip_stamp = Some(crate::archive_edit::Stamp::read(archive).map_err(|e| e.to_string())?);
             }
-            let idx = self.copy_policy.packers.open(archive, None).map_err(|e| format!("{}: {e}", archive.display()))?;
+            let idx = self.open_archive(archive, None)?;
             let paths: Vec<String> =
                 zip_sources.iter().filter_map(|s| if let Source::Archive { inner, .. } = s { Some(inner.clone()) } else { None }).collect();
             for it in idx.files_under(&paths) {
@@ -1278,7 +1289,7 @@ impl Worker {
                 let stem = path.file_stem().and_then(|s| s.to_str()).ok_or("Invalid archive name.")?;
                 dest = archive::safe_join(&dest, stem).ok_or("Unsafe archive folder name.")?;
             }
-            let index = self.copy_policy.packers.open(path, code_page).map_err(|e| format!("{}: {e}", path.display()))?;
+            let index = self.open_archive(path, code_page)?;
             let mut files = std::collections::HashMap::new();
             let mut dirs = std::collections::BTreeSet::new();
             let mut total = 0u64;
@@ -1321,7 +1332,7 @@ impl Worker {
         filter: &crate::search::EntryFilter, directories: &crate::mask::TransferDirectories) -> R<()> {
         let Some(Source::Archive { archive: path, .. }) = request.sources.first() else { return Ok(()) };
         let stamp = crate::archive_edit::Stamp::read(path).map_err(|error| error.to_string())?;
-        let index = self.copy_policy.packers.open(path, None).map_err(|error| error.to_string())?;
+        let index = self.open_archive(path, None)?;
         if moving && !index.format.writable() {
             return Err("Moving filtered files requires a ZIP archive.".into());
         }
@@ -1699,7 +1710,7 @@ impl Worker {
     fn write_zip_entries(&mut self, archive_path: &Path, mut add: Vec<AddItem>, settings: &archive::PackSettings,
         expected: Option<crate::archive_edit::Stamp>, skipped: &mut HashSet<PathBuf>) -> R<Vec<AddItem>> {
         if expected.is_some() {
-            let idx = self.copy_policy.packers.open(archive_path,None).map_err(|e| e.to_string())?;
+            let idx = self.open_archive(archive_path, None)?;
             let members: std::collections::HashMap<_, _> = idx.items.iter().filter(|i| !i.is_dir).map(|i| (i.path.as_str(), i)).collect();
             let existing = idx.items.iter().map(|i| i.path.as_str()).collect();
             let mut keep = Vec::new();
@@ -1936,14 +1947,44 @@ impl Worker {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
             Err(error) => return Err(format!("{}: {error}", path.display())),
         };
+        let protected_attrs = ATTR_READONLY | ATTR_HIDDEN | ATTR_SYSTEM;
         let protected = self.copy_policy.confirm_protected_delete
-            && meta.file_attributes() & (ATTR_READONLY | ATTR_HIDDEN | ATTR_SYSTEM) != 0;
+            && meta.file_attributes() & protected_attrs != 0;
         let nonempty = self.copy_policy.confirm_nonempty_delete
             && meta.is_dir() && !crate::safe_output::is_reparse(&meta)
             && path.read_dir().and_then(|mut entries| entries.next().transpose())
                 .map_err(|error| format!("{}: {error}", path.display()))?.is_some();
-        if protected || nonempty {
-            return self.confirm_change(Change::Delete { recycle, nonempty }, path, &meta);
+        if (protected || nonempty)
+            && !self.confirm_change(Change::Delete { recycle, nonempty }, path, &meta)?
+        {
+            return Ok(false);
+        }
+        if !self.copy_policy.confirm_protected_delete || !meta.is_dir()
+            || crate::safe_output::is_reparse(&meta)
+        {
+            return Ok(true);
+        }
+        // Confirm protected descendants before passing the tree to Windows or deleting any child.
+        let read_dir = |folder: &Path| folder.read_dir().map_err(|error| format!("{}: {error}", folder.display()));
+        let mut stack = vec![read_dir(path)?];
+        while let Some(folder) = stack.last_mut() {
+            if self.cancelled() {
+                return Err(CANCELLED.into());
+            }
+            let Some(entry) = folder.next() else {
+                stack.pop();
+                continue;
+            };
+            let child = entry.map_err(|error| format!("{}: {error}", path.display()))?.path();
+            let meta = child.symlink_metadata().map_err(|error| format!("{}: {error}", child.display()))?;
+            if meta.file_attributes() & protected_attrs != 0
+                && !self.confirm_change(Change::Delete { recycle, nonempty: false }, &child, &meta)?
+            {
+                return Ok(false);
+            }
+            if meta.is_dir() && !crate::safe_output::is_reparse(&meta) {
+                stack.push(read_dir(&child)?);
+            }
         }
         Ok(true)
     }
@@ -2017,7 +2058,7 @@ impl Worker {
             }
             if !self.delete_allowed(src, recycle)? { continue; }
             let name = src.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-            // Prompt once for the selected tree, even if a descendant was denied.
+            // Elevation is offered for the selected tree.
             if self.item_done(self.retry_denied(self.remove_tree(src), Action::Delete(src, false)))? {
                 self.update(|p| p.done_sources.push(name));
             }
@@ -2063,7 +2104,9 @@ impl Worker {
             clear_readonly(path);
             return std::fs::remove_dir(path);
         }
-        clear_readonly(path);
+        if attrs & crate::format::ATTR_REPARSE == 0 {
+            clear_readonly(path);
+        }
         // Directory symlinks and junctions report is_dir() == false but must be
         // removed with RemoveDirectory; this deletes the link, never its target.
         let dir_like = attrs & crate::format::ATTR_DIRECTORY != 0;
@@ -2435,6 +2478,64 @@ mod tests {
         assert_eq!(std::fs::read(folder.join("keep.txt")).unwrap(), b"keep");
         assert_eq!(std::fs::read(&protected).unwrap(), b"protected");
         clear_readonly(&protected);
+    }
+
+    #[test]
+    fn delete_confirms_protected_descendants_before_removing_the_selected_tree() {
+        for (recycle, approve) in [(false, false), (true, false), (false, true)] {
+            let dir = tempfile::tempdir().unwrap();
+            let selected = dir.path().join("выбрано");
+            let sub = selected.join("sub");
+            let sibling = selected.join("ordinary.txt");
+            let protected = sub.join("readonly.txt");
+            std::fs::create_dir_all(&sub).unwrap();
+            std::fs::write(&sibling, b"ordinary").unwrap();
+            std::fs::write(&protected, b"protected").unwrap();
+            let mut permissions = protected.metadata().unwrap().permissions();
+            permissions.set_readonly(true);
+            std::fs::set_permissions(&protected, permissions).unwrap();
+            let job = Job::start(1, OpRequest {
+                kind: OpKind::Delete { recycle },
+                sources: vec![Source::Fs(selected.clone())],
+                dest: None,
+                mask: String::new(),
+            }, egui::Context::default(), None);
+            let mut prompts = Vec::new();
+            let start = Instant::now();
+            loop {
+                let progress = job.progress();
+                if let Some((change, path)) = progress.confirmation
+                    && !prompts.iter().any(|(seen, _)| *seen == change)
+                {
+                    assert_eq!(std::fs::read(&sibling).unwrap(), b"ordinary");
+                    assert_eq!(std::fs::read(&protected).unwrap(), b"protected");
+                    prompts.push((change, path.clone()));
+                    job.decide(if change == (Change::Delete { recycle, nonempty: true }) || approve {
+                        Decision::ConfirmChange { change, path }
+                    } else {
+                        Decision::Skip
+                    });
+                }
+                if progress.finished {
+                    assert!(!progress.cancelled && progress.errors.is_empty());
+                    break;
+                }
+                assert!(start.elapsed() < Duration::from_secs(8), "missing nested delete confirmation");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            assert_eq!(prompts, [
+                (Change::Delete { recycle, nonempty: true }, selected.display().to_string()),
+                (Change::Delete { recycle, nonempty: false }, protected.display().to_string()),
+            ]);
+            if approve {
+                assert!(!selected.exists());
+            } else {
+                assert_eq!(std::fs::read(&sibling).unwrap(), b"ordinary");
+                assert_eq!(std::fs::read(&protected).unwrap(), b"protected");
+                assert!(protected.metadata().unwrap().permissions().readonly());
+                clear_readonly(&protected);
+            }
+        }
     }
 
     #[test]

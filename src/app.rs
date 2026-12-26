@@ -801,17 +801,17 @@ impl App {
         let tab = &mut self.panels[side.index()].tabs[index];
         let new_tab = matches!(target, ListingTarget::NewTab { .. });
         let branch = tab.branch && loc == tab.loc && !new_tab;
-        tab.cancel_branch_listing();
+        tab.cancel_listing();
         tab.loading = Some(loc.clone());
         tab.listing_generation = tab.listing_generation.wrapping_add(1);
         let generation = tab.listing_generation;
         let tab_id = tab.id;
-        let cancel = branch.then(|| Arc::new(AtomicBool::new(false)));
-        tab.branch_cancel = cancel.clone();
+        let cancel = (branch || matches!(&loc, Location::Archive { .. })).then(|| Arc::new(AtomicBool::new(false)));
+        tab.listing_cancel = cancel.clone();
         let tx = self.bg_tx.clone();
         let ctx = self.ctx_clone();
         std::thread::spawn(move || {
-            if let Some(cancel) = cancel && let Some(path) = loc.fs_path() {
+            if let Some(cancel) = cancel.as_deref() && let Some(path) = loc.fs_path() {
                 let (entries, incomplete) = vfs::list_branch(path, opts, 200_000, &cancel);
                 if !cancel.load(std::sync::atomic::Ordering::Relaxed) {
                     let _ = tx.send(BgMsg::BranchListed { tab_id, generation, loc, opts, entries, incomplete });
@@ -828,7 +828,7 @@ impl App {
                     listing
                 }
                 Location::Shell { .. } => crate::panel::read_shell(&loc, opts),
-                Location::Archive { archive, inner } => packers.unwrap().open(archive, None)
+                Location::Archive { archive, inner } => packers.unwrap().open_cancellable(archive, None, cancel.as_deref().expect("archive listing cancellation"))
                     .map(|index| (vfs::list_archive(&index, inner), Some(Arc::new(index))))
                     .map_err(|error| format!("{}: {error}", archive.display()).into()),
                 Location::Results { origin: Some(origin), items, .. } if matches!(origin.as_ref(), Location::Wfx{..}) => {
@@ -887,6 +887,7 @@ impl App {
             if tab.listing_generation != generation || tab.loading.as_ref() != Some(&loc) {
                 return; // Cancelled or superseded by another navigation.
             }
+            tab.listing_cancel = None;
             if !pair_valid || matches!(target, ListingTarget::Paired { .. }) && index != panel.active {
                 tab.loading = None;
                 return;
@@ -1108,7 +1109,7 @@ impl App {
         let lo = self.list_opts();
         if self.tab(side).loc != loc {
             self.clear_directory_comparison();
-            self.tab_mut(side).cancel_branch_listing();
+            self.tab_mut(side).cancel_listing();
         }
         let tab = self.tab(side);
         let network = matches!(loc, Location::Network(_));
@@ -1556,7 +1557,7 @@ impl App {
     pub fn go_parent(&mut self, side: Side) {
         if self.tab(side).branch {
             let tab = self.tab_mut(side);
-            tab.cancel_branch_listing();
+            tab.cancel_listing();
             tab.branch = false;
             self.refresh(side);
             return;
@@ -2109,7 +2110,7 @@ impl App {
                 }
                 BgMsg::BranchListed { tab_id, generation, loc, opts, entries, incomplete } => {
                     if let Some(tab) = self.panels.iter_mut().flat_map(|panel| &mut panel.tabs).find(|tab| tab.id == tab_id)
-                        && tab.listing_generation == generation && tab.branch && tab.branch_cancel.take().is_some()
+                        && tab.listing_generation == generation && tab.branch && tab.listing_cancel.take().is_some()
                     {
                         tab.branch_incomplete = incomplete;
                         self.finish_listing((tab_id, generation), loc, (Ok((entries, None)), None), None, ListingTarget::Refresh, opts);
@@ -2758,7 +2759,9 @@ impl App {
                 self.cmdline.clear();
                 self.cmd_recall = None;
                 self.focus = MainFocus::Panel;
-            } else if self.atab_mut().cancel_branch_listing() {
+            } else if matches!(self.atab().loading, Some(Location::Archive { .. })) {
+                self.atab_mut().cancel_listing();
+            } else if self.atab_mut().cancel_listing() {
                 self.atab_mut().branch = false;
                 self.refresh(self.active);
                 self.toast("Branch scan cancelled");
@@ -3908,7 +3911,7 @@ impl App {
                 }
                 if self.atab().branch {
                     let tab = self.atab_mut();
-                    tab.cancel_branch_listing();
+                    tab.cancel_listing();
                     tab.branch = false;
                 }
                 self.drives = win::drives();
@@ -4243,7 +4246,7 @@ impl App {
                             Some((p.parent()?.to_owned(), p.file_name()?.to_string_lossy().into_owned()))
                         })
                     } else { None };
-                    tab.cancel_branch_listing();
+                    tab.cancel_listing();
                     tab.branch = !was_branch;
                     tab.branch_incomplete = false;
                     if let Some((parent, name)) = destination {

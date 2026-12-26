@@ -38,7 +38,7 @@ impl Hit {
         let mut staged: Option<StagedArchive> = None;
         for name in &self.containers {
             let physical = staged.as_ref().map_or(self.archive.as_path(), |file| file.path());
-            let index = self.packers.open(physical,None)?;
+            let index = self.packers.open_cancellable(physical, None, cancel)?;
             let mut next = None;
             crate::archive::for_each_entry(&index, &|entry| entry == name, &mut |item, reader| {
                 next = Some(stage_container(item, reader, cancel)?);
@@ -52,7 +52,7 @@ impl Hit {
     pub(crate) fn read(&self, cancel: &AtomicBool) -> io::Result<crate::viewer::ViewerFile> {
         let staged = self.stage(cancel)?;
         let physical = staged.as_ref().map_or(self.archive.as_path(), |file| file.path());
-        let index = self.packers.open(physical,None)?;
+        let index = self.packers.open_cancellable(physical, None, cancel)?;
         let member = self.member.to_string_lossy();
         let mut file = tempfile::tempfile()?;
         let mut found = false;
@@ -98,7 +98,7 @@ pub fn members(archive: &Path, query: &Query, cancel: &AtomicBool, scanned: &Ato
     impl Scan<'_> {
         fn descend(&mut self, path: &Path, chain: &mut Vec<String>) -> io::Result<()> {
             if self.query.text.is_some() && !self.query.packers.searchable(path){return Ok(());}
-            let index = self.query.packers.open(path,None)?;
+            let index = self.query.packers.open_cancellable(path, None, self.cancel)?;
             scope::archive_members(&index, &self.query, self.cancel, self.scanned, |member| {
                 self.hits.push(Hit {
                     packers:self.query.packers.clone(), archive: self.outer.to_owned(), containers: chain.clone(), member,

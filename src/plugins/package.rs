@@ -362,6 +362,7 @@ pub(crate) mod tests {
             &archive,
             prepared.plugin,
             config.with_file_name("wcx.ini"),
+            &std::sync::atomic::AtomicBool::new(false),
         )
         .unwrap();
         assert_eq!(index.items.len(), 1);

@@ -39,7 +39,9 @@ impl Packers {
         }
         let extension = path.extension()?.to_str()?;
         self.plugins.iter().find(|plugin| {
-            plugin.archive_extensions().any(|ext| ext.eq_ignore_ascii_case(extension))
+            plugin
+                .archive_extensions()
+                .any(|ext| ext.eq_ignore_ascii_case(extension))
         })
     }
 
@@ -47,9 +49,30 @@ impl Packers {
         self.find(path).is_some()
     }
 
-    pub fn open(&self, path: &Path, code_page: Option<u32>) -> io::Result<crate::archive::ArchiveIndex> {
+    pub fn open(
+        &self,
+        path: &Path,
+        code_page: Option<u32>,
+    ) -> io::Result<crate::archive::ArchiveIndex> {
+        self.open_cancellable(path, code_page, &AtomicBool::new(false))
+    }
+
+    pub fn open_cancellable(
+        &self,
+        path: &Path,
+        code_page: Option<u32>,
+        cancel: &AtomicBool,
+    ) -> io::Result<crate::archive::ArchiveIndex> {
+        if cancel.load(Ordering::Relaxed) {
+            return Err(io::ErrorKind::Interrupted.into());
+        }
         match self.find(path).or_else(|| self.detect(path)) {
-            Some(plugin) => crate::archive::ArchiveIndex::open_wcx(path, plugin.clone(), self.ini.clone()),
+            Some(plugin) => crate::archive::ArchiveIndex::open_wcx(
+                path,
+                plugin.clone(),
+                self.ini.clone(),
+                cancel,
+            ),
             None => crate::archive::ArchiveIndex::for_unpack(path, code_page),
         }
     }
@@ -62,20 +85,25 @@ impl Packers {
     }
 
     pub fn extensions(&self) -> impl Iterator<Item = &str> {
-        self.plugins.iter().flat_map(Plugin::archive_extensions)
+        self.plugins
+            .iter()
+            .flat_map(Plugin::archive_extensions)
             .filter(|ext| !crate::archive::is_archive_name(&format!("archive.{ext}")))
     }
 
     pub fn can_enter(&self, path: &Path) -> bool {
-        self.find(path).is_some_and(|p| caps(p, &self.ini) & 256 == 0)
+        self.find(path)
+            .is_some_and(|p| caps(p, &self.ini) & 256 == 0)
     }
 
     pub fn searchable(&self, path: &Path) -> bool {
-        self.find(path).is_none_or(|p| caps(p, &self.ini) & 128 != 0)
+        self.find(path)
+            .is_none_or(|p| caps(p, &self.ini) & 128 != 0)
     }
 
     pub fn writable(&self, path: &Path) -> bool {
-        self.find(path).is_some_and(|p| caps(p, &self.ini) & (2 | 8) != 0)
+        self.find(path)
+            .is_some_and(|p| caps(p, &self.ini) & (2 | 8) != 0)
     }
 
     fn detect(&self, path: &Path) -> Option<&Plugin> {
@@ -140,8 +168,12 @@ pub(super) fn configure(plugin: &Plugin, config: &Path) -> io::Result<()> {
     if flags(&m, b"GetPackerCaps\0") & 16 == 0 {
         return Err(io::Error::other("This packer has no settings dialog."));
     }
-    let configure: unsafe extern "system" fn(Handle, Handle) =
-        unsafe { std::mem::transmute(m.symbol(b"ConfigurePacker\0").ok_or(io::ErrorKind::Unsupported)?) };
+    let configure: unsafe extern "system" fn(Handle, Handle) = unsafe {
+        std::mem::transmute(
+            m.symbol(b"ConfigurePacker\0")
+                .ok_or(io::ErrorKind::Unsupported)?,
+        )
+    };
     unsafe {
         configure(
             windows::Win32::UI::Input::KeyboardAndMouse::GetActiveWindow().0,
@@ -151,6 +183,8 @@ pub(super) fn configure(plugin: &Plugin, config: &Path) -> io::Result<()> {
     Ok(())
 }
 
+#[cfg(test)]
+mod tests;
 mod write;
 
 type Handle = *mut c_void;
@@ -204,7 +238,11 @@ type Guard = (
     Option<std::sync::RwLockWriteGuard<'static, ()>>,
 );
 
-fn guard(module: &Module, operation: i32, shared: std::sync::RwLockReadGuard<'static, ()>) -> Guard {
+fn guard(
+    module: &Module,
+    operation: i32,
+    shared: std::sync::RwLockReadGuard<'static, ()>,
+) -> Guard {
     if flags(module, b"GetBackgroundFlags\0") & operation != 0 {
         (Some(shared), None)
     } else {
@@ -221,35 +259,118 @@ fn reader(plugin: &Plugin, ini: &Path) -> io::Result<(Module, Guard)> {
 }
 
 thread_local! {
-    static CANCEL: Cell<*const AtomicBool> = const { Cell::new(std::ptr::null()) };
+    static ACTIVE: Cell<*const Call> = const { Cell::new(std::ptr::null()) };
+    static STAGED: Cell<bool> = const { Cell::new(false) };
+    static CLEANUP: Cell<bool> = const { Cell::new(false) };
+    #[cfg(test)]
+    static PICK_VOLUME: Cell<Option<fn(&Path) -> Option<PathBuf>>> = const { Cell::new(None) };
+}
+
+struct Call {
+    archive: PathBuf,
+    cancel: *const AtomicBool,
+    aborted: Cell<bool>,
+    staged_volume_request: Cell<bool>,
+}
+
+fn scoped<T: Copy, R>(cell: &Cell<T>, value: T, run: impl FnOnce() -> R) -> R {
+    struct Restore<'a, T: Copy>(&'a Cell<T>, T);
+    impl<T: Copy> Drop for Restore<'_, T> {
+        fn drop(&mut self) {
+            self.0.set(self.1);
+        }
+    }
+    let _reset = Restore(cell, cell.replace(value));
+    run()
+}
+
+fn call<R>(
+    archive: &Path,
+    cancel: &AtomicBool,
+    run: impl FnOnce() -> io::Result<R>,
+) -> io::Result<R> {
+    if cancel.load(Ordering::Relaxed) {
+        return Err(io::ErrorKind::Interrupted.into());
+    }
+    let call = Call {
+        archive: std::path::absolute(archive)?,
+        cancel,
+        aborted: Cell::new(false),
+        staged_volume_request: Cell::new(false),
+    };
+    let value = ACTIVE.with(|active| scoped(active, &call, run));
+    if call.staged_volume_request.get() {
+        Err(io::Error::other(
+            "The WCX plugin needs another volume. The staged archive cannot be changed safely.",
+        ))
+    } else if call.aborted.get() || cancel.load(Ordering::Relaxed) {
+        Err(io::ErrorKind::Interrupted.into())
+    } else {
+        value
+    }
+}
+
+fn active_call<R>(run: impl FnOnce(Option<&Call>) -> R) -> R {
+    // The pointer is installed only for synchronous calls on this thread.
+    ACTIVE.with(|active| run(unsafe { active.get().as_ref() }))
 }
 
 extern "system" fn progress(_: *mut u16, _: i32) -> i32 {
     i32::from(
-        !CANCEL.with(|flag| unsafe { flag.get().as_ref() }.is_some_and(|flag| flag.load(Ordering::Relaxed))),
+        !CLEANUP.get()
+            && !active_call(|call| {
+                call.is_some_and(|call| {
+                    call.aborted.get()
+                        || call.staged_volume_request.get()
+                        || unsafe { (*call.cancel).load(Ordering::Relaxed) }
+                })
+            }),
     )
+}
+
+fn pick_volume(path: &Path) -> Option<PathBuf> {
+    #[cfg(test)]
+    if let Some(pick) = PICK_VOLUME.get() {
+        return pick(path);
+    }
+    crate::win::file_dialog::pick(path, false).ok().flatten()
 }
 
 extern "system" fn change_volume(name: *mut u16, mode: i32) -> i32 {
     if progress(name, 0) == 0 {
         return 0;
     }
+    if mode == 1 {
+        return 1;
+    }
     if mode != 0 || name.is_null() {
-        return i32::from(mode == 1);
-    }
-    let Some(len) = (0..260).find(|i| unsafe { *name.add(*i) == 0 }) else {
-        return 0;
-    };
-    let old = String::from_utf16_lossy(unsafe { std::slice::from_raw_parts(name, len) });
-    let Ok(Some(path)) = crate::win::file_dialog::pick(Path::new(&old), false) else {
-        return 0;
-    };
-    let path = crate::win::wide_path(&path);
-    if path.len() > 260 {
         return 0;
     }
-    unsafe { std::ptr::copy_nonoverlapping(path.as_ptr(), name, path.len()) };
-    1
+    active_call(|call| {
+        let Some(call) = call else { return 0 };
+        if STAGED.get() {
+            call.staged_volume_request.set(true);
+            return 0;
+        }
+        const CAPACITY: usize = 260;
+        let resolve = || -> Option<Vec<u16>> {
+            let len = (0..CAPACITY).find(|i| unsafe { *name.add(*i) == 0 })?;
+            let old = String::from_utf16(unsafe { std::slice::from_raw_parts(name, len) }).ok()?;
+            let hint = call.archive.parent()?;
+            let path = pick_volume(&hint.join(old))?;
+            if !path.is_absolute() || !path.is_file() || progress(name, 0) == 0 {
+                return None;
+            }
+            let wide = crate::win::wide_path(&path);
+            (wide.len() <= CAPACITY).then_some(wide)
+        };
+        let Some(path) = resolve() else {
+            call.aborted.set(true);
+            return 0;
+        };
+        unsafe { std::ptr::copy_nonoverlapping(path.as_ptr(), name, path.len()) };
+        1
+    })
 }
 
 struct Session {
@@ -296,7 +417,9 @@ impl Session {
         let handle = unsafe { open(&mut data) };
         if handle.is_null() || handle as isize == -1 {
             result(data.result)?;
-            return Err(io::Error::other("The WCX plugin could not open the archive."));
+            return Err(io::Error::other(
+                "The WCX plugin could not open the archive.",
+            ));
         }
         let session = Self {
             handle,
@@ -322,6 +445,9 @@ impl Session {
     }
 
     fn next(&self, index: usize) -> io::Result<Option<ArchiveItem>> {
+        if progress(std::ptr::null_mut(), 0) == 0 {
+            return Err(io::ErrorKind::Interrupted.into());
+        }
         // The WCX C structure contains only integers, arrays and a nullable pointer.
         let mut header: Header = unsafe { std::mem::zeroed() };
         let code = unsafe { (self.read)(self.handle, &mut header) };
@@ -336,7 +462,9 @@ impl Session {
             .ok_or(io::ErrorKind::InvalidData)?;
         let name = String::from_utf16(&header.name[..end]).map_err(io::Error::other)?;
         let path = normalize_inner(&name)
-            .filter(|path| !name.starts_with(['/', '\\']) && path.split('/').all(crate::vfs::valid_file_name))
+            .filter(|path| {
+                !name.starts_with(['/', '\\']) && path.split('/').all(crate::vfs::valid_file_name)
+            })
             .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "Unsafe WCX member name."))?;
         let is_dir = header.attributes & crate::format::ATTR_DIRECTORY != 0;
         Ok(Some(ArchiveItem {
@@ -352,12 +480,11 @@ impl Session {
         }))
     }
 
-    fn process(&self, operation: i32, target: Option<&Path>, cancel: &AtomicBool) -> io::Result<()> {
-        if cancel.load(Ordering::Relaxed) {
+    fn process(&self, operation: i32, target: Option<&Path>) -> io::Result<()> {
+        if progress(std::ptr::null_mut(), 0) == 0 {
             return Err(io::ErrorKind::Interrupted.into());
         }
         let mut name = target.map(crate::win::wide_path);
-        let previous = CANCEL.replace(cancel as *const _);
         let code = unsafe {
             (self.process)(
                 self.handle,
@@ -366,47 +493,43 @@ impl Session {
                 name.as_mut().map_or(std::ptr::null_mut(), Vec::as_mut_ptr),
             )
         };
-        CANCEL.set(previous);
-        if cancel.load(Ordering::Relaxed) {
-            return Err(io::ErrorKind::Interrupted.into());
-        }
         result(code)
     }
 
-    fn finish(mut self, cancel: &AtomicBool) -> io::Result<()> {
+    fn finish(mut self) -> io::Result<()> {
         let handle = std::mem::replace(&mut self.handle, std::ptr::null_mut());
-        let previous = CANCEL.replace(cancel as *const _);
-        let code = unsafe { (self.close)(handle) };
-        CANCEL.set(previous);
-        if cancel.load(Ordering::Relaxed) {
-            return Err(io::ErrorKind::Interrupted.into());
-        }
-        result(code)
+        result(unsafe { (self.close)(handle) })
     }
 }
 
 impl Drop for Session {
     fn drop(&mut self) {
         if !self.handle.is_null() {
-            unsafe { (self.close)(self.handle) };
+            CLEANUP.with(|cleanup| scoped(cleanup, true, || unsafe { (self.close)(self.handle) }));
         }
     }
 }
 
-pub(crate) fn list(plugin: &Plugin, ini: &Path, path: &Path) -> io::Result<Vec<ArchiveItem>> {
-    let (module, _call) = reader(plugin, ini)?;
-    let session = Session::open(module, path, 0)?;
-    let cancel = AtomicBool::new(false);
-    let mut items = Vec::new();
-    for index in 0..1_000_000 {
-        let Some(item) = session.next(index)? else {
-            session.finish(&cancel)?;
-            return Ok(items);
-        };
-        session.process(SKIP, None, &cancel)?;
-        items.push(item);
-    }
-    Err(io::Error::other("Too many WCX archive members."))
+pub(crate) fn list_with_cancel(
+    plugin: &Plugin,
+    ini: &Path,
+    path: &Path,
+    cancel: &AtomicBool,
+) -> io::Result<Vec<ArchiveItem>> {
+    call(path, cancel, || {
+        let (module, _call) = reader(plugin, ini)?;
+        let session = Session::open(module, path, 0)?;
+        let mut items = Vec::new();
+        for index in 0..1_000_000 {
+            let Some(item) = session.next(index)? else {
+                session.finish()?;
+                return Ok(items);
+            };
+            session.process(SKIP, None)?;
+            items.push(item);
+        }
+        Err(io::Error::other("Too many WCX archive members."))
+    })
 }
 
 pub(crate) fn read(
@@ -418,42 +541,54 @@ pub(crate) fn read(
     consume: &mut dyn FnMut(&ArchiveItem, &mut dyn Read) -> io::Result<bool>,
     cancel: &AtomicBool,
 ) -> io::Result<()> {
-    let (module, _call) = reader(plugin, ini)?;
-    let session = Session::open(module, path, 1)?;
-    let stage = tempfile::tempdir()?;
-    let mut deferred = Vec::new();
-    let mut finished_early = false;
-    for expected in items {
-        let item = session
-            .next(expected.index)?
-            .ok_or(io::ErrorKind::UnexpectedEof)?;
-        if item.path != expected.path || item.is_dir != expected.is_dir || item.size != expected.size {
-            return Err(io::Error::other("The WCX archive changed since it was listed."));
+    call(path, cancel, || {
+        let (module, _call) = reader(plugin, ini)?;
+        let stage = tempfile::tempdir()?;
+        let session = Session::open(module, path, 1)?;
+        let mut deferred = Vec::new();
+        let mut finished_early = false;
+        for expected in items {
+            let item = session
+                .next(expected.index)?
+                .ok_or(io::ErrorKind::UnexpectedEof)?;
+            if item.path != expected.path
+                || item.is_dir != expected.is_dir
+                || item.size != expected.size
+            {
+                return Err(io::Error::other(
+                    "The WCX archive changed since it was listed.",
+                ));
+            }
+            if item.is_dir || !wanted(&item.path) {
+                session.process(SKIP, None)?;
+                continue;
+            }
+            let output = stage.path().join(item.index.to_string());
+            session.process(EXTRACT, Some(&output))?;
+            if progress(std::ptr::null_mut(), 0) == 0 {
+                return Err(io::ErrorKind::Interrupted.into());
+            }
+            // Some packers create the requested outputs in CloseArchive.
+            if !output.try_exists()? || !deferred.is_empty() {
+                deferred.push((expected, output));
+            } else if !consume_extracted(expected, &output, consume, cancel)? {
+                finished_early = true;
+                break;
+            }
         }
-        if item.is_dir || !wanted(&item.path) {
-            session.process(SKIP, None, cancel)?;
-            continue;
+        if !finished_early && session.next(items.len())?.is_some() {
+            return Err(io::Error::other(
+                "The WCX archive changed since it was listed.",
+            ));
         }
-        let output = stage.path().join(item.index.to_string());
-        session.process(EXTRACT, Some(&output), cancel)?;
-        // Some packers create the requested outputs in CloseArchive.
-        if !output.try_exists()? || !deferred.is_empty() {
-            deferred.push((expected, output));
-        } else if !consume_extracted(expected, &output, consume, cancel)? {
-            finished_early = true;
-            break;
+        session.finish()?;
+        for (item, path) in deferred {
+            if !consume_extracted(item, &path, consume, cancel)? {
+                break;
+            }
         }
-    }
-    if !finished_early && session.next(items.len())?.is_some() {
-        return Err(io::Error::other("The WCX archive changed since it was listed."));
-    }
-    session.finish(cancel)?;
-    for (item, path) in deferred {
-        if !consume_extracted(item, &path, consume, cancel)? {
-            break;
-        }
-    }
-    Ok(())
+        Ok(())
+    })
 }
 
 fn consume_extracted(
@@ -462,11 +597,14 @@ fn consume_extracted(
     consume: &mut dyn FnMut(&ArchiveItem, &mut dyn Read) -> io::Result<bool>,
     cancel: &AtomicBool,
 ) -> io::Result<bool> {
-    if cancel.load(Ordering::Relaxed) {
+    if cancel.load(Ordering::Relaxed) || progress(std::ptr::null_mut(), 0) == 0 {
         return Err(io::ErrorKind::Interrupted.into());
     }
     let metadata = path.symlink_metadata()?;
-    if !metadata.is_file() || crate::safe_output::is_reparse(&metadata) || metadata.len() != item.size {
+    if !metadata.is_file()
+        || crate::safe_output::is_reparse(&metadata)
+        || metadata.len() != item.size
+    {
         return Err(io::Error::other(
             "The WCX plugin returned an invalid extracted file.",
         ));
@@ -480,17 +618,24 @@ fn test(plugin: &Plugin, ini: &Path, path: &Path) -> io::Result<usize> {
     test_with_cancel(plugin, ini, path, &AtomicBool::new(false))
 }
 
-fn test_with_cancel(plugin: &Plugin, ini: &Path, path: &Path, cancel: &AtomicBool) -> io::Result<usize> {
-    let (module, _call) = reader(plugin, ini)?;
-    let session = Session::open(module, path, 1)?;
-    let mut files = 0;
-    for index in 0..1_000_000 {
-        let Some(item) = session.next(index)? else {
-            session.finish(cancel)?;
-            return Ok(files);
-        };
-        session.process(if item.is_dir { SKIP } else { TEST }, None, cancel)?;
-        files += usize::from(!item.is_dir);
-    }
-    Err(io::Error::other("Too many WCX archive members."))
+fn test_with_cancel(
+    plugin: &Plugin,
+    ini: &Path,
+    path: &Path,
+    cancel: &AtomicBool,
+) -> io::Result<usize> {
+    call(path, cancel, || {
+        let (module, _call) = reader(plugin, ini)?;
+        let session = Session::open(module, path, 1)?;
+        let mut files = 0;
+        for index in 0..1_000_000 {
+            let Some(item) = session.next(index)? else {
+                session.finish()?;
+                return Ok(files);
+            };
+            session.process(if item.is_dir { SKIP } else { TEST }, None)?;
+            files += usize::from(!item.is_dir);
+        }
+        Err(io::Error::other("Too many WCX archive members."))
+    })
 }
