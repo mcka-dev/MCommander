@@ -86,6 +86,7 @@ pub enum Decision {
     AsAdministrator,
     Overwrite,
     OverwriteAll,
+    ConfirmChange { change: Change, path: String },
     OverwriteOlder,
     OverwriteOlderOrEqual,
     CopyLarger,
@@ -116,6 +117,12 @@ pub struct Conflict {
     pub allow_resume: bool,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Change {
+    Replace,
+    Delete { recycle: bool, nonempty: bool },
+}
+
 #[derive(Clone, Debug)]
 pub struct Progress {
     pub title: String,
@@ -129,6 +136,7 @@ pub struct Progress {
     pub cur_done: u64,
     pub cur_total: u64,
     pub conflict: Option<Conflict>,
+    pub(crate) confirmation: Option<(Change, String)>,
     pub admin_request: Option<String>,
     pub shell_active: bool,
     pub errors: Vec<String>,
@@ -189,6 +197,7 @@ impl Job {
                 cur_done: 0,
                 cur_total: 0,
                 conflict: None,
+                confirmation: None,
                 admin_request: None,
                 shell_active: false,
                 errors: Vec::new(),
@@ -318,12 +327,17 @@ enum Publication {
 pub(crate) struct CopyPolicy {
     pub preserve_folder_times: bool,
     pub unbuffered_large_copy: bool,
+    pub confirm_protected_overwrite: bool,
+    pub confirm_protected_delete: bool,
+    pub confirm_nonempty_delete: bool,
     pub packers: crate::plugins::packer::Packers,
 }
 
 impl Default for CopyPolicy {
     fn default() -> Self {
-        Self { preserve_folder_times: true, unbuffered_large_copy: false, packers: Default::default() }
+        Self { preserve_folder_times: true, unbuffered_large_copy: false,
+            confirm_protected_overwrite: true, confirm_protected_delete: true,
+            confirm_nonempty_delete: true, packers: Default::default() }
     }
 }
 
@@ -461,6 +475,24 @@ impl Worker {
         guard.take().unwrap_or(Decision::Cancel)
     }
 
+    fn confirm_change(&self, change: Change, path: &Path, snapshot: &std::fs::Metadata) -> R<bool> {
+        let display = path.display().to_string();
+        *self.sh.decision.lock().unwrap() = None;
+        self.update(|p| p.confirmation = Some((change, display.clone())));
+        let decision = self.wait_decision();
+        self.update(|p| p.confirmation = None);
+        if self.cancelled() || decision == Decision::Cancel {
+            return Err(CANCELLED.into());
+        }
+        if !matches!(decision, Decision::ConfirmChange { change: requested, path } if change == requested && display == path) {
+            return Ok(false);
+        }
+        if !path.symlink_metadata().is_ok_and(|current| file_stamp(&current) == file_stamp(snapshot)) {
+            return Err(format!("The item changed and was kept: {}", path.display()));
+        }
+        Ok(true)
+    }
+
     fn item_done(&self, result: R<()>) -> R<bool> {
         match result {
             Ok(()) => Ok(true),
@@ -482,7 +514,7 @@ impl Worker {
                 break;
             }
             let Ok(meta) = std::fs::symlink_metadata(&p) else { continue };
-            if meta.is_dir() {
+            if meta.is_dir() && !crate::safe_output::is_reparse(&meta) {
                 if let Ok(rd) = std::fs::read_dir(&p) {
                     stack.extend(rd.flatten().map(|e| e.path()));
                 }
@@ -501,6 +533,9 @@ impl Worker {
     }
 
     fn resolve_local(&mut self, source: Option<&Path>, target: &Path, src_size: u64, src_time: Option<SystemTime>, allow_append: bool) -> Resolution {
+        use crate::format::{ATTR_HIDDEN, ATTR_READONLY, ATTR_SYSTEM};
+        use std::os::windows::fs::MetadataExt;
+
         let Ok(dst) = std::fs::symlink_metadata(target) else { return Resolution::Write };
         let allow_rename_existing = dst.is_file() && !crate::safe_output::is_reparse(&dst)
             && source.is_some_and(|p| p.symlink_metadata().is_ok_and(|m| m.is_file() && !crate::safe_output::is_reparse(&m)));
@@ -511,7 +546,26 @@ impl Worker {
             allow_rename_existing,
             allow_resume: false,
         };
-        match self.ask_conflict(conflict) {
+        let choice = self.ask_conflict(conflict);
+        if self.copy_policy.confirm_protected_overwrite && matches!(choice, Choice::Write | Choice::Displace(_) | Choice::Append) {
+            let unchanged = || target.symlink_metadata().is_ok_and(|current| file_stamp(&current) == file_stamp(&dst));
+            if !unchanged() {
+                self.error(format!("The destination changed and was kept: {}", target.display()));
+                return Resolution::Skip;
+            }
+            if dst.file_attributes() & (ATTR_READONLY | ATTR_HIDDEN | ATTR_SYSTEM) != 0 {
+                match self.confirm_change(Change::Replace, target, &dst) {
+                    Ok(true) => {}
+                    Ok(false) => return Resolution::Skip,
+                    Err(error) if error == CANCELLED => return Resolution::Cancel,
+                    Err(error) => {
+                        self.error(error);
+                        return Resolution::Skip;
+                    }
+                }
+            }
+        }
+        match choice {
             Choice::Write => Resolution::Write,
             Choice::Skip => Resolution::Skip,
             Choice::Rename => Resolution::RenameTo(unique_name(target)),
@@ -623,7 +677,7 @@ impl Worker {
                 self.rename_all = true;
                 Choice::Rename
             }
-            Decision::Cancel | Decision::AsAdministrator => Choice::Cancel,
+            Decision::Cancel | Decision::AsAdministrator | Decision::ConfirmChange { .. } => Choice::Cancel,
         }
     }
 
@@ -1870,6 +1924,40 @@ impl Worker {
 
     // ---- delete ------------------------------------------------------------
 
+    fn confirm_delete_item(&self, path: &Path, recycle: bool) -> R<bool> {
+        use crate::format::{ATTR_HIDDEN, ATTR_READONLY, ATTR_SYSTEM};
+        use std::os::windows::fs::MetadataExt;
+
+        if !self.copy_policy.confirm_protected_delete && !self.copy_policy.confirm_nonempty_delete {
+            return Ok(true);
+        }
+        let meta = match path.symlink_metadata() {
+            Ok(meta) => meta,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+            Err(error) => return Err(format!("{}: {error}", path.display())),
+        };
+        let protected = self.copy_policy.confirm_protected_delete
+            && meta.file_attributes() & (ATTR_READONLY | ATTR_HIDDEN | ATTR_SYSTEM) != 0;
+        let nonempty = self.copy_policy.confirm_nonempty_delete
+            && meta.is_dir() && !crate::safe_output::is_reparse(&meta)
+            && path.read_dir().and_then(|mut entries| entries.next().transpose())
+                .map_err(|error| format!("{}: {error}", path.display()))?.is_some();
+        if protected || nonempty {
+            return self.confirm_change(Change::Delete { recycle, nonempty }, path, &meta);
+        }
+        Ok(true)
+    }
+
+    fn delete_allowed(&self, path: &Path, recycle: bool) -> R<bool> {
+        match self.confirm_delete_item(path, recycle) {
+            Err(error) if error != CANCELLED => {
+                self.error(error);
+                Ok(false)
+            }
+            decision => decision,
+        }
+    }
+
     fn run_delete(&mut self, sources: &[Source], recycle: bool) -> R<()> {
         if sources.iter().any(|s| matches!(s, Source::Remote { .. })) {
             return self.delete_remote(sources);
@@ -1905,6 +1993,7 @@ impl Worker {
                 if self.cancelled() {
                     return Err(CANCELLED.into());
                 }
+                if !self.delete_allowed(src, recycle)? { continue; }
                 let name = src.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
                 self.update(|p| p.current = src.to_string_lossy().into_owned());
                 let action = Action::Delete(src, true);
@@ -1926,6 +2015,7 @@ impl Worker {
             if self.cancelled() {
                 return Err(CANCELLED.into());
             }
+            if !self.delete_allowed(src, recycle)? { continue; }
             let name = src.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
             // Prompt once for the selected tree, even if a descendant was denied.
             if self.item_done(self.retry_denied(self.remove_tree(src), Action::Delete(src, false)))? {
@@ -1966,7 +2056,7 @@ impl Worker {
             self.update(|p| p.files_done += 1);
             return Ok(());
         }
-        if meta.is_dir() && !meta.file_type().is_symlink() {
+        if meta.is_dir() && !crate::safe_output::is_reparse(&meta) {
             for c in std::fs::read_dir(path)? {
                 self.remove_tree(&c?.path())?;
             }
@@ -2233,6 +2323,118 @@ mod tests {
         assert!(Worker::validate_pack_sources(&folder.join("new.zip"), std::slice::from_ref(&folder)).is_err());
         assert!(Worker::validate_pack_sources(&root.path().join("new.zip"), &[folder]).is_ok());
         assert_eq!(std::fs::read(source_archive).unwrap(), b"preserve");
+    }
+
+    #[test]
+    fn overwrite_all_still_requires_consent_for_protected_destination() {
+        use windows::Win32::Storage::FileSystem::{FILE_ATTRIBUTE_HIDDEN, SetFileAttributesW};
+        use windows::core::PCWSTR;
+
+        for answer in ["skip", "replace", "changed", "cancel"] {
+            let dir = tempfile::tempdir().unwrap();
+            let src = dir.path().join("source");
+            let dst = dir.path().join("target");
+            std::fs::create_dir(&src).unwrap();
+            std::fs::create_dir(&dst).unwrap();
+            let normal = dst.join("ordinary.txt");
+            let protected = dst.join("защищен.txt");
+            for name in ["ordinary.txt", "защищен.txt"] {
+                std::fs::write(src.join(name), b"new data").unwrap();
+                std::fs::write(dst.join(name), b"previous data").unwrap();
+            }
+            let wide = crate::win::wide_path(&protected);
+            unsafe { SetFileAttributesW(PCWSTR(wide.as_ptr()), FILE_ATTRIBUTE_HIDDEN).unwrap() };
+            let job = Job::start(1, OpRequest {
+                kind: OpKind::Copy,
+                sources: vec![Source::Fs(src.join("ordinary.txt")), Source::Fs(src.join("защищен.txt"))],
+                dest: Some(Dest::Dir(dst)),
+                mask: "*.*".into(),
+            }, egui::Context::default(), None);
+            let started = Instant::now();
+            let wait = |condition: fn(&Progress) -> bool| {
+                loop {
+                    let progress = job.progress();
+                    if condition(&progress) { break progress; }
+                    assert!(!progress.finished && started.elapsed() < Duration::from_secs(8), "{progress:?}");
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+            };
+            let progress = wait(|progress| progress.conflict.is_some());
+            assert!(progress.conflict.unwrap().target.ends_with("ordinary.txt"));
+            job.decide(Decision::OverwriteAll);
+            let (change, path) = wait(|progress| progress.confirmation.is_some()).confirmation.unwrap();
+            assert_eq!(change, Change::Replace);
+            assert!(path.ends_with("защищен.txt"));
+            let approve = Decision::ConfirmChange { change, path };
+            assert_eq!(std::fs::read(&normal).unwrap(), b"new data");
+            assert_eq!(std::fs::read(&protected).unwrap(), b"previous data");
+            match answer {
+                "replace" => job.decide(approve),
+                "changed" => {
+                    std::fs::write(&protected, b"external update").unwrap();
+                    job.decide(approve);
+                }
+                "cancel" => job.cancel(),
+                _ => job.decide(Decision::Skip),
+            }
+            let progress = wait(|progress| progress.finished);
+            assert_eq!(progress.cancelled, answer == "cancel");
+            assert_eq!(progress.errors.len(), usize::from(answer == "changed"));
+            let expected: &[u8] = match answer {
+                "replace" => b"new data",
+                "changed" => b"external update",
+                _ => b"previous data",
+            };
+            assert_eq!(std::fs::read(&protected).unwrap(), expected);
+            assert_eq!(std::fs::read(src.join("защищен.txt")).unwrap(), b"new data");
+        }
+    }
+
+    #[test]
+    fn delete_requires_separate_consent_for_nonempty_folders_and_protected_items() {
+        let dir = tempfile::tempdir().unwrap();
+        let folder = dir.path().join("keep-folder");
+        let empty = dir.path().join("empty");
+        let protected = dir.path().join("readonly.txt");
+        std::fs::create_dir(&folder).unwrap();
+        std::fs::create_dir(&empty).unwrap();
+        std::fs::write(folder.join("keep.txt"), b"keep").unwrap();
+        std::fs::write(&protected, b"protected").unwrap();
+        let mut permissions = protected.metadata().unwrap().permissions();
+        permissions.set_readonly(true);
+        std::fs::set_permissions(&protected, permissions).unwrap();
+        let job = Job::start(1, OpRequest {
+            kind: OpKind::Delete { recycle: false },
+            sources: [&folder, &protected, &empty].into_iter().map(|path| Source::Fs(path.clone())).collect(),
+            dest: None,
+            mask: String::new(),
+        }, egui::Context::default(), None);
+        let started = Instant::now();
+        let mut prompts = Vec::new();
+        loop {
+            let progress = job.progress();
+            if let Some((change, path)) = progress.confirmation
+                && !prompts.iter().any(|(seen, _)| *seen == change)
+            {
+                assert!(folder.join("keep.txt").is_file() && protected.is_file());
+                prompts.push((change, path));
+                job.decide(Decision::Skip);
+            }
+            if progress.finished {
+                assert!(!progress.cancelled && progress.errors.is_empty());
+                break;
+            }
+            assert!(started.elapsed() < Duration::from_secs(8), "missing delete confirmation");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(prompts, [
+            (Change::Delete { recycle: false, nonempty: true }, folder.display().to_string()),
+            (Change::Delete { recycle: false, nonempty: false }, protected.display().to_string()),
+        ]);
+        assert!(!empty.exists());
+        assert_eq!(std::fs::read(folder.join("keep.txt")).unwrap(), b"keep");
+        assert_eq!(std::fs::read(&protected).unwrap(), b"protected");
+        clear_readonly(&protected);
     }
 
     #[test]
@@ -2533,7 +2735,9 @@ mod tests {
         let t0 = Instant::now();
         loop {
             let p = job.progress();
-            if p.conflict.is_some() {
+            if let Some((change, path)) = &p.confirmation {
+                job.decide(Decision::ConfirmChange { change: *change, path: path.clone() });
+            } else if p.conflict.is_some() {
                 job.decide(decision.clone());
             }
             if p.finished {

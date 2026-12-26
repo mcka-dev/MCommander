@@ -1454,7 +1454,7 @@ impl App {
                 }
                 return;
             }
-            if !force_archive && self.open_associated(&entry.name, full) { return; }
+            if !force_archive && (self.open_associated(&entry.name, full) || self.offer_plugin_package(side, full)) { return; }
             if force_archive || crate::archive::is_archive_name(&entry.name) || self.zips.packers.can_enter(full) {
                 self.go(side, Location::Archive { archive: full.clone(), inner: String::new() }, None);
             } else {
@@ -1465,7 +1465,7 @@ impl App {
         match &loc {
             Location::Fs(dir) | Location::FsAlias { target: dir, .. } => {
                 let path = dir.join(&entry.name);
-                if !force_archive && self.open_associated(&entry.name, &path) { return; }
+                if !force_archive && (self.open_associated(&entry.name, &path) || self.offer_plugin_package(side, &path)) { return; }
                 if force_archive || crate::archive::is_archive_name(&entry.name) || self.zips.packers.can_enter(&path) {
                     self.go(side, Location::Archive { archive: path, inner: String::new() }, None);
                 } else {
@@ -1493,6 +1493,19 @@ impl App {
             Location::Wfx { .. } => {}
             Location::Results { .. } | Location::Network(_) => {}
         }
+    }
+
+    fn offer_plugin_package(&mut self, side: Side, path: &Path) -> bool {
+        use crate::plugins::Package;
+        if !Package::is_zip(path) || !self.zips.get(path).is_ok_and(|archive| archive.items.iter()
+            .any(|item| !item.is_dir && Package::is_manifest(&item.path))) {
+            return false;
+        }
+        let Ok(Some(package)) = Package::inspect(path) else { return false; };
+        self.dialog = Some(Dialog::Plugins(crate::plugins::Editor::for_package(
+            self.cfg.plugins.clone(), package, side,
+        )));
+        true
     }
 
     pub fn open_viewer(&mut self, path: PathBuf) {
@@ -1721,6 +1734,9 @@ impl App {
         let policy = crate::ops::CopyPolicy {
             preserve_folder_times: self.cfg.preserve_folder_times,
             unbuffered_large_copy: self.cfg.unbuffered_large_copy,
+            confirm_protected_overwrite: self.cfg.confirm_protected_overwrite,
+            confirm_protected_delete: self.cfg.confirm_protected_delete,
+            confirm_nonempty_delete: self.cfg.confirm_nonempty_delete,
             packers: self.zips.packers.clone(),
         };
         let job = Job::start_controlled(id, req, self.ctx_clone(), self.hwnd, control, policy);
@@ -1751,7 +1767,7 @@ impl App {
         let mut finished = Vec::new();
         for (i, job) in self.jobs.iter_mut().enumerate() {
             let p = job.progress();
-            if p.admin_request.is_some() || p.conflict.is_some() {
+            if p.admin_request.is_some() || p.conflict.is_some() || p.confirmation.is_some() {
                 job.background = false;
             }
             if p.finished {

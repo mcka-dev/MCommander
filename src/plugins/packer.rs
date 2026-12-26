@@ -39,11 +39,7 @@ impl Packers {
         }
         let extension = path.extension()?.to_str()?;
         self.plugins.iter().find(|plugin| {
-            plugin
-                .archive_extension
-                .trim()
-                .trim_start_matches('.')
-                .eq_ignore_ascii_case(extension)
+            plugin.archive_extensions().any(|ext| ext.eq_ignore_ascii_case(extension))
         })
     }
 
@@ -66,13 +62,8 @@ impl Packers {
     }
 
     pub fn extensions(&self) -> impl Iterator<Item = &str> {
-        self.plugins.iter().filter_map(|plugin| {
-            let extension = plugin.archive_extension.trim().trim_start_matches('.');
-            (!extension.is_empty()
-                && extension.bytes().all(|c| c.is_ascii_alphanumeric())
-                && !crate::archive::is_archive_name(&format!("archive.{extension}")))
-            .then_some(extension)
-        })
+        self.plugins.iter().flat_map(Plugin::archive_extensions)
+            .filter(|ext| !crate::archive::is_archive_name(&format!("archive.{ext}")))
     }
 
     pub fn can_enter(&self, path: &Path) -> bool {

@@ -6,10 +6,14 @@ pub(crate) mod lister;
 pub(crate) mod packer;
 mod credentials;
 mod editor;
+mod package;
 #[cfg(test)]
 mod official_tests;
 
 pub(crate) use editor::Editor;
+pub(crate) use package::Package;
+#[cfg(test)]
+pub(crate) use package::tests::write_package;
 
 use crate::ini::Ini;
 use std::io::{self, Read, Seek, SeekFrom};
@@ -82,6 +86,11 @@ pub(crate) struct Plugin {
 }
 
 impl Plugin {
+    pub(crate) fn archive_extensions(&self) -> impl Iterator<Item = &str> {
+        self.archive_extension.split(',').map(|ext| ext.trim().trim_start_matches('.'))
+            .filter(|ext| !ext.is_empty() && ext.bytes().all(|c| c.is_ascii_alphanumeric()))
+    }
+
     pub(crate) fn new(path: PathBuf, kind: Kind, enabled: bool) -> Self {
         Self { path, kind, enabled, archive_extension: String::new() }
     }

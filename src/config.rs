@@ -244,6 +244,9 @@ pub struct Config {
     pub dir_brackets: bool,
     pub use_recycle_bin: bool,
     pub confirm_delete: bool,
+    pub(crate) confirm_protected_overwrite: bool,
+    pub(crate) confirm_protected_delete: bool,
+    pub(crate) confirm_nonempty_delete: bool,
     pub verify_copy: bool,
     pub(crate) preserve_folder_times: bool,
     pub(crate) unbuffered_large_copy: bool,
@@ -354,6 +357,9 @@ impl Default for Config {
             dir_brackets: true,
             use_recycle_bin: true,
             confirm_delete: true,
+            confirm_protected_overwrite: true,
+            confirm_protected_delete: true,
+            confirm_nonempty_delete: true,
             verify_copy: false,
             preserve_folder_times: true,
             unbuffered_large_copy: false,
@@ -650,6 +656,9 @@ impl Config {
             quick_search_allow_no_match: b("QuickSearchAllowNoMatch", d.quick_search_allow_no_match),
             use_recycle_bin: b("UseRecycleBin", d.use_recycle_bin),
             confirm_delete: b("ConfirmDelete", d.confirm_delete),
+            confirm_protected_overwrite: b("ConfirmProtectedOverwrite", d.confirm_protected_overwrite),
+            confirm_protected_delete: b("ConfirmProtectedDelete", d.confirm_protected_delete),
+            confirm_nonempty_delete: b("ConfirmNonemptyDelete", d.confirm_nonempty_delete),
             verify_copy: b("VerifyCopy", d.verify_copy),
             preserve_folder_times: b("PreserveFolderTimes", d.preserve_folder_times),
             unbuffered_large_copy: b("UnbufferedLargeCopy", d.unbuffered_large_copy),
@@ -800,6 +809,9 @@ impl Config {
             ("QuickSearchAllowNoMatch", self.quick_search_allow_no_match),
             ("UseRecycleBin", self.use_recycle_bin),
             ("ConfirmDelete", self.confirm_delete),
+            ("ConfirmProtectedOverwrite", self.confirm_protected_overwrite),
+            ("ConfirmProtectedDelete", self.confirm_protected_delete),
+            ("ConfirmNonemptyDelete", self.confirm_nonempty_delete),
             ("VerifyCopy", self.verify_copy),
             ("PreserveFolderTimes", self.preserve_folder_times),
             ("UnbufferedLargeCopy", self.unbuffered_large_copy),
@@ -959,6 +971,20 @@ impl Config {
 
     pub fn save(&self) -> std::io::Result<()> {
         self.save_settings(false)
+    }
+
+    pub(crate) fn save_plugins(&self, plugins: &[crate::plugins::Plugin]) -> std::io::Result<()> {
+        let mut ini = match Ini::load(&self.file) {
+            Ok(ini) => ini,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => self.to_ini(),
+            Err(error) => return Err(error),
+        };
+        ini.sections.retain(|section| {
+            !section.name.to_ascii_lowercase().strip_prefix("plugin")
+                .is_some_and(|index| !index.is_empty() && index.bytes().all(|byte| byte.is_ascii_digit()))
+        });
+        crate::plugins::write(&mut ini, plugins);
+        ini.save(&self.file)
     }
 
     pub(crate) fn save_settings(&self, manual: bool) -> std::io::Result<()> {
@@ -1539,17 +1565,22 @@ PopupDelay=800
     #[test]
     fn file_operation_preferences_have_safe_defaults_and_round_trip() {
         let mut cfg = Config::default();
-        assert!(cfg.confirm_drag_transfer && cfg.preserve_folder_times);
+        assert!(cfg.confirm_drag_transfer && cfg.preserve_folder_times && cfg.confirm_protected_overwrite);
+        assert!(cfg.confirm_protected_delete && cfg.confirm_nonempty_delete);
         assert!(!cfg.single_click_open && !cfg.unbuffered_large_copy);
         assert!(cfg.operation_sound.is_empty());
         cfg.confirm_drag_transfer = false;
+        cfg.confirm_protected_overwrite = false;
+        cfg.confirm_protected_delete = false;
+        cfg.confirm_nonempty_delete = false;
         cfg.preserve_folder_times = false;
         cfg.single_click_open = true;
         cfg.unbuffered_large_copy = true;
         cfg.operation_sound = String::from(r"C:\Sounds\Готово.wav");
         cfg.operation_sound_seconds = 42;
         let read = Config::from_ini(&Ini::parse(&cfg.to_ini().to_string()));
-        assert!(!read.confirm_drag_transfer && !read.preserve_folder_times);
+        assert!(!read.confirm_drag_transfer && !read.preserve_folder_times && !read.confirm_protected_overwrite);
+        assert!(!read.confirm_protected_delete && !read.confirm_nonempty_delete);
         assert!(read.single_click_open && read.unbuffered_large_copy);
         assert_eq!(read.operation_sound, cfg.operation_sound);
         assert_eq!(read.operation_sound_seconds, 42);

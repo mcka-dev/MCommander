@@ -1,13 +1,26 @@
-use super::{Kind, Plugin, filesystem, packer};
+use super::{Kind, Package, Plugin, filesystem, package::Prepared, packer};
 use crate::{ignore_list::IgnoreList, theme::Palette};
 use egui::{Button, Frame, Label, Margin, RichText, Stroke, Ui, vec2};
 use std::{
     io,
     path::{Path, PathBuf},
     sync::Arc,
+    sync::atomic::{AtomicBool, Ordering},
+    sync::mpsc::{self, Receiver, TryRecvError},
 };
 
 const TYPES: [Kind; 4] = [Kind::Packer, Kind::FileSystem, Kind::Lister, Kind::Content];
+
+struct Installation {
+    receiver: Receiver<io::Result<Prepared>>,
+    cancel: Arc<AtomicBool>,
+}
+
+impl Drop for Installation {
+    fn drop(&mut self) {
+        self.cancel.store(true, Ordering::Relaxed);
+    }
+}
 
 impl Kind {
     fn caption(self) -> &'static str {
@@ -24,7 +37,9 @@ impl Kind {
             Self::Packer => "Use this format to open or pack archives.",
             Self::FileSystem => "Find this plugin under Network after saving.",
             Self::Lister => "Use F3 or Ctrl+Q on a supported file after saving.",
-            Self::Content => "After saving, use Add property in Configuration → Custom columns. The fields are also available in search and multi-rename.",
+            Self::Content => {
+                "After saving, use Add property in Configuration → Custom columns. The fields are also available in search and multi-rename."
+            }
         }
     }
 }
@@ -38,11 +53,15 @@ pub(crate) struct Editor {
     add_error: Option<String>,
     result: Option<io::Result<String>>,
     browser: Option<filesystem::Browser>,
+    package: Option<Package>,
+    installing: Option<Installation>,
+    installed: Vec<tempfile::TempDir>,
+    package_side: Option<crate::panel::Side>,
 }
 
 impl Editor {
     pub fn new(pending: Vec<Plugin>, source: Option<&Path>) -> Self {
-        let source = source.filter(|path| Kind::from_path(path).is_some());
+        let source = source.filter(|path| Kind::from_path(path).is_some() || Package::is_zip(path));
         let existing = source.and_then(|path| {
             pending.iter().position(|plugin| {
                 plugin
@@ -63,7 +82,53 @@ impl Editor {
             add_error: None,
             result: None,
             browser: None,
+            package: None,
+            installing: None,
+            installed: Vec::new(),
+            package_side: None,
         }
+    }
+
+    pub(crate) fn for_package(
+        pending: Vec<Plugin>,
+        package: Package,
+        side: crate::panel::Side,
+    ) -> Self {
+        let mut editor = Self::new(pending, None);
+        editor.package = Some(package);
+        editor.package_side = Some(side);
+        editor
+    }
+
+    pub(crate) fn has_installation_prompt(&self) -> bool {
+        self.package.is_some() || self.installing.is_some()
+    }
+
+    pub(crate) fn cancel_installation(&mut self) {
+        self.package = None;
+        self.installing = None;
+        self.package_side = None;
+    }
+
+    pub(crate) fn save_package_changes(&mut self, cfg: &crate::config::Config) -> io::Result<bool> {
+        if self.installed.is_empty() {
+            return Ok(false);
+        }
+        cfg.save_plugins(&self.pending)?;
+        for dir in self.installed.drain(..) {
+            if self
+                .pending
+                .iter()
+                .any(|plugin| plugin.path.starts_with(dir.path()))
+            {
+                let _ = dir.keep();
+            }
+        }
+        Ok(true)
+    }
+
+    pub(crate) fn show_save_error(&mut self, error: io::Error) {
+        self.add_error = Some(format!("Could not save plugin settings. {error}"));
     }
 
     fn matches_filter(&self, plugin: &Plugin) -> bool {
@@ -97,6 +162,15 @@ impl Editor {
 
     fn add_plugin(&mut self) -> io::Result<()> {
         let path = PathBuf::from(crate::vfs::expand_env(self.path.trim().trim_matches('"')));
+        if Package::is_zip(&path) {
+            if !path.is_absolute() {
+                return Err(io::Error::other("Enter the full path to the ZIP package."));
+            }
+            self.package = Some(Package::inspect(&path)?.ok_or_else(|| {
+                io::Error::other("This ZIP does not contain pluginst.inf at its root.")
+            })?);
+            return Ok(());
+        }
         let mut plugin = Plugin::from_path(path, true)?;
         plugin.path = plugin.checked_path()?;
         if self.pending.iter().any(|existing| {
@@ -107,15 +181,129 @@ impl Editor {
         }) {
             return Err(io::Error::other("This plugin is already listed."));
         }
-        if self.filter.is_some() {
-            self.filter = Some(plugin.kind);
-        }
         let index = self.pending.len();
         self.pending.push(plugin);
+        self.show_added(index);
+        Ok(())
+    }
+
+    fn show_added(&mut self, index: usize) {
+        if self.filter.is_some() {
+            self.filter = Some(self.pending[index].kind);
+        }
         self.select(Some(index));
+        self.result = None;
+        self.browser = None;
         self.reveal = true;
         self.path.clear();
-        Ok(())
+    }
+
+    fn stage_package(&mut self, Prepared { mut plugin, files }: Prepared) {
+        let family = files.path().parent().unwrap();
+        let same_family = |existing: &Plugin| {
+            existing.kind == plugin.kind
+                && existing.path.starts_with(family)
+                && existing
+                    .path
+                    .file_stem()
+                    .zip(plugin.path.file_stem())
+                    .is_some_and(|(old, new)| old.eq_ignore_ascii_case(new))
+        };
+        let index = if let Some(index) = self.pending.iter().position(same_family) {
+            let existing = &mut self.pending[index];
+            plugin.enabled = existing.enabled;
+            plugin
+                .archive_extension
+                .clone_from(&existing.archive_extension);
+            *existing = plugin;
+            index
+        } else {
+            let index = self.pending.len();
+            self.pending.push(plugin);
+            index
+        };
+        self.installed.push(files);
+        self.show_added(index);
+    }
+
+    pub(crate) fn draw_package(
+        &mut self,
+        ui: &mut Ui,
+        pal: &Palette,
+        config: &Path,
+    ) -> Option<(crate::panel::Side, PathBuf)> {
+        if let Some(installation) = &self.installing {
+            match installation.receiver.try_recv() {
+                Ok(result) => {
+                    self.installing = None;
+                    match result {
+                        Ok(prepared) => self.stage_package(prepared),
+                        Err(error) => {
+                            self.add_error = Some(format!("Could not prepare the plugin. {error}"))
+                        }
+                    }
+                    ui.ctx().request_repaint();
+                }
+                Err(TryRecvError::Disconnected) => {
+                    self.installing = None;
+                    self.add_error = Some("Plugin preparation ended unexpectedly.".into());
+                    ui.ctx().request_repaint();
+                }
+                Err(TryRecvError::Empty) => {
+                    ui.spinner();
+                    ui.label("Preparing plugin files…");
+                }
+            }
+            if crate::dialogs::buttons(ui, &["Cancel"], None).is_some() {
+                self.cancel_installation();
+            }
+            return None;
+        }
+        let package = self.package.as_ref()?;
+        crate::dialogs::scroll_above_actions(ui, pal, "plugin-package-details", |ui| {
+            ui.strong(&package.description);
+            ui.add(Label::new(package.path.display().to_string()).truncate());
+            ui.label(format!(
+                "{} · {}",
+                package.kind.label(),
+                package.module.display()
+            ));
+            if !package.version.is_empty() {
+                ui.label(format!("Version {}", package.version));
+            }
+            ui.label("A native plugin runs in MCommander. Continue only if you trust this package. Save the Plugins dialog to apply your changes.");
+        });
+        let back = if self.package_side.is_some() {
+            "Browse ZIP"
+        } else {
+            "Back"
+        };
+        match crate::dialogs::buttons(ui, &["Prepare install", back], None) {
+            Some(0) => {
+                let package = self.package.take().unwrap();
+                self.package_side = None;
+                let config = config.to_owned();
+                let ctx = ui.ctx().clone();
+                let (send, receive) = mpsc::channel();
+                let cancel = Arc::new(AtomicBool::new(false));
+                let worker_cancel = cancel.clone();
+                std::thread::spawn(move || {
+                    let _ = send.send(package.prepare(&config, &worker_cancel));
+                    ctx.request_repaint();
+                });
+                self.installing = Some(Installation {
+                    receiver: receive,
+                    cancel,
+                });
+            }
+            Some(1) => {
+                let browse = self.package_side.map(|side| (side, package.path.clone()));
+                self.cancel_installation();
+                return browse;
+            }
+            _ => {}
+        }
+        None
     }
 
     fn remove_selected(&mut self, index: usize) {
@@ -198,7 +386,7 @@ impl Editor {
             let response = ui.add(
                 crate::text_edit::custom(field)
                     .id(input_id)
-                    .hint_text("Full path to an x64 plugin"),
+                    .hint_text("Full path to an x64 plugin or ZIP package"),
             );
             if response.changed() {
                 self.add_error = None;
@@ -351,11 +539,19 @@ impl Editor {
             ui.horizontal_wrapped(|ui| {
                 ui.label("Archive extension");
                 ui.add(
-                    crate::text_edit::field(&mut plugin.archive_extension, 96.0)
-                        .hint_text("e.g. lst"),
+                    crate::text_edit::field(&mut plugin.archive_extension, 132.0)
+                        .hint_text("e.g. lst, xz"),
                 )
-                .on_hover_text("Built-in archive formats take precedence.");
+                .on_hover_text(
+                    "Separate extensions with commas. Built-in archive formats take precedence.",
+                );
             });
+            if plugin
+                .archive_extensions()
+                .any(|ext| crate::archive::is_archive_name(&format!("archive.{ext}")))
+            {
+                ui.weak("MCommander uses its built-in reader for extensions it already supports.");
+            }
         }
         ui.add_space(4.0);
         let remove = ui

@@ -4282,7 +4282,7 @@ mod tests {
             };
             render(&mut app);
             let frame = render(&mut app);
-            let field = dialog_label(&frame, "Full path to an x64 plugin");
+            let field = dialog_label(&frame, "Full path to an x64 plugin or ZIP package");
             let choose = dialog_label(&frame, "Choose file…");
             let add = dialog_label(&frame, "Add");
             assert!(field.x < choose.x && choose.x < add.x);
@@ -4318,7 +4318,7 @@ mod tests {
         };
         render(&mut app, vec![]);
         let frame = render(&mut app, vec![]);
-        let field = dialog_label(&frame, "Full path to an x64 plugin");
+        let field = dialog_label(&frame, "Full path to an x64 plugin or ZIP package");
         render(&mut app, pointer_button(field, true, Modifiers::NONE));
         render(&mut app, pointer_button(field, false, Modifiers::NONE));
         render(&mut app, vec![egui::Event::Text(plugin.display().to_string())]);
@@ -4336,6 +4336,95 @@ mod tests {
             let (_, clip) = painted_text(&frame, bounds).find(|(text, _)| text.galley.text() == label).unwrap();
             assert!(bounds.shrink(8.0).contains(at) && clip.contains(at), "{label} is clipped at {at:?}");
         }
+    }
+
+    #[test]
+    fn plugin_package_enter_browses_or_installs_and_rolls_back_until_saved() {
+        let files = tempfile::tempdir().unwrap();
+        let modules = tempfile::tempdir().unwrap();
+        let dll = crate::plugins::tests::build_fixture(modules.path());
+        let zip = files.path().join("Модуль.zip");
+        crate::plugins::write_package(&zip, &std::fs::read(dll).unwrap(), None);
+        let (mut app, ctx) = test_app(files.path(), ViewMode::Brief);
+        let other_settings = modules.path().join("wcx_ftp_settings.ini");
+        let original = b"[General]\r\nLastSelected=fixture\r\n";
+        std::fs::write(&other_settings, original).unwrap();
+        app.cfg.use_site_file(other_settings.clone()).unwrap();
+        ctx.all_styles_mut(|style| style.animation_time = 0.0);
+        let index = app.atab().index_of("Модуль.zip").unwrap();
+        let side = app.active;
+        app.atab_mut().set_cursor(index);
+        let frame = |app: &mut App, events| column_dialog_frame(app, &ctx, events);
+        let click = |app: &mut App, name: &str| {
+            let at = dialog_label(&frame(app, vec![]), name);
+            for pressed in [true, false] {
+                frame(app, pointer_button(at, pressed, egui::Modifiers::NONE));
+            }
+        };
+        let wait_for = |app: &mut App, condition: fn(&App) -> bool| {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(8);
+            while !condition(app) {
+                frame(app, vec![]);
+                assert!(std::time::Instant::now() < deadline);
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+        };
+        let prepared = |app: &App| matches!(&app.dialog,
+            Some(crate::dialogs::Dialog::Plugins(editor)) if editor.pending.len() == 1
+                && !editor.has_installation_prompt());
+        let module = |app: &App| match &app.dialog {
+            Some(crate::dialogs::Dialog::Plugins(editor)) => editor.pending[0].path.clone(),
+            _ => panic!("missing pending plugin"),
+        };
+
+        app.exec(&ctx, Cmd::Open);
+        assert!(popup_label_visible(&frame(&mut app, vec![]), "Install plugin package"));
+        assert!(!app.cfg.file.with_extension("plugins").exists());
+        click(&mut app, "Browse ZIP");
+        wait_for(&mut app, |app| matches!(app.atab().loc, crate::vfs::Location::Archive { .. })
+            && app.atab().loading.is_none());
+        assert!(app.cfg.plugins.is_empty());
+        app.go_parent(side);
+        wait_for(&mut app, |app| app.atab().index_of("Модуль.zip").is_some());
+        let index = app.atab().index_of("Модуль.zip").unwrap();
+        app.atab_mut().set_cursor(index);
+        app.exec(&ctx, Cmd::Open);
+        click(&mut app, "Prepare install");
+        wait_for(&mut app, prepared);
+        let discarded = module(&app);
+        assert!(discarded.is_file() && app.cfg.plugins.is_empty());
+        click(&mut app, "Cancel");
+        assert!(!discarded.exists());
+
+        app.exec(&ctx, Cmd::Open);
+        click(&mut app, "Prepare install");
+        wait_for(&mut app, prepared);
+        let installed = module(&app);
+        let blocked = app.cfg.file.with_file_name("blocked.ini");
+        let config = std::mem::replace(&mut app.cfg.file, blocked.clone());
+        std::fs::create_dir(&blocked).unwrap();
+        click(&mut app, "OK");
+        assert!(app.cfg.plugins.is_empty() && prepared(&app));
+        app.cfg.file = config;
+        click(&mut app, "OK");
+        assert_eq!(app.cfg.plugins[0].path, installed);
+        assert!(installed.exists());
+        assert_eq!(std::fs::read(other_settings).unwrap(), original);
+        assert_eq!(crate::config::Config::load(app.cfg.file.clone()).plugins, app.cfg.plugins);
+
+        app.cfg.plugins[0].archive_extension = "custom".into();
+        app.cfg.plugins[0].enabled = false;
+        app.exec(&ctx, Cmd::Open);
+        click(&mut app, "Prepare install");
+        wait_for(&mut app, prepared);
+        let upgraded = module(&app);
+        assert_ne!(installed, upgraded);
+        assert_eq!(app.cfg.plugins[0].path, installed);
+        click(&mut app, "OK");
+        assert_eq!(app.cfg.plugins[0].path, upgraded);
+        assert!(!app.cfg.plugins[0].enabled);
+        assert_eq!(app.cfg.plugins[0].archive_extension, "custom");
+        assert!(installed.is_file() && upgraded.is_file());
     }
 
     #[test]
@@ -5348,6 +5437,15 @@ mod tests {
             draw_frame(&mut app, &ctx, confirmation);
 
             assert!(app.dialog.is_none());
+            wait_for_job(&app.jobs[0], |progress| progress.confirmation.is_some());
+            draw_frame(&mut app, &ctx, vec![]);
+            let guard = draw_frame(&mut app, &ctx, vec![]);
+            dialog_label(&guard, "Permanently delete folder?");
+            assert!(path.join("one.txt").is_file());
+            let delete = dialog_label(&guard, "Delete");
+            for pressed in [true, false] {
+                draw_frame(&mut app, &ctx, pointer_button(delete, pressed, Modifiers::NONE));
+            }
             let job = &app.jobs[0];
             wait_for_job(job, |progress| progress.finished);
             let progress = job.progress();

@@ -856,31 +856,43 @@ impl OccupiedSpace {
 }
 
 pub fn occupied_space(paths: &[PathBuf], target: Option<&Path>, cancel: &std::sync::atomic::AtomicBool, ignored: &crate::ignore_list::IgnoreList) -> OccupiedSpace {
+    use std::os::windows::fs::MetadataExt;
+    use std::sync::atomic::Ordering;
+
     let target_unit = target.and_then(crate::win::cluster_size);
     let mut total = OccupiedSpace { source: Some(0), target: target_unit.map(|_| 0), ..Default::default() };
     let mut previous = None;
     let mut unit = None;
     for path in paths {
-        if cancel.load(std::sync::atomic::Ordering::Relaxed) {
+        if cancel.load(Ordering::Relaxed) {
+            total.incomplete = true;
             break;
         }
-        let Ok(meta) = path.metadata() else {
+        let Ok(meta) = path.symlink_metadata() else {
             total.incomplete = true;
             continue;
         };
-        let dir = if meta.is_dir() { path.as_path() } else { path.parent().unwrap_or(path) };
+        let attrs = meta.file_attributes();
+        let directory = attrs & ATTR_DIRECTORY != 0;
+        if (directory && attrs & ATTR_REPARSE != 0) || meta.file_type().is_symlink() {
+            total.dirs += u64::from(directory);
+            total.incomplete = true;
+            continue;
+        }
+        let dir = if directory { path.as_path() } else { path.parent().unwrap_or(path) };
         if previous != Some(dir) {
             unit = crate::win::cluster_size(dir);
             previous = Some(dir);
         }
-        if meta.is_dir() {
+        if directory {
             total.dirs += 1;
             let before = (total.source, total.target);
             match scan_dir_size(path, cancel, true, ignored, |size| total.add_allocation(size, unit, target_unit)) {
-                Ok((bytes, files, dirs)) => {
-                    total.bytes = total.bytes.saturating_add(bytes);
-                    total.files += files;
-                    total.dirs += dirs;
+                Ok(scan) => {
+                    total.bytes = total.bytes.saturating_add(scan.bytes);
+                    total.files += scan.files;
+                    total.dirs += scan.dirs;
+                    total.incomplete |= scan.skipped_link || cancel.load(Ordering::Relaxed);
                 }
                 Err(_) => {
                     // The logical totals also exclude this incomplete subtree.
@@ -899,14 +911,30 @@ pub fn occupied_space(paths: &[PathBuf], target: Option<&Path>, cancel: &std::sy
 
 /// Total size and counts of a directory tree; stops early when `cancel` is set.
 pub fn dir_size(dir: &Path, cancel: &std::sync::atomic::AtomicBool, ignored: &crate::ignore_list::IgnoreList) -> (u64, u64, u64) {
-    scan_dir_size(dir, cancel, false, ignored, |_| {}).unwrap_or_default()
+    let scan = scan_dir_size(dir, cancel, false, ignored, |_| {}).unwrap_or_default();
+    (scan.bytes, scan.files, scan.dirs)
 }
 
 pub fn directory_bytes(dir: &Path, cancel: &std::sync::atomic::AtomicBool, ignored: &crate::ignore_list::IgnoreList) -> std::io::Result<u64> {
-    scan_dir_size(dir, cancel, true, ignored, |_| {}).map(|(bytes, _, _)| bytes)
+    let scan = scan_dir_size(dir, cancel, true, ignored, |_| {})?;
+    if cancel.load(std::sync::atomic::Ordering::Relaxed) {
+        return Err(std::io::ErrorKind::Interrupted.into());
+    }
+    if scan.skipped_link {
+        return Err(std::io::Error::other("Incomplete size. The directory contains a link or mount point."));
+    }
+    Ok(scan.bytes)
 }
 
-fn scan_dir_size(dir: &Path, cancel: &std::sync::atomic::AtomicBool, strict: bool, ignored: &crate::ignore_list::IgnoreList, mut on_file: impl FnMut(u64)) -> std::io::Result<(u64, u64, u64)> {
+#[derive(Default)]
+struct DirectoryScan {
+    bytes: u64,
+    files: u64,
+    dirs: u64,
+    skipped_link: bool,
+}
+
+fn scan_dir_size(dir: &Path, cancel: &std::sync::atomic::AtomicBool, strict: bool, ignored: &crate::ignore_list::IgnoreList, mut on_file: impl FnMut(u64)) -> std::io::Result<DirectoryScan> {
     use std::os::windows::fs::MetadataExt;
     use std::sync::atomic::Ordering;
 
@@ -917,7 +945,7 @@ fn scan_dir_size(dir: &Path, cancel: &std::sync::atomic::AtomicBool, strict: boo
         }
     }
 
-    let (mut bytes, mut files, mut dirs) = (0u64, 0u64, 0u64);
+    let mut scan = DirectoryScan::default();
     let mut stack = vec![dir.to_path_buf()];
     while let Some(d) = stack.pop() {
         if cancel.load(Ordering::Relaxed) {
@@ -926,7 +954,7 @@ fn scan_dir_size(dir: &Path, cancel: &std::sync::atomic::AtomicBool, strict: boo
         let Some(rd) = read(std::fs::read_dir(&d), strict)? else { continue };
         for item in rd {
             if cancel.load(Ordering::Relaxed) {
-                return Ok((bytes, files, dirs));
+                return Ok(scan);
             }
             let Some(e) = read(item, strict)? else { continue };
             let Some(m) = read(e.metadata(), strict)? else { continue };
@@ -936,18 +964,22 @@ fn scan_dir_size(dir: &Path, cancel: &std::sync::atomic::AtomicBool, strict: boo
                 continue;
             }
             if is_dir {
-                dirs += 1;
+                scan.dirs += 1;
                 if attrs & ATTR_REPARSE == 0 {
                     stack.push(e.path());
+                } else {
+                    scan.skipped_link = true;
                 }
             } else if !strict || !m.file_type().is_symlink() {
-                files += 1;
-                bytes = bytes.saturating_add(m.file_size());
+                scan.files += 1;
+                scan.bytes = scan.bytes.saturating_add(m.file_size());
                 on_file(m.file_size());
+            } else {
+                scan.skipped_link = true;
             }
         }
     }
-    Ok((bytes, files, dirs))
+    Ok(scan)
 }
 
 /// Resolves user input (`..`, `\`, `d:`, relative names, env vars) against a base directory.
@@ -1294,6 +1326,57 @@ mod tests {
         space.add_allocation(1, None, Some(1024));
         assert_eq!(space.source, None);
         assert_eq!(space.target, Some(7168));
+    }
+
+    #[test]
+    fn occupied_space_marks_missing_cancelled_and_linked_subtrees_incomplete() {
+        use std::sync::atomic::AtomicBool;
+
+        let root = tempfile::tempdir().unwrap();
+        let data = root.path().join("tree");
+        let missing = root.path().join("missing");
+        std::fs::create_dir(&data).unwrap();
+        std::fs::write(data.join("entry.txt"), b"abc").unwrap();
+        let cancel = AtomicBool::new(false);
+        let ignored = crate::ignore_list::IgnoreList::default();
+        let result = occupied_space(&[data.clone(), missing], None, &cancel, &ignored);
+        assert!(result.incomplete);
+        assert_eq!((result.bytes, result.files), (3, 1));
+        let cancelled = AtomicBool::new(true);
+        assert!(occupied_space(std::slice::from_ref(&data), None, &cancelled, &ignored).incomplete);
+        assert_eq!(directory_bytes(&data, &cancelled, &ignored).unwrap_err().kind(), std::io::ErrorKind::Interrupted);
+
+        let loopback = data.join("cycle");
+        let output = std::process::Command::new("cmd.exe").args(["/C", "mklink", "/J"])
+            .arg(&loopback).arg(&data).output().unwrap();
+        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+        let result = occupied_space(std::slice::from_ref(&data), None, &cancel, &ignored);
+        assert!(result.incomplete);
+        assert_eq!((result.bytes, result.files), (3, 1));
+        assert!(directory_bytes(&data, &cancel, &ignored).is_err());
+        let link = occupied_space(&[loopback], None, &cancel, &ignored);
+        assert!(link.incomplete);
+        assert_eq!((link.bytes, link.files), (0, 0));
+    }
+
+    #[test]
+    #[ignore = "set MCOMMANDER_TEST_NTFS_MOUNT_FOLDER to a mounted Windows volume folder"]
+    fn occupied_space_reports_a_real_volume_mount_as_incomplete() {
+        use std::{os::windows::fs::MetadataExt, sync::atomic::AtomicBool};
+        use windows::Win32::Storage::FileSystem::GetVolumeNameForVolumeMountPointW;
+        use windows::core::PCWSTR;
+
+        let mount = PathBuf::from(std::env::var_os("MCOMMANDER_TEST_NTFS_MOUNT_FOLDER").unwrap());
+        let mount: PathBuf = mount.components().collect();
+        assert!(mount.is_absolute() && mount.parent().is_some());
+        let wide = crate::win::wide_path(&mount.join(""));
+        let mut guid = [0; 50];
+        unsafe { GetVolumeNameForVolumeMountPointW(PCWSTR(wide.as_ptr()), &mut guid).unwrap() };
+        assert_ne!(guid[0], 0);
+        assert_ne!(mount.symlink_metadata().unwrap().file_attributes() & ATTR_REPARSE, 0);
+        let result = occupied_space(&[mount], None, &AtomicBool::new(false), &Default::default());
+        assert!(result.incomplete);
+        assert_eq!((result.bytes, result.files), (0, 0));
     }
 
     #[test]

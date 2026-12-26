@@ -1714,7 +1714,7 @@ pub fn draw(app: &mut App, ctx: &Context) {
                     }
                     Some(space) => {
                         if space.incomplete {
-                            ui.colored_label(pal.error, "Incomplete result. Some items could not be read.");
+                            ui.colored_label(pal.error, "Incomplete result. Some items could not be read or were skipped.");
                         }
                         egui::Grid::new("occ").num_columns(2).spacing([16.0, 4.0]).show(ui, |ui| {
                             ui.label("Total size:");
@@ -1734,7 +1734,8 @@ pub fn draw(app: &mut App, ctx: &Context) {
                         });
                     }
                 }
-                buttons(ui, &["OK"], Some(0)).is_some()
+                let action = if result.is_some() { "OK" } else { "Cancel" };
+                buttons(ui, &[action], Some(0)).is_some()
             });
             if r || esc {
                 app.size_cancel.store(true, std::sync::atomic::Ordering::Relaxed);
@@ -1789,40 +1790,63 @@ pub fn draw(app: &mut App, ctx: &Context) {
         }
         Dialog::Plugins(editor) => {
             let width = (ctx.content_rect().width() - 40.0).clamp(236.0, 744.0);
-            let (r, esc) = modal_layout(ctx, "dlg-plugins", "Plugins", &pal, width, |ui| {
+            let package_prompt = editor.has_installation_prompt();
+            let title = if package_prompt { "Install plugin package" } else { "Plugins" };
+            let mut browse = None;
+            let (r, esc) = modal_layout(ctx, "dlg-plugins", title, &pal, width, |ui| {
+                if package_prompt {
+                    browse = editor.draw_package(ui, &pal, &app.cfg.file);
+                    return None;
+                }
                 let height = (ui.available_height() - action_footer_height(ui)).max(0.0);
                 scroll_panel(ui, &pal, "plugin-settings", height, |ui| {
                     editor.draw(ui, &pal, &app.ignored, &app.wfx, &app.cfg.file);
                 });
                 buttons(ui, &["OK", "Cancel"], Some(0))
             });
-            match (r, esc) {
-                (Some(0), false) => {
-                    let filesystem_plugins = |plugins: &[crate::plugins::Plugin]| plugins.iter()
-                        .filter(|plugin| plugin.kind == crate::plugins::Kind::FileSystem && plugin.enabled)
-                        .map(|plugin| plugin.path.clone()).collect::<Vec<_>>();
-                    let refresh_network = filesystem_plugins(&app.cfg.plugins) != filesystem_plugins(&editor.pending);
-                    app.cfg.plugins = std::mem::take(&mut editor.pending);
-        app.thumbs.set_plugins(&app.cfg.plugins, &app.cfg.file);
-                    app.zips.set_packers(crate::plugins::packer::Packers::new(&app.cfg.plugins, &app.cfg.file));
-                    crate::associations::refresh_presets(&mut app.cfg.associations, &app.cfg.search_presets, &app.cfg.plugins);
-                    crate::file_colors::refresh(&mut app.cfg.file_colors, &app.cfg.search_presets, &app.cfg.plugins);
-                    app.rule_cache = Default::default();
-                    app.preview = None;
-                    app.panel_preview.reset();
-                    for viewer in &mut app.viewers {
-                        viewer.set_plugins(&app.cfg.plugins, &app.cfg.file);
+            if let Some((side, archive)) = browse {
+                app.go(side, crate::vfs::Location::Archive { archive, inner: String::new() }, None);
+                false
+            } else if package_prompt {
+                if esc { editor.cancel_installation(); }
+                true
+            } else {
+                match (r, esc) {
+                    (Some(0), false) => {
+                        let already_saved = match editor.save_package_changes(&app.cfg) {
+                            Ok(saved) => saved,
+                            Err(error) => {
+                                editor.show_save_error(error);
+                                app.dialog = Some(dialog);
+                                return;
+                            }
+                        };
+                        let filesystem_plugins = |plugins: &[crate::plugins::Plugin]| plugins.iter()
+                            .filter(|plugin| plugin.kind == crate::plugins::Kind::FileSystem && plugin.enabled)
+                            .map(|plugin| plugin.path.clone()).collect::<Vec<_>>();
+                        let refresh_network = filesystem_plugins(&app.cfg.plugins) != filesystem_plugins(&editor.pending);
+                        app.cfg.plugins = std::mem::take(&mut editor.pending);
+                        app.thumbs.set_plugins(&app.cfg.plugins, &app.cfg.file);
+                        app.zips.set_packers(crate::plugins::packer::Packers::new(&app.cfg.plugins, &app.cfg.file));
+                        crate::associations::refresh_presets(&mut app.cfg.associations, &app.cfg.search_presets, &app.cfg.plugins);
+                        crate::file_colors::refresh(&mut app.cfg.file_colors, &app.cfg.search_presets, &app.cfg.plugins);
+                        app.rule_cache = Default::default();
+                        app.preview = None;
+                        app.panel_preview.reset();
+                        for viewer in &mut app.viewers {
+                            viewer.set_plugins(&app.cfg.plugins, &app.cfg.file);
+                        }
+                        app.content_cache = Default::default();
+                        if let Some(search) = &app.search {
+                            search.replace_plugins(app.cfg.plugins.clone());
+                        }
+                        if refresh_network { app.refresh_network_plugins(); }
+                        if !already_saved { app.save_config(); }
+                        false
                     }
-                    app.content_cache = Default::default();
-                    if let Some(search) = &app.search {
-                        search.replace_plugins(app.cfg.plugins.clone());
-                    }
-                    if refresh_network { app.refresh_network_plugins(); }
-                    app.save_config();
-                    false
+                    (Some(_), _) | (_, true) => false,
+                    _ => true,
                 }
-                (Some(_), _) | (_, true) => false,
-                _ => true,
             }
         }
         Dialog::CustomColumns(editor) => {
@@ -2882,6 +2906,9 @@ fn options_fields(ui: &mut Ui, cfg: &mut Config, font_error: &mut Option<String>
             egui::CollapsingHeader::new("Mouse, transfer and sound").show(ui, |ui| {
                 ui.checkbox(&mut cfg.single_click_open, "Open files and folders with a single click");
                 ui.checkbox(&mut cfg.confirm_drag_transfer, "Confirm drag-and-drop transfers");
+                ui.checkbox(&mut cfg.confirm_protected_overwrite, "Confirm overwriting read-only, hidden or system files");
+                ui.checkbox(&mut cfg.confirm_protected_delete, "Confirm deleting read-only, hidden or system items");
+                ui.checkbox(&mut cfg.confirm_nonempty_delete, "Confirm deleting non-empty folders");
                 ui.checkbox(&mut cfg.preserve_folder_times, "Preserve folder modification times");
                 ui.checkbox(&mut cfg.unbuffered_large_copy, "Bypass the Windows file cache for copies of 64 MiB or more");
                 let sound = ui.label("Operation sound");
@@ -3053,6 +3080,28 @@ fn draw_job(app: &mut App, ctx: &Context) {
                 ui.label("Waiting for Windows...");
             });
         });
+        return;
+    }
+    if let Some((change, path)) = &p.confirmation {
+        use crate::ops::Change;
+        let (title, message, action) = match change {
+            Change::Replace => ("Replace protected file?", "The destination is read-only, hidden or a system file.", "Replace"),
+            Change::Delete { recycle: true, nonempty: true } => ("Move folder to the Recycle Bin?", "The entire folder and its contents will be moved.", "Move"),
+            Change::Delete { recycle: true, nonempty: false } => ("Move protected item to the Recycle Bin?", "This item is read-only, hidden or a system item.", "Move"),
+            Change::Delete { recycle: false, nonempty: true } => ("Permanently delete folder?", "The entire folder and its contents will be deleted.", "Delete"),
+            Change::Delete { recycle: false, nonempty: false } => ("Permanently delete protected item?", "This item is read-only, hidden or a system item.", "Delete"),
+        };
+        let (choice, esc) = modal(ctx, "dlg-confirm-file-change", title, &pal, 500.0, |ui| {
+            ui.label(message);
+            ui.add(egui::Label::new(path).wrap());
+            buttons(ui, &[action, "Skip", "Cancel"], Some(1))
+        });
+        match (choice, esc) {
+            (_, true) | (Some(2), false) => app.jobs[idx].cancel(),
+            (Some(0), false) => app.jobs[idx].decide(Decision::ConfirmChange { change: *change, path: path.clone() }),
+            (Some(1), false) => app.jobs[idx].decide(Decision::Skip),
+            _ => {}
+        }
         return;
     }
     if let Some(c) = &p.conflict {
