@@ -15,6 +15,7 @@ mod form;
 mod scope;
 mod results;
 pub use results::read_provider_results;
+pub(crate) use results::read_wfx_results;
 use crate::vfs::{ListOptions, Location};
 use criteria::Limits;
 pub use criteria::{Criteria, Preset};
@@ -41,6 +42,7 @@ pub enum SearchAction {
 
 #[derive(Clone, Debug, Default)]
 pub struct Query {
+    pub(crate) packers: std::sync::Arc<crate::plugins::packer::Packers>,
     pub mask: MaskSet,
     pub name_regex: Option<fancy_regex::Regex>,
     pub text: Option<String>,
@@ -231,6 +233,7 @@ impl SearchHandle {
         let mut w = SearchWindow::new(start, cfg.search_history.clone(), pal.clone());
         w.selected_paths = selected;
         w.presets = cfg.search_presets.clone();
+        w.config_file=cfg.file.clone();
         w.plugins = cfg.plugins.clone();
         w.everything_instance.clone_from(&cfg.everything_instance);
         SearchHandle { id: w.id, state: Arc::new(Mutex::new(w)) }
@@ -247,6 +250,10 @@ impl SearchHandle {
     pub fn replace_history(&self, ctx: &egui::Context, history: Vec<String>) {
         self.state.lock().unwrap().history = history;
         ctx.request_repaint_of(self.id);
+    }
+
+    pub(crate) fn set_wfx(&self, runtime: crate::plugins::filesystem::Runtime, prompt:crate::plugins::filesystem::Prompt, ignore:Arc<crate::ignore_list::IgnoreList>){
+        self.state.lock().unwrap().wfx=Some((runtime,prompt,ignore));
     }
 
     pub(crate) fn replace_plugins(&self, plugins: Vec<crate::plugins::Plugin>) {
@@ -324,6 +331,8 @@ pub struct SearchWindow {
     selected_paths: Vec<PathBuf>,
     only_selected: bool,
     presets: Vec<Preset>,
+    wfx:Option<(crate::plugins::filesystem::Runtime,crate::plugins::filesystem::Prompt,Arc<crate::ignore_list::IgnoreList>)>,
+    config_file:PathBuf,
     plugins: Vec<crate::plugins::Plugin>,
     content_fields: Option<ContentFields>,
     loading_content_fields: Option<Receiver<ContentFields>>,
@@ -357,6 +366,8 @@ impl SearchWindow {
             selected_paths: Vec::new(),
             only_selected: false,
             presets: Vec::new(),
+            wfx:None,
+            config_file:crate::config::default_config_path(),
             plugins: Vec::new(),
             content_fields: None,
             loading_content_fields: None,
@@ -454,6 +465,9 @@ impl SearchWindow {
             Err(error) => { self.status = error; return; }
         };
         let archive_search = self.criteria.search_archives && query.everything.is_none() && file_system;
+        if archive_search || matches!(location, Location::Archive{..}) {
+            query.packers=std::sync::Arc::new(crate::plugins::packer::Packers::new(&self.plugins,&self.config_file));
+        }
         let office_search = self.criteria.office_xml && query.everything.is_none() && file_system && query.text.is_some();
         if duplicate_rules != 0 && archive_search {
             self.status = "Turn off Search archives before finding duplicate files.".into();
@@ -525,15 +539,24 @@ impl SearchWindow {
         let archive_errors = Arc::new(AtomicU64::new(0));
         let found_members = archive_hits.clone();
         let failed_members = archive_errors.clone();
+        let plugin=if let Location::Wfx{module,..}=&location{
+            let plugin=self.plugins.iter().find(|p|p.enabled && p.kind==crate::plugins::Kind::FileSystem && p.path==**module);
+            let Some((plugin,context))=plugin.cloned().zip(self.wfx.clone()) else {
+                self.status="The WFX plugin is disabled or removed.".into();
+                return;
+            };
+            Some((plugin,context,self.config_file.clone()))
+        }else{None};
         std::thread::spawn(move || {
-            let emit = |batch| {
+            let repaint=ctx2.clone();
+            let emit = move |batch| {
                 let _ = tx.send(batch);
-                ctx2.request_repaint_of(id);
+                repaint.request_repaint_of(id);
             };
             let result = if archive_search || office_search {
                 let mut candidates = Vec::new();
                 let result = walk_search(&roots, &query, &c2, &s2, office_search, |path| {
-                    if archive_search && crate::archive::is_archive_name(&path.to_string_lossy()) {
+                    if archive_search && (crate::archive::is_archive_name(&path.to_string_lossy()) || query.packers.handles(path)) {
                         candidates.push(path.to_owned());
                     }
                 }, emit);
@@ -545,11 +568,16 @@ impl SearchWindow {
                     ctx2.request_repaint_of(id);
                 }
                 result
+            } else if let Some((plugin,(runtime,prompt,ignore),config))=plugin {
+                let name=plugin.name().to_owned();
+                runtime.run_cancellable(plugin,config,Some(prompt),Some(c2.clone()),move |session|{
+                    Ok(scope::run(&location,&roots,&query,&c2,&s2,Some((session,&name,&ignore)),emit))
+                }).unwrap_or_else(|e|Err(e.to_string()))
             } else if duplicate_rules == 0 {
-                scope::run(&location, &roots, &query, &c2, &s2, emit)
+                scope::run(&location, &roots, &query, &c2, &s2, None, emit)
             } else {
                 let mut candidates = Vec::new();
-                scope::run(&location, &roots, &query, &c2, &s2, |batch| candidates.extend(batch)).and_then(|_| {
+                scope::run(&location, &roots, &query, &c2, &s2, None, |batch| candidates.extend(batch)).and_then(|_| {
                     let groups = duplicates::groups(candidates, duplicate_rules, &c2).map_err(|e| e.to_string())?;
                     *grouped.lock().unwrap() = Some(groups);
                     Ok(())
@@ -800,7 +828,7 @@ impl SearchWindow {
     }
 
     fn virtual_folder(&self) -> bool {
-        matches!(self.location, Location::Remote { .. } | Location::Archive { .. })
+        matches!(self.location, Location::Remote { .. } | Location::Archive { .. } | Location::Wfx { .. })
     }
 
     fn result_location(&self) -> Location {
@@ -849,6 +877,7 @@ impl SearchWindow {
         } else { match &self.location {
             Location::Archive { archive, .. } => Location::Archive { archive: archive.clone(), inner: path.to_string_lossy().into_owned() },
             Location::Remote { conn, .. } => Location::Remote { conn: conn.clone(), path: path.to_string_lossy().into_owned() },
+            Location::Wfx {module,title,..}=>Location::Wfx{module:module.clone(),title:title.clone(),dir:path.to_string_lossy().into_owned()},
             _ => Location::Fs(path.clone()),
         }};
         entry.parent().map_or(SearchAction::None, |(dir, name)| SearchAction::GoTo(dir, name, new_tab))
@@ -1498,7 +1527,7 @@ mod tests {
         let file = dir.path().join("Имя файла.txt");
         std::fs::write(&file, "").unwrap();
         std::fs::write(dir.path().join("other.bin"), "").unwrap();
-        let plugin = Plugin { path: build_fixture(bin.path()), kind: Kind::Content, enabled: true };
+        let plugin = Plugin::new(build_fixture(bin.path()), Kind::Content, true);
         let criteria = Criteria { pattern: "*.txt".into(), content_rules: vec![
             ContentRule { field: "[=fixture.Label.long]".into(), op: Comparison::Contains, value: "пример".into() },
             ContentRule { field: "[=fixture.Label.long]".into(), op: Comparison::Regex, value: "^never matches$".into() },
@@ -1544,7 +1573,7 @@ mod tests {
         std::fs::write(&file, vec![0; 1536]).unwrap();
         std::fs::write(dir.path().join("short.txt"), b"short").unwrap();
         let mut search = SearchWindow::new(Location::fs(dir.path()), Vec::new(), Palette::light());
-        search.plugins.push(Plugin { path: build_fixture(bin.path()), kind: Kind::Content, enabled: true });
+        search.plugins.push(Plugin::new(build_fixture(bin.path()), Kind::Content, true));
         search.criteria.content_rules = vec![
             ContentRule { field: "[=tc.size.kbytes]".into(), op: Comparison::GreaterEqual, value: "1.5".into() },
             ContentRule { field: "[=fixture.Label.long]".into(), op: Comparison::Contains, value: "пример".into() },

@@ -1,5 +1,6 @@
 //! Directory listing and operations through the Unicode WFX interface.
 mod session;
+mod metadata;
 mod windows_ui;
 mod sftp_profiles;
 mod transfer;
@@ -112,6 +113,29 @@ fn list(plugin: &Plugin, dir: &str, ignore: &IgnoreList) -> io::Result<Vec<FileE
     list_session(&session, plugin.name(), dir, ignore)
 }
 
+pub(crate) fn walk(
+    session: &Session, plugin: &str, root:&str, ignore:&IgnoreList, op:i32,
+    cancel:&std::sync::atomic::AtomicBool,
+    mut visit:impl FnMut(&FileEntry, &str,usize)->io::Result<bool>,
+)->io::Result<()> {
+    let _status=session.status(root,op);
+    let mut stack=vec![(root.to_owned(),0usize)];
+    while let Some((dir,depth))=stack.pop(){
+        if cancel.load(std::sync::atomic::Ordering::Relaxed){return Err(io::ErrorKind::Interrupted.into());}
+        if depth>=256{return Err(io::Error::other("WFX directory nesting limit reached."));}
+        for e in list_session(session,plugin,&dir,ignore)? {
+            if cancel.load(std::sync::atomic::Ordering::Relaxed){return Err(io::ErrorKind::Interrupted.into());}
+            if e.is_link(){continue;}
+            let mut path=format!("{dir}{}",e.name);
+            if visit(&e,&path,depth)? && e.is_dir {
+                path.push('\\');
+                stack.push((path,depth+1));
+            }
+        }
+    }
+    Ok(())
+}
+
 pub(crate) fn list_session(session: &Session, plugin: &str, dir: &str, ignore: &IgnoreList) -> io::Result<Vec<FileEntry>> {
     if ignore.hides_plugin(plugin, dir, true) {
         return Err(io::ErrorKind::PermissionDenied.into());
@@ -150,6 +174,7 @@ pub(crate) fn list_session(session: &Session, plugin: &str, dir: &str, ignore: &
             });
         }
         data = WIN32_FIND_DATAW::default();
+        if cancelled() { return Err(io::ErrorKind::Interrupted.into()); }
         if unsafe { next(handle, &mut data) } == 0 { return Ok(entries); }
     }
     Err(io::Error::other("Too many entries in the WFX directory."))

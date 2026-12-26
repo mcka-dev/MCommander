@@ -170,6 +170,10 @@ pub fn read_credential(target: &str) -> Option<String> {
     unsafe {
         CredReadW(windows::core::PCWSTR(target_w.as_ptr()), CRED_TYPE_GENERIC, None, &mut ptr).ok()?;
         let cred = &*ptr;
+        if cred.CredentialBlob.is_null() || cred.CredentialBlobSize%2!=0 {
+            CredFree(ptr as *const core::ffi::c_void);
+            return None;
+        }
         let bytes = std::slice::from_raw_parts(cred.CredentialBlob, cred.CredentialBlobSize as usize);
         let units: Vec<u16> = bytes.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
         let secret = String::from_utf16_lossy(&units);

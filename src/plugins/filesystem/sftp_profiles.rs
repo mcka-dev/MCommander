@@ -164,11 +164,7 @@ mod tests {
         let mut cfg = Config {
             file: mc.path().join("mcommander.ini"),
             imported_from: Some(tc.path().join("wincmd.ini").display().to_string()),
-            plugins: vec![Plugin {
-                path: mc.path().join("SFTPplug.wfx64"),
-                kind: Kind::FileSystem,
-                enabled: false,
-            }],
+            plugins: vec![Plugin::new(mc.path().join("SFTPplug.wfx64"), Kind::FileSystem, false)],
             ..Default::default()
         };
         assert_eq!(import_connections(&mut cfg)?, 0);

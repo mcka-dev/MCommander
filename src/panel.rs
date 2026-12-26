@@ -60,9 +60,17 @@ impl FileFilter {
 #[derive(Default)]
 pub struct ArchiveCache {
     map: HashMap<PathBuf, (Option<SystemTime>, Arc<ArchiveIndex>)>,
+    pub(crate) packers: crate::plugins::packer::Packers,
 }
 
 impl ArchiveCache {
+    pub(crate) fn set_packers(&mut self, packers: crate::plugins::packer::Packers) {
+        if self.packers != packers {
+            self.packers = packers;
+            self.map.clear();
+        }
+    }
+
     pub(crate) fn forget(&mut self, path: &std::path::Path) {
         self.map.remove(path);
     }
@@ -74,7 +82,7 @@ impl ArchiveCache {
                 return Ok(idx.clone());
             }
         }
-        let idx = Arc::new(ArchiveIndex::open(path).map_err(|e| format!("{}: {e}", path.display()))?);
+        let idx = Arc::new(self.packers.open(path, None).map_err(|e| format!("{}: {e}", path.display()))?);
         self.map.insert(path.to_path_buf(), (mtime, idx.clone()));
         Ok(idx)
     }
@@ -296,6 +304,7 @@ fn network_rows<'a>(host: Option<&str>, paths: impl IntoIterator<Item = (&'a str
 }
 
 pub struct Tab {
+    pub(crate) plugin_sort:Option<crate::plugins::content::sort::SortJob>,
     /// Stable identity, used to route results of background listings.
     pub id: u64,
     /// Location being read in the background (slow drives, servers); the
@@ -353,6 +362,7 @@ impl Tab {
             id: NEXT_TAB_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             loading: None,
             listing_generation: 0,
+            plugin_sort:None,
             history: vec![loc.clone()],
             loc,
             entries: Vec::new(),
@@ -431,7 +441,7 @@ impl Tab {
                 let idx = zips.get(archive)?;
                 Ok((vfs::list_archive(&idx, inner), Some(idx)))
             }
-            Location::Results { items, origin: Some(origin), .. } => crate::search::read_provider_results(origin, items, opts),
+            Location::Results { items, origin: Some(origin), .. } => crate::search::read_provider_results(origin, items, opts,&zips.packers),
             Location::Results { items, origin: None, .. } => Ok((vfs::list_results(items), None)),
             Location::Shell { .. } => read_shell(loc, opts),
             Location::Network(host) => read_network(host.as_deref(), &[]),
@@ -474,11 +484,13 @@ impl Tab {
         if let Some(previous) = previous {
             entries.sort_by_cached_key(|entry| previous.get(&key_of(entry)).copied().unwrap_or(usize::MAX));
         }
+        self.plugin_sort=None;
         self.entries = entries;
         self.partition_search();
     }
 
     fn partition_search(&mut self) {
+        self.plugin_sort=None;
         self.search_hidden.clear();
         if self.search_text.is_empty() && !self.only_selected && self.comparison_hidden.is_none() {
             return;
@@ -746,6 +758,7 @@ impl Tab {
 
     /// Re-sorts / re-filters without touching the disk.
     pub fn resort(&mut self) {
+        self.plugin_sort=None;
         let cursor_key = self.cursor_entry().map(key_of);
         self.restore_search_rows();
         vfs::sort_with_secondary(&mut self.entries, self.sort, &self.secondary, self.directory_sort);

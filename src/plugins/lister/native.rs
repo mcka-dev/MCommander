@@ -1,6 +1,46 @@
 use super::Input;
 use crate::plugins::Module;
 use std::cell::RefCell;
+use std::sync::Mutex;
+use windows::Win32::Foundation::RECT;
+
+type Notify = unsafe extern "system" fn(HWND, u32, WPARAM, LPARAM) -> i32;
+type Command = unsafe extern "system" fn(HWND, i32, i32) -> i32;
+type Search = unsafe extern "system" fn(HWND, *mut u16, i32) -> i32;
+type Dialog = unsafe extern "system" fn(HWND, i32) -> i32;
+type Print = unsafe extern "system" fn(HWND, *mut u16, *mut u16, i32, *mut RECT) -> i32;
+
+#[derive(Default)]
+pub(crate) struct Updates {
+    pub percent: Option<u16>,
+    pub font: Option<u16>,
+    pub wrap: Option<bool>,
+    pub fit: Option<u16>,
+    pub center: Option<bool>,
+    pub next: bool,
+    pub focus: bool,
+    context: Option<(egui::Context, egui::ViewportId)>,
+}
+
+impl Updates {
+    fn receive(&mut self, w: usize) -> bool {
+        let value = w as u16;
+        match (w >> 16) as u16 {
+            0xfffe if value <= 100 => self.percent = Some(value),
+            0xfffd => self.font = Some(value),
+            0xfffc => self.wrap = Some(value != 0),
+            0xfffb => self.fit = Some(value),
+            0xfffa if value == 0 => self.next = true,
+            0xfff9 => self.center = Some(value != 0),
+            0xfff8 => self.focus = true,
+            _ => return false,
+        }
+        if let Some((ctx, viewport)) = &self.context {
+            ctx.request_repaint_of(*viewport);
+        }
+        true
+    }
+}
 use std::io;
 use std::os::windows::ffi::OsStrExt;
 use std::path::Path;
@@ -23,7 +63,6 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{PCSTR, PCWSTR, w};
 
 const ID: usize = 0x574c58;
-const FIT_TO_WINDOW: i32 = 2;
 const FORCE_SHOW: i32 = 16;
 type LoadW = unsafe extern "system" fn(HWND, *mut u16, i32) -> HWND;
 type LoadA = unsafe extern "system" fn(HWND, *mut u8, i32) -> HWND;
@@ -33,13 +72,20 @@ struct Live {
     child: HWND,
     close: CloseWindow,
     _module: Module,
+    notify: Option<Notify>,
+    updates: Arc<Mutex<Updates>>,
     alive: Arc<AtomicBool>,
 }
 
-pub(super) struct Host {
+pub(crate) struct Host {
     hwnd: usize,
     child: usize,
     thread: u32,
+    updates: Arc<Mutex<Updates>>,
+    command: Option<Command>,
+    dialog: Option<Dialog>,
+    search: Option<Search>,
+    print: Option<Print>,
     previous: [i32; 4],
     popup_clip: Option<PopupClip>,
     visible: bool,
@@ -75,9 +121,30 @@ impl Host {
         config: &Path,
         force: bool,
         quick: bool,
+        params: i32,
     ) -> io::Result<Self> {
-        let close: CloseWindow =
-            unsafe { std::mem::transmute(module.symbol(b"ListCloseWindow\0").unwrap()) };
+        unsafe extern "system" fn destroy(child: HWND) {
+            let _ = unsafe { DestroyWindow(child) };
+        }
+        let close = module
+            .symbol(b"ListCloseWindow\0")
+            .map(|symbol| unsafe { std::mem::transmute::<_, CloseWindow>(symbol) })
+            .unwrap_or(destroy);
+        let command = module
+            .symbol(b"ListSendCommand\0")
+            .map(|f| unsafe { std::mem::transmute::<_, Command>(f) });
+        let dialog = module
+            .symbol(b"ListSearchDialog\0")
+            .map(|f| unsafe { std::mem::transmute::<_, Dialog>(f) });
+        let search = module
+            .symbol(b"ListSearchTextW\0")
+            .map(|f| unsafe { std::mem::transmute::<_, Search>(f) });
+        let print = module
+            .symbol(b"ListPrintW\0")
+            .map(|f| unsafe { std::mem::transmute::<_, Print>(f) });
+        let notify = module
+            .symbol(b"ListNotificationReceived\0")
+            .map(|f| unsafe { std::mem::transmute::<_, Notify>(f) });
         let [x, y, width, height] = bounds;
         if width <= 0 || height <= 0 {
             return Err(io::ErrorKind::InvalidInput.into());
@@ -103,13 +170,20 @@ impl Host {
         let focus = quick
             .then(|| unsafe { GetFocus() })
             .filter(|window| !window.0.is_null());
-        let flags = FIT_TO_WINDOW | if force { FORCE_SHOW } else { 0 };
-        set_defaults(&module, config);
+        let flags = params | if force { FORCE_SHOW } else { 0 };
+        module.set_defaults(b"ListSetDefaultParams\0", config, 13);
+        let updates = Arc::<Mutex<Updates>>::default();
+        if !unsafe {
+            SetWindowSubclass(parent, Some(loading_proc), ID, Arc::as_ptr(&updates) as usize).as_bool()
+        } {
+            let _ = unsafe { DestroyWindow(parent) };
+            return Err(io::Error::last_os_error());
+        }
         let child = if let Some(symbol) = module.symbol(b"ListLoadW\0") {
             let load: LoadW = unsafe { std::mem::transmute(symbol) };
             unsafe { load(parent, path.as_mut_ptr(), flags) }
-        } else if let Some(mut ansi) = ansi(&path) {
-            let load: LoadA = unsafe { std::mem::transmute(module.symbol(b"ListLoad\0").unwrap()) };
+        } else if let (Some(symbol), Some(mut ansi)) = (module.symbol(b"ListLoad\0"), ansi(&path)) {
+            let load: LoadA = unsafe { std::mem::transmute(symbol) };
             unsafe { load(parent, ansi.as_mut_ptr(), flags) }
         } else {
             let _ = unsafe { DestroyWindow(parent) };
@@ -117,15 +191,16 @@ impl Host {
                 "The ANSI-only plugin cannot read this Unicode path.",
             ));
         };
+        unsafe {
+            let _ = RemoveWindowSubclass(parent, Some(loading_proc), ID);
+        }
         if let Some(window) = focus {
             unsafe {
                 let _ = SetFocus(Some(window));
             }
         }
         if child.0.is_null() || !unsafe { IsChild(parent, child).as_bool() } {
-            if !child.0.is_null() {
-                unsafe { close(child) };
-            }
+            // Never destroy a foreign HWND returned by a broken plugin.
             let _ = unsafe { DestroyWindow(parent) };
             return Err(io::Error::other("The plugin could not display this file."));
         }
@@ -134,10 +209,11 @@ impl Host {
             child,
             close,
             _module: module,
+            notify,
+            updates: updates.clone(),
             alive: alive.clone(),
         }));
-        if !unsafe { SetWindowSubclass(parent, Some(container_proc), ID, data as usize).as_bool() }
-        {
+        if !unsafe { SetWindowSubclass(parent, Some(container_proc), ID, data as usize).as_bool() } {
             let state = unsafe { Box::from_raw(data) };
             unsafe {
                 close(state.child);
@@ -149,6 +225,11 @@ impl Host {
         Ok(Self {
             hwnd: parent.0 as usize,
             child: child.0 as usize,
+            command,
+            dialog,
+            search,
+            print,
+            updates,
             thread: unsafe { GetCurrentThreadId() },
             previous: [0; 4],
             popup_clip: None,
@@ -159,6 +240,92 @@ impl Host {
 
     pub fn alive(&self) -> bool {
         self.alive.load(Relaxed)
+    }
+
+    fn ready(&self) -> bool {
+        self.alive() && self.thread == unsafe { GetCurrentThreadId() }
+    }
+
+    pub fn command(&self, op: i32, param: i32) -> bool {
+        self.ready()
+            && self
+                .command
+                .is_some_and(|f| unsafe { f(hwnd(self.child), op, param) == 0 })
+    }
+
+    pub fn search(&self, text: &str, flags: i32) -> bool {
+        if text.contains('\0') {
+            return false;
+        }
+        self.ready()
+            && self.search.is_some_and(|f| {
+                let mut query: Vec<_> = text.encode_utf16().chain([0]).collect();
+                unsafe { f(hwnd(self.child), query.as_mut_ptr(), flags) == 0 }
+            })
+    }
+
+    pub fn dialog(&self, next: bool) -> bool {
+        self.ready()
+            && self
+                .dialog
+                .is_some_and(|f| unsafe { f(hwnd(self.child), next as i32) == 0 })
+    }
+
+    pub fn print(&self, path: &Path) -> bool {
+        self.ready()
+            && self.print.is_some_and(|f| {
+                let mut name = crate::win::wide_path(path);
+                let mut margins = RECT {
+                    left: 100,
+                    top: 100,
+                    right: 100,
+                    bottom: 100,
+                };
+                unsafe {
+                    f(
+                        hwnd(self.child),
+                        name.as_mut_ptr(),
+                        std::ptr::null_mut(),
+                        0,
+                        &mut margins,
+                    ) == 0
+                }
+            })
+    }
+
+    pub fn take_updates(&self) -> Updates {
+        let mut state = self.updates.lock().unwrap();
+        let context = state.context.take();
+        std::mem::replace(
+            &mut *state,
+            Updates {
+                context,
+                ..Default::default()
+            },
+        )
+    }
+
+    pub fn next(&self, module: &Module, path: &Path, params: i32) -> bool {
+        if !self.alive() || self.thread != unsafe { GetCurrentThreadId() } {
+            return false;
+        }
+        let parent = hwnd(self.hwnd);
+        let child = hwnd(self.child);
+        let mut path = crate::win::wide_path(path);
+        let rc = if let Some(symbol) = module.symbol(b"ListLoadNextW\0") {
+            let next: unsafe extern "system" fn(HWND, HWND, *mut u16, i32) -> i32 =
+                unsafe { std::mem::transmute(symbol) };
+            unsafe { next(parent, child, path.as_mut_ptr(), params) }
+        } else if let Some(symbol) = module.symbol(b"ListLoadNext\0")
+            && let Some(mut path) = ansi(&path)
+        {
+            let next: unsafe extern "system" fn(HWND, HWND, *mut u8, i32) -> i32 =
+                unsafe { std::mem::transmute(symbol) };
+            unsafe { next(parent, child, path.as_mut_ptr(), params) }
+        } else {
+            return false;
+        };
+        rc == 0 && self.alive() && unsafe { IsChild(parent, child).as_bool() }
     }
 
     pub fn layout(&mut self, area: [i32; 4], ctx: &egui::Context, popup: Option<egui::Rect>) {
@@ -177,6 +344,11 @@ impl Host {
             }
             self.previous = area;
         }
+        self.updates
+            .lock()
+            .unwrap()
+            .context
+            .get_or_insert_with(|| (ctx.clone(), ctx.viewport_id()));
         self.update_target(|target| {
             target.popup_open = popup.is_some();
             if target.context.is_none() {
@@ -297,6 +469,25 @@ impl Drop for Host {
     }
 }
 
+unsafe extern "system" fn loading_proc(
+    window: HWND,
+    message: u32,
+    w: WPARAM,
+    l: LPARAM,
+    _: usize,
+    data: usize,
+) -> LRESULT {
+    if message == WM_COMMAND
+        && unsafe { &*(data as *const Mutex<Updates>) }
+            .lock()
+            .unwrap()
+            .receive(w.0)
+    {
+        return LRESULT(0);
+    }
+    unsafe { DefSubclassProc(window, message, w, l) }
+}
+
 unsafe extern "system" fn container_proc(
     window: HWND,
     message: u32,
@@ -306,11 +497,26 @@ unsafe extern "system" fn container_proc(
     data: usize,
 ) -> LRESULT {
     unsafe {
-        if message == WM_DESTROY {
+        if matches!(message, WM_COMMAND | WM_DRAWITEM | WM_MEASUREITEM | WM_NOTIFY) {
+            let state = &*(data as *const Live);
+            let child = state.child;
+            if !child.is_invalid() {
+                if message == WM_COMMAND
+                    && lparam.0 == child.0 as isize
+                    && state.updates.lock().unwrap().receive(wparam.0)
+                {
+                    return LRESULT(0);
+                }
+                if let Some(notify) = state.notify {
+                    return LRESULT(notify(child, message, wparam, lparam) as isize);
+                }
+            }
+        } else if message == WM_DESTROY {
             let state = &mut *(data as *mut Live);
             let child = std::mem::take(&mut state.child);
+            let close = state.close;
             if IsWindow(Some(child)).as_bool() {
-                (state.close)(child);
+                close(child);
             }
         } else if message == WM_NCDESTROY {
             let state = Box::from_raw(data as *mut Live);
@@ -334,40 +540,9 @@ fn ansi(wide: &[u16]) -> Option<Vec<u8>> {
     }
     let mut buffer = vec![0; size as usize];
     let mut lossy = windows::core::BOOL(0);
-    let used = if utf8 {
-        None
-    } else {
-        Some(&mut lossy as *mut _)
-    };
-    let written =
-        unsafe { WideCharToMultiByte(CP_ACP, flags, wide, Some(&mut buffer), PCSTR::null(), used) };
+    let used = if utf8 { None } else { Some(&mut lossy as *mut _) };
+    let written = unsafe { WideCharToMultiByte(CP_ACP, flags, wide, Some(&mut buffer), PCSTR::null(), used) };
     (written == size && !lossy.as_bool()).then_some(buffer)
-}
-
-fn set_defaults(module: &Module, config: &Path) {
-    #[repr(C)]
-    struct Defaults {
-        size: i32,
-        version_low: u32,
-        version_high: u32,
-        ini: [u8; 260],
-    }
-    let Some(symbol) = module.symbol(b"ListSetDefaultParams\0") else {
-        return;
-    };
-    let wide: Vec<u16> = config.as_os_str().encode_wide().chain([0]).collect();
-    let Some(config) = ansi(&wide).filter(|bytes| bytes.len() <= 260) else {
-        return;
-    };
-    let mut defaults = Defaults {
-        size: size_of::<Defaults>() as i32,
-        version_low: 10,
-        version_high: 2,
-        ini: [0; 260],
-    };
-    defaults.ini[..config.len()].copy_from_slice(&config);
-    let set: unsafe extern "system" fn(*mut Defaults) = unsafe { std::mem::transmute(symbol) };
-    unsafe { set(&mut defaults) };
 }
 
 #[derive(Default)]
@@ -390,10 +565,9 @@ thread_local! { static HOTKEYS: RefCell<Hooks> = RefCell::default(); }
 impl Hooks {
     fn add(&mut self, window: HWND, quick: bool) {
         if self.hook.is_invalid() {
-            self.hook = unsafe {
-                SetWindowsHookExW(WH_GETMESSAGE, Some(keys_proc), None, GetCurrentThreadId())
-            }
-            .unwrap_or_default();
+            self.hook =
+                unsafe { SetWindowsHookExW(WH_GETMESSAGE, Some(keys_proc), None, GetCurrentThreadId()) }
+                    .unwrap_or_default();
         }
         self.hosts.push(KeyTarget {
             window: window.0 as usize,
@@ -445,11 +619,27 @@ unsafe extern "system" fn keys_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -
                 let ctrl = unsafe { GetKeyState(VK_CONTROL.0 as i32) } < 0;
                 let alt = unsafe { GetKeyState(VK_MENU.0 as i32) } < 0;
                 let shift = unsafe { GetKeyState(VK_SHIFT.0 as i32) } < 0;
-                (!alt
-                    && !shift
-                    && ((!ctrl && matches!(key, 0x1B | 0x4E | 0x50 | 0x51 | 0x71 | 0x31..=0x34))
-                        || (ctrl && key == 0x51)))
-                    .then_some((Input::Key(key), ctrl))
+                if alt {
+                    None
+                } else if ctrl && !shift && key == 0x51 {
+                    Some((Input::Key(key), true))
+                } else if matches!(key, 0x72 | 0x74 | 0x76) {
+                    Some((
+                        Input::Key(if key == 0x76 && !shift {
+                            0x76
+                        } else if (shift && key != 0x76) || ctrl {
+                            0x172
+                        } else {
+                            0x72
+                        }),
+                        false,
+                    ))
+                } else if ctrl && !shift && matches!(key, 0x41 | 0x43 | 0x46 | 0x50) {
+                    Some((Input::Key(key | 0x200), false))
+                } else {
+                    (!ctrl && !shift && matches!(key, 0x1B | 0x4E | 0x50 | 0x51 | 0x71 | 0x31..=0x34))
+                        .then_some((Input::Key(key), false))
+                }
             }
             _ => None,
         };

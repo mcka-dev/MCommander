@@ -3,6 +3,8 @@
 pub(crate) mod content;
 pub(crate) mod filesystem;
 pub(crate) mod lister;
+pub(crate) mod packer;
+mod credentials;
 #[cfg(test)]
 mod official_tests;
 
@@ -59,7 +61,7 @@ impl Kind {
                 &[b"FsFindNextW\0", b"FsFindNext\0"],
                 &[b"FsFindClose\0"],
             ],
-            Self::Lister => &[&[b"ListLoadW\0", b"ListLoad\0"], &[b"ListCloseWindow\0"]],
+            Self::Lister => &[&[b"ListLoadW\0", b"ListLoad\0", b"ListGetPreviewBitmapW\0"]],
             Self::Content => &[
                 &[b"ContentGetSupportedField\0"],
                 &[b"ContentGetValueW\0", b"ContentGetValue\0"],
@@ -73,20 +75,21 @@ pub(crate) struct Plugin {
     pub path: PathBuf,
     pub kind: Kind,
     pub enabled: bool,
+    pub archive_extension: String,
 }
 
 impl Plugin {
+    pub(crate) fn new(path: PathBuf, kind: Kind, enabled: bool) -> Self {
+        Self { path, kind, enabled, archive_extension: String::new() }
+    }
+
     fn from_path(path: PathBuf, enabled: bool) -> io::Result<Self> {
         let kind = Kind::from_path(&path)
             .ok_or_else(|| io::Error::other("Choose a WCX, WFX, WLX or WDX module."))?;
         if !path.is_absolute() {
             return Err(io::Error::other("Enter the full path to the plugin."));
         }
-        Ok(Self {
-            path,
-            kind,
-            enabled,
-        })
+        Ok(Self::new(path, kind, enabled))
     }
 
     pub fn name(&self) -> &str {
@@ -130,15 +133,17 @@ impl Plugin {
     fn checked_path(&self) -> io::Result<PathBuf> {
         match check_header(&self.path) {
             Ok(()) => Ok(self.path.clone()),
-            Err(error) if self.kind == Kind::Lister
-                && self.path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("wlx")) =>
-            {
-                let x64 = self.path.with_extension("wlx64");
-                check_header(&x64).map(|()| x64).map_err(|fallback| {
-                    if fallback.kind() == io::ErrorKind::NotFound { error } else { fallback }
-                })
+            Err(error) => {
+                let extension = self.kind.label().to_ascii_lowercase();
+                if self.path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case(&extension)) {
+                    let x64 = self.path.with_extension(format!("{extension}64"));
+                    check_header(&x64).map(|()| x64).map_err(|fallback| {
+                        if fallback.kind() == io::ErrorKind::NotFound { error } else { fallback }
+                    })
+                } else {
+                    Err(error)
+                }
             }
-            Err(error) => Err(error),
         }
     }
 }
@@ -146,9 +151,33 @@ impl Plugin {
 pub(crate) struct Module(HMODULE);
 
 impl Module {
-    pub(crate) fn symbol(&self, name: &'static [u8]) -> windows::Win32::Foundation::FARPROC {
+    fn identity(&self) -> usize {
+        self.0.0 as usize
+    }
+
+    pub(crate) fn symbol(&self, name: &[u8]) -> windows::Win32::Foundation::FARPROC {
         assert_eq!(name.last(), Some(&0));
         unsafe { GetProcAddress(self.0, PCSTR(name.as_ptr())) }
+    }
+
+    fn set_defaults(&self, symbol: &'static [u8], path: &Path, low: u32) {
+        #[repr(C)]
+        struct Params {
+            size: i32,
+            low: u32,
+            high: u32,
+            ini: [u8; 260],
+        }
+        let Some(symbol) = self.symbol(symbol) else { return };
+        let text = path.to_string_lossy();
+        let encoded = crate::params::legacy_encode(&text, false);
+        if encoded.len() >= 260 || encoded.contains(&0) || content::ansi_text(&encoded) != text {
+            return;
+        }
+        let mut params = Params { size: size_of::<Params>() as i32, low, high: 2, ini: [0; 260] };
+        params.ini[..encoded.len()].copy_from_slice(&encoded);
+        let set: unsafe extern "system" fn(*mut Params) = unsafe { std::mem::transmute(symbol) };
+        unsafe { set(&mut params) };
     }
 }
 
@@ -192,7 +221,12 @@ pub(crate) fn read(ini: &Ini) -> Vec<Plugin> {
             Some(Plugin::from_path(
                 PathBuf::from(path),
                 ini.get_bool(&section, "Enabled", true),
-            ))
+            ).map(|mut plugin| {
+                if plugin.kind == Kind::Packer {
+                    plugin.archive_extension = ini.get(&section, "ArchiveExtension").unwrap_or_default().into();
+                }
+                plugin
+            }))
         })
         .filter_map(Result::ok)
         .collect()
@@ -203,6 +237,9 @@ pub(crate) fn write(ini: &mut Ini, plugins: &[Plugin]) {
         let section = format!("Plugin{i}");
         ini.set(&section, "Path", plugin.path.to_string_lossy());
         ini.set(&section, "Enabled", u8::from(plugin.enabled));
+        if plugin.kind == Kind::Packer {
+            ini.set(&section, "ArchiveExtension", &plugin.archive_extension);
+        }
     }
 }
 
@@ -282,6 +319,13 @@ impl Editor {
                                 ui.label("F3 / Ctrl+Q")
                                     .on_hover_text("Save with OK, select a supported file, and press F3 or Ctrl+Q.");
                             }
+                            if plugin.kind == Kind::Packer {
+                                ui.add(crate::text_edit::field(&mut plugin.archive_extension, 92.0).hint_text("Extension"))
+                                    .on_hover_text("Archive extension, for example lst. Built-in formats take precedence.");
+                                if plugin.enabled && ui.button("Configure...").clicked() {
+                                    self.status=packer::configure(plugin,config).err().map(|e|e.to_string()).unwrap_or_default();
+                                }
+                            }
                             if ui
                                 .add_enabled(plugin.enabled, egui::Button::new("Check interface"))
                                 .on_hover_text("Load this module to check its required exports")
@@ -337,11 +381,17 @@ pub(crate) mod tests {
     use super::*;
 
     pub(crate) fn build_fixture(dir: &Path) -> PathBuf {
+        build_fixture_with(dir, &[])
+    }
+
+    pub(crate) fn build_fixture_with(dir: &Path, args: &[&str]) -> PathBuf {
         let output = dir.join("fixture.dll");
         let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/support/tc_plugin.rs");
+        let source = super::official_tests::trace_fixture(source,dir);
         let rustc = std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into());
         let result = std::process::Command::new(rustc)
             .args(["--crate-type=cdylib", "--edition=2024"])
+            .args(args)
             .arg(source)
             .arg("-o")
             .arg(&output)
@@ -353,6 +403,21 @@ pub(crate) mod tests {
             String::from_utf8_lossy(&result.stderr)
         );
         output
+    }
+
+    #[test]
+    fn plugin_paths_with_legacy_extensions_find_the_matching_x64_sibling() {
+        let dir = tempfile::tempdir().unwrap();
+        let fixture = build_fixture(dir.path());
+        for extension in ["wcx", "wfx", "wlx", "wdx"] {
+            let original = dir.path().join(format!("demo.{extension}"));
+            let x64 = original.with_extension(format!("{extension}64"));
+            std::fs::write(&original, b"wrong architecture").unwrap();
+            std::fs::copy(&fixture, &x64).unwrap();
+            let plugin = Plugin::from_path(original, true).unwrap();
+            assert_eq!(plugin.checked_path().unwrap(), x64);
+            assert!(plugin.load().is_ok(), "{extension}");
+        }
     }
 
     #[test]

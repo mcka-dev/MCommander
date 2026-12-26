@@ -70,6 +70,17 @@ pub fn draw(app: &mut App, ui: &mut Ui) {
             .frame(egui::Frame::new().fill(pal.bar).inner_margin(egui::Margin::symmetric(4, 3)))
             .show(ui, |ui| crate::bar_ui::draw_main(app, ui));
     }
+    if !app.wfx_background.is_empty(){
+        egui::Panel::top("wfx-background").show(ui,|ui|{
+            ui.horizontal(|ui|{
+                ui.spinner();
+                ui.label(format!("WFX transfers in progress: {}",app.wfx_background.len()));
+                if ui.button("Cancel transfers").clicked(){
+                    for job in &app.wfx_background{job.store(true,std::sync::atomic::Ordering::Relaxed);}
+                }
+            });
+        });
+    }
     let endpoint = app.atab().loc.remote().map(|(conn, _)| conn.url_prefix())
         .or_else(|| app.wfx_connection().and_then(|(side, path)| {
             let Location::Wfx { title, .. } = &app.tab(side).loc else { return None };
@@ -814,7 +825,8 @@ fn tab_bar(app: &mut App, ui: &mut Ui, rect: Rect, side: Side, max_rows: usize) 
 
 fn path_header(app: &mut App, ui: &mut Ui, rect: Rect, side: Side) {
     let pal = app.pal.clone();
-    let active = app.active == side;
+    let preview_focus=app.quick_view && crate::quick_preview::WindowState::focused(ui.ctx());
+    let active = (app.active == side) != preview_focus;
     ui.painter().rect_filled(rect, 0.0, if active { pal.header_active } else { pal.header_inactive });
     let tab = app.tab(side);
     let mut suffix = match &tab.filter {
@@ -1380,13 +1392,19 @@ fn mouse_rename(app: &mut App, ui: &Ui, resp: &egui::Response, side: Side, name:
 }
 
 fn file_list(app: &mut App, ui: &mut Ui, body: Rect, side: Side) {
+    app.poll_field_sort(side);
     let header = Rect::from_min_size(body.min, vec2(body.width(), COLHDR_H));
     let rect = Rect::from_min_max(header.left_bottom(), body.max);
     app.list_rects[side.index()] = rect;
     let pal = app.pal.clone();
     let rh = file_row_height(app);
     let view = app.tab(side).view;
+    let wfx_view=match &app.tab(side).loc {
+        Location::Wfx{module,..} if view==ViewMode::Full =>app.wfx.info(module).and_then(|info|info.view),
+        _=>None,
+    };
     let custom = match view {
+        _ if wfx_view.is_some()=>Some(usize::MAX),
         ViewMode::Custom(index) if index < app.cfg.column_sets.len() => Some(index),
         _ => None,
     };
@@ -1413,7 +1431,7 @@ fn file_list(app: &mut App, ui: &mut Ui, body: Rect, side: Side) {
     };
     let available = rect.width() - if vscroll { SCROLL_W } else { 0.0 };
     let custom_scroll = custom.is_some_and(|index| {
-        let set = &app.cfg.column_sets[index];
+        let set = wfx_view.as_deref().unwrap_or_else(||&app.cfg.column_sets[index]);
         set.scroll && set.width(available).1.ceil() > available.ceil()
     });
     let hscroll = custom_scroll || view == ViewMode::Brief && n.div_ceil(rows) > ncols_vis;
@@ -1429,15 +1447,18 @@ fn file_list(app: &mut App, ui: &mut Ui, body: Rect, side: Side) {
     }
     let custom_scroll_id = egui::Id::unique(("custom-column-scroll", app.tab(side).id, custom));
     let (custom_name_width, custom_width, offset) = if let Some(index) = custom {
-        let set = &app.cfg.column_sets[index];
+        let set = wfx_view.as_deref().unwrap_or_else(||&app.cfg.column_sets[index]);
         let (name_width, width) = set.width(list_rect.width());
         let max_offset = if custom_scroll { (width.ceil() - list_rect.width().ceil()).max(0.0) as usize } else { 0 };
         let offset = ui.data_mut(|data| data.get_temp::<usize>(custom_scroll_id)).unwrap_or(0).min(max_offset);
         let sort = app.tab(side).sort;
-        if let Some((column, menu, point)) = set.header(ui, &pal, header.with_max_x(list_rect.right()), header.left() - offset as f32, name_width, side, &fnt, sort) {
+        if let Some((column, menu, point)) = set.header(ui, &pal, header.with_max_x(list_rect.right()), header.left() - offset as f32, name_width, side, &fnt, sort,app.tab(side).plugin_sort.as_ref().map(|s|(s.column,s.descending))) {
             if menu {
                 app.open_view_mode_menu(side, point);
-            } else {
+            } else if let Some(field)=set.reference(column) {
+                app.active=side;
+                app.sort_field(side,column,field,3);
+            } else if let Some(column)=set.sort_column(column){
                 app.active = side;
                 app.pending.push(header_sort_command(ui, column));
             }
@@ -1754,6 +1775,13 @@ fn file_list(app: &mut App, ui: &mut Ui, body: Rect, side: Side) {
             });
         } else if galley.elided {
             ui.interact(name_rect, resp.id.with(("brief-name", i)), Sense::hover()).on_hover_ui(|ui| {
+                if let Some(path)=loc.child_path(&e) && loc.fs_path().is_some() {
+                    let id=ui.scope_id().with("wdx-hint");
+                    let frame=ui.ctx().cumulative_frame_nr();
+                    let previous=ui.data_mut(|data|data.get_temp::<u64>(id));
+                    if previous.is_none_or(|last|last+1<frame){app.content_cache.state(4,&path);}
+                    ui.data_mut(|data|data.insert_temp(id,frame));
+                }
                 ui.add(egui::Label::new(galley.text()).wrap());
             });
         }
@@ -1765,8 +1793,13 @@ fn file_list(app: &mut App, ui: &mut Ui, body: Rect, side: Side) {
             let path = (!e.is_parent).then(|| loc.child_path(&e)).flatten();
             let cache = &mut app.content_cache;
             let plugins = &app.cfg.plugins;
-            app.cfg.column_sets[index].draw_row(&painter, list_rect, pos2(name_left + name_w, row_rect.top()), rh, &e, &fnt, color, |field| {
-                cache.value(ui.ctx(), plugins, path.as_deref()?, &e, field)?.ok().flatten()
+            wfx_view.as_deref().unwrap_or_else(||&app.cfg.column_sets[index]).draw_row(&painter, list_rect, pos2(name_left + name_w, row_rect.top()), rh, &e, &fnt, color, |field| {
+                if e.is_parent{return None;}
+                if let Location::Wfx{module,dir,..}=&loc && field.resolve(plugins).is_none(){
+                    return app.wfx.value(module,dir,&e,field,ui.ctx());
+                }
+                if let Some(path)=path.as_deref(){cache.value(ui.ctx(),plugins,path,&e,field)?.ok().flatten()}
+                else{cache.lookup(ui.ctx(),plugins,&std::path::Path::new(&loc.display()).join(&e.name),&e,field,true)?.ok().flatten()}
             });
         } else if view.detailed() {
             let ext_left = list_rect.left() + cols[0];
@@ -2103,6 +2136,10 @@ fn draw_thumb_cell(app: &mut App, ui: &Ui, painter: &egui::Painter, r: Rect, e: 
     let resolution = ((image_box.width().max(image_box.height()) * app.ppp / 16.0).ceil() as i32 * 16).clamp(48, 768);
     let thumb = match (&full, e.is_parent) {
         (Some(p), false) => app.thumbs.get(p, e.modified, resolution),
+        (_,false) if matches!(loc,Location::Wfx{..}) => {
+            let Location::Wfx{module,dir,..}=loc else {unreachable!()};
+            app.wfx.image(module,dir,e,ui.ctx(),resolution)
+        }
         _ => None,
     };
     match thumb {
@@ -2139,7 +2176,10 @@ fn draw_thumb_cell(app: &mut App, ui: &Ui, painter: &egui::Painter, r: Rect, e: 
                 if field.builtin() {
                     crate::thumbs::caption_field(e, full.as_deref(), &field, &app.cfg.panel_formats)
                 } else {
-                    app.content_cache.value(ui.ctx(), &app.cfg.plugins, full.as_deref()?, e, field)?.ok().flatten()
+                    if let Location::Wfx{module,dir,..}=loc && field.resolve(&app.cfg.plugins).is_none(){
+                        return app.wfx.value(module,dir,e,field,ui.ctx());
+                    }
+                    app.content_cache.lookup(ui.ctx(), &app.cfg.plugins, &full.clone().unwrap_or_else(||std::path::Path::new(&loc.display()).join(&e.name)), e, field,full.is_none())?.ok().flatten()
                 }
             });
             let top = name_rect.bottom() + index as f32 * rh;
@@ -2379,8 +2419,10 @@ pub(crate) fn refresh_quick_preview(app: &mut App, ctx: &egui::Context) -> Optio
     let name = entry.name.clone();
     if app.preview.as_ref().is_none_or(|preview| !preview.is_current(&source, entry.modified)) {
         let native = crate::plugins::lister::enabled(&app.cfg.plugins).next().is_some();
-        app.preview = Some(crate::quick_preview::QuickPreview::start(ctx, source, entry, tab.ignored.clone(), native));
-        app.panel_preview.reset();
+        app.preview = Some(crate::quick_preview::QuickPreview::start(
+            ctx, source, entry, tab.ignored.clone(), native, app.zips.packers.clone(),
+        ));
+        app.panel_preview.advance();
     }
     Some(name)
 }
@@ -2397,7 +2439,14 @@ fn quick_view(app: &mut App, ui: &mut Ui, rect: Rect) {
     {
         let host = &mut app.panel_preview.wlx;
         host.configure(&app.cfg.plugins, &app.cfg.file);
-        if host.update(hwnd, inner, None, ui.ctx(), document, true, true) { return; }
+        if host.update(hwnd, inner, None, ui.ctx(), document, true, true) {
+            let (body,_) = crate::quick_preview::WindowState::ids(ui.ctx().viewport_id());
+            let response = ui.interact(inner,body,egui::Sense::focusable_noninteractive());
+            if host.host().is_some_and(|h|h.take_updates().focus) {
+                response.request_focus();
+            }
+            return;
+        }
     } else {
         app.panel_preview.wlx.hide();
     }
@@ -3542,12 +3591,14 @@ mod tests {
         let plugin = modules.path().join("fixture.wdx64");
         std::fs::copy(source, &plugin).unwrap();
         std::fs::write(files.path().join("Имя файла.txt"), b"").unwrap();
+        std::fs::write(files.path().join("sort-low.txt"), b"").unwrap();
         let (mut app, ctx) = test_app(files.path(), ViewMode::Full);
         let ini = crate::ini::Ini::parse(&format!(
             "[ColumnSet0]\nName=Content\nField0={}\nTitle0=Label\nWidth0=150\nExpression0=[=fixture.Label.long]\n[Plugin0]\nPath={}\n",
             SortColumn::Created.index(), plugin.display(),
         ));
         app.cfg.plugins = crate::plugins::read(&ini);
+        app.thumbs.set_plugins(&app.cfg.plugins, &app.cfg.file);
         app.cfg.column_sets = crate::custom_columns::read(&ini);
         app.atab_mut().view = ViewMode::Custom(0);
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(8);
@@ -3561,6 +3612,25 @@ mod tests {
             }
             assert!(std::time::Instant::now() < deadline);
             std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        let index=app.atab().index_of("sort-low.txt").unwrap();
+        app.atab_mut().set_cursor(index);
+        app.atab_mut().entries[index].selected=true;
+        for descending in [true,false]{
+            app.exec(&ctx,Cmd::SortColumnNumber(1));
+            loop{
+                app.poll_field_sort(app.active);
+                let tab=app.atab();
+                let a=tab.index_of("sort-low.txt").unwrap();
+                let b=tab.index_of("Имя файла.txt").unwrap();
+                if (a>b)==descending && tab.plugin_sort.as_ref().is_some_and(|s|s.descending==descending){
+                    assert!(tab.entries[a].selected);
+                    assert_eq!(a,tab.cursor);
+                    break;
+                }
+                assert!(std::time::Instant::now()<deadline);
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
         }
     }
 
@@ -4983,7 +5053,7 @@ mod tests {
         std::fs::write(root.join("отчет.txt"), b"matched").unwrap();
         std::fs::write(root.join("short.txt"), b"no").unwrap();
         let (mut app, ctx) = test_app(&root, ViewMode::Brief);
-        app.cfg.plugins.push(Plugin { path: build_fixture(binaries.path()), kind: Kind::Content, enabled: true });
+        app.cfg.plugins.push(Plugin::new(build_fixture(binaries.path()), Kind::Content, true));
         app.cfg.search_presets = crate::search::Preset::read(&crate::ini::Ini::parse(
             "[FindPreset0]\nName=Documents\nPattern=*.txt\nWdxField=[=fixture.Label.long]\nWdxCompare=2\nWdxValue=пример\nWdxField1=[=tc.size.bytes]\nWdxCompare1=3\nWdxValue1=2",
         ));
@@ -6708,6 +6778,16 @@ mod tests {
             assert!(Instant::now() < limit, "Quick view did not open the registered WLX");
             std::thread::sleep(Duration::from_millis(5));
         }
+        use windows::Win32::{Foundation::{WPARAM,LPARAM}, UI::WindowsAndMessaging::{GetWindow,GW_CHILD,SendMessageW, WM_COMMAND}};
+        let source=app.active;
+        unsafe {
+            let container=parent.container();
+            let child=GetWindow(container,GW_CHILD).unwrap();
+            SendMessageW(container,WM_COMMAND,Some(WPARAM(0xfff8_0000)),Some(LPARAM(child.0 as isize)));
+        }
+        draw_frame(&mut app,&ctx,vec![]);
+        assert!(crate::quick_preview::WindowState::focused(&ctx));
+        assert_eq!(app.active,source);
         app.exec(&ctx, Cmd::QuickView);
         assert!(app.panel_preview.wlx.active().is_none());
         app.exec(&ctx, Cmd::QuickViewBuiltin { separate: false });

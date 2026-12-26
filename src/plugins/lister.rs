@@ -1,5 +1,5 @@
 //! Host the native child window returned by Total Commander WLX plugins.
-mod detect;
+pub(super) mod detect;
 mod native;
 
 use super::{Kind, Plugin};
@@ -7,6 +7,29 @@ use egui::Rect;
 use std::io;
 use std::path::{Path, PathBuf};
 use windows::Win32::Foundation::HWND;
+
+pub(crate) fn thumbnail(plugins: &[Plugin], ini: &Path, path: &Path, size: i32) -> Option<crate::win::IconImage> {
+    use windows::Win32::Graphics::Gdi::HBITMAP;
+    type Preview = unsafe extern "system" fn(*mut u16, i32, i32, *mut u8, i32) -> HBITMAP;
+    let mut prefix = None;
+    for plugin in enabled(plugins) {
+        let Ok(module) = plugin.load() else { continue };
+        let Some(symbol) = module.symbol(b"ListGetPreviewBitmapW\0") else { continue };
+        module.set_defaults(b"ListSetDefaultParams\0", ini, 13);
+        let bytes = prefix.get_or_insert_with(|| crate::viewer::read_head(path, 8192).ok()).as_mut()?;
+        if let Some(f) = module.symbol(b"ListGetDetectString\0") {
+            let get: unsafe extern "system" fn(*mut u8, i32) = unsafe { std::mem::transmute(f) };
+            let mut buf = [0; 2048];
+            unsafe { get(buf.as_mut_ptr(), buf.len() as i32) };
+            if !detect::matches(&super::content::ansi_text(&buf), &Document { path, size: path.metadata().ok()?.len(), bytes }) { continue; }
+        }
+        let get: Preview = unsafe { std::mem::transmute(symbol) };
+        let mut path = crate::win::wide_path(path);
+        let bitmap = unsafe { get(path.as_mut_ptr(), size, size, bytes.as_mut_ptr(), bytes.len() as i32) };
+        if let Some(img) = crate::win::take_thumbnail(bitmap) { return Some(img); }
+    }
+    None
+}
 
 #[derive(Clone, Copy)]
 pub(crate) enum Input {
@@ -17,9 +40,13 @@ pub(crate) enum Input {
 #[derive(Default)]
 pub(crate) struct View {
     host: Option<native::Host>,
+    pub params: i32,
+    pub percent: Option<u16>,
+    pub searched: bool,
     attempted: bool,
     manual: bool,
     active: Option<usize>,
+    loaded_path: Option<PathBuf>,
     entries: Vec<Entry>,
     config: PathBuf,
 }
@@ -75,9 +102,14 @@ impl View {
             .filter(|_| self.host.as_ref().is_some_and(native::Host::alive))
     }
 
+    pub fn host(&self) -> Option<&native::Host> {
+        self.host.as_ref().filter(|h| h.alive())
+    }
+
     pub fn internal(&mut self) {
         self.host = None;
         self.active = None;
+        self.loaded_path = None;
         self.attempted = true;
         self.manual = true;
     }
@@ -85,8 +117,33 @@ impl View {
     pub fn clear(&mut self) {
         self.host = None;
         self.active = None;
+        self.loaded_path = None;
         self.attempted = false;
         self.manual = false;
+    }
+
+    pub fn defer_document(&mut self) {
+        self.loaded_path = None;
+        if self.active().is_some() {
+            self.hide();
+        } else {
+            self.clear();
+        }
+    }
+
+    pub fn next_document(&mut self, doc: Document<'_>) {
+        self.percent = None;
+        self.searched = false;
+        let reused = self.active.zip(self.host.as_ref()).is_some_and(|(index, host)| {
+            let entry = &self.entries[index];
+            entry.detect.as_ref().is_none_or(|expr| detect::matches(expr, &doc))
+                && entry.plugin.load().is_ok_and(|module| host.next(&module, doc.path, self.params))
+        });
+        if reused {
+            self.loaded_path = Some(doc.path.to_owned());
+        } else {
+            self.clear();
+        }
     }
 
     pub fn hide(&mut self) {
@@ -109,7 +166,13 @@ impl View {
         auto: bool,
         quick: bool,
     ) -> bool {
+        if quick {
+            self.params = 2 | 4 | if ctx.theme() == egui::Theme::Dark { 384 } else { 0 };
+        }
         let bounds = native::bounds(area, ctx.pixels_per_point());
+        if self.host.is_some() && self.loaded_path.as_deref() != Some(doc.path) {
+            self.next_document(Document { path: doc.path, size: doc.size, bytes: doc.bytes });
+        }
         if !self.attempted && auto && !self.manual {
             self.attempted = true;
             for index in 0..self.entries.len() {
@@ -126,6 +189,7 @@ impl View {
         }
         self.host = None;
         self.active = None;
+        self.loaded_path = None;
         false
     }
 
@@ -182,19 +246,18 @@ impl View {
                     unsafe { std::mem::transmute(symbol) };
                 unsafe { get(buffer.as_mut_ptr(), buffer.len() as i32) };
             }
-            let end = buffer
-                .iter()
-                .position(|byte| *byte == 0)
-                .unwrap_or(buffer.len());
-            String::from_utf8_lossy(&buffer[..end]).into_owned()
+            super::content::ansi_text(&buffer)
         });
         if !force && !detect::matches(expression, doc) {
             return Err(io::ErrorKind::Unsupported.into());
         }
         let config = self.config.with_file_name("lsplugin.ini");
-        let host = native::Host::open(parent, bounds, module, doc.path, &config, force, quick)?;
+        let host = native::Host::open(parent, bounds, module, doc.path, &config, force, quick, self.params)?;
+        self.percent = None;
+        self.searched = false;
         self.host = Some(host);
         self.active = Some(index);
+        self.loaded_path = Some(doc.path.to_owned());
         Ok(())
     }
 }
@@ -250,6 +313,74 @@ pub(crate) mod tests {
         let path = dir.join("fixture.wlx64");
         std::fs::copy(crate::plugins::tests::build_fixture(dir), &path).unwrap();
         Plugin::from_path(path, true).unwrap()
+    }
+
+    #[test]
+    fn wlx_omitted_close_callback_uses_destroy_window() {
+        let dir=tempfile::tempdir().unwrap();
+        let dll=crate::plugins::tests::build_fixture_with(dir.path(),&["--cfg","no_close"]);
+        let plugin=Plugin::new(dll,Kind::Lister,true);
+        let path=dir.path().join("test.wlxtest");
+        std::fs::write(&path,b"WLX").unwrap();
+        let parent=Parent::new();
+        let mut view=View::default();
+        view.configure(&[plugin],&dir.path().join("host.ini"));
+        let rect=Rect::from_min_size(egui::Pos2::ZERO,egui::vec2(320.,200.));
+        assert!(view.update(parent.0,rect,None,&egui::Context::default(),Document{path:&path,size:3,bytes:b"WLX"},true,false));
+        let child=unsafe{FindWindowExW(Some(parent.container()),None,PCWSTR::null(),PCWSTR::null())}.unwrap();
+        view.clear();
+        assert!(!unsafe{IsWindow(Some(child)).as_bool()});
+    }
+
+    #[test]
+    fn wlx_load_next_reuses_the_child_and_falls_back_when_rejected() {
+        use windows::Win32::UI::WindowsAndMessaging::GetWindowTextW;
+
+        let dir = tempfile::tempdir().unwrap();
+        let first = dir.path().join("первый.wlxtest");
+        let second = dir.path().join("второй.wlxtest");
+        let third = dir.path().join("третий.wlxtest");
+        std::fs::write(&first, b"WLX").unwrap();
+        std::fs::write(&second, b"WLX NEXT").unwrap();
+        std::fs::write(&third, b"WLX").unwrap();
+        let mut view = View::default();
+        view.configure(&[fixture(dir.path())], &dir.path().join("host.ini"));
+        let parent = Parent::new();
+        let ctx = egui::Context::default();
+        let area = Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(640.0, 320.0));
+        let doc = |path, bytes: &'static [u8]| Document { path, size: bytes.len() as u64, bytes };
+        assert!(view.update(parent.0, area, None, &ctx, doc(&first, b"WLX"), true, false));
+        let host = parent.container();
+        let child = unsafe { FindWindowExW(Some(host), None, PCWSTR::null(), PCWSTR::null()) }.unwrap();
+        let actions = view.host().unwrap();
+        assert!(actions.command(1, 0) && actions.command(2, 7) && actions.command(3, 0));
+        assert!(actions.command(4, 67) && !actions.command(4, 100));
+        assert!(!actions.dialog(false) && actions.dialog(true));
+        assert!(actions.search("слово", 15) && !actions.search("слово", 0));
+        assert!(actions.print(&first));
+        use windows::Win32::{Foundation::{WPARAM, LPARAM}, UI::WindowsAndMessaging::{SendMessageW, WM_COMMAND}};
+        unsafe {
+            assert_eq!(SendMessageW(host, WM_COMMAND, Some(WPARAM(23)), Some(LPARAM(42))).0, 71);
+            for (item, value) in [(0xfffe, 65), (0xfffa, 0), (0xfffd, 12), (0xfffc, 1), (0xfffb, 3), (0xfff9, 1), (0xfff8, 0)] {
+                SendMessageW(host, WM_COMMAND, Some(WPARAM(item << 16 | value)), Some(LPARAM(child.0 as isize)));
+            }
+        }
+        let state = actions.take_updates();
+        assert_eq!((state.percent, state.font, state.wrap, state.fit, state.center), (Some(65), Some(12), Some(true), Some(3), Some(true)));
+        assert!(state.next && state.focus && !actions.take_updates().next);
+        let file = dir.path().join("한글.wlxtest");
+        std::fs::write(&file, [42u8; 10000]).unwrap();
+        let image = thumbnail(&[view.entries[0].plugin.clone()], &view.config, &file, 96).unwrap();
+        assert_eq!((image.width, image.height), (1, 1));
+        view.defer_document();
+        assert!(view.update(parent.0, area, None, &ctx, doc(&second, b"WLX NEXT"), true, true));
+        let mut caption = [0; 64];
+        let n = unsafe { GetWindowTextW(child, &mut caption) } as usize;
+        assert_eq!(String::from_utf16_lossy(&caption[..n]), "WLX next document");
+        assert_eq!(parent.container(), host);
+        view.next_document(doc(&third, b"WLX"));
+        assert!(!unsafe { IsWindow(Some(host)).as_bool() });
+        assert!(view.update(parent.0, area, None, &ctx, doc(&third, b"WLX"), true, false));
     }
 
     #[test]

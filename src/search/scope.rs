@@ -30,6 +30,16 @@ pub(super) fn provider_roots(location: &Location, input: &str) -> Result<Vec<Pat
                 };
                 remote::normalize(if value.is_empty() { "/" } else { value }, path)
             }
+            Location::Wfx { title,dir,.. } => {
+                let prefix=format!("\\\\Network\\{title}");
+                let tail=if value.starts_with("\\\\"){
+                    value.strip_prefix(&prefix).filter(|s|s.starts_with('\\') || s.is_empty()).ok_or_else(||invalid(value))?
+                }else{value};
+                if tail.contains([':', '\0']) {return Err(invalid(value));}
+                let base=dir.replace('\\',"/");
+                let path=remote::normalize(&tail.replace('\\',"/"),&base);
+                format!("{}\\",path.trim_end_matches('/').replace('/',"\\"))
+            }
             Location::Archive { archive, inner } => {
                 let path = Path::new(value);
                 let name = if path.is_absolute() {
@@ -52,7 +62,7 @@ pub(super) fn provider_roots(location: &Location, input: &str) -> Result<Vec<Pat
 
 pub(super) fn run(
     location: &Location, roots: &[PathBuf], query: &Query, cancel: &AtomicBool,
-    scanned: &AtomicU64, mut emit: impl FnMut(Vec<PathBuf>),
+    scanned: &AtomicU64, wfx:Option<(&crate::plugins::filesystem::Session,&str,&crate::ignore_list::IgnoreList)>, mut emit: impl FnMut(Vec<PathBuf>),
 ) -> Result<(), String> {
     match location {
         Location::Fs(_) | Location::FsAlias { .. } | Location::Results { origin: None, .. } => {
@@ -81,6 +91,11 @@ pub(super) fn run(
         },
     };
     let result = match location {
+        Location::Wfx {dir,..} => (||{
+            let (session,name,ignore)=wfx.ok_or(io::ErrorKind::Unsupported)?;
+            if query.selection {return search.plugin(session,name,dir,ignore);}
+            roots.iter().try_for_each(|root|search.plugin(session,name,&root.to_string_lossy(),ignore))
+        })(),
         Location::Remote { conn, path } => remote::JobSession::open(conn).and_then(|mut session| {
             if query.selection || roots.is_empty() { return search.server(&mut session, path); }
             roots.iter().take_while(|_| !cancel.load(Ordering::Relaxed))
@@ -88,11 +103,11 @@ pub(super) fn run(
         }),
         Location::Archive { archive, inner } => (|| {
             if query.selection || roots.is_empty() { return search.archive(archive, inner); }
-            let index = archive::ArchiveIndex::open(archive)?;
+            let index = query.packers.open(archive,None)?;
             roots.iter().take_while(|_| !cancel.load(Ordering::Relaxed))
                 .try_for_each(|root| search.archive_index(&index, &root.to_string_lossy()))
         })(),
-        _ => unreachable!(),
+        _ => Err(io::ErrorKind::Unsupported.into()),
     };
     if !batch.is_empty() {
         emit(batch);
@@ -122,6 +137,29 @@ impl Search<'_> {
         (!dir || (self.query.include_dirs && self.matcher.is_none()))
             && self.query.matches_name(name, dir)
             && self.query.limits.matches_values(size, attrs, || modified)
+    }
+
+    fn plugin(&mut self, session:&crate::plugins::filesystem::Session, plugin:&str, dir:&str, ignore:&crate::ignore_list::IgnoreList)->io::Result<()> {
+        let q=self.query;
+        let op=if self.matcher.is_some(){14}else{13};
+        crate::plugins::filesystem::walk(session,plugin,dir,ignore,op,self.cancel,|e,path,depth|{
+            let selected=q.selection && depth==0;
+            if selected && !self.selected.contains(e.name.as_str()) || !selected && !q.include_hidden && e.is_hidden() {
+                return Ok(false);
+            }
+            let descend=selected || q.depth.is_none_or(|n|depth.saturating_sub(usize::from(q.selection))<n);
+            if selected && e.is_dir || !self.accepts(&e.name,e.is_dir,e.size,e.attrs,e.modified) {
+                return Ok(descend);
+            }
+            if let Some(matcher)=&self.matcher {
+                let stage=tempfile::tempdir()?;
+                let local=stage.path().join("content");
+                session.fetch(path,e,&local)?;
+                if matcher.reader_contains(&mut std::fs::File::open(local)?,self.cancel)?==q.exclude_text{return Ok(false);}
+            }
+            (self.report)(path.into());
+            Ok(descend)
+        })
     }
 
     fn server(&mut self, session: &mut remote::JobSession, root: &str) -> io::Result<()> {
@@ -177,11 +215,14 @@ impl Search<'_> {
     }
 
     fn archive(&mut self, path: &Path, inner: &str) -> io::Result<()> {
-        let index = archive::ArchiveIndex::open(path)?;
+        let index = self.query.packers.open(path,None)?;
         self.archive_index(&index, inner)
     }
 
     fn archive_index(&mut self, index: &archive::ArchiveIndex, inner: &str) -> io::Result<()> {
+        if self.matcher.is_some() && !self.query.packers.searchable(&index.path) {
+            return Err(io::Error::other("This packer does not support text search."));
+        }
         let prefix = if inner.is_empty() { String::new() } else { format!("{inner}/") };
         let mut dirs = HashSet::new();
         let mut explicit_dirs = HashSet::new();
@@ -383,6 +424,41 @@ mod tests {
     }
 
     #[test]
+    fn wfx_search_keeps_the_session_and_plugin_paths_for_selected_content_and_results() {
+        use crate::plugins::{Kind,Plugin,tests::build_fixture,filesystem::Runtime};
+        use std::sync::Arc;
+        let dir=tempfile::tempdir().unwrap();
+        let plugin=Plugin::new(build_fixture(dir.path()),Kind::FileSystem,true);
+        let location=Location::Wfx{module:Arc::new(plugin.path.clone()),title:"Demo".into(),dir:"\\".into()};
+        let mut w=window(location.clone());
+        let runtime=Runtime::default();
+        let prompt:crate::plugins::filesystem::Prompt=Arc::new(|_|panic!("Unexpected prompt"));
+        let ignore=Arc::new(crate::ignore_list::IgnoreList::parse("fixture:secret.txt"));
+        w.plugins.push(plugin.clone());
+        w.config_file=dir.path().join("mc.ini");
+        w.wfx=Some((runtime.clone(),prompt.clone(),ignore.clone()));
+        assert!(provider_roots(&location,r"\\Network\Other\").is_err());
+        assert!(provider_roots(&location,r"C:\").is_err());
+        search(&mut w);
+        assert_eq!(w.results.len(),2);
+        w.criteria.use_text=true;
+        w.criteria.text="fixture".into();
+        w.only_selected=true;
+        w.selected_paths=vec!["cache".into()];
+        search(&mut w);
+        assert_eq!(w.results,[PathBuf::from(r"\cache\вложенный.txt")]);
+        assert!(matches!(w.go_to(0,true),SearchAction::GoTo(ref loc,ref name,true) if loc==&location.child_dir("cache") && name=="вложенный.txt"));
+        let results=w.result_location();
+        let (rows,_)=crate::search::read_wfx_results(&w.results,|dir|crate::panel::read_wfx(&runtime,plugin.clone(),w.config_file.clone(),prompt.clone(),dir,ignore.clone(),Default::default())).unwrap();
+        assert_eq!(rows.len(),1);
+        assert!(results.child_path(&rows[0]).is_none());
+        assert_eq!(results.provider_result(rows[0].full_path.as_deref().unwrap()).unwrap().parent().unwrap().0,location.child_dir("cache"));
+        w.criteria.text="not found".into();
+        search(&mut w);
+        assert!(w.results.is_empty());
+    }
+
+    #[test]
     fn archive_search_stays_under_current_prefix_and_honors_selection() {
         let d = fixture();
         let archive = d.path().join("test.zip");
@@ -402,7 +478,7 @@ mod tests {
         assert!(matches!(w.go_to(0, true), SearchAction::GoTo(dir, name, true) if dir == location && name == "inner.txt"));
         let results = w.result_location();
         let Location::Results { origin: Some(origin), items, .. } = &results else { panic!("no search origin"); };
-        let (rows, index) = crate::search::read_provider_results(origin, items, Default::default()).unwrap();
+        let (rows, index) = crate::search::read_provider_results(origin, items, Default::default(), &Default::default()).unwrap();
         assert!(index.is_some());
         assert_eq!(rows.len(), 1);
         assert!(results.child_path(&rows[0]).is_none());
@@ -460,7 +536,7 @@ mod tests {
             assert!(matches!(w.go_to(0, false), SearchAction::GoTo(loc, name, false) if loc == dir && name == "inner.txt"));
             let results = w.result_location();
             let Location::Results { origin: Some(origin), items, .. } = &results else { panic!("no remote search origin"); };
-            let (entries, _) = crate::search::read_provider_results(origin, items, Default::default()).unwrap();
+            let (entries, _) = crate::search::read_provider_results(origin, items, Default::default(), &Default::default()).unwrap();
             assert_eq!(entries.len(), 1);
             assert!(!entries[0].is_dir);
             assert!(results.child_path(&entries[0]).is_none());
@@ -471,7 +547,7 @@ mod tests {
                 conn: conn.clone(), path: "/sub dir/inner.txt".into(), is_dir: false, is_link: false,
                 size: entries[0].size, modified: entries[0].modified,
             };
-            let bytes = crate::quick_preview::read_sample(&source, 3, &std::sync::Arc::default()).unwrap();
+            let bytes = crate::quick_preview::read_sample(&source, 3, &std::sync::Arc::default(), &Default::default()).unwrap();
             assert_eq!(bytes, &std::fs::read(d.path().join("sub dir/inner.txt")).unwrap()[..3]);
             w.set_location(Location::Remote { conn, path: "/".into() }, vec!["sub dir".into()]);
             w.only_selected = true;

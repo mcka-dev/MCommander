@@ -311,6 +311,7 @@ pub struct App {
     last_counted_folder: [Option<PathBuf>; 2],
     pub bg_tx: Sender<BgMsg>,
     pub(crate) wfx: crate::plugins::filesystem::Runtime,
+    pub(crate) wfx_background: Vec<Arc<AtomicBool>>,
     pub(crate) wfx_requests: std::collections::VecDeque<crate::plugins::filesystem::Request>,
     bg_rx: Receiver<BgMsg>,
     watcher: DirWatcher,
@@ -453,7 +454,11 @@ impl App {
             pal: Palette::light(),
             panels,
             active: if cfg.active_right { Side::Right } else { Side::Left },
-            zips: ArchiveCache::default(),
+            zips: {
+                let mut cache = ArchiveCache::default();
+                cache.set_packers(crate::plugins::packer::Packers::new(&cfg.plugins, &cfg.file));
+                cache
+            },
             nested_panels: Vec::new(),
             icons: IconCache::new(ctx.clone()),
             rule_cache: Default::default(),
@@ -500,6 +505,7 @@ impl App {
             last_counted_folder: [None, None],
             bg_tx,
             wfx: crate::plugins::filesystem::Runtime::new(hwnd),
+            wfx_background:Vec::new(),
             wfx_requests: Default::default(),
             bg_rx,
             update_check: None,
@@ -586,6 +592,7 @@ impl App {
             app.cfg.directory_history[side.index()] = saved;
         }
         app.thumbs.configure(&app.cfg.thumbnails, &app.cfg.file);
+        app.thumbs.set_plugins(&app.cfg.plugins, &app.cfg.file);
         app.update_watches();
         app.load_bars();
         app.import_sftp_profiles();
@@ -647,6 +654,7 @@ impl App {
                     if (left.is_none() || right.is_none()) && name.is_empty() { return Err("Supply two folders or a saved synchronization profile.".into()); }
                     let mut sync = crate::sync::SyncTool::new(left.as_deref().unwrap_or(&cwd), right.as_deref().unwrap_or(&cwd));
                     sync.ignored = self.ignored.clone();
+                    sync.plugins = self.cfg.plugins.clone();
                     let section = if name.is_empty() { "SyncProfile:<Last>".into() } else { format!("SyncProfile:{name}") };
                     if !sync.load_profile(&self.cfg.tool_profiles, &section, !name.is_empty()) && !name.is_empty() {
                         return Err(format!("Unknown synchronization profile: {name}"));
@@ -746,6 +754,9 @@ impl App {
     /// Locations whose listing may take long (network shares, removable and
     /// optical drives); these are read on a worker thread.
     pub fn is_slow(&self, loc: &Location) -> bool {
+        if let Location::Archive { archive, .. } = loc {
+            return self.zips.packers.handles(archive);
+        }
         if matches!(loc, Location::Remote { .. } | Location::Wfx { .. } | Location::Shell { .. } | Location::Results { origin: Some(_), .. }) || loc.is_windows_network() {
             return true;
         }
@@ -761,7 +772,7 @@ impl App {
 
     /// Reads `loc` for tab `index` of `side` in the background.
     fn spawn_listing(&mut self, side: Side, index: usize, loc: Location, focus: Option<String>, target: ListingTarget) {
-        if loc.fs_path().is_none() && !matches!(loc, Location::Remote { .. } | Location::Network(_) | Location::Wfx { .. } | Location::Shell { .. } | Location::Results { origin: Some(_), .. }) {
+        if loc.fs_path().is_none() && !matches!(loc, Location::Archive { .. } | Location::Remote { .. } | Location::Network(_) | Location::Wfx { .. } | Location::Shell { .. } | Location::Results { origin: Some(_), .. }) {
             return;
         }
         let mapped: Vec<char> = if matches!(loc, Location::Network(_)) {
@@ -769,7 +780,8 @@ impl App {
         } else {
             Vec::new()
         };
-        let plugins = match &loc {
+        let origin=match &loc {Location::Results{origin:Some(origin),..}=>origin.as_ref(),_=>&loc};
+        let plugins = match origin {
             Location::Network(None) => self.cfg.plugins.iter().filter(|plugin|
                 plugin.enabled && plugin.kind == crate::plugins::Kind::FileSystem).cloned().collect(),
             Location::Wfx { module, .. } => self.cfg.plugins.iter().filter(|plugin|
@@ -777,7 +789,9 @@ impl App {
             _ => Vec::new(),
         };
         let ignored = self.ignored.clone();
-        let wfx = matches!(&loc, Location::Wfx { .. }).then(|| self.wfx_context());
+        if let Some(path)=loc.fs_path() {self.content_cache.state(1,path);}
+        let wfx = matches!(origin, Location::Wfx { .. }).then(|| self.wfx_context());
+        let packers = matches!(&loc, Location::Archive { .. }|Location::Results{origin:Some(_),..}).then(|| self.zips.packers.clone());
         let opts = self.list_opts();
         let tab = &mut self.panels[side.index()].tabs[index];
         let new_tab = matches!(target, ListingTarget::NewTab { .. });
@@ -809,7 +823,17 @@ impl App {
                     listing
                 }
                 Location::Shell { .. } => crate::panel::read_shell(&loc, opts),
-                Location::Results { origin: Some(origin), items, .. } => crate::search::read_provider_results(origin, items, opts),
+                Location::Archive { archive, inner } => packers.unwrap().open(archive, None)
+                    .map(|index| (vfs::list_archive(&index, inner), Some(Arc::new(index))))
+                    .map_err(|error| format!("{}: {error}", archive.display()).into()),
+                Location::Results { origin: Some(origin), items, .. } if matches!(origin.as_ref(), Location::Wfx{..}) => {
+                    let (runtime,config,prompt)=wfx.expect("WFX results context");
+                    crate::search::read_wfx_results(items, |dir| {
+                        let plugin=plugins.first().ok_or_else(||crate::panel::ListingError::from("The WFX plugin is disabled or removed.".to_owned()))?;
+                        crate::panel::read_wfx(&runtime,plugin.clone(),config.clone(),prompt.clone(),dir,ignored.clone(),opts)
+                    })
+                }
+                Location::Results { origin: Some(origin), items, .. } => crate::search::read_provider_results(origin, items, opts,&packers.unwrap()),
                 Location::Wfx { title, dir, .. } => {
                     plugins.first().ok_or_else(|| crate::panel::ListingError::from(format!("{title}: The WFX plugin is disabled or removed.")))
                         .and_then(|plugin| {
@@ -1171,7 +1195,7 @@ impl App {
         }
     }
 
-    fn wfx_context(&self) -> (
+    pub(crate) fn wfx_context(&self) -> (
         crate::plugins::filesystem::Runtime, PathBuf, crate::plugins::filesystem::Prompt,
     ) {
         let tx = self.bg_tx.clone();
@@ -1182,7 +1206,7 @@ impl App {
         }))
     }
 
-    fn wfx_action(&mut self, side: Side, module: &Path,
+    pub(crate) fn wfx_action(&mut self, side: Side, module: &Path,
         action: impl FnOnce(&crate::plugins::filesystem::Session) -> std::io::Result<crate::plugins::filesystem::Execution> + Send + 'static,
     ) {
         let Some(plugin) = self.cfg.plugins.iter().find(|plugin| plugin.path == module
@@ -1234,16 +1258,21 @@ impl App {
         });
     }
 
-    pub(crate) fn wfx_transfer(&mut self, transfer: crate::plugins::filesystem::Transfer) {
+    pub(crate) fn wfx_transfer(&mut self, transfer: crate::plugins::filesystem::Transfer, background:bool) {
         let Some(module) = transfer.module() else { return };
-        self.wfx_action(self.active, &module, move |session| transfer.run(session));
+        self.wfx_action(self.active, &module, move |session| transfer.start(session,background));
+        if background && let Some(Dialog::WfxBusy(cancel))=&self.dialog{
+            self.wfx_background.push(cancel.clone());
+            self.dialog=None;
+        }
     }
 
     pub(crate) fn wfx_delete(&mut self, side: Side, module: &Path, dir: String, entries: Vec<vfs::FileEntry>) {
+        let plugin=module.file_stem().unwrap_or_default().to_string_lossy().into_owned();
+        let ignore=self.ignored.clone();
         self.wfx_action(side, module, move |session| {
             for entry in entries {
-                if crate::plugins::filesystem::cancelled() { return Err(std::io::ErrorKind::Interrupted.into()); }
-                session.delete(&format!("{dir}{}", entry.name), entry.is_dir && !entry.is_link())?;
+                session.delete_tree(&plugin,&dir,&entry,&ignore,0)?;
             }
             Ok(crate::plugins::filesystem::Execution::Refresh)
         });
@@ -1254,6 +1283,7 @@ impl App {
         let lo = self.list_opts();
         let loc = self.tab(side).loc.clone();
         if let Some(dir) = loc.fs_path() {
+            if target == ListingTarget::Reread { self.content_cache.state(2,dir); }
             // Its subfolders may have changed too.
             for t in &mut self.trees {
                 t.invalidate(dir);
@@ -1410,12 +1440,15 @@ impl App {
                         }
                     }
                     Location::Remote { .. } => self.fetch_then(side, index, "open"),
+                    Location::Wfx{..}=>if let Some((parent,_))=provider.parent(){
+                        self.wfx_execute(side,parent,Some(entry),"open");
+                    },
                     _ => {}
                 }
                 return;
             }
             if !force_archive && self.open_associated(&entry.name, full) { return; }
-            if force_archive || crate::archive::is_archive_name(&entry.name) {
+            if force_archive || crate::archive::is_archive_name(&entry.name) || self.zips.packers.can_enter(full) {
                 self.go(side, Location::Archive { archive: full.clone(), inner: String::new() }, None);
             } else {
                 self.shell_open(full);
@@ -1426,7 +1459,7 @@ impl App {
             Location::Fs(dir) | Location::FsAlias { target: dir, .. } => {
                 let path = dir.join(&entry.name);
                 if !force_archive && self.open_associated(&entry.name, &path) { return; }
-                if force_archive || crate::archive::is_archive_name(&entry.name) {
+                if force_archive || crate::archive::is_archive_name(&entry.name) || self.zips.packers.can_enter(&path) {
                     self.go(side, Location::Archive { archive: path, inner: String::new() }, None);
                 } else {
                     self.shell_open(&path);
@@ -1681,6 +1714,7 @@ impl App {
         let policy = crate::ops::CopyPolicy {
             preserve_folder_times: self.cfg.preserve_folder_times,
             unbuffered_large_copy: self.cfg.unbuffered_large_copy,
+            packers: self.zips.packers.clone(),
         };
         let job = Job::start_controlled(id, req, self.ctx_clone(), self.hwnd, control, policy);
         self.jobs.push(job);
@@ -1781,7 +1815,10 @@ impl App {
     fn calc_dir_sizes(&mut self, side: Side, indices: Vec<usize>) {
         let tab = self.tab(side);
         let loc = tab.loc.clone();
-        if loc.fs_path().is_none() && loc.remote().is_none() && !matches!(loc, Location::Network(Some(_))) {
+        let wfx=if let Location::Wfx{module,..}=&loc {
+            self.cfg.plugins.iter().find(|p|p.enabled && p.kind==crate::plugins::Kind::FileSystem && p.path==**module).cloned().map(|p|(p,self.wfx_context()))
+        }else{None};
+        if wfx.is_none() && loc.fs_path().is_none() && loc.remote().is_none() && !matches!(loc, Location::Network(Some(_))) {
             return;
         }
         let targets: Vec<_> = indices.into_iter().filter_map(|index| {
@@ -1809,6 +1846,19 @@ impl App {
                     let target = loc.child_dir(&name);
                     let size = if let (Some((conn, path)), Some(session)) = (target.remote(), &mut session) {
                         crate::remote::directory_bytes(session, conn, path, &ignored)
+                    } else if let (Location::Wfx{dir,..},Some((plugin,(runtime,config,prompt))))=(&target,&wfx) {
+                        let dir=dir.clone();
+                        let name=plugin.name().to_owned();
+                        let ignored=ignored.clone();
+                        let scan=scan.clone();
+                        runtime.run(plugin.clone(),config.clone(),Some(prompt.clone()),move |session|{
+                            let mut bytes=0u64;
+                            crate::plugins::filesystem::walk(session,&name,&dir,&ignored,12,scan.cancel.flag(),|entry,_,_|{
+                                if !entry.is_dir {bytes=bytes.checked_add(entry.size).ok_or(std::io::ErrorKind::InvalidData)?;}
+                                Ok(true)
+                            })?;
+                            Ok(bytes)
+                        })
                     } else {
                         vfs::directory_bytes(target.fs_path().expect("a filesystem directory"), scan.cancel.flag(), &ignored)
                     };
@@ -1893,6 +1943,8 @@ impl App {
                 BgMsg::WfxRequest(request) => self.wfx_requests.push_back(request),
                 BgMsg::WfxDone { side, tab, location, cancel, action } => {
                     use crate::plugins::filesystem::Execution;
+                    let background=self.wfx_background.iter().any(|c|Arc::ptr_eq(c,&cancel));
+                    self.wfx_background.retain(|c|!Arc::ptr_eq(c,&cancel));
                     if matches!(&self.dialog, Some(Dialog::WfxBusy(current)) if Arc::ptr_eq(current, &cancel)) { self.dialog = None; }
                     match action {
                         Ok(Execution::Disconnected(connection)) => {
@@ -1900,7 +1952,7 @@ impl App {
                                 self.finish_wfx_disconnect(module, &connection);
                             }
                         }
-                        _ if self.tab(side).id != tab || self.tab(side).loc != location => continue,
+                        _ if !background && (self.tab(side).id != tab || self.tab(side).loc != location) => continue,
                         Ok(Execution::Refresh) => self.refresh(side),
                         Ok(Execution::RefreshBoth) => self.refresh_all(),
                         Ok(Execution::Navigate(path)) => match crate::plugins::filesystem::execution_target(&location, &path) {
@@ -1908,6 +1960,9 @@ impl App {
                             None => self.error("The WFX plugin returned an invalid destination."),
                         },
                         Ok(Execution::Download) => self.error("This WFX command needs a local copy of the file."),
+                        Ok(Execution::MappedFile { path, view }) => {
+                            if let Some(builtin)=view {self.open_viewer_with_mode(path,builtin);} else {self.shell_open(&path);}
+                        }
                         Ok(Execution::LocalFile { stage, path, view }) => {
                             let _ = stage.keep();
                             if let Some(builtin) = view { self.open_viewer_with_mode(path, builtin); }
@@ -3948,6 +4003,11 @@ impl App {
                 } else if parameter == 0 {
                     self.exec(ctx, *command);
                 } else {
+                    if let SortColumnNumber(index)=*command && let ViewMode::Custom(set)=self.atab().view
+                        && let Some(field)=self.cfg.column_sets.get(set).and_then(|set|set.reference(index)){
+                        self.sort_field(side,index,field,parameter);
+                        return;
+                    }
                     let col = match *command {
                         SortColumnNumber(index) => match self.atab().view {
                             ViewMode::Custom(set) => self.cfg.column_sets.get(set).and_then(|set| set.sort_column(index)),
@@ -4247,6 +4307,7 @@ impl App {
                 (Some(l), Some(r)) => {
                     let mut sync = crate::sync::SyncTool::new(l, r);
                     sync.ignored = self.ignored.clone();
+                    sync.plugins = self.cfg.plugins.clone();
                     self.dialog = Some(Dialog::Sync(Box::new(sync)));
                 }
                 _ => self.error("Synchronize needs a normal directory in both panels."),
@@ -4259,6 +4320,7 @@ impl App {
                 };
                 let mut sync = crate::sync::SyncTool::new(left, right);
                 sync.ignored = self.ignored.clone();
+                    sync.plugins = self.cfg.plugins.clone();
                 let section = if name.is_empty() { "SyncProfile:<Last>".into() } else { format!("SyncProfile:{name}") };
                 if !sync.load_profile(&self.cfg.tool_profiles, &section, !name.is_empty()) && !name.is_empty() {
                     self.error(format!("Unknown synchronization profile: {name}"));
@@ -4477,6 +4539,12 @@ impl App {
                 }
             }
             Attributes => {
+                let tab=self.tab(side);
+                if let Location::Wfx{module,dir,..}=&tab.loc {
+                    let rows:Vec<_>=tab.targets().into_iter().map(|i|tab.entries[i].clone()).collect();
+                    if !rows.is_empty(){self.dialog=Some(Dialog::wfx_attributes(side,module.clone(),dir.clone(),rows));}
+                    return;
+                }
                 if self.tab(side).loc.remote().is_some() {
                     if let Some(state) = crate::remote_permissions::RemotePermissions::from_panel(self, side) {
                         self.dialog = Some(Dialog::RemotePermissions(Box::new(state)));
@@ -4542,7 +4610,7 @@ impl App {
             }
             Search => {
                 let tab = self.atab();
-                if matches!(tab.loc, Location::Network(_) | Location::Wfx { .. } | Location::Shell { .. }) {
+                if matches!(tab.loc, Location::Network(_) | Location::Shell { .. }) {
                     self.error("Open a folder before starting a search.");
                     return;
                 }
@@ -4557,6 +4625,10 @@ impl App {
                     s.reveal(ctx, start, selected);
                 } else {
                     self.search = Some(crate::search::SearchHandle::new(start, selected, &self.cfg, &self.pal));
+                }
+                if let Some(search)=&self.search {
+                    let (runtime,_,prompt)=self.wfx_context();
+                    search.set_wfx(runtime,prompt,self.ignored.clone());
                 }
             }
             SearchStandalone => {
@@ -5233,15 +5305,15 @@ impl App {
                 return;
             }
             let within = matches!((&transfer.source, &transfer.target), (Location::Wfx { .. }, Location::Wfx { .. }));
-            if !within && (mv || transfer.entries.iter().any(vfs::FileEntry::is_link)) {
-                self.error("Use Copy for files and directories between WFX and a local folder.");
+            if !within && transfer.entries.iter().any(vfs::FileEntry::is_link) {
+                self.error("Cannot transfer links between WFX and a local folder.");
                 return;
             }
             let verb = if mv { "Move" } else { "Copy" };
             self.dialog = Some(Dialog::Confirm {
                 title: verb.into(),
                 text: format!("{verb} {} item(s) to {}?", transfer.entries.len(), transfer.target.display()),
-                action: ConfirmAction::WfxTransfer(transfer),
+                action: ConfirmAction::WfxTransfer(transfer,false),
             });
             return;
         }
@@ -5465,7 +5537,7 @@ impl App {
             if entries.is_empty() { return; }
             self.dialog = Some(Dialog::Confirm {
                 title: "Delete".into(),
-                text: format!("Permanently delete {} item(s) from {}?", entries.len(), tab.loc.display()),
+                text: format!("Permanently delete {} item(s), including subfolders and their contents, from {}?", entries.len(), tab.loc.display()),
                 action: ConfirmAction::WfxDelete { side, module: module.clone(), dir: dir.clone(), entries },
             });
             return;
@@ -5624,12 +5696,13 @@ impl App {
         let tx = self.bg_tx.clone();
         let ctx = self.ctx_clone();
         self.toast("Testing archive(s)...");
+        let packers = self.zips.packers.clone();
         std::thread::spawn(move || {
             let mut report = Vec::new();
             let mut passed = 0;
             let mut errors = 0;
             for a in archives {
-                let res = crate::archive::test_archive(&a).map_err(|e| e.to_string());
+                let res = packers.test(&a).map_err(|e| e.to_string());
                 let name = a.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
                 report.push(match res {
                     Ok(n) => {
@@ -5800,7 +5873,9 @@ impl App {
         if files.iter().any(|source| !matches!(source, Source::Fs(_))) {
             let id = self.next_viewer;
             self.next_viewer += 1;
-            match crate::viewer::ViewerWindow::open_provider_sequence(&self.ctx_clone(), id, files, &self.pal, self.cfg.lister_code_page) {
+            match crate::viewer::ViewerWindow::open_provider_sequence(
+                &self.ctx_clone(), id, files, &self.pal, self.cfg.lister_code_page, self.zips.packers.clone(),
+            ) {
                 Ok(mut window) => {
                     window.set_preferences(self.cfg.lister, self.cfg.lister_code_page);
                     if builtin_only { window.use_builtin_only(); }
@@ -5846,7 +5921,10 @@ impl App {
         let side = self.active;
         let c = self.atab().cursor;
         let Some(entry) = self.atab().entries.get(c).cloned() else { return };
-        if let Location::Wfx { module, dir, .. } = self.atab().loc.clone() {
+        let current=&self.atab().loc;
+        let origin=entry.full_path.as_deref().and_then(|path|current.provider_result(path)).and_then(|p|p.parent().map(|(dir,_)|dir));
+        if let Location::Wfx { module, dir, .. } = origin.as_ref().unwrap_or(current) {
+            let (module,dir)=(module.clone(),dir.clone());
             if !entry.is_dir {
                 self.wfx_action(side, &module, move |session| session.fetch_temp(&format!("{dir}{}", entry.name), &entry, Some(builtin_only)));
             }
@@ -7273,6 +7351,17 @@ impl eframe::App for App {
                     }
                     A::View(origin, path) => {
                         match origin {
+                            Location::Wfx{module,..}=>{
+                                let path=path.to_string_lossy().into_owned();
+                                let ignored=self.ignored.clone();
+                                let plugin=module.file_stem().unwrap_or_default().to_string_lossy().into_owned();
+                                self.wfx_action(self.active,&module,move|session|{
+                                    let (parent,name)=path.rsplit_once('\\').ok_or(std::io::ErrorKind::InvalidInput)?;
+                                    let entry=crate::plugins::filesystem::list_session(session,&plugin,&format!("{parent}\\"),&ignored)?
+                                        .into_iter().find(|e|e.name==name && !e.is_dir && !e.is_link()).ok_or(std::io::ErrorKind::NotFound)?;
+                                    session.fetch_temp(&path,&entry,Some(false))
+                                });
+                            }
                             Location::Remote { conn, .. } => self.fetch_source(Source::Remote {
                                 conn, path: path.to_string_lossy().into_owned(), is_dir: false, is_link: false,
                                 size: 0, modified: None,
@@ -7318,6 +7407,11 @@ impl eframe::App for App {
             ctx.request_repaint_after(self.step_at.saturating_duration_since(Instant::now()).max(Duration::from_millis(15)));
         }
         if ctx.input(|i| i.viewport().close_requested()) {
+            if !self.wfx_background.is_empty(){
+                ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+                self.toast("Wait for the WFX transfer or cancel it before closing.");
+                return;
+            }
             self.size_cancel.store(true, Ordering::Relaxed);
             for scan in &self.dir_size_scans {
                 scan.cancel.cancel();
@@ -7560,6 +7654,106 @@ mod tests {
     use super::*;
 
     #[test]
+    fn wcx_registered_extension_opens_browses_extracts_and_tests_unicode_members() {
+        use crate::plugins::{Kind, Plugin, tests::build_fixture};
+
+        let dir = tempfile::tempdir().unwrap();
+        let target = tempfile::tempdir().unwrap();
+        let module = dir.path().join("Demo.wcx64");
+        std::fs::copy(build_fixture(dir.path()), &module).unwrap();
+        let archive = dir.path().join("архив.MCD");
+        std::fs::write(&archive, "папка\\\nпапка\\файл Ⅳ.txt\nother.txt\ndeferred.txt\n").unwrap();
+        let mut plugin = Plugin::new(module, Kind::Packer, true);
+        plugin.archive_extension = ".mcd".into();
+        let mut ini = crate::ini::Ini::default();
+        crate::plugins::write(&mut ini, std::slice::from_ref(&plugin));
+        assert_eq!(crate::plugins::read(&ini), [plugin.clone()]);
+        let mut cfg = Config {
+            file: dir.path().join("mcommander.ini"),
+            plugins: vec![plugin.clone()],
+            ..Default::default()
+        };
+        cfg.left.tabs = vec![dir.path().to_string_lossy().into_owned()];
+        cfg.right.tabs = vec![target.path().to_string_lossy().into_owned()];
+        let opts = Options { config: cfg.file.clone(), left: None, right: None, steps: Default::default() };
+        let ctx = egui::Context::default();
+        let mut app = App::new(&eframe::CreationContext::_new_kittest(ctx.clone()), cfg, opts);
+        let wait_for = |app: &mut App, name: &str| {
+            let deadline = Instant::now() + Duration::from_secs(8);
+            while app.atab().index_of(name).is_none() {
+                app.poll_background(&ctx);
+                assert!(Instant::now() < deadline, "Missing {name} in {:?}", app.atab().loc);
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        };
+        wait_for(&mut app, "архив.MCD");
+        let row = app.atab().index_of("архив.MCD").unwrap();
+        app.atab_mut().set_cursor(row);
+        app.exec(&ctx, Cmd::Open);
+        wait_for(&mut app, "папка");
+        assert!(matches!(&app.atab().loc, Location::Archive { archive: path, inner } if *path == archive && inner.is_empty()));
+        let row = app.atab().index_of("папка").unwrap();
+        app.atab_mut().set_cursor(row);
+        app.exec(&ctx, Cmd::Open);
+        wait_for(&mut app, "файл Ⅳ.txt");
+        let row = app.atab().index_of("файл Ⅳ.txt").unwrap();
+        let source = app.source_at(app.active, row).unwrap();
+        assert_eq!(crate::quick_preview::read_sample(&source, 3, &Arc::default(), &app.zips.packers).unwrap(), b"sam");
+        app.start_job(OpRequest {
+            kind: OpKind::Copy, sources: vec![source], dest: Some(Dest::Dir(target.path().to_owned())),
+            mask: "*.*".into(),
+        });
+        let progress = |app: &App| {
+            let deadline = Instant::now() + Duration::from_secs(8);
+            loop {
+                let progress = app.jobs.last().unwrap().progress();
+                if progress.finished { return progress; }
+                assert!(Instant::now() < deadline, "WCX job stalled");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        };
+        assert!(progress(&app).errors.is_empty());
+        let extracted = target.path().join("файл Ⅳ.txt");
+        assert_eq!(std::fs::read(&extracted).unwrap(), b"sample");
+        assert_eq!(app.zips.packers.test(&archive).unwrap(), 3);
+        let deferred = Source::Archive { archive: archive.clone(), inner: "deferred.txt".into(), is_dir: false };
+        assert_eq!(crate::quick_preview::read_sample(&deferred, 6, &Arc::default(), &app.zips.packers).unwrap(), b"sample");
+        let packed = target.path().join("новый.mcd");
+        for expected_to_succeed in [true, false] {
+            app.start_job(OpRequest {
+                kind: OpKind::Pack { archive: packed.clone(), move_files: false, settings: Default::default() },
+                sources: vec![Source::Fs(extracted.clone())], dest: None, mask: "*.*".into(),
+            });
+            let result = progress(&app);
+            assert_eq!(result.errors.is_empty(), expected_to_succeed, "{:?}", result.errors);
+            assert_eq!(std::fs::read(&extracted).unwrap(), b"sample");
+            let index = app.zips.packers.open(&packed, None).unwrap();
+            assert_eq!(index.items[0].path, "файл Ⅳ.txt");
+        }
+        let incomplete = target.path().join("неполный.mcd");
+        let input = target.path().join("другой.txt");
+        std::fs::write(&input, b"seven!!").unwrap();
+        let sources = vec![input.clone()];
+        let members = crate::archive::expand_sources(&sources, "").unwrap();
+        let cancel = AtomicBool::new(true);
+        assert_eq!(
+            app.zips.packers.create(&incomplete, &sources, &members, &cancel).unwrap_err().kind(),
+            std::io::ErrorKind::Interrupted,
+        );
+        cancel.store(false, std::sync::atomic::Ordering::Relaxed);
+        assert!(app.zips.packers.create(&incomplete, &sources, &members, &cancel).is_err());
+        assert!(!incomplete.exists());
+        assert_eq!(std::fs::read(&input).unwrap(), b"seven!!");
+
+        let bad = dir.path().join("bad.mcd");
+        std::fs::write(&bad, "..\\escape.txt\n").unwrap();
+        assert_eq!(app.zips.packers.open(&bad, None).unwrap_err().kind(), std::io::ErrorKind::InvalidData);
+        let builtin = dir.path().join("data.zip");
+        plugin.archive_extension = "zip".into();
+        assert!(!crate::plugins::packer::Packers::new(&[plugin], &app.cfg.file).handles(&builtin));
+    }
+
+    #[test]
     fn enabled_wfx_is_visible_in_network_and_navigates_without_local_file_operations() {
         use crate::plugins::{Kind, Plugin, tests::build_fixture};
 
@@ -7574,8 +7768,8 @@ mod tests {
         std::fs::write(&cfg.file, "").unwrap();
         cfg.left.tabs = vec![dir.path().to_string_lossy().into_owned()];
         cfg.right.tabs = cfg.left.tabs.clone();
-        cfg.plugins = vec![Plugin { path: module.clone(), kind: Kind::FileSystem, enabled: true },
-            Plugin { path: dir.path().join("Disabled.wfx64"), kind: Kind::FileSystem, enabled: false }];
+        cfg.plugins = vec![Plugin::new(module.clone(), Kind::FileSystem, true),
+            Plugin::new(dir.path().join("Disabled.wfx64"), Kind::FileSystem, false)];
         let opts = Options { config: cfg.file.clone(), left: None, right: None, steps: Default::default() };
         let ctx = egui::Context::default();
         let mut app = App::new(&eframe::CreationContext::_new_kittest(ctx.clone()), cfg, opts);

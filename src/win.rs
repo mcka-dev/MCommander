@@ -552,6 +552,7 @@ fn bitmap_bgra(hbm: windows::Win32::Graphics::Gdi::HBITMAP) -> Option<(usize, us
             return None;
         }
         let (w, h) = (bm.bmWidth as usize, bm.bmHeight.unsigned_abs() as usize);
+        if w == 0 || h == 0 || w.checked_mul(h)? > 64 * 1024 * 1024 { return None; }
         let mut bmi = BITMAPINFO {
             bmiHeader: BITMAPINFOHEADER {
                 biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
@@ -582,6 +583,13 @@ pub fn shell_thumbnail(path: &Path, size: i32) -> Option<IconImage> {
     unsafe {
         let factory: IShellItemImageFactory = SHCreateItemFromParsingName(pcwstr(&w), None::<&IBindCtx>).ok()?;
         let hbm = factory.GetImage(SIZE { cx: size, cy: size }, SIIGBF_RESIZETOFIT).ok()?;
+        take_thumbnail(hbm)
+    }
+}
+
+pub(crate) fn take_thumbnail(hbm: windows::Win32::Graphics::Gdi::HBITMAP) -> Option<IconImage> {
+    if hbm.is_invalid() { return None; }
+    unsafe {
         let pixels = bitmap_bgra(hbm);
         let _ = DeleteObject(HGDIOBJ(hbm.0));
         let (w, h, bgra) = pixels?;

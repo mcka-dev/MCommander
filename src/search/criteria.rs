@@ -240,6 +240,7 @@ impl Criteria {
             None
         };
         Ok(Query {
+            packers: Default::default(),
             mask: if name_regex.is_some() || everything.is_some() { MaskSet::default() } else { MaskSet::parse_loose(&self.pattern) },
             name_regex,
             selection: false,
@@ -318,7 +319,7 @@ impl Preset {
         for (index, rule) in c.content_rules.iter().filter(|rule| !rule.field.trim().is_empty()).enumerate() {
             let suffix = if index == 0 { String::new() } else { index.to_string() };
             ini.set(sec, &format!("WdxField{suffix}"), &rule.field);
-            ini.set(sec, &format!("WdxCompare{suffix}"), rule.op as u8);
+            ini.set(sec, &format!("WdxCompare{suffix}"), rule.op.stored());
             ini.set(sec, &format!("WdxValue{suffix}"), format!("\"{}\"", rule.value));
         }
     }
@@ -334,7 +335,7 @@ impl Preset {
                     let suffix = if index == 0 { String::new() } else { index.to_string() };
                     let field = ini.get(sec, &format!("WdxField{suffix}"))?.to_owned();
                     let op = ini.get_or(sec, &format!("WdxCompare{suffix}"), "").parse::<usize>().ok()
-                        .and_then(|index| Comparison::ALL.get(index)).copied().unwrap_or_default();
+                        .and_then(Comparison::restore).unwrap_or_default();
                     let value = unquote(ini.get_or(sec, &format!("WdxValue{suffix}"), ""));
                     Some(ContentRule { field, op, value })
                 }).collect();

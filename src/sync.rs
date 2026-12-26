@@ -164,6 +164,8 @@ fn validate_mirror_roots(left: &Path, right: &Path) -> Result<(), String> {
 type ContentCache = HashMap<(PathBuf, PathBuf), (FileInfo, FileInfo, bool)>;
 
 struct CompareState {
+    methods: Vec<crate::plugins::content::Method>,
+    any: bool,
     cache: Option<Arc<Mutex<ContentCache>>>,
     cancel: Arc<AtomicBool>,
     ignored: Arc<crate::ignore_list::IgnoreList>,
@@ -176,6 +178,15 @@ impl CompareState {
 
     fn matches(&self, left: PathBuf, right: PathBuf, a: FileInfo, b: FileInfo) -> Result<bool, String> {
         let Some(cache) = &self.cache else { return Ok(true) };
+        let mut supported = false;
+        for method in &self.methods {
+            if let Some(hit) = method.compare(&left,&right,&self.cancel).map_err(|e|e.to_string())? {
+                supported = true;
+                if hit == self.any {return Ok(hit);}
+            }
+        }
+        if supported {return Ok(!self.any);}
+        if a.0 != b.0 {return Ok(false);}
         let key = (left, right);
         if let Some((_, _, equal)) = cache.lock().unwrap().get(&key).filter(|(old_a, old_b, _)| *old_a == a && *old_b == b) {
             return Ok(*equal);
@@ -274,7 +285,7 @@ fn compare_with(left: &Path, right: &Path, subdirs: bool, mask: &MaskSet, ignore
                 (Some((left_path, sa, ta)), Some((right_path, sb, tb))) => {
                     let order = compare_dates(*ta, *tb);
                     if ignore_date || order.is_eq() {
-                        if sa == sb && options.matches(left.join(left_path), right.join(right_path), (*sa, *ta), (*sb, *tb))? {
+                        if (sa == sb || (options.cache.is_some() && !options.methods.is_empty())) && options.matches(left.join(left_path), right.join(right_path), (*sa, *ta), (*sb, *tb))? {
                             State::Equal
                         } else {
                             State::Differ
@@ -329,6 +340,10 @@ pub struct SyncTool {
     subdirs: bool,
     ignore_date: bool,
     by_content: bool,
+    pub(crate) plugins: Vec<crate::plugins::Plugin>,
+    methods: Vec<crate::plugins::content::Method>,
+    choices: Option<Vec<crate::plugins::content::Method>>,
+    any_method: bool,
     asymmetric: bool,
     profile_name: String,
     content_cache: Arc<Mutex<ContentCache>>,
@@ -352,6 +367,7 @@ impl SyncTool {
             subdirs: true,
             ignore_date: false,
             by_content: false,
+            plugins: Vec::new(), methods: Vec::new(), choices: None, any_method: false,
             asymmetric: false,
             profile_name: String::new(),
             content_cache: Arc::default(),
@@ -407,7 +423,7 @@ impl SyncTool {
         }
         let (tx, rx) = channel();
         self.cancel = Arc::default();
-        let state = CompareState { cache: self.by_content.then(|| self.content_cache.clone()), cancel: self.cancel.clone(), ignored: self.ignored.clone() };
+        let state = CompareState { methods: self.methods.clone(), any:self.any_method, cache: self.by_content.then(|| self.content_cache.clone()), cancel: self.cancel.clone(), ignored: self.ignored.clone() };
         let (subdirs, ignore, asymmetric, mask, ctx) = (self.subdirs, self.ignore_date, self.asymmetric, MaskSet::parse(&self.mask), ctx.clone());
         std::thread::spawn(move || {
             let result = (|| {
@@ -652,6 +668,21 @@ impl SyncTool {
                 changed |= ui.checkbox(&mut self.subdirs, "Subdirectories").changed();
                 changed |= ui.checkbox(&mut self.ignore_date, "Ignore date (size only)").changed();
                 changed |= ui.checkbox(&mut self.by_content, "By content").changed();
+                if self.by_content && self.plugins.iter().any(|p|p.enabled && p.kind==crate::plugins::Kind::Content) {
+                    ui.menu_button(if self.methods.is_empty() { "WDX…" } else { "WDX ✓" }, |ui| {
+                        let choices=self.choices.get_or_insert_with(|| self.plugins.iter().filter(|p|p.enabled && p.kind==crate::plugins::Kind::Content)
+                            .filter_map(|p|crate::plugins::content::Method::choices(p).ok()).flatten().collect());
+                        if choices.is_empty(){ui.label("No comparison methods available.");}
+                        for m in choices {
+                            let mut on=self.methods.contains(m);
+                            if ui.checkbox(&mut on,format!("{} · {}",m.plugin.name(),m.name)).changed(){
+                                if on {self.methods.push(m.clone());} else {self.methods.retain(|v|v!=m);}
+                                changed=true;
+                            }
+                        }
+                        if self.methods.len()>1 {changed |= ui.checkbox(&mut self.any_method,"Any method matches").changed();}
+                    });
+                }
                 changed |= ui.checkbox(&mut self.asymmetric, "Asymmetric").on_hover_text("Mirror the left folder to the right folder").changed();
             });
             ui.end_row();
@@ -894,7 +925,7 @@ mod tests {
     }
 
     fn compare(left: &Path, right: &Path, subdirs: bool, mask: &MaskSet, ignore_date: bool) -> Result<Vec<Item>, String> {
-        compare_with(left, right, subdirs, mask, ignore_date, &CompareState { cache: None, cancel: Arc::default(), ignored: Arc::default() })
+        compare_with(left, right, subdirs, mask, ignore_date, &CompareState { methods: vec![], any:false, cache: None, cancel: Arc::default(), ignored: Arc::default() })
     }
 
     impl SyncTool {
@@ -1028,7 +1059,7 @@ mod tests {
         touch(&left.join("a"), b"a", 10);
         touch(&right.join("a"), b"b", 10);
         let mask = MaskSet::parse("*.*");
-        let state = CompareState { cache: Some(Arc::default()), cancel: Arc::default(), ignored: Arc::default() };
+        let state = CompareState { methods: vec![], any:false, cache: Some(Arc::default()), cancel: Arc::default(), ignored: Arc::default() };
         assert_eq!(compare(&left, &right, true, &mask, false).unwrap()[0].state, State::Equal);
         let items = compare_with(&left, &right, true, &mask, false, &state).unwrap();
         assert_eq!((items[0].state, items[0].action), (State::Differ, Action::None));
@@ -1048,7 +1079,7 @@ mod tests {
         touch(&right.join("same.txt"), b"old", 20);
         touch(&left.join("ordinary.txt"), b"ordinary", 10);
         let ignored = Arc::new(crate::ignore_list::IgnoreList::parse(&right.join("same.txt").to_string_lossy()));
-        let state = CompareState { cache: None, cancel: Arc::default(), ignored };
+        let state = CompareState { methods: vec![], any:false, cache: None, cancel: Arc::default(), ignored };
         let items = compare_with(&left, &right, true, &MaskSet::parse("*"), false, &state).unwrap();
         assert_eq!(items.len(), 1);
         assert_eq!(items[0].rel, "ordinary.txt");

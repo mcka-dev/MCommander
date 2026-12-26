@@ -102,6 +102,8 @@ pub(crate) fn caption_field(entry: &crate::vfs::FileEntry, path: Option<&Path>, 
 struct Queue {
     stack: Vec<(u64, Key)>,
     loading: Option<(u64, Key)>,
+    plugins: Arc<[crate::plugins::Plugin]>,
+    ini: Arc<PathBuf>,
     closed: bool,
     disk: Option<DiskCache>,
     clear_disk: Option<DiskCache>,
@@ -135,15 +137,15 @@ impl ThumbCache {
                 let mut last_disk = None;
                 let mut writes = 0;
                 'worker: loop {
-                    let (request, disk, clear) = {
+                    let (request, disk, clear, plugins, ini) = {
                         let (lock, cv) = &*q;
                         let mut guard = lock.lock().unwrap();
                         loop {
                             if guard.closed { break 'worker; }
-                            if let Some(clear) = guard.clear_disk.take() { break (None, Some(clear), true); }
+                            if let Some(clear) = guard.clear_disk.take() { break (None, Some(clear), true, Arc::default(), Arc::default()); }
                             if let Some(p) = guard.stack.pop() {
                                 guard.loading = Some(p.clone());
-                                break (Some(p), guard.disk.clone(), false);
+                                break (Some(p), guard.disk.clone(), false, guard.plugins.clone(), guard.ini.clone());
                             }
                             guard = cv.wait(guard).unwrap();
                         }
@@ -159,9 +161,10 @@ impl ThumbCache {
                         last_disk.clone_from(&disk);
                         writes = 0;
                     }
-                    let stamp = disk.as_ref().zip(key.1);
+                    let stamp = disk.as_ref().filter(|_| plugins.is_empty()).zip(key.1);
                     let img = stamp.and_then(|(cache, time)| cache.read(&key.0, time, key.2)).or_else(|| {
-                        let img = crate::win::shell_thumbnail(&key.0, key.2)?;
+                        let img = crate::plugins::lister::thumbnail(&plugins, &ini, &key.0, key.2)
+                            .or_else(|| crate::win::shell_thumbnail(&key.0, key.2))?;
                         if let Some((cache, time)) = stamp && cache.write(&key.0, time, key.2, &img).is_ok() {
                             writes += 1;
                             if writes >= 16 { let _ = cache.trim(false); writes = 0; }
@@ -218,6 +221,13 @@ impl ThumbCache {
             }
         }
         cleared
+    }
+
+    pub fn set_plugins(&mut self, plugins: &[crate::plugins::Plugin], config: &Path) {
+        self.clear();
+        let mut queue = self.queue.0.lock().unwrap();
+        queue.plugins = crate::plugins::lister::enabled(plugins).cloned().collect();
+        queue.ini = Arc::new(config.with_file_name("lsplugin.ini"));
     }
 
     pub fn configure(&self, settings: &Settings, file: &Path) {

@@ -63,10 +63,32 @@ impl Default for Set {
 }
 
 impl Set {
+    pub(crate) fn wfx([fields,headers,widths,options]:[String;4])->Option<Self>{
+        let fields=fields.replace("\\n","\n");
+        let titles=headers.replace("\\n","\n");
+        let mut titles=titles.lines();
+        let mut widths=widths.split(',').map(|s|s.trim().parse::<i32>().unwrap_or(20));
+        let width=|n:i32| (n.unsigned_abs() as f32 * 4.0).clamp(24.0,1600.0);
+        let name_width=width(widths.next().unwrap_or(40));
+        let mut columns=vec![Column::new(SortColumn::Ext,"Ext",width(widths.next().unwrap_or(16)))];
+        for expression in fields.lines().take(MAX_COLUMNS-1){
+            let w=widths.next().unwrap_or(24);
+            let mut column=Column::new(SortColumn::Name,titles.next().unwrap_or(expression),width(w));
+            column.right=w<0;
+            column.expression=expression.into();
+            columns.push(column);
+        }
+        let (auto,scroll)=options.split_once('|').unwrap_or(("-1","1"));
+        (columns.len()>1).then_some(Self{name:"WFX".into(),name_width,stretch:auto!="-1",scroll:scroll=="1",columns})
+    }
     pub(crate) fn width(&self, available: f32) -> (f32, f32) {
         let metadata: f32 = self.columns.iter().map(|column| column.width).sum();
         let name = if self.stretch { (available - metadata).max(60.0) } else { self.name_width };
         (name, name + metadata)
+    }
+
+    pub(crate) fn reference(&self,index:usize)->Option<crate::plugins::content::Reference>{
+        crate::plugins::content::Reference::parse(&self.columns.get(index.checked_sub(1)?)?.expression)
     }
 
     pub(crate) fn sort_column(&self, number: usize) -> Option<SortColumn> {
@@ -74,7 +96,7 @@ impl Set {
     }
 
     pub(crate) fn header(&self, ui: &mut Ui, pal: &crate::theme::Palette, rect: Rect, origin: f32, name_width: f32,
-        side: crate::panel::Side, font: &FontId, sort: crate::vfs::SortSpec) -> Option<(SortColumn, bool, Pos2)> {
+        side: crate::panel::Side, font: &FontId, sort: crate::vfs::SortSpec,plugin_sort:Option<(usize,bool)>) -> Option<(usize, bool, Pos2)> {
         let painter = ui.painter().with_clip_rect(rect);
         painter.rect_filled(rect, 0.0, pal.col_header_bg);
         let mut x = origin;
@@ -87,13 +109,13 @@ impl Set {
             let visible = cell.intersect(rect);
             if !visible.is_positive() { continue; }
             let response = ui.interact(visible, egui::Id::unique(("custom-column", side.index(), i)), Sense::click());
-            let sorted = Some(sort.column) == field;
+            let sorted = plugin_sort.map_or(Some(sort.column)==field,|(index,_)|i==index);
             if sorted || response.hovered() {
                 painter.rect_filled(visible, 0.0, if sorted { pal.col_header_sorted } else { pal.hover });
             }
             painter.vline(cell.right() - 0.5, cell.y_range(), Stroke::new(1.0, pal.col_sep));
             let label = if sorted {
-                let descending = sort.column.descending() != sort.reverse;
+                let descending = plugin_sort.map_or(sort.column.descending()!=sort.reverse,|(_,down)|down);
                 format!("{} {title}", if descending { "↓" } else { "↑" })
             } else {
                 title.to_owned()
@@ -101,9 +123,9 @@ impl Set {
             let (anchor, align) = cell_anchor(cell, right);
             painter.with_clip_rect(visible).text(anchor, align, label, font.clone(), pal.text);
             if (response.clicked() || response.secondary_clicked())
-                && let (Some(field), Some(point)) = (field, response.interact_pointer_pos())
+                && let Some(point)=response.interact_pointer_pos()
             {
-                click = Some((field, response.secondary_clicked(), point));
+                click = Some((i, response.secondary_clicked(), point));
             }
         }
         painter.hline(rect.x_range(), rect.bottom() - 0.5, Stroke::new(1.0, pal.border));

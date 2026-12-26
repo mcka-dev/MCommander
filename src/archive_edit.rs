@@ -1,10 +1,11 @@
-use crate::{app::App, archive::{self, ArchiveIndex}, dialogs::Dialog};
+use crate::{app::App, archive, dialogs::Dialog};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
 #[derive(Clone, Debug)]
 pub(crate) struct Edit {
+    packers: crate::plugins::packer::Packers,
     pub archive: PathBuf,
     pub inner: String,
     pub local: PathBuf,
@@ -24,10 +25,11 @@ impl Stamp {
 
 impl App {
     pub(crate) fn edit_archive_entry(&mut self, archive: PathBuf, inner: String, create: bool) {
+
         let result = (|| -> Result<Edit, String> {
             let archive_stamp = Stamp::read(&archive).map_err(|e| e.to_string())?;
-            let index = ArchiveIndex::open(&archive).map_err(|e| e.to_string())?;
-            if !index.format.writable() {
+            let index = self.zips.packers.open(&archive,None).map_err(|e| e.to_string())?;
+            if !index.format.writable() && !self.zips.packers.writable(&archive) {
                 return Err("This archive can only be read. Copy the file to a folder before editing it.".into());
             }
             let name = inner.rsplit('/').next().unwrap_or(&inner);
@@ -45,7 +47,7 @@ impl App {
             }
             crate::associations::launch(editor, &local).map_err(|e| e.to_string())?;
             let _ = stage.keep();
-            Ok(Edit { archive, inner, local, archive_stamp, local_stamp })
+            Ok(Edit { packers:self.zips.packers.clone(), archive, inner, local, archive_stamp, local_stamp })
         })();
         match result {
             Ok(edit) => self.dialog = Some(Dialog::ArchiveEdit(edit)),
@@ -59,12 +61,14 @@ pub(crate) fn save_edit(edit: &Edit, cancel: &std::sync::atomic::AtomicBool) -> 
         return Err(io::Error::other(format!("The archive changed. Edited file remains at {}", edit.local.display())));
     }
     let add = archive::AddItem { source: edit.local.clone(), name: edit.inner.clone() };
-    archive::rebuild_checked(&edit.archive, &|name| name != edit.inner, &[add], &mut |_, _| true, cancel, || {
+    if edit.packers.handles(&edit.archive) {
+        edit.packers.update(&edit.archive,&[add],None,Some(edit.archive_stamp),false,cancel)
+    }else{archive::rebuild_checked(&edit.archive, &|name| name != edit.inner, &[add], &mut |_, _| true, cancel, || {
         if Stamp::read(&edit.archive)? != edit.archive_stamp {
             return Err(io::Error::other("The archive changed"));
         }
         Ok(())
-    })
+    })}
         .map_err(|e| io::Error::other(format!("{e}. Edited file remains at {}", edit.local.display())))?;
     // A successful save is the only point where the working file is disposable.
     let _ = std::fs::remove_file(&edit.local);
@@ -94,6 +98,7 @@ mod tests {
         let local = stage.path().join("a.txt");
         std::fs::write(&local, b"edited").unwrap();
         let edit = Edit {
+            packers:Default::default(),
             archive: archive.clone(), inner: "a.txt".into(), local: local.clone(),
             archive_stamp: Stamp::read(&archive).unwrap(), local_stamp: Stamp::read(&local).unwrap(),
         };
@@ -102,7 +107,7 @@ mod tests {
         assert!(save_edit(&stale, &AtomicBool::new(false)).is_err());
         assert!(local.is_file());
         save_edit(&edit, &AtomicBool::new(false)).unwrap();
-        let index = ArchiveIndex::open(&archive).unwrap();
+        let index = archive::ArchiveIndex::open(&archive).unwrap();
         assert_eq!(index.items.len(), 2);
         for (name, bytes) in [("a.txt", &b"edited"[..]), ("b.txt", &b"two"[..])] {
             let out = dir.path().join(name);

@@ -18,7 +18,7 @@ use std::sync::mpsc::{self, Receiver, TryRecvError};
 const PACK_FORMATS: [&str; 7] = [".zip", ".7z", ".tar", ".tar.gz", ".tar.xz", ".tar.bz2", ".tar.zst"];
 
 /// The archive extension at the end of `name` (".tar.gz" before ".gz"), or "".
-fn archive_suffix(name: &str) -> &str {
+fn archive_suffix<'a>(name: &'a str, packers: &crate::plugins::packer::Packers) -> &'a str {
     let lower = name.to_ascii_lowercase();
     let mut best = "";
     for ext in PACK_FORMATS {
@@ -26,11 +26,15 @@ fn archive_suffix(name: &str) -> &str {
             best = ext;
         }
     }
+    if best.is_empty() && packers.handles(std::path::Path::new(name))
+        && let Some((_, ext)) = name.rsplit_once('.') {
+        return &name[name.len() - ext.len() - 1..];
+    }
     &name[name.len() - best.len()..]
 }
 
 pub enum ConfirmAction {
-    WfxTransfer(crate::plugins::filesystem::Transfer),
+    WfxTransfer(crate::plugins::filesystem::Transfer,bool),
     WfxDelete { side: Side, module: Arc<PathBuf>, dir: String, entries: Vec<crate::vfs::FileEntry> },
     CloseTab(Side, u64),
     Delete(Vec<Source>, bool),
@@ -59,6 +63,10 @@ pub enum InputKind {
 
 #[derive(Clone)]
 pub struct AttrState {
+    fields: Option<Vec<(crate::plugins::Plugin, crate::plugins::content::Field)>>,
+    field: Option<usize>,
+    unit: usize,
+    value: String,
     pub paths: Vec<PathBuf>,
     pub flags: [Option<bool>; 4],
     pub time: String,
@@ -140,6 +148,7 @@ pub(crate) struct TransferOptions {
 pub enum Dialog {
     WfxRequest { request: crate::plugins::filesystem::Request, first: bool, resume: Option<Box<Dialog>> },
     WfxBusy(Arc<AtomicBool>),
+    WfxAttributes {side:Side,module:Arc<PathBuf>,dir:String,entries:Vec<crate::vfs::FileEntry>, state:AttrState},
     Message { title: String, text: String, error: bool },
     AdminView {
         path: PathBuf,
@@ -301,6 +310,16 @@ impl AttrState {
     }
 
     pub(crate) fn start(self, ctx: &Context) -> Result<Dialog, String> {
+        if let Some((plugin,field)) = self.field.and_then(|i|self.fields.as_ref()?.get(i)).cloned() {
+            return Ok(FileChange::start(ctx,"Change plugin attributes",0,move |cancel| {
+                let result = crate::plugins::content::Reader::open(&plugin)
+                    .and_then(|r|r.write(&self.paths,&field,self.unit as i32,&self.value,cancel));
+                match result {
+                    Ok(()) => (format!("Changed {} item(s).",self.paths.len()),false,false),
+                    Err(e) => (e.to_string(),true,cancel.load(Ordering::Relaxed)),
+                }
+            }));
+        }
         let time = self.set_time.then(|| crate::attributes::parse_time(&self.time)).transpose()?;
         Ok(FileChange::start(ctx, "Change attributes", 0, move |cancel| {
             let report = crate::attributes::apply(self.paths, self.flags, time, self.recursive, cancel);
@@ -390,6 +409,12 @@ impl Dialog {
         Self::ChecksumVerification(ChecksumDialog { result: None, receiver, cancel, only_errors: false })
     }
 
+    pub(crate) fn wfx_attributes(side:Side,module:Arc<PathBuf>,dir:String,entries:Vec<crate::vfs::FileEntry>)->Self {
+        let time=entries.first().and_then(|e|e.modified).map(format::datetime_secs).unwrap_or_default();
+        let state=AttrState{fields:None,field:None,unit:0,value:String::new(),flags:[None;4],time,set_time:false,recursive:false,paths:Vec::new()};
+        Self::WfxAttributes{side,module,dir,entries,state}
+    }
+
     pub fn attributes(paths: Vec<PathBuf>) -> Dialog {
         use std::os::windows::fs::MetadataExt;
         let metas: Vec<_> = paths.iter().filter_map(|p| std::fs::metadata(p).ok()).collect();
@@ -405,7 +430,7 @@ impl Dialog {
             };
         }
         let time = metas.first().and_then(|m| m.modified().ok()).map(format::datetime_secs).unwrap_or_default();
-        Dialog::Attributes(AttrState { paths, flags, time, set_time: false, recursive: false })
+        Dialog::Attributes(AttrState { fields: None, field: None, unit: 0, value:String::new(), paths, flags, time, set_time: false, recursive: false })
     }
 }
 
@@ -661,6 +686,60 @@ pub fn draw(app: &mut App, ctx: &Context) {
     let pal = app.pal.clone();
     let mut dialog = app.dialog.take().unwrap();
     let keep = match &mut dialog {
+        Dialog::WfxAttributes{side,module,dir,entries,state}=>{
+            let info=app.wfx.info(module).unwrap_or_default();
+            let (action,escape)=modal(ctx,"wfx-attr","Change attributes",&pal,420.0,|ui|{
+                ui.label(format!("{} selected item(s)",entries.len()));
+                for (i,(_,name)) in ATTR_BITS.iter().enumerate(){
+                    ui.horizontal(|ui|{
+                        ui.label(*name);
+                        ui.selectable_value(&mut state.flags[i],None,"Unchanged");
+                        ui.selectable_value(&mut state.flags[i],Some(true),"Set");
+                        ui.selectable_value(&mut state.flags[i],Some(false),"Clear");
+                    });
+                }
+                ui.checkbox(&mut state.set_time,"Modified (YYYY-MM-DD HH:MM:SS)");
+                ui.add_enabled(state.set_time,crate::text_edit::field(&mut state.time,ui.available_width()));
+                if info.fields.iter().any(|f| f.flags&1!=0){
+                    ui.menu_button(state.field.and_then(|i|info.fields.get(i)).map_or("Plugin field…",|f|&f.name),|ui|{
+                        ui.selectable_value(&mut state.field,None,"Unchanged");
+                        for (i,f) in info.fields.iter().enumerate().filter(|(_,f)|f.flags&1!=0) {
+                            if ui.selectable_value(&mut state.field,Some(i),&f.name).changed(){state.unit=0;state.value.clear();}
+                        }
+                    });
+                    if let Some(f)=state.field.and_then(|i|info.fields.get(i)) {
+                        if !f.units.is_empty(){egui::ComboBox::from_id_salt("unit").show_index(ui,&mut state.unit,f.units.len(),|i|&f.units[i]);}
+                        ui.add(crate::text_edit::field(&mut state.value,ui.available_width()));
+                    }
+                }
+                buttons(ui,&["OK","Cancel"],Some(0))
+            });
+            if action==Some(0) && !escape {
+                let time=state.set_time.then(||crate::attributes::parse_time(&state.time)).transpose();
+                if let Err(e)=time {app.toast(e);true} else {
+                    let time=time.unwrap();
+                    let flags=state.flags;
+                    let field=state.field.and_then(|i|info.fields.get(i)).map(|f|(f.index,state.unit as i32,state.value.clone()));
+                    let folder=dir.clone();
+                    let entries=std::mem::take(entries);
+                    app.wfx_action(*side,module,move|s|{
+                        let _status=s.status(&folder,9);
+                        let names:Vec<_>=entries.iter().map(|e|format!("{folder}{}",e.name)).collect();
+                        if let Some((index,unit,value))=field{s.write_content(&names,index,unit,&value)?;}
+                        for (entry,name) in entries.iter().zip(names){
+                            if crate::plugins::filesystem::cancelled(){return Err(std::io::ErrorKind::Interrupted.into());}
+                            let mut a=entry.attrs & 0x27;
+                            for ((bit,_),value) in ATTR_BITS.into_iter().zip(flags){
+                                match value {Some(true)=>a|=bit,Some(false)=>a&=!bit,None=>{}}
+                            }
+                            s.attributes(&name,flags.iter().any(Option::is_some).then_some(a),time)?;
+                        }
+                        Ok(crate::plugins::filesystem::Execution::Refresh)
+                    });
+                    false
+                }
+            } else {action.is_none()&&!escape}
+        }
         Dialog::WfxBusy(cancel) => {
             let (action, escape) = modal(ctx, "wfx-progress", "WFX operation", &pal, 360.0, |ui| {
                 ui.spinner();
@@ -1106,6 +1185,13 @@ pub fn draw(app: &mut App, ctx: &Context) {
             let (r, esc) = modal_layout(ctx, "dlg-confirm", title, &pal, 420.0, |ui| {
                 scroll_above_actions(ui, &pal, "confirmation", |ui| {
                     ui.add(egui::Label::new(text.as_str()).wrap());
+                    if let ConfirmAction::WfxTransfer(transfer,background)=action
+                        && let Some(module)=transfer.module()
+                        && let Some(info)=app.wfx.info(&module)
+                        && let Some(auto)=transfer.background_mode(info.background) {
+                        if auto {*background=true;}
+                        else {ui.checkbox(background,"Transfer in background (separate connection)");}
+                    }
                     if can_recycle {
                         ui.add(egui::Label::new(RichText::new("Hold Shift when choosing Yes to bypass the recycle bin.").weak()).wrap());
                     }
@@ -1117,13 +1203,13 @@ pub fn draw(app: &mut App, ctx: &Context) {
             match (r, esc) {
                 (Some((0, permanent)), false) => {
                     match action {
-                        ConfirmAction::WfxTransfer(transfer) => {
+                        ConfirmAction::WfxTransfer(transfer,background) => {
                             let transfer = crate::plugins::filesystem::Transfer {
                                 source: transfer.source.clone(), target: transfer.target.clone(),
                                 entries: std::mem::take(&mut transfer.entries), moving: transfer.moving,
                                 ignore: transfer.ignore.clone(),
                             };
-                            app.wfx_transfer(transfer);
+                            app.wfx_transfer(transfer,*background);
                         }
                         ConfirmAction::WfxDelete { side, module, dir, entries } => {
                             app.wfx_delete(*side, module, std::mem::take(dir), std::mem::take(entries));
@@ -1262,23 +1348,26 @@ pub fn draw(app: &mut App, ctx: &Context) {
                 // Select the archive name without ".zip".
                 let n = target.chars().count();
                 let start = target.rfind('\\').map(|i| target[..=i].chars().count()).unwrap_or(0);
-                let end = n - archive_suffix(target).chars().count();
+                let packers = &app.zips.packers;
+                let end = n - archive_suffix(target, packers).chars().count();
                 focus_select_modal(ui, id, first, start, end);
                 ui.add(crate::text_edit::field(target, f32::INFINITY).id(id));
                 // Format choice rewrites the extension (like TC's packer radio buttons).
                 ui.horizontal_wrapped(|ui| {
                     ui.label("Packer:");
-                    let current = archive_suffix(target).to_ascii_lowercase();
-                    for ext in PACK_FORMATS {
-                        if ui.radio(current == *ext, ext.trim_start_matches('.').to_uppercase()).clicked() {
-                            let stem_len = target.len() - archive_suffix(target).len();
+                    let current = archive_suffix(target, packers).trim_start_matches('.').to_ascii_lowercase();
+                    for ext in PACK_FORMATS.map(|ext| ext.trim_start_matches('.')).into_iter().chain(packers.extensions()) {
+                        if ui.radio(current.eq_ignore_ascii_case(ext), ext.to_uppercase()).clicked() {
+                            let stem_len = target.len() - archive_suffix(target, packers).len();
                             target.truncate(stem_len);
+                            target.push('.');
                             target.push_str(ext);
                         }
                     }
                 });
-                let format = crate::archive::format_of(target).unwrap_or(Format::Zip);
-                if format != Format::Tar(crate::archive::Compression::None) {
+                let format = if packers.handles(std::path::Path::new(target)) { Format::Wcx }
+                    else { crate::archive::format_of(target).unwrap_or(Format::Zip) };
+                if !matches!(format, Format::Wcx | Format::Tar(crate::archive::Compression::None)) {
                     ui.horizontal(|ui| {
                         ui.label("Compression level");
                         if format == Format::Tar(crate::archive::Compression::Zstd) {
@@ -1361,9 +1450,16 @@ pub fn draw(app: &mut App, ctx: &Context) {
                 if settings.encryption == Encryption::None {
                     settings.password = Default::default();
                 }
-                ui.checkbox(&mut settings.newest_date, "Set archive date to newest file date");
-                ui.checkbox(move_files, "Move to archive (delete originals)");
-                ui.label(RichText::new("Existing ZIP archives are updated; 7z and TAR archives are created new.").weak().small());
+                if format == Format::Wcx {
+                    settings.newest_date = false;
+                    ui.checkbox(&mut settings.plugin_encrypt,"Request encryption from the plugin");
+                    ui.checkbox(move_files,"Move to archive (delete originals after verification)");
+                    ui.label(RichText::new("The plugin controls compression and password prompts.").weak().small());
+                } else {
+                    ui.checkbox(&mut settings.newest_date, "Set archive date to newest file date");
+                    ui.checkbox(move_files, "Move to archive (delete originals)");
+                    ui.label(RichText::new("Existing ZIP archives are updated. 7z and TAR archives are created new.").weak().small());
+                }
                 buttons(ui, &["OK", "Cancel"], Some(0))
             });
             match (r, esc) {
@@ -1492,6 +1588,35 @@ pub fn draw(app: &mut App, ctx: &Context) {
             let (r, esc) = modal(ctx, "dlg-attr", "Change attributes", &pal, 400.0, |ui| {
                 ui.label(format!("{} item(s)", st.paths.len()));
                 ui.add_space(4.0);
+                if app.cfg.plugins.iter().any(|p|p.enabled && p.kind==crate::plugins::Kind::Content) {
+                    let caption=st.field.and_then(|i|st.fields.as_ref()?.get(i)).map(|(p,f)|format!("{} · {}",p.name(),f.name)).unwrap_or_else(||"File attributes".into());
+                    ui.menu_button(caption,|ui|{
+                        ui.selectable_value(&mut st.field,None,"File attributes");
+                        let list=st.fields.get_or_insert_with(|| {
+                            app.cfg.plugins.iter().filter(|p|p.enabled && p.kind==crate::plugins::Kind::Content)
+                                .filter_map(|p|crate::plugins::content::Reader::open(p).ok().map(|r|(p,r)))
+                                .flat_map(|(p,r)|r.fields.clone().into_iter().filter(|f|f.flags&1!=0).map(move |f|(p.clone(),f))).collect()
+                        });
+                        for (i,(p,f)) in list.iter().enumerate() {
+                            if ui.selectable_value(&mut st.field,Some(i),format!("{} · {}",p.name(),f.name)).changed(){
+                                st.value.clear(); st.unit=0; ui.close();
+                            }
+                        }
+                        if list.is_empty(){ui.label("No editable plugin fields.");}
+                    });
+                    if let Some((p,f))=st.field.and_then(|i|st.fields.as_ref()?.get(i)) {
+                        if !f.units.is_empty() {
+                            egui::ComboBox::from_id_salt("unit").show_index(ui,&mut st.unit,f.units.len(),|i|&f.units[i]);
+                        }
+                        ui.label("New value for the selected items");
+                        ui.add(crate::text_edit::field(&mut st.value,ui.available_width()));
+                        if f.flags&16!=0 && ui.button("Edit value…").clicked()
+                            && let Err(e)=crate::plugins::content::Reader::open(p).and_then(|reader|reader.edit(app.hwnd.unwrap_or_default(),f,st.unit as i32,&mut st.value)) {
+                            app.toast(e.to_string());
+                        }
+                        return buttons(ui,&["OK","Cancel"],Some(0));
+                    }
+                }
                 for (i, (_, name)) in ATTR_BITS.iter().enumerate() {
                     let mut on = st.flags[i].unwrap_or(false);
                     let label = if st.flags[i].is_none() { format!("{name} (mixed - unchanged)") } else { name.to_string() };
@@ -1613,6 +1738,8 @@ pub fn draw(app: &mut App, ctx: &Context) {
                         .map(|plugin| plugin.path.clone()).collect::<Vec<_>>();
                     let refresh_network = filesystem_plugins(&app.cfg.plugins) != filesystem_plugins(&editor.pending);
                     app.cfg.plugins = std::mem::take(&mut editor.pending);
+        app.thumbs.set_plugins(&app.cfg.plugins, &app.cfg.file);
+                    app.zips.set_packers(crate::plugins::packer::Packers::new(&app.cfg.plugins, &app.cfg.file));
                     crate::associations::refresh_presets(&mut app.cfg.associations, &app.cfg.search_presets, &app.cfg.plugins);
                     crate::file_colors::refresh(&mut app.cfg.file_colors, &app.cfg.search_presets, &app.cfg.plugins);
                     app.rule_cache = Default::default();

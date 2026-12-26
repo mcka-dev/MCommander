@@ -1,4 +1,4 @@
-use crate::{app::Preview, archive::ArchiveIndex, ops::Source, remote::{Cancellation, JobSession}, vfs::FileEntry};
+use crate::{app::Preview, ops::Source, plugins::packer::Packers, remote::{Cancellation, JobSession}, vfs::FileEntry};
 use std::io::{self, Read, Write};
 use std::path::Path;
 use std::sync::{Arc, Mutex, mpsc};
@@ -26,7 +26,9 @@ impl QuickPreview {
         self.source == *source && self.modified == modified
     }
 
-    pub fn start(ctx: &egui::Context, source: Source, entry: FileEntry, ignored: Arc<crate::ignore_list::IgnoreList>, native: bool) -> Self {
+    pub fn start(ctx: &egui::Context, source: Source, entry: FileEntry, ignored: Arc<crate::ignore_list::IgnoreList>, native: bool,
+        packers: Packers,
+    ) -> Self {
         let modified = entry.modified;
         let cancel = Arc::new(Cancellation::default());
         let (sender, receiver) = mpsc::channel();
@@ -35,7 +37,7 @@ impl QuickPreview {
         let worker_source = source.clone();
         std::thread::spawn(move || {
             let mut prefix = None;
-            let body = load(&ctx, &worker_source, &entry, &active, &ignored, native.then_some(&mut prefix))
+            let body = load(&ctx, &worker_source, &entry, &active, &ignored, native.then_some(&mut prefix), &packers)
                 .unwrap_or_else(|e| Preview::Info(format!("{}\n\nCould not preview the item: {e}", entry.name)));
             if !active.is_cancelled() {
                 let _ = sender.send(Snapshot { body, prefix, size: entry.size });
@@ -109,7 +111,7 @@ impl SeparateWindow {
                 (None, None) => false,
                 _ => true,
             } {
-                view.reset();
+                if content.is_some() { view.advance(); } else { view.reset(); }
                 view.shown = content.as_ref().map(|(snapshot, _)| snapshot.clone());
             }
             egui::CentralPanel::default().show(ui, |ui| {
@@ -140,7 +142,7 @@ impl SeparateWindow {
 }
 
 impl WindowState {
-    fn ids(viewport: egui::ViewportId) -> (egui::Id, egui::Id) {
+    pub(crate) fn ids(viewport: egui::ViewportId) -> (egui::Id, egui::Id) {
         (egui::Id::unique(("quick-view-text", viewport)), egui::Id::unique(("quick-view-find", viewport)))
     }
 
@@ -152,6 +154,11 @@ impl WindowState {
     pub(crate) fn reset(&mut self) {
         self.previous = None;
         self.wlx.clear();
+    }
+
+    pub(crate) fn advance(&mut self) {
+        self.previous = None;
+        self.wlx.defer_document();
     }
 
     pub(crate) fn text(&mut self, ui: &mut egui::Ui, mut text: &str) {
@@ -206,11 +213,12 @@ impl Drop for QuickPreview {
 }
 
 fn load(ctx: &egui::Context, source: &Source, entry: &FileEntry, cancel: &Arc<Cancellation>,
-    ignored: &crate::ignore_list::IgnoreList, prefix: Option<&mut Option<Vec<u8>>>) -> io::Result<Preview> {
+    ignored: &crate::ignore_list::IgnoreList, prefix: Option<&mut Option<Vec<u8>>>, packers: &Packers,
+) -> io::Result<Preview> {
     if entry.is_dir {
         let bytes = match source {
             Source::Fs(path) => crate::vfs::dir_size(path, cancel.flag(), ignored).0,
-            Source::Archive { archive, inner, .. } => ArchiveIndex::open(archive)?.items.iter()
+            Source::Archive { archive, inner, .. } => packers.open(archive, None)?.items.iter()
                 .filter(|item| !item.is_dir && crate::archive::within(&item.path, inner)).map(|item| item.size).sum(),
             Source::Remote { conn, path, .. } => crate::remote::directory_bytes(
                 &mut JobSession::open_cancellable(conn, cancel.clone())?, conn, path, ignored)?,
@@ -218,7 +226,7 @@ fn load(ctx: &egui::Context, source: &Source, entry: &FileEntry, cancel: &Arc<Ca
         return Ok(Preview::Info(format!("{}\n\nFolder\n{} bytes", entry.name, crate::format::thousands(bytes))));
     }
     let image = crate::viewer::is_image(Path::new(&entry.name)) && entry.size <= IMAGE_LIMIT as u64;
-    let bytes = read_sample(source, if image { IMAGE_LIMIT } else { TEXT_LIMIT }, cancel)?;
+    let bytes = read_sample(source, if image { IMAGE_LIMIT } else { TEXT_LIMIT }, cancel, packers)?;
     if let Some(prefix) = prefix && matches!(source, Source::Fs(_)) {
         *prefix = Some(bytes[..bytes.len().min(8192)].to_vec());
     }
@@ -241,13 +249,13 @@ fn load(ctx: &egui::Context, source: &Source, entry: &FileEntry, cancel: &Arc<Ca
     }
 }
 
-pub(crate) fn read_sample(source: &Source, limit: usize, cancel: &Arc<Cancellation>) -> io::Result<Vec<u8>> {
+pub(crate) fn read_sample(source: &Source, limit: usize, cancel: &Arc<Cancellation>, packers: &Packers) -> io::Result<Vec<u8>> {
     cancel.check()?;
     let mut bytes = Vec::new();
     match source {
         Source::Fs(path) => crate::viewer::read_head(path, limit as u64),
         Source::Archive { archive, inner, .. } => {
-            let index = ArchiveIndex::open(archive)?;
+            let index = packers.open(archive, None)?;
             let mut found = false;
             crate::archive::for_each_entry(&index, &|p| p == inner, &mut |_, reader| {
                 reader.take(limit as u64).read_to_end(&mut bytes)?;
@@ -299,9 +307,9 @@ mod tests {
         drop(writer.finish().unwrap());
         let source = Source::Archive { archive, inner: "nested/test.txt".into(), is_dir: false };
         let cancel = Arc::default();
-        assert_eq!(read_sample(&source, 5, &cancel).unwrap(), b"hello");
+        assert_eq!(read_sample(&source, 5, &cancel, &Packers::default()).unwrap(), b"hello");
         cancel.cancel();
-        assert!(read_sample(&source, 5, &cancel).is_err());
+        assert!(read_sample(&source, 5, &cancel, &Packers::default()).is_err());
     }
 
     #[test]

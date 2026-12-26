@@ -43,6 +43,7 @@ impl Location {
         match &**origin {
             Self::Archive { archive, .. } => Some(Self::Archive { archive: archive.clone(), inner: path }),
             Self::Remote { conn, .. } => Some(Self::Remote { conn: conn.clone(), path }),
+            Self::Wfx {module,title,..}=>Some(Self::Wfx{module:module.clone(),title:title.clone(),dir:format!("{path}\\")}),
             _ => None,
         }
     }

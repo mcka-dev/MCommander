@@ -34,6 +34,7 @@ pub enum Format {
     Rar,
     Windows(&'static str),
     Legacy(&'static str),
+    Wcx,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -80,12 +81,13 @@ pub(crate) struct PackSettings {
     pub encryption: Encryption,
     pub password: crate::remote::Secret,
     pub encrypt_headers: bool,
+    pub plugin_encrypt: bool,
 }
 
 impl Default for PackSettings {
     fn default() -> Self {
         Self { level: 6, method: Method::default(), word_size: None, dictionary_mib: None, threads: 1, solid_mib: None, newest_date: false, encryption: Encryption::None,
-            password: crate::remote::Secret::default(), encrypt_headers: false }
+            password: crate::remote::Secret::default(), encrypt_headers: false, plugin_encrypt: false }
     }
 }
 
@@ -105,6 +107,7 @@ impl Format {
             },
             Format::Rar => "RAR",
             Format::Windows(ext) | Format::Legacy(ext) => ext,
+            Format::Wcx => "WCX",
         }
     }
 
@@ -178,6 +181,7 @@ pub struct ArchiveIndex {
     pub modified: Option<SystemTime>,
     native: bool,
     password: Option<crate::remote::Secret>,
+    packer: Option<(crate::plugins::Plugin, PathBuf)>,
 }
 
 struct UnlockedArchive {
@@ -209,7 +213,7 @@ pub(crate) fn unlock(path: &Path, password: crate::remote::Secret, cancel: &Atom
         }
     };
     match index.format {
-        Format::Windows(_) | Format::Legacy(_) | Format::Stream(_) => return Err(io::ErrorKind::Unsupported.into()),
+        Format::Windows(_) | Format::Legacy(_) | Format::Stream(_) | Format::Wcx => return Err(io::ErrorKind::Unsupported.into()),
         Format::Zip => {
             let mut reader = open_archive(&path)?;
             let mut encrypted = None;
@@ -293,11 +297,21 @@ fn decompressed(path: &Path, c: Compression) -> io::Result<Box<dyn Read>> {
     Ok(reader)
 }
 
-fn rar_time(dos: u32) -> Option<SystemTime> {
+pub(crate) fn dos_time(dos: u32) -> Option<SystemTime> {
     zip::DateTime::try_from_msdos((dos >> 16) as u16, (dos & 0xFFFF) as u16).ok().and_then(zip_time_to_system)
 }
 
 impl ArchiveIndex {
+    pub(crate) fn open_wcx(path: &Path, plugin: crate::plugins::Plugin, ini: PathBuf) -> io::Result<Self> {
+        let items = crate::plugins::packer::list(&plugin, &ini, path)?;
+        validate_tree(items.iter().map(|item| (item.path.as_str(), item.is_dir)))?;
+        Ok(Self {
+            path: path.to_owned(), format: Format::Wcx, items,
+            modified: path.metadata().and_then(|meta| meta.modified()).ok(),
+            native: false, password: None, packer: Some((plugin, ini)),
+        })
+    }
+
     /// Opens an archive by its extension; unknown extensions are tried as ZIP
     /// (Ctrl+PgDn on a self-extracting or renamed archive).
     pub fn open(path: &Path) -> io::Result<ArchiveIndex> {
@@ -310,7 +324,7 @@ impl ArchiveIndex {
             match shell::list(path) {
                 Ok(items) => {
                     let modified = path.metadata().and_then(|meta| meta.modified()).ok();
-                    return Ok(ArchiveIndex { path: path.to_owned(), format, items, modified, native: true, password });
+                    return Ok(ArchiveIndex { path: path.to_owned(), format, items, modified, native: true, password, packer: None });
                 }
                 Err(error) if matches!(format, Format::Windows(_)) => return Err(error),
                 Err(_) => {}
@@ -333,7 +347,7 @@ impl ArchiveIndex {
     fn open_encoded(path: &Path, format: Format, password: Option<crate::remote::Secret>, code_page: Option<u32>) -> io::Result<ArchiveIndex> {
         let mut items = Vec::new();
         match format {
-            Format::Windows(_) => return Err(io::ErrorKind::Unsupported.into()),
+            Format::Windows(_) | Format::Wcx => return Err(io::ErrorKind::Unsupported.into()),
             Format::Legacy(_) => items = sevenzip_cli::list(&std::path::absolute(path)?)?,
             Format::Zip => {
                 let mut zip = open_archive(path)?;
@@ -406,14 +420,14 @@ impl ArchiveIndex {
                         path: norm,
                         is_dir: header.is_directory(),
                         size: header.unpacked_size,
-                        modified: rar_time(header.file_time),
+                        modified: dos_time(header.file_time),
                         index: i,
                     });
                 }
             }
         }
         let modified = std::fs::metadata(path).and_then(|m| m.modified()).ok();
-        Ok(ArchiveIndex { path: path.to_path_buf(), format, items, modified, native: false, password })
+        Ok(ArchiveIndex { path: path.to_path_buf(), format, items, modified, native: false, password, packer: None })
     }
 
     /// Direct children of `inner` (empty = root), including directories that
@@ -495,13 +509,16 @@ pub fn for_each_entry(
     f: &mut dyn FnMut(&ArchiveItem, &mut dyn Read) -> io::Result<bool>,
     cancel: &AtomicBool,
 ) -> io::Result<()> {
+    if let Some((plugin, ini)) = &index.packer {
+        return crate::plugins::packer::read(plugin, ini, &index.path, &index.items, wanted, f, cancel);
+    }
     if index.native {
         return shell::read(&index.path, &index.items, wanted, f, cancel);
     }
     let by_path: HashMap<&str, &ArchiveItem> = index.items.iter().filter(|i| !i.is_dir).map(|i| (i.path.as_str(), i)).collect();
     let stopped = || io::Error::new(io::ErrorKind::Interrupted, "cancelled");
     match index.format {
-        Format::Windows(_) => return Err(io::ErrorKind::Unsupported.into()),
+        Format::Windows(_) | Format::Wcx => return Err(io::ErrorKind::Unsupported.into()),
         Format::Legacy(_) => return sevenzip_cli::read(&std::path::absolute(&index.path)?, &index.items, wanted, f, cancel),
         Format::Zip => {
             let mut zip = open_archive(&index.path)?;
@@ -942,7 +959,7 @@ fn write_tar(out: File, compression: Compression, level: u8,
 }
 
 // A file must not shadow a directory, including implicit parent directories.
-fn validate_tree<'a>(members: impl Iterator<Item = (&'a str, bool)>) -> io::Result<()> {
+pub(crate) fn validate_tree<'a>(members: impl Iterator<Item = (&'a str, bool)>) -> io::Result<()> {
     let mut names = HashMap::new();
     for (name, dir) in members {
         if names.insert(name.to_lowercase(), dir).is_some() {
@@ -1043,7 +1060,7 @@ pub(crate) fn write_pack_with(out: File, archive: &Path, add: &[AddItem], progre
     }
     match format {
         Format::Zip => write_zip(out, archive, &|_| true, add, progress, cancel, settings),
-        Format::Windows(_) | Format::Legacy(_) | Format::Stream(_) => Err(io::Error::other("This archive format is read-only.")),
+        Format::Windows(_) | Format::Legacy(_) | Format::Stream(_) | Format::Wcx => Err(io::Error::other("This archive format is read-only.")),
         Format::Rar => Err(io::Error::other("RAR archives can only be read, not created.")),
         Format::SevenZ => {
             use sevenz_rust2::{EncoderConfiguration, EncoderMethod, encoder_options::{AesEncoderOptions, EncoderOptions, Lzma2Options}};

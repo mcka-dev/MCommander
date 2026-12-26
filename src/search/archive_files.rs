@@ -12,6 +12,7 @@ const MAX_NESTED_BYTES: u64 = 512 * 1024 * 1024;
 
 #[derive(Clone, Debug)]
 pub struct Hit {
+    packers:std::sync::Arc<crate::plugins::packer::Packers>,
     pub archive: PathBuf,
     pub containers: Vec<String>,
     pub member: PathBuf,
@@ -37,7 +38,7 @@ impl Hit {
         let mut staged: Option<StagedArchive> = None;
         for name in &self.containers {
             let physical = staged.as_ref().map_or(self.archive.as_path(), |file| file.path());
-            let index = crate::archive::ArchiveIndex::open(physical)?;
+            let index = self.packers.open(physical,None)?;
             let mut next = None;
             crate::archive::for_each_entry(&index, &|entry| entry == name, &mut |item, reader| {
                 next = Some(stage_container(item, reader, cancel)?);
@@ -51,7 +52,7 @@ impl Hit {
     pub(crate) fn read(&self, cancel: &AtomicBool) -> io::Result<crate::viewer::ViewerFile> {
         let staged = self.stage(cancel)?;
         let physical = staged.as_ref().map_or(self.archive.as_path(), |file| file.path());
-        let index = crate::archive::ArchiveIndex::open(physical)?;
+        let index = self.packers.open(physical,None)?;
         let member = self.member.to_string_lossy();
         let mut file = tempfile::tempfile()?;
         let mut found = false;
@@ -96,20 +97,24 @@ pub fn members(archive: &Path, query: &Query, cancel: &AtomicBool, scanned: &Ato
     }
     impl Scan<'_> {
         fn descend(&mut self, path: &Path, chain: &mut Vec<String>) -> io::Result<()> {
-            let index = crate::archive::ArchiveIndex::open(path)?;
+            if self.query.text.is_some() && !self.query.packers.searchable(path){return Ok(());}
+            let index = self.query.packers.open(path,None)?;
             scope::archive_members(&index, &self.query, self.cancel, self.scanned, |member| {
                 self.hits.push(Hit {
-                    archive: self.outer.to_owned(), containers: chain.clone(), member,
+                    packers:self.query.packers.clone(), archive: self.outer.to_owned(), containers: chain.clone(), member,
                 });
             })?;
             if chain.len() == MAX_NESTING || self.cancel.load(Ordering::Relaxed) { return Ok(()); }
             let depth = self.query.depth;
             let cancel = self.cancel;
+            let packers=self.query.packers.clone();
             let wanted = |name: &str| {
                 depth.is_none_or(|depth| name.matches('/').count() <= depth)
-                    && crate::archive::is_archive_name(name)
+                    && (crate::archive::is_archive_name(name) || packers.handles(Path::new(name)))
             };
             if !index.items.iter().any(|entry| !entry.is_dir && wanted(&entry.path)) { return Ok(()); }
+            // Finish the parent WCX session before re-entering a non-reentrant packer.
+            let mut pending=Vec::new();
             crate::archive::for_each_entry(&index, &wanted, &mut |entry, reader| {
                 if entry.size > self.remaining {
                     self.errors += 1;
@@ -117,6 +122,11 @@ pub fn members(archive: &Path, query: &Query, cancel: &AtomicBool, scanned: &Ato
                 }
                 self.remaining -= entry.size;
                 let result = stage_container(entry, reader, cancel).and_then(|file| {
+                    if index.format==crate::archive::Format::Wcx {
+                        if pending.len()>=1024{return Err(io::Error::other("Too many nested archives."));}
+                        pending.push((entry.path.clone(),file));
+                        return Ok(());
+                    }
                     chain.push(entry.path.clone());
                     let result = self.descend(file.path(), chain);
                     chain.pop();
@@ -124,7 +134,14 @@ pub fn members(archive: &Path, query: &Query, cancel: &AtomicBool, scanned: &Ato
                 });
                 if result.is_err() && !cancel.load(Ordering::Relaxed) { self.errors += 1; }
                 Ok(!cancel.load(Ordering::Relaxed))
-            }, cancel)
+            }, cancel)?;
+            for (name,file) in pending {
+                if cancel.load(Ordering::Relaxed){break;}
+                chain.push(name);
+                if self.descend(file.path(),chain).is_err(){self.errors+=1;}
+                chain.pop();
+            }
+            Ok(())
         }
     }
     let mut query = query.clone();

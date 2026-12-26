@@ -962,7 +962,7 @@ mod tests {
     fn rename_preview_uses_the_wdx_value_and_preserves_extension() {
         use crate::plugins::{Kind, Plugin, content::Reader, tests::build_fixture};
         let dir = tempfile::tempdir().unwrap();
-        let plugin = Plugin { path: build_fixture(dir.path()), kind: Kind::Content, enabled: true };
+        let plugin = Plugin::new(build_fixture(dir.path()), Kind::Content, true);
         let reader = Reader::open(&plugin).unwrap();
         let path = dir.path().join("Старое.txt");
         std::fs::write(&path, "original").unwrap();

@@ -1,6 +1,6 @@
 use super::Document;
 
-pub(super) fn matches(expression: &str, doc: &Document<'_>) -> bool {
+pub(crate) fn matches(expression: &str, doc: &Document<'_>) -> bool {
     let mut parser = Parser {
         input: expression.trim(),
         doc,

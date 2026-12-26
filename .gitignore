@@ -4,6 +4,7 @@
 
 # Private, local-only material (not for the public repository)
 /docs/totalcmd-help/
+/docs/totalcmd-plugins/
 /inspiration/
 /AGENTS.md
 

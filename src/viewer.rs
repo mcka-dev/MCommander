@@ -225,6 +225,7 @@ struct TextSearch {
 
 struct ProviderSequence {
     items: Vec<Source>,
+    packers: crate::plugins::packer::Packers,
     index: usize,
     load: Option<ProviderLoad>,
 }
@@ -248,12 +249,14 @@ fn provider_display(source: &Source) -> PathBuf {
     }
 }
 
-fn read_provider_file(source: &Source, cancel: &Arc<crate::remote::Cancellation>) -> io::Result<ViewerFile> {
+fn read_provider_file(source: &Source, cancel: &Arc<crate::remote::Cancellation>,
+    packers: &crate::plugins::packer::Packers,
+) -> io::Result<ViewerFile> {
     if let Source::Fs(path) = source { return ViewerFile::open(path); }
     let mut file = tempfile::tempfile()?;
     match source {
         Source::Archive { archive, inner, is_dir: false } => {
-            let index = crate::archive::ArchiveIndex::open(archive)?;
+            let index = packers.open(archive, None)?;
             let mut found = false;
             crate::archive::for_each_entry(&index, &|name| name == inner, &mut |item, reader| {
                 let mut buffer = vec![0; 128 * 1024];
@@ -762,12 +765,14 @@ impl ViewerWindow {
         self.state.lock().unwrap().sequence = Some(paths);
     }
 
-    pub(crate) fn open_provider_sequence(ctx: &egui::Context, id: u64, items: Vec<Source>, pal: &Palette, code_page: Option<u32>) -> io::Result<Self> {
+    pub(crate) fn open_provider_sequence(ctx: &egui::Context, id: u64, items: Vec<Source>, pal: &Palette,
+        code_page: Option<u32>, packers: crate::plugins::packer::Packers,
+    ) -> io::Result<Self> {
         let first = items.first().ok_or(io::ErrorKind::NotFound)?;
         let window = Self::open(id, provider_display(first), ViewerFile::read(tempfile::tempfile()?)?, pal, code_page);
         {
             let mut viewer = window.state.lock().unwrap();
-            viewer.provider_sequence = Some(ProviderSequence { items, index: 0, load: None });
+            viewer.provider_sequence = Some(ProviderSequence { items, packers, index: 0, load: None });
             viewer.load_provider(ctx, 0);
         }
         Ok(window)
@@ -928,7 +933,9 @@ impl Viewer {
     }
 
     fn load(&mut self, path: PathBuf, source: ViewerFile) {
-        self.wlx.clear();
+        self.wlx.next_document(crate::plugins::lister::Document {
+            path: &path, size: source.size, bytes: &source.head,
+        });
         self.pending_wlx = None;
         self.path = path;
         self.file = Arc::new(Mutex::new(source.file));
@@ -1053,6 +1060,7 @@ impl Viewer {
     fn goto_percent(&mut self, text: &str) -> bool {
         let Ok(value) = text.trim().replace(',', ".").parse::<f64>() else { return false; };
         if !(0.0..=100.0).contains(&value) { return false; }
+        if let Some(host) = self.wlx.host() { return host.command(4, value.round() as i32); }
         let fraction = value / 100.0;
         let offset = (self.size.saturating_sub(1) as f64 * fraction) as u64;
         match self.mode {
@@ -1117,6 +1125,7 @@ impl Viewer {
     fn load_provider(&mut self, ctx: &egui::Context, index: usize) {
         let Some(sequence) = self.provider_sequence.as_mut() else { return };
         let source = sequence.items[index].clone();
+        let packers = sequence.packers.clone();
         let (send, result) = mpsc::channel();
         let cancel = Arc::new(crate::remote::Cancellation::default());
         let active = cancel.clone();
@@ -1129,7 +1138,7 @@ impl Viewer {
         self.file_search = None;
         self.message = format!("Loading {}…", source.name());
         std::thread::spawn(move || {
-            let result = read_provider_file(&source, &active).map(|file| (provider_display(&source), file));
+            let result = read_provider_file(&source, &active, &packers).map(|file| (provider_display(&source), file));
             let _ = send.send(result);
             ctx.request_repaint_of(id);
             ctx.request_repaint_of(ViewportId::ROOT);
@@ -1229,6 +1238,14 @@ impl Viewer {
     fn search_next(&mut self, backwards: bool, ctx: Option<&egui::Context>) {
         self.file_search = None;
         if self.find.is_empty() {
+            return;
+        }
+        if let Some(host) = self.wlx.host() {
+            let flags = i32::from(!self.wlx.searched) | ((self.find_case as i32) << 1)
+                | ((self.find_words as i32) << 2) | ((backwards as i32) << 3);
+            let found = host.search(&self.find, flags);
+            self.wlx.searched = true;
+            self.message = if found { String::new() } else { "Plugin search failed.".into() };
             return;
         }
         if self.find_hex {
@@ -1609,10 +1626,44 @@ impl Viewer {
     }
 
     fn action(&mut self, ctx: &egui::Context, action: Action) {
-        if self.wlx.active().is_some() && matches!(action, Action::Print | Action::Copy(_) | Action::SelectAll
-            | Action::Find | Action::FindNext { .. } | Action::Wrap | Action::Fit | Action::Position)
-        {
-            return;
+        if let Some(host) = self.wlx.host() {
+            let result = match action {
+                Action::Print => Some(host.print(&self.path)),
+                Action::Copy(_) => Some(host.command(1, 0)),
+                Action::SelectAll => Some(host.command(3, 0)),
+                Action::Find | Action::FindNext { .. } => {
+                    let next = !matches!(action, Action::Find);
+                    if host.dialog(next) { return; }
+                    if !next || self.find.is_empty() {
+                        self.wlx.searched = false;
+                        self.find_open = true;
+                        self.find_focus = true;
+                        return;
+                    }
+                    None
+                }
+                Action::Wrap | Action::Fit | Action::Font(_) => {
+                    let flags = match action {
+                        Action::Wrap => self.wlx.params ^ 1,
+                        Action::Fit => (self.wlx.params ^ 2) & !32,
+                        Action::Font(font) => (self.wlx.params & !12) | Self::wlx_font(font),
+                        _ => unreachable!(),
+                    };
+                    let ok = host.command(2, flags);
+                    if ok {
+                        self.wlx.params = flags;
+                        self.wrap = flags & 1 != 0;
+                        self.fit = flags & 2 != 0;
+                        if let Action::Font(font) = action { self.preferences.font = font; }
+                    }
+                    Some(ok)
+                }
+                _ => None,
+            };
+            if let Some(ok) = result {
+                self.message = if ok { String::new() } else { "The plugin declined this command.".into() };
+                return;
+            }
         }
         match action {
             Action::Open => self.pick_file(ctx, false),
@@ -1787,6 +1838,22 @@ impl Viewer {
             self.poll_text_search();
             self.poll_provider();
             self.poll_save();
+            if let Some(host) = self.wlx.host() {
+                let updates = host.take_updates();
+                if let Some(value) = updates.percent { self.wlx.percent = Some(value); }
+                if let Some(value) = updates.wrap { self.wrap = value; }
+                if let Some(value) = updates.fit {
+                    self.fit = value != 0;
+                    if value != 1 { self.wlx.params = (self.wlx.params & !32) | if value == 3 { 32 } else { 0 }; }
+                }
+                if let Some(value) = updates.center {
+                    self.wlx.params = (self.wlx.params & !64) | if value { 64 } else { 0 };
+                }
+                if let Some(value) = updates.font {
+                    self.preferences.font = match value { 4 => TextFont::Ansi, 8 => TextFont::Oem, 12 => TextFont::Variable, _ => self.preferences.font };
+                }
+                if updates.next { self.action(&ctx, Action::NextFile(1)); }
+            }
             if let Some(input) = self.wlx.take_input() {
                 use crate::plugins::lister::Input::{DismissPopup, Key};
                 match input {
@@ -1795,6 +1862,11 @@ impl Viewer {
                     Key(0x1B | 0x51) => self.action(&ctx, Action::Close),
                     Key(0x4E) => self.action(&ctx, Action::NextFile(1)),
                     Key(0x50) => self.action(&ctx, Action::NextFile(-1)),
+                    Key(0x241) => self.action(&ctx, Action::SelectAll),
+                    Key(0x243) => self.action(&ctx, Action::Copy(CopyFormat::Text)),
+                    Key(0x250) => self.action(&ctx, Action::Print),
+                    Key(0x76 | 0x246) => self.action(&ctx, Action::Find),
+                    Key(key @ (0x72 | 0x172)) => self.action(&ctx, Action::FindNext { backwards: key == 0x172 }),
                     Key(0x71) => self.action(&ctx, Action::Reload),
                     Key(0x31) => self.action(&ctx, Action::Mode(Mode::Text)),
                     Key(0x32) => self.action(&ctx, Action::Mode(Mode::Binary)),
@@ -1855,11 +1927,15 @@ impl Viewer {
         }
     }
 
+    fn wlx_font(font: TextFont) -> i32 {
+        match font { TextFont::Oem => 8, TextFont::Variable => 12, _ => 4 }
+    }
+
     fn draw_wlx(&mut self, ui: &egui::Ui, rect: egui::Rect, popup: Option<egui::Rect>) -> bool {
         if ui.ctx().will_discard() {
             return self.wlx.active().is_some();
         }
-        if self.input.is_some() || self.printing.is_some() || self.find_open {
+        if self.input.is_some() || self.printing.is_some() {
             self.wlx.hide();
             return self.wlx.active().is_some();
         }
@@ -1867,6 +1943,12 @@ impl Viewer {
         let parent = windows::Win32::Foundation::HWND(parent as _);
         let document = || crate::plugins::lister::Document { path: &self.path, size: self.size, bytes: &self.head };
         let before = self.wlx.active();
+        let flags = Self::wlx_font(self.preferences.font) | i32::from(self.wrap) | (i32::from(self.fit) << 1)
+            | (self.wlx.params & 96) | if ui.visuals().dark_mode { 384 } else { 0 };
+        if (flags ^ self.wlx.params) & 384 != 0 && let Some(host) = self.wlx.host() {
+            host.command(2, flags);
+        }
+        self.wlx.params = flags;
         if let Some(index) = self.pending_wlx.take() {
             self.message = self.wlx.select(index, parent, rect, ui.ctx().pixels_per_point(), document())
                 .err().map(|error| error.to_string()).unwrap_or_default();
@@ -2047,7 +2129,7 @@ impl Viewer {
                 action = command(ui, "Open…", "Ctrl+O", true, Action::Open)
                     .or(command(ui, "Save as…", "", self.saving.is_none() && !self.provider_loading(), Action::SaveAs))
                     .or(command(ui, "Reload file", "F2", true, Action::Reload))
-                    .or(command(ui, "Print…", "Ctrl+P", internal && self.mode == Mode::Text && !self.provider_loading(), Action::Print));
+                    .or(command(ui, "Print…", "Ctrl+P", (!internal || self.mode == Mode::Text) && !self.provider_loading(), Action::Print));
                 ui.separator();
                 action = action
                     .or(command(ui, "Previous file", "P", true, Action::NextFile(-1)))
@@ -2062,14 +2144,14 @@ impl Viewer {
                     Mode::Image => false,
                 };
                 let select = if self.paged && self.mode == Mode::Text { "Select page" } else { "Select all" };
-                action = command(ui, "Copy as text", "Ctrl+C", internal && selected, Action::Copy(CopyFormat::Text))
+                action = command(ui, "Copy as text", "Ctrl+C", !internal || selected, Action::Copy(CopyFormat::Text))
                     .or(command(ui, "Copy as hexadecimal", "Ctrl+Shift+C", internal && selected, Action::Copy(CopyFormat::Hex)))
-                    .or(command(ui, select, "Ctrl+A", internal && self.mode != Mode::Image, Action::SelectAll));
+                    .or(command(ui, select, "Ctrl+A", !internal || self.mode != Mode::Image, Action::SelectAll));
                 ui.separator();
                 let has_query = !self.find.is_empty();
-                action = action.or(command(ui, "Find…", "F7", internal, Action::Find))
-                    .or(command(ui, "Find next", "F3", internal && has_query, Action::FindNext { backwards: false }))
-                    .or(command(ui, "Find previous", "Shift+F3", internal && has_query, Action::FindNext { backwards: true }));
+                action = action.or(command(ui, "Find…", "F7", true, Action::Find))
+                    .or(command(ui, "Find next", "F3", !internal || has_query, Action::FindNext { backwards: false }))
+                    .or(command(ui, "Find previous", "Shift+F3", !internal || has_query, Action::FindNext { backwards: true }));
             }
             ListerMenu::Options => {
                 for (mode, label, key) in [(Mode::Text, "Text", "1"), (Mode::Binary, "Binary (fixed width)", "2"),
@@ -2083,9 +2165,9 @@ impl Viewer {
                     action = action.or(item(ui, label, key, true, self.preferences.font == font, Action::Font(font)));
                 }
                 ui.separator();
-                action = action.or(item(ui, "Wrap text", "W", internal && self.mode == Mode::Text, self.wrap, Action::Wrap))
-                    .or(item(ui, "Fit image to window", "F", internal && self.mode == Mode::Image, self.fit, Action::Fit))
-                    .or(command(ui, "Go to position…", "", internal && self.mode != Mode::Image, Action::Position));
+                action = action.or(item(ui, "Wrap text", "W", !internal || self.mode == Mode::Text, self.wrap, Action::Wrap))
+                    .or(item(ui, "Fit image to window", "F", !internal || self.mode == Mode::Image, self.fit, Action::Fit))
+                    .or(command(ui, "Go to position…", "", !internal || self.mode != Mode::Image, Action::Position));
             }
             ListerMenu::Plugins => {
                 action = item(ui, "Internal viewer", "", true, internal, Action::Internal);
@@ -2149,6 +2231,9 @@ impl Viewer {
                 crate::format::thousands(self.size),
                 display
             ));
+            if !internal && let Some(percent) = self.wlx.percent && ui.button(format!("{percent}%")).clicked() {
+                self.action(ui.ctx(), Action::Position);
+            }
             if internal && self.mode != Mode::Image {
                 let last = self.top.saturating_add(self.last_rows);
                 let size = self.size.max(1);
@@ -2194,13 +2279,15 @@ impl Viewer {
             let find = ui.add(find);
             let close = ui.button("Close").clicked();
             let mut changed = resp.changed();
-            changed |= ui.checkbox(&mut self.find_hex, "Hex").changed();
-            if !self.find_hex {
+            let plugin = self.wlx.active().is_some();
+            if !plugin { changed |= ui.checkbox(&mut self.find_hex, "Hex").changed(); }
+            if plugin || !self.find_hex {
                 changed |= ui.checkbox(&mut self.find_case, "Case").changed();
                 changed |= ui.checkbox(&mut self.find_words, "Words").changed();
-                changed |= ui.checkbox(&mut self.find_regex, "RegEx").changed();
+                if !plugin { changed |= ui.checkbox(&mut self.find_regex, "RegEx").changed(); }
             }
             if changed {
+                self.wlx.searched = false;
                 if self.file_search.take().is_some() {
                     self.message.clear();
                 }
@@ -3360,7 +3447,7 @@ mod tests {
             archive: archive.clone(), inner: name.into(), is_dir: false,
         }).collect();
         let ctx = egui::Context::default();
-        let window = ViewerWindow::open_provider_sequence(&ctx, 7, sequence, &Palette::light(), None).unwrap();
+        let window = ViewerWindow::open_provider_sequence(&ctx, 7, sequence, &Palette::light(), None, Default::default()).unwrap();
         let mut viewer = window.state.lock().unwrap();
         let wait = |viewer: &mut Viewer| {
             let deadline = Instant::now() + Duration::from_secs(8);

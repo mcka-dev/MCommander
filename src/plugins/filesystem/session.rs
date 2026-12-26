@@ -23,6 +23,8 @@ type Job = Box<dyn FnOnce(io::Result<&Session>) + Send>;
 
 #[derive(Default)]
 struct DisplayState {
+    info: super::metadata::Metadata,
+    values: HashMap<egui::Id,Option<String>>,
     connections: Vec<Arc<str>>,
     icons: HashMap<egui::Id, CachedIcon>,
     generation: u64,
@@ -81,18 +83,50 @@ impl Runtime {
     }
 
     // Queue only visible rows. All calls into a module stay on its own thread.
+    pub(crate) fn info(&self,module:&Path)->Option<super::metadata::Metadata>{
+        let workers=self.workers.lock().unwrap();
+        let display=workers.get(module)?.display.lock().unwrap();
+        Some(display.info.clone())
+    }
+
+    pub(crate) fn value(&self,module:&Path,dir:&str,entry:&crate::vfs::FileEntry,r:crate::plugins::content::Reference,ctx:&egui::Context)->Option<String>{
+        if entry.is_parent || !["<fs>","fs",module.file_stem()?.to_str()?].iter().any(|name|name.eq_ignore_ascii_case(&r.plugin)){return None;}
+        let workers=self.workers.lock().unwrap();
+        let worker=workers.get(module)?;
+        let mut display=worker.display.lock().unwrap();
+        let generation=display.generation;
+        let key=egui::Id::unique((generation,dir,&entry.name,&r));
+        if let Some(value)=display.values.get(&key){return value.clone();}
+        if display.values.len()>=4096{display.values.clear();}
+        display.values.insert(key,None);
+        let state=worker.display.clone();
+        let name=format!("{dir}{}",entry.name);
+        let ctx=ctx.clone();
+        let _=worker.sender.send(Box::new(move|session|{
+            if state.lock().unwrap().generation!=generation{return;}
+            let value=session.ok().and_then(|s|s.content(&name,&r));
+            state.lock().unwrap().values.insert(key,value);
+            ctx.request_repaint();
+        }));
+        None
+    }
+
     pub(crate) fn icon(&self, module: &Path, dir: &str, entry: &crate::vfs::FileEntry, ctx: &egui::Context) -> Option<egui::TextureId> {
+        self.image(module,dir,entry,ctx,0).map(|p|p.0)
+    }
+
+    pub(crate) fn image(&self,module:&Path,dir:&str,entry:&crate::vfs::FileEntry,ctx:&egui::Context,size:i32)->Option<(egui::TextureId,egui::Vec2)> {
         let workers = self.workers.lock().unwrap();
         let worker = workers.get(module)?;
         let mut display = worker.display.lock().unwrap();
-        let key = egui::Id::unique((dir, &entry.name, entry.is_dir));
+        let key = egui::Id::unique((dir, &entry.name, entry.is_dir,size));
         display.access += 1;
         let access = display.access;
         let generation = display.generation;
         // Keep the displayed texture until the plugin has supplied its replacement.
         let current = if let Some(slot) = display.icons.get_mut(&key) {
             slot.last_used = access;
-            let id = slot.texture.as_ref().map(egui::TextureHandle::id);
+            let id = slot.texture.as_ref().map(|t|(t.id(),t.resolution_vec2()));
             if slot.generation.is_none_or(|value| value == generation) { return id; }
             slot.generation = None;
             id
@@ -108,7 +142,7 @@ impl Runtime {
         let ctx = ctx.clone();
         let _ = worker.sender.send(Box::new(move |session| {
             if !state.lock().unwrap().icons.contains_key(&key) { return; }
-            let texture = session.ok().and_then(|session| session.icon(&path)).map(|image| {
+            let texture = session.ok().and_then(|session| if size>0 {session.preview(&path,size)} else {session.icon(&path)}).map(|image| {
                 let pixels = egui::ColorImage::from_rgba_unmultiplied([image.width, image.height], &image.rgba);
                 ctx.load_texture("WFX", pixels, egui::TextureOptions::LINEAR)
             });
@@ -257,20 +291,13 @@ fn ask<T: Copy + Default + PartialEq>(
     1
 }
 
-#[repr(C)]
-struct DefaultParams {
-    size: i32,
-    version_low: u32,
-    version_high: u32,
-    ini: [u8; 260],
-}
-
 pub(crate) enum Execution {
     Disconnected(Arc<str>),
     Refresh,
     RefreshBoth,
     Download,
     Navigate(String),
+    MappedFile { path: PathBuf, view:Option<bool> },
     LocalFile { stage: tempfile::TempDir, path: PathBuf, view: Option<bool> },
 }
 
@@ -296,11 +323,13 @@ impl From<&crate::vfs::FileEntry> for RemoteInfo {
 }
 pub(crate) struct Session {
     pub(super) module: Module,
+    pub(super) background: bool,
+    pub(crate) info: super::metadata::Metadata,
 }
 
 type Notify<T> = unsafe extern "system" fn(*mut T, i32, i32);
 
-pub(super) enum Status {
+pub(crate) enum Status {
     Wide(Notify<u16>, Vec<u16>, i32),
     Narrow(Notify<u8>, Vec<u8>, i32),
 }
@@ -334,19 +363,12 @@ impl Session {
         if unsafe { init(0, super::progress, log, request) } != 0 {
             return Err(io::Error::other("WFX initialization failed."));
         }
-        if let Some(set) = module.symbol(b"FsSetDefaultParams\0") {
-            let name = config.with_file_name("wfx.ini");
-            let name = name.to_string_lossy();
-            let bytes = crate::params::legacy_encode(&name, false);
-            let roundtrip = ansi_text(&bytes);
-            if bytes.len() < 260 && roundtrip == name {
-                let mut params = DefaultParams { size: size_of::<DefaultParams>() as i32, version_low: 10, version_high: 2, ini: [0; 260] };
-                params.ini[..bytes.len()].copy_from_slice(&bytes);
-                let set = unsafe { std::mem::transmute::<_, unsafe extern "system" fn(*mut DefaultParams)>(set) };
-                unsafe { set(&mut params); }
-            }
-        }
-        Ok(Self { module })
+        module.set_defaults(b"FsSetDefaultParams\0", &config.with_file_name("wfx.ini"), 10);
+        crate::plugins::credentials::register(&module,&plugin.path,config,false);
+        let mut session=Self{module,background:false,info:Default::default()};
+        session.info=session.metadata();
+        DISPLAY.with_borrow(|d|if let Some(display)=d {display.lock().unwrap().info=session.info.clone();});
+        Ok(session)
     }
 
     pub(super) fn symbol(&self, name: &'static [u8]) -> io::Result<unsafe extern "system" fn() -> isize> {
@@ -355,7 +377,26 @@ impl Session {
         })
     }
 
-    pub(super) fn status(&self, dir: &str, operation: i32) -> Option<Status> {
+    // A background transfer shares the initialized DLL, but has its own thread,
+    // callback context and balanced status notifications. Keep the owner alive until join.
+    pub(super) fn background(&self, plugin:Plugin, transfer:super::Transfer)->io::Result<Execution>{
+        let display=DISPLAY.with_borrow(Clone::clone);
+        let cancel=CANCEL.with_borrow(Clone::clone);
+        let prompt=PROMPT.with_borrow(Clone::clone);
+        let info=self.info.clone();
+        let owner=unsafe{windows::Win32::UI::Input::KeyboardAndMouse::GetActiveWindow()}.0 as usize;
+        std::thread::Builder::new().spawn(move||{
+            DISPLAY.set(display);
+            CANCEL.set(cancel);
+            PROMPT.set(prompt);
+            let _dialogs=super::windows_ui::DialogHook::install(owner);
+            let session=Self{module:plugin.load()?,info,background:true};
+            transfer.run(&session)
+        })?.join().map_err(|_|io::Error::other("WFX background worker stopped."))?
+    }
+
+    pub(crate) fn status(&self, dir: &str, operation: i32) -> Option<Status> {
+        if self.background && matches!(operation,2|4){return None;}
         let mut status = if let Some(call) = self.module.symbol(b"FsStatusInfoW\0") {
             let notify = unsafe { std::mem::transmute::<_, Notify<u16>>(call) };
             Status::Wide(notify, path_buffer(dir).ok()?, operation)
@@ -369,20 +410,40 @@ impl Session {
     }
 
     pub(crate) fn execute(&self, owner: usize, path: &str, verb: &str) -> io::Result<Execution> {
-        type Execute = unsafe extern "system" fn(HWND, *mut u16, *mut u16) -> i32;
-        let execute = unsafe { std::mem::transmute::<_, Execute>(self.symbol(b"FsExecuteFileW\0")?) };
+        type Execute<T> = unsafe extern "system" fn(HWND, *mut T, *mut T) -> i32;
         let _status = self.status(parent(path), 11);
-        let mut path = path_buffer(path)?;
-        let mut verb = crate::win::wide(verb);
-        match unsafe { execute(HWND(owner as *mut _), path.as_mut_ptr(), verb.as_mut_ptr()) } {
+        let owner = HWND(owner as *mut _);
+        let (code, target) = if let Some(symbol) = self.module.symbol(b"FsExecuteFileW\0") {
+            let execute: Execute<u16> = unsafe { std::mem::transmute(symbol) };
+            let mut path = path_buffer(path)?;
+            let mut verb = crate::win::wide(verb);
+            let code = unsafe { execute(owner, path.as_mut_ptr(), verb.as_mut_ptr()) };
+            let target = if code == -2 {
+                let end = path.iter().position(|&word| word == 0).ok_or(io::ErrorKind::InvalidData)?;
+                Some(String::from_utf16(&path[..end]).map_err(io::Error::other)?)
+            } else {
+                None
+            };
+            (code, target)
+        } else {
+            let execute: Execute<u8> = unsafe { std::mem::transmute(self.symbol(b"FsExecuteFile\0")?) };
+            let mut path = narrow_path(if path == "\\" { path } else { path.trim_end_matches('\\') })
+                .ok_or(io::ErrorKind::InvalidInput)?;
+            let mut verb = narrow_path(verb).ok_or(io::ErrorKind::InvalidInput)?;
+            let code = unsafe { execute(owner, path.as_mut_ptr(), verb.as_mut_ptr()) };
+            let target = if code == -2 {
+                let end = path.iter().position(|&byte| byte == 0).ok_or(io::ErrorKind::InvalidData)?;
+                Some(ansi_text(&path[..end]))
+            } else {
+                None
+            };
+            (code, target)
+        };
+        match code {
             0 => Ok(Execution::Refresh),
             -1 => Ok(Execution::Download),
-            -2 => {
-                let end = path.iter().position(|&word| word == 0).ok_or(io::ErrorKind::InvalidData)?;
-                let target = String::from_utf16(&path[..end]).map_err(io::Error::other)?;
-                if target.is_empty() { return Err(io::ErrorKind::InvalidData.into()); }
-                Ok(Execution::Navigate(target))
-            }
+            -2 => target.filter(|path| !path.is_empty()).map(Execution::Navigate)
+                .ok_or_else(|| io::ErrorKind::InvalidData.into()),
             _ => Err(io::Error::other("The WFX plugin could not complete the command.")),
         }
     }
@@ -412,6 +473,7 @@ impl Session {
     }
 
     pub(crate) fn fetch_temp(&self, remote: &str, entry: &crate::vfs::FileEntry, view: Option<bool>) -> io::Result<Execution> {
+        if let Some(path)=self.local(remote) {return Ok(Execution::MappedFile{path,view});}
         let stage = tempfile::Builder::new().prefix("mcommander-wfx-").tempdir()?;
         let path = crate::archive::safe_join(stage.path(), &entry.name).ok_or(io::ErrorKind::InvalidInput)?;
         self.fetch(remote, entry, &path)?;
@@ -486,6 +548,20 @@ pub(super) fn raw_buffer(path: &str) -> io::Result<Vec<u16>> {
     }
     buffer.resize(1024, 0);
     Ok(buffer)
+}
+
+#[test]
+fn wfx_unicode_listing_plugin_can_export_ansi_execute() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("Mixed.wfx64");
+    let fixture = crate::plugins::tests::build_fixture_with(dir.path(), &["--cfg", "wfx_narrow_execute"]);
+    std::fs::copy(fixture, &path).unwrap();
+    let plugin = Plugin::new(path, crate::plugins::Kind::FileSystem, true);
+    Runtime::default().run(plugin, dir.path().join("mcommander.ini"), None, |session| {
+        assert!(matches!(session.execute(0, "\\file.tmp", "open")?, Execution::Navigate(path) if path == "\\cache"));
+        assert!(session.execute(0, "\\file.tmp", "properties").is_err());
+        Ok(())
+    }).unwrap();
 }
 
 #[test]

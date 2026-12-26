@@ -56,8 +56,21 @@ impl SearchWindow {
                                     }
                                     if loading { ui.spinner(); }
                                 });
-                                ComboBox::from_id_salt(("wdx-compare", index)).selected_text(rule.op.label()).show_ui(ui, |ui| {
-                                    for op in Comparison::ALL { ui.selectable_value(&mut rule.op, op, op.label()); }
+                                let operators = Reference::parse(&rule.field).and_then(|r| {
+                                    fields.iter().find(|(name,_)| name.eq_ignore_ascii_case(&r.plugin))?.1.iter()
+                                        .find(|f| f.name.eq_ignore_ascii_case(&r.field)).map(|f| f.operators.as_slice())
+                                }).unwrap_or_default();
+                                if !operators.is_empty() && !matches!(rule.op,Comparison::Custom(_)) { rule.op = Comparison::Custom(0); }
+                                let caption = match rule.op {
+                                    Comparison::Custom(n) => operators.get(n as usize).map_or("Plugin operator",String::as_str),
+                                    op => op.label(),
+                                };
+                                ComboBox::from_id_salt(("wdx-compare", index)).selected_text(caption).show_ui(ui, |ui| {
+                                    if operators.is_empty() {
+                                        for op in Comparison::ALL { ui.selectable_value(&mut rule.op, op, op.label()); }
+                                    } else {
+                                        for (i,label) in operators.iter().enumerate() { ui.selectable_value(&mut rule.op, Comparison::Custom(i as u16), label); }
+                                    }
                                 });
                                 ui.add(field(&mut rule.value, 152.0).hint_text("Value"));
                                 if ui.add_enabled(index > 0, egui::Button::new("↑")).on_hover_text("Move rule up").clicked() { reorder = Some((index - 1, index)); }

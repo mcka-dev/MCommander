@@ -283,20 +283,20 @@ fn file_stamp(meta: &std::fs::Metadata) -> (u64, u64, u64, u32) {
     (meta.file_size(), meta.creation_time(), meta.last_write_time(), meta.file_attributes())
 }
 
-struct MoveSource {
+pub(crate) struct MoveSource {
     path: PathBuf,
     stamp: (u64, u64, u64, u32),
     directory: bool,
 }
 
 impl MoveSource {
-    fn capture(path: &Path) -> R<Self> {
+    pub(crate) fn capture(path: &Path) -> R<Self> {
         let meta = path.symlink_metadata().map_err(|e| format!("{}: {e}", path.display()))?;
         if crate::safe_output::is_reparse(&meta) { return Err(format!("Cannot move a link: {}", path.display())); }
         Ok(Self { path: path.into(), stamp: file_stamp(&meta), directory: meta.is_dir() })
     }
 
-    fn remove_unchanged(&self) -> R<()> {
+    pub(crate) fn remove_unchanged(&self) -> R<()> {
         let path = &self.path;
         let meta = path.symlink_metadata().map_err(|e| format!("{}: {e}", path.display()))?;
         if crate::safe_output::is_reparse(&meta) || meta.is_dir() != self.directory ||
@@ -314,15 +314,16 @@ enum Publication {
     KeepPrevious(DisplacedFile),
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 pub(crate) struct CopyPolicy {
     pub preserve_folder_times: bool,
     pub unbuffered_large_copy: bool,
+    pub packers: crate::plugins::packer::Packers,
 }
 
 impl Default for CopyPolicy {
     fn default() -> Self {
-        Self { preserve_folder_times: true, unbuffered_large_copy: false }
+        Self { preserve_folder_times: true, unbuffered_large_copy: false, packers: Default::default() }
     }
 }
 
@@ -640,7 +641,7 @@ impl Worker {
         let dest = match &req.dest {
             Some(Dest::Dir(dir)) => dir,
             Some(Dest::Archive { archive, inner }) if req.sources.iter().all(|s| matches!(s, Source::Fs(_))) => {
-                Self::require_writable(archive)?;
+                self.require_writable(archive)?;
                 let roots = req.sources.iter().filter_map(|s| match s {
                     Source::Fs(path) => Some(path.clone()), _ => None,
                 }).collect::<Vec<_>>();
@@ -799,10 +800,10 @@ impl Worker {
                 return Err("Select entries from one archive.".into());
             }
             if is_move {
-                Self::require_writable(archive)?;
+                self.require_writable(archive)?;
                 zip_stamp = Some(crate::archive_edit::Stamp::read(archive).map_err(|e| e.to_string())?);
             }
-            let idx = ArchiveIndex::open(archive).map_err(|e| format!("{}: {e}", archive.display()))?;
+            let idx = self.copy_policy.packers.open(archive, None).map_err(|e| format!("{}: {e}", archive.display()))?;
             let paths: Vec<String> =
                 zip_sources.iter().filter_map(|s| if let Source::Archive { inner, .. } = s { Some(inner.clone()) } else { None }).collect();
             for it in idx.files_under(&paths) {
@@ -1223,7 +1224,7 @@ impl Worker {
                 let stem = path.file_stem().and_then(|s| s.to_str()).ok_or("Invalid archive name.")?;
                 dest = archive::safe_join(&dest, stem).ok_or("Unsafe archive folder name.")?;
             }
-            let index = ArchiveIndex::for_unpack(path, code_page).map_err(|e| format!("{}: {e}", path.display()))?;
+            let index = self.copy_policy.packers.open(path, code_page).map_err(|e| format!("{}: {e}", path.display()))?;
             let mut files = std::collections::HashMap::new();
             let mut dirs = std::collections::BTreeSet::new();
             let mut total = 0u64;
@@ -1266,7 +1267,7 @@ impl Worker {
         filter: &crate::search::EntryFilter, directories: &crate::mask::TransferDirectories) -> R<()> {
         let Some(Source::Archive { archive: path, .. }) = request.sources.first() else { return Ok(()) };
         let stamp = crate::archive_edit::Stamp::read(path).map_err(|error| error.to_string())?;
-        let index = ArchiveIndex::open(path).map_err(|error| error.to_string())?;
+        let index = self.copy_policy.packers.open(path, None).map_err(|error| error.to_string())?;
         if moving && !index.format.writable() {
             return Err("Moving filtered files requires a ZIP archive.".into());
         }
@@ -1539,9 +1540,13 @@ impl Worker {
         }
     }
 
-    fn require_writable(archive_path: &Path) -> R<()> {
-        let format = archive::format_of(&archive_path.to_string_lossy()).unwrap_or(archive::Format::Zip);
-        if format.writable() {
+    fn require_writable(&self, archive_path: &Path) -> R<()> {
+        let format = if self.copy_policy.packers.handles(archive_path) {
+            archive::Format::Wcx
+        } else {
+            archive::format_of(&archive_path.to_string_lossy()).unwrap_or(archive::Format::Zip)
+        };
+        if format.writable() || format==archive::Format::Wcx && (!archive_path.exists() || self.copy_policy.packers.writable(archive_path)) {
             Ok(())
         } else {
             Err(format!(
@@ -1554,7 +1559,7 @@ impl Worker {
 
     fn filtered_zip(&mut self, request: &OpRequest, rules: &TransferRules, filter: &crate::search::EntryFilter,
         directories: &crate::mask::TransferDirectories, archive: &Path, inner: &str, moving: bool) -> R<()> {
-        Self::require_writable(archive)?;
+        self.require_writable(archive)?;
         let expected = Self::pack_target_stamp(archive).map_err(|e| e.to_string())?;
         let content = filter.content_matcher().map_err(|error| error.to_string())?;
         let mut add = Vec::new();
@@ -1619,7 +1624,7 @@ impl Worker {
     }
 
     fn add_to_zip(&mut self, archive_path: &Path, inner: &str, sources: &[PathBuf], mask: &str, moving: bool, settings: &archive::PackSettings) -> R<()> {
-        Self::require_writable(archive_path)?;
+        self.require_writable(archive_path)?;
         let expected = Self::pack_target_stamp(archive_path).map_err(|error| error.to_string())?;
         Self::validate_pack_sources(archive_path, sources)?;
         let mut add = archive::expand_sources(sources, inner).map_err(|e| e.to_string())?;
@@ -1640,7 +1645,7 @@ impl Worker {
     fn write_zip_entries(&mut self, archive_path: &Path, mut add: Vec<AddItem>, settings: &archive::PackSettings,
         expected: Option<crate::archive_edit::Stamp>, skipped: &mut HashSet<PathBuf>) -> R<Vec<AddItem>> {
         if expected.is_some() {
-            let idx = ArchiveIndex::open(archive_path).map_err(|e| e.to_string())?;
+            let idx = self.copy_policy.packers.open(archive_path,None).map_err(|e| e.to_string())?;
             let members: std::collections::HashMap<_, _> = idx.items.iter().filter(|i| !i.is_dir).map(|i| (i.path.as_str(), i)).collect();
             let existing = idx.items.iter().map(|i| i.path.as_str()).collect();
             let mut keep = Vec::new();
@@ -1709,6 +1714,9 @@ impl Worker {
         let error = |e: std::io::Error| {
             if self.cancelled() { CANCELLED.to_string() } else { format!("{}: {e}", path.display()) }
         };
+        if self.copy_policy.packers.handles(path) {
+            return self.copy_policy.packers.update(path,add,None,expected,settings.plugin_encrypt,self.sh.cancel.flag()).map_err(error);
+        }
         let parent = path.parent().unwrap_or(Path::new("."));
         // Only a denied destination can trigger elevation. All input and compression
         // stay in this process, even when updating a protected ZIP.
@@ -1744,12 +1752,15 @@ impl Worker {
     }
 
     fn delete_from_zip(&mut self, archive_path: &Path, removed: &HashSet<String>, expected: Option<crate::archive_edit::Stamp>) -> R<()> {
-        Self::require_writable(archive_path)?;
+        self.require_writable(archive_path)?;
         let stamp = crate::archive_edit::Stamp::read(archive_path).map_err(|e| e.to_string())?;
         if expected.is_some_and(|original| original != stamp) {
             return Err("The archive changed during extraction. The entries were kept.".into());
         }
         self.update(|p| p.current = archive_path.to_string_lossy().into_owned());
+        if self.copy_policy.packers.handles(archive_path) {
+            return self.copy_policy.packers.update(archive_path,&[],Some(removed),Some(stamp),false,self.sh.cancel.flag()).map_err(|e|e.to_string());
+        }
         let keep = |name: &str| !removed.iter().any(|r| archive::within(name, r));
         archive::rebuild_checked(archive_path, &keep, &[], &mut |_, _| true, self.sh.cancel.flag(), || {
             if crate::archive_edit::Stamp::read(archive_path)? != stamp {
@@ -1767,6 +1778,12 @@ impl Worker {
             p.files_total = files;
             p.bytes_total = bytes;
         });
+        if self.copy_policy.packers.handles(archive_path) {
+            if move_files && archive_path.file_stem().is_some_and(|name|Path::new(name).extension().is_some_and(|e|e.eq_ignore_ascii_case("tar"))){
+                return Err("Keep the original files when creating a compressed TAR with a plugin.".into());
+            }
+            return self.add_to_zip(archive_path, "", &fs, "*.*", move_files, settings);
+        }
         let format = archive::format_of(&archive_path.to_string_lossy()).unwrap_or(archive::Format::Zip);
         if format.writable() {
             return self.add_to_zip(archive_path, "", &fs, "*.*", move_files, settings);
@@ -2188,7 +2205,7 @@ mod tests {
             let request = OpRequest { kind, sources: vec![Source::Fs(source.clone())],
                 dest: Some(Dest::Dir(destination.clone())), mask: name.into(),
             };
-            let policy = CopyPolicy { preserve_folder_times: preserve, unbuffered_large_copy: true };
+            let policy = CopyPolicy { preserve_folder_times: preserve, unbuffered_large_copy: true, ..Default::default() };
             let job = Job::start_controlled(1, request, egui::Context::default(), None, None, policy);
             let limit = Instant::now() + Duration::from_secs(20);
             let result = loop {
