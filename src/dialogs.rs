@@ -1729,8 +1729,14 @@ pub fn draw(app: &mut App, ctx: &Context) {
             }
         }
         Dialog::Plugins(editor) => {
-            let (r, esc) = modal(ctx, "dlg-plugins", "Plugins", &pal, 590.0, |ui|
-                editor.draw(ui, &app.ignored, &app.wfx, &app.cfg.file));
+            let width = (ctx.content_rect().width() - 40.0).clamp(236.0, 744.0);
+            let (r, esc) = modal_layout(ctx, "dlg-plugins", "Plugins", &pal, width, |ui| {
+                let height = (ui.available_height() - action_footer_height(ui)).max(0.0);
+                scroll_panel(ui, &pal, "plugin-settings", height, |ui| {
+                    editor.draw(ui, &pal, &app.ignored, &app.wfx, &app.cfg.file);
+                });
+                buttons(ui, &["OK", "Cancel"], Some(0))
+            });
             match (r, esc) {
                 (Some(0), false) => {
                     let filesystem_plugins = |plugins: &[crate::plugins::Plugin]| plugins.iter()

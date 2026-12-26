@@ -3967,6 +3967,138 @@ mod tests {
     }
 
     #[test]
+    fn plugins_dialog_filters_types_and_keeps_changes_pending_until_ok() {
+        use crate::plugins::{Kind, Plugin};
+        use egui::Modifiers;
+
+        let temp = tempfile::tempdir().unwrap();
+        let (mut app, ctx) = test_app(temp.path(), ViewMode::Brief);
+        let packer = temp.path().join("archive.wcx64");
+        let wfx = temp.path().join("remote.wfx64");
+        let lister = temp.path().join("viewer.wlx64");
+        let content = temp.path().join("tags.wdx64");
+        let original = vec![
+            Plugin::new(packer, Kind::Packer, true),
+            Plugin::new(wfx.clone(), Kind::FileSystem, true),
+            Plugin::new(lister, Kind::Lister, true),
+            Plugin::new(content, Kind::Content, true),
+        ];
+        std::fs::write(&wfx, b"example").unwrap();
+        app.cfg.plugins = original.clone();
+        let click = |app: &mut App, label| {
+            let frame = draw_frame(app, &ctx, vec![]);
+            let at = dialog_label(&frame, label);
+            draw_frame(app, &ctx, pointer_button(at, true, Modifiers::NONE));
+            draw_frame(app, &ctx, pointer_button(at, false, Modifiers::NONE))
+        };
+        let has_label = |frame: &egui::FullOutput, label| {
+            painted_text(frame, Rect::EVERYTHING).any(|(text, _)| text.galley.text() == label)
+        };
+
+        app.exec(&ctx, Cmd::ConfigurePlugins);
+        draw_frame(&mut app, &ctx, vec![]);
+        let frame = draw_frame(&mut app, &ctx, vec![]);
+        for label in ["All plugins", "WCX (1)", "WFX (1)", "WLX (1)", "WDX (1)", "Archive extension"] {
+            assert!(has_label(&frame, label), "Missing {label}. Painted: {:?}", painted_text(&frame, Rect::EVERYTHING)
+                .map(|(text, _)| text.galley.text()).collect::<Vec<_>>());
+        }
+        click(&mut app, "WFX (1)");
+        let frame = draw_frame(&mut app, &ctx, vec![]);
+        assert!(has_label(&frame, "Browse files"));
+        assert!(!has_label(&frame, "Archive extension"));
+        let copied = click(&mut app, "Copy path");
+        assert!(copied.platform_output.commands.contains(&egui::OutputCommand::CopyText(wfx.display().to_string())));
+        click(&mut app, "Remove");
+        let frame = draw_frame(&mut app, &ctx, vec![]);
+        assert!(has_label(&frame, "No plugins of this type."));
+        assert!(wfx.is_file());
+        assert_eq!(app.cfg.plugins, original);
+        click(&mut app, "Cancel");
+        assert_eq!(app.cfg.plugins, original);
+
+        app.exec(&ctx, Cmd::ConfigurePlugins);
+        draw_frame(&mut app, &ctx, vec![]);
+        click(&mut app, "WLX (1)");
+        let frame = draw_frame(&mut app, &ctx, vec![]);
+        assert!(has_label(&frame, "Use F3 or Ctrl+Q on a supported file after saving."));
+        click(&mut app, "Enabled");
+        click(&mut app, "OK");
+        assert!(app.dialog.is_none());
+        assert!(!app.cfg.plugins[2].enabled);
+        assert!(app.cfg.plugins[1].enabled);
+    }
+
+    #[test]
+    fn plugins_dialog_aligns_the_path_and_add_buttons() {
+        let temp = tempfile::tempdir().unwrap();
+        for width in [900.0, 376.0] {
+            let (mut app, ctx) = test_app(temp.path(), ViewMode::Brief);
+            app.exec(&ctx, Cmd::ConfigurePlugins);
+            let render = |app: &mut App| {
+                render_frame(app, &ctx, egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(width, 500.0))),
+                    ..Default::default()
+                })
+            };
+            render(&mut app);
+            let frame = render(&mut app);
+            let field = dialog_label(&frame, "Full path to an x64 plugin");
+            let choose = dialog_label(&frame, "Choose file…");
+            let add = dialog_label(&frame, "Add");
+            assert!(field.x < choose.x && choose.x < add.x);
+            let outline = |at| frame.shapes.iter().filter_map(|shape| match &shape.shape {
+                egui::Shape::Rect(rect) if rect.rect.contains(at) && (16.0..36.0).contains(&rect.rect.height()) => Some(rect.rect),
+                _ => None,
+            }).min_by(|a, b| a.area().total_cmp(&b.area())).expect("control frame");
+            let field = outline(field);
+            for button in [outline(choose), outline(add)] {
+                assert!((field.top() - button.top()).abs() <= 1.0 && (field.bottom() - button.bottom()).abs() <= 1.0,
+                    "Controls misaligned at width {width}: {field:?}, {button:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn plugins_dialog_adds_unicode_path_with_enter_and_fits_a_small_window() {
+        use crate::config::ThemeMode;
+        use crate::plugins::{Kind, tests::build_fixture};
+        use egui::Modifiers;
+
+        let temp = tempfile::tempdir().unwrap();
+        let (mut app, ctx) = test_app(temp.path(), ViewMode::Brief);
+        let folder = temp.path().join("папка с пробелами".repeat(4));
+        std::fs::create_dir(&folder).unwrap();
+        let plugin = folder.join("보기 Ⅳ.wdx64");
+        std::fs::copy(build_fixture(temp.path()), &plugin).unwrap();
+        app.cfg.theme = ThemeMode::Dark;
+        app.exec(&ctx, Cmd::ConfigurePlugins);
+        let bounds = Rect::from_min_size(Pos2::ZERO, vec2(376.0, 330.0));
+        let render = |app: &mut App, events| {
+            render_frame(app, &ctx, egui::RawInput { screen_rect: Some(bounds), events, ..Default::default() })
+        };
+        render(&mut app, vec![]);
+        let frame = render(&mut app, vec![]);
+        let field = dialog_label(&frame, "Full path to an x64 plugin");
+        render(&mut app, pointer_button(field, true, Modifiers::NONE));
+        render(&mut app, pointer_button(field, false, Modifiers::NONE));
+        render(&mut app, vec![egui::Event::Text(plugin.display().to_string())]);
+        render(&mut app, dialog_key(Key::Enter));
+        let Some(crate::dialogs::Dialog::Plugins(editor)) = &app.dialog else {
+            panic!("Enter in the path field must keep the dialog open");
+        };
+        assert_eq!(editor.pending.len(), 1);
+        assert_eq!(editor.pending[0].kind, Kind::Content);
+        assert_eq!(editor.pending[0].path, plugin);
+        assert!(app.cfg.plugins.is_empty());
+        let frame = render(&mut app, vec![]);
+        for label in ["Choose file…", "Add", "OK", "Cancel"] {
+            let at = dialog_label(&frame, label);
+            let (_, clip) = painted_text(&frame, bounds).find(|(text, _)| text.galley.text() == label).unwrap();
+            assert!(bounds.shrink(8.0).contains(at) && clip.contains(at), "{label} is clipped at {at:?}");
+        }
+    }
+
+    #[test]
     fn wfx_password_uses_dialog_width_and_esc_cancels() {
         let temp = tempfile::tempdir().unwrap();
         let (mut app, ctx) = test_app(temp.path(), ViewMode::Brief);

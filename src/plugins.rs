@@ -5,8 +5,11 @@ pub(crate) mod filesystem;
 pub(crate) mod lister;
 pub(crate) mod packer;
 mod credentials;
+mod editor;
 #[cfg(test)]
 mod official_tests;
+
+pub(crate) use editor::Editor;
 
 use crate::ini::Ini;
 use std::io::{self, Read, Seek, SeekFrom};
@@ -240,139 +243,6 @@ pub(crate) fn write(ini: &mut Ini, plugins: &[Plugin]) {
         if plugin.kind == Kind::Packer {
             ini.set(&section, "ArchiveExtension", &plugin.archive_extension);
         }
-    }
-}
-
-pub(crate) struct Editor {
-    pub pending: Vec<Plugin>,
-    path: String,
-    status: String,
-    browser: Option<filesystem::Browser>,
-}
-
-impl Editor {
-    pub fn new(pending: Vec<Plugin>, source: Option<&Path>) -> Self {
-        Self {
-            pending,
-            path: source
-                .filter(|path| Kind::from_path(path).is_some())
-                .unwrap_or(Path::new(""))
-                .to_string_lossy()
-                .into_owned(),
-            status: String::new(),
-            browser: None,
-        }
-    }
-
-    pub fn draw(&mut self, ui: &mut egui::Ui, ignore: &std::sync::Arc<crate::ignore_list::IgnoreList>,
-        runtime: &filesystem::Runtime, config: &Path,
-    ) -> Option<usize> {
-        ui.horizontal(|ui| {
-            ui.add(crate::text_edit::field(&mut self.path, 410.0).hint_text("Full path to plugin"));
-            if ui.button("Browse…").clicked() {
-                let initial = self.pending.last().map_or_else(
-                    || std::env::current_dir().unwrap_or_default(),
-                    |plugin| plugin.path.clone(),
-                );
-                match crate::win::file_dialog::pick(&initial, false) {
-                    Ok(Some(path)) => self.path = path.to_string_lossy().into_owned(),
-                    Ok(None) => {}
-                    Err(error) => self.status = error.message(),
-                }
-            }
-            if ui.button("Add").clicked() {
-                let path =
-                    PathBuf::from(crate::vfs::expand_env(self.path.trim().trim_matches('"')));
-                match Plugin::from_path(path, true).and_then(|mut plugin| {
-                    plugin.path = plugin.checked_path()?;
-                    if self.pending.iter().any(|existing| {
-                        existing
-                            .path
-                            .to_string_lossy()
-                            .eq_ignore_ascii_case(&plugin.path.to_string_lossy())
-                    }) {
-                        return Err(io::Error::other("This plugin is already listed"));
-                    }
-                    Ok(plugin)
-                }) {
-                    Ok(plugin) => {
-                        self.pending.push(plugin);
-                        self.path.clear();
-                        self.status.clear();
-                    }
-                    Err(error) => self.status = error.to_string(),
-                }
-            }
-        });
-        let mut remove = None;
-        egui::ScrollArea::vertical()
-            .max_height(280.0)
-            .show(ui, |ui| {
-                for (i, plugin) in self.pending.iter_mut().enumerate() {
-                    ui.push_id(i, |ui| {
-                        ui.horizontal_wrapped(|ui| {
-                            ui.checkbox(&mut plugin.enabled, "Enabled");
-                            ui.label(plugin.kind.label());
-                            ui.label(plugin.name())
-                                .on_hover_text(plugin.path.display().to_string());
-                            if plugin.kind == Kind::Lister {
-                                ui.label("F3 / Ctrl+Q")
-                                    .on_hover_text("Save with OK, select a supported file, and press F3 or Ctrl+Q.");
-                            }
-                            if plugin.kind == Kind::Packer {
-                                ui.add(crate::text_edit::field(&mut plugin.archive_extension, 92.0).hint_text("Extension"))
-                                    .on_hover_text("Archive extension, for example lst. Built-in formats take precedence.");
-                                if plugin.enabled && ui.button("Configure...").clicked() {
-                                    self.status=packer::configure(plugin,config).err().map(|e|e.to_string()).unwrap_or_default();
-                                }
-                            }
-                            if ui
-                                .add_enabled(plugin.enabled, egui::Button::new("Check interface"))
-                                .on_hover_text("Load this module to check its required exports")
-                                .clicked()
-                            {
-                                self.status = match plugin.load() {
-                                    Ok(_) if plugin.kind == Kind::Lister =>
-                                        "WLX interface available. Click OK, then press F3 on a supported file.".into(),
-                                    Ok(_) => match crate::win::file_version(&plugin.path) {
-                                        Some((hi, lo)) => format!(
-                                            "Interface available. File version {}.{}.{}.{}",
-                                            hi >> 16,
-                                            hi & 0xffff,
-                                            lo >> 16,
-                                            lo & 0xffff
-                                        ),
-                                        None => {
-                                            "Interface available. No file version resource.".into()
-                                        }
-                                    },
-                                    Err(error) => error.to_string(),
-                                };
-                            }
-                            if plugin.kind == Kind::FileSystem && plugin.enabled
-                                && ui.add_enabled(self.browser.is_none(), egui::Button::new("Browse")).clicked() {
-                                self.browser = Some(filesystem::Browser::open(
-                                    plugin.clone(), "\\".into(), ignore.clone(), ui.ctx().clone(), runtime.clone(), config.to_owned(),
-                                ));
-                            }
-                            if ui.button("Remove").clicked() {
-                                remove = Some(i);
-                            }
-                        });
-                    });
-                }
-            });
-        if let Some(i) = remove {
-            self.pending.remove(i);
-        }
-        if let Some(browser) = &mut self.browser {
-            browser.draw(ui, ignore);
-            if ui.button("Close listing").clicked() { self.browser = None; }
-        }
-        if !self.status.is_empty() {
-            ui.label(&self.status);
-        }
-        crate::dialogs::buttons(ui, &["OK", "Cancel"], Some(0))
     }
 }
 

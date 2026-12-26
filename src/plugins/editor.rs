@@ -1,0 +1,434 @@
+use super::{Kind, Plugin, filesystem, packer};
+use crate::{ignore_list::IgnoreList, theme::Palette};
+use egui::{Button, Frame, Label, Margin, RichText, Stroke, Ui, vec2};
+use std::{
+    io,
+    path::{Path, PathBuf},
+    sync::Arc,
+};
+
+const TYPES: [Kind; 4] = [Kind::Packer, Kind::FileSystem, Kind::Lister, Kind::Content];
+
+impl Kind {
+    fn caption(self) -> &'static str {
+        match self {
+            Self::Packer => "Archives",
+            Self::FileSystem => "File systems",
+            Self::Lister => "Lister",
+            Self::Content => "File properties",
+        }
+    }
+
+    fn usage(self) -> &'static str {
+        match self {
+            Self::Packer => "Use this format to open or pack archives.",
+            Self::FileSystem => "Find this plugin under Network after saving.",
+            Self::Lister => "Use F3 or Ctrl+Q on a supported file after saving.",
+            Self::Content => "Use these fields in custom columns, search or multi-rename.",
+        }
+    }
+}
+
+pub(crate) struct Editor {
+    pub pending: Vec<Plugin>,
+    filter: Option<Kind>,
+    selected: Option<usize>,
+    reveal: bool,
+    path: String,
+    add_error: Option<String>,
+    result: Option<io::Result<String>>,
+    browser: Option<filesystem::Browser>,
+}
+
+impl Editor {
+    pub fn new(pending: Vec<Plugin>, source: Option<&Path>) -> Self {
+        let source = source.filter(|path| Kind::from_path(path).is_some());
+        let existing = source.and_then(|path| {
+            pending.iter().position(|plugin| {
+                plugin
+                    .path
+                    .as_os_str()
+                    .eq_ignore_ascii_case(path.as_os_str())
+            })
+        });
+        let selected = existing.or_else(|| (!pending.is_empty()).then_some(0));
+        Self {
+            pending,
+            filter: None,
+            selected,
+            reveal: existing.is_some(),
+            path: source
+                .filter(|_| existing.is_none())
+                .map_or_else(String::new, |path| path.to_string_lossy().into_owned()),
+            add_error: None,
+            result: None,
+            browser: None,
+        }
+    }
+
+    fn matches_filter(&self, plugin: &Plugin) -> bool {
+        self.filter.is_none_or(|kind| plugin.kind == kind)
+    }
+
+    fn select(&mut self, index: Option<usize>) {
+        if self.selected != index {
+            self.selected = index;
+            self.result = None;
+            self.browser = None;
+        }
+    }
+
+    fn change_filter(&mut self, filter: Option<Kind>) {
+        if self.filter == filter {
+            return;
+        }
+        self.filter = filter;
+        let selected = self
+            .selected
+            .filter(|&index| self.matches_filter(&self.pending[index]))
+            .or_else(|| {
+                self.pending
+                    .iter()
+                    .position(|plugin| self.matches_filter(plugin))
+            });
+        self.select(selected);
+        self.reveal = true;
+    }
+
+    fn add_plugin(&mut self) -> io::Result<()> {
+        let path = PathBuf::from(crate::vfs::expand_env(self.path.trim().trim_matches('"')));
+        let mut plugin = Plugin::from_path(path, true)?;
+        plugin.path = plugin.checked_path()?;
+        if self.pending.iter().any(|existing| {
+            existing
+                .path
+                .as_os_str()
+                .eq_ignore_ascii_case(plugin.path.as_os_str())
+        }) {
+            return Err(io::Error::other("This plugin is already listed."));
+        }
+        if self.filter.is_some() {
+            self.filter = Some(plugin.kind);
+        }
+        let index = self.pending.len();
+        self.pending.push(plugin);
+        self.select(Some(index));
+        self.reveal = true;
+        self.path.clear();
+        Ok(())
+    }
+
+    fn remove_selected(&mut self, index: usize) {
+        self.select(None);
+        self.pending.remove(index);
+        self.selected = (index..self.pending.len())
+            .chain((0..index).rev())
+            .find(|&index| self.matches_filter(&self.pending[index]));
+        self.reveal = true;
+    }
+
+    pub fn draw(
+        &mut self,
+        ui: &mut Ui,
+        pal: &Palette,
+        ignore: &Arc<IgnoreList>,
+        runtime: &filesystem::Runtime,
+        config: &Path,
+    ) {
+        self.draw_add(ui, pal);
+        ui.add_space(8.0);
+        ui.horizontal_wrapped(|ui| {
+            if ui
+                .selectable_label(self.filter.is_none(), "All plugins")
+                .clicked()
+            {
+                self.change_filter(None);
+            }
+            for kind in TYPES {
+                let count = self
+                    .pending
+                    .iter()
+                    .filter(|plugin| plugin.kind == kind)
+                    .count();
+                if ui
+                    .selectable_label(
+                        self.filter == Some(kind),
+                        format!("{} ({count})", kind.label()),
+                    )
+                    .on_hover_text(kind.caption())
+                    .clicked()
+                {
+                    self.change_filter(Some(kind));
+                }
+            }
+        });
+        ui.add_space(4.0);
+
+        if ui.available_width() >= 560.0 {
+            ui.columns(2, |columns| {
+                self.draw_list(&mut columns[0], pal, 248.0);
+                self.draw_details(&mut columns[1], pal, ignore, runtime, config);
+            });
+        } else {
+            self.draw_list(ui, pal, 120.0);
+            ui.add_space(8.0);
+            self.draw_details(ui, pal, ignore, runtime, config);
+        }
+    }
+
+    fn draw_add(&mut self, ui: &mut Ui, pal: &Palette) {
+        ui.horizontal_wrapped(|ui| {
+            ui.strong("Add a plugin");
+            ui.hyperlink_to("Plugin catalog", "https://www.ghisler.com/plugins.htm");
+        });
+        ui.horizontal(|ui| {
+            let spacing = ui.spacing().item_spacing.x;
+            let height = ui.spacing().interact_size.y.max(24.0);
+            let choose_size = vec2(112.0, height);
+            let add_size = vec2(48.0, height);
+            let path_width =
+                (ui.available_width() - choose_size.x - add_size.x - spacing * 2.0).max(0.0);
+            let input_id = ui.make_persistent_id("plugin-path");
+            let submit = ui.memory(|memory| memory.has_focus(input_id))
+                && !egui::Popup::is_any_open(ui.ctx())
+                && crate::dialogs::enter(ui);
+            let field = egui::TextEdit::singleline(&mut self.path)
+                .desired_width(path_width)
+                .min_size(vec2(0.0, height));
+            let response = ui.add(
+                crate::text_edit::custom(field)
+                    .id(input_id)
+                    .hint_text("Full path to an x64 plugin"),
+            );
+            if response.changed() {
+                self.add_error = None;
+            }
+            if ui
+                .add(Button::new("Choose file…").min_size(choose_size))
+                .clicked()
+            {
+                let initial = self.selected.map_or_else(
+                    || std::env::current_dir().unwrap_or_default(),
+                    |index| self.pending[index].path.clone(),
+                );
+                match crate::win::file_dialog::pick(&initial, false) {
+                    Ok(Some(path)) => {
+                        self.path = path.to_string_lossy().into_owned();
+                        self.add_error = None;
+                    }
+                    Ok(None) => {}
+                    Err(error) => self.add_error = Some(error.message()),
+                }
+            }
+            let can_add = !self.path.trim().is_empty();
+            let add = ui
+                .add_enabled(can_add, Button::new("Add").min_size(add_size))
+                .clicked();
+            if submit {
+                ui.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Enter));
+            }
+            if can_add && (add || submit) {
+                self.add_error = self.add_plugin().err().map(|error| error.to_string());
+            }
+        });
+        if let Some(error) = &self.add_error {
+            ui.colored_label(pal.error, error);
+        }
+    }
+
+    fn draw_list(&mut self, ui: &mut Ui, pal: &Palette, height: f32) {
+        let frame = Frame::new()
+            .fill(pal.list_bg)
+            .stroke(Stroke::new(1.0, pal.border))
+            .corner_radius(4)
+            .inner_margin(Margin::same(4));
+        let width = (ui.available_width() - frame.total_margin().sum().x).max(0.0);
+        let reveal = std::mem::take(&mut self.reveal);
+        let clicked = frame
+            .show(ui, |ui| {
+                ui.set_width(width);
+                crate::dialogs::scroll_panel_with(ui, pal, "plugin-list", height, |area, ui| {
+                    area.auto_shrink([false, false])
+                        .min_scrolled_height(height)
+                        .show(ui, |ui| {
+                            let mut clicked = None;
+                            let mut empty = true;
+                            for (index, plugin) in self
+                                .pending
+                                .iter()
+                                .enumerate()
+                                .filter(|(_, plugin)| self.matches_filter(plugin))
+                            {
+                                empty = false;
+                                let label = if self.filter.is_none() {
+                                    format!("{}  ·  {}", plugin.name(), plugin.kind.label())
+                                } else {
+                                    plugin.name().to_owned()
+                                };
+                                let label = if plugin.enabled {
+                                    RichText::new(label)
+                                } else {
+                                    RichText::new(format!("{label}  ·  Disabled")).weak()
+                                };
+                                let selected = self.selected == Some(index);
+                                let row = ui
+                                    .push_id((index, &plugin.path), |ui| {
+                                        ui.add(
+                                            Button::selectable(selected, "")
+                                                .left_text(label)
+                                                .truncate()
+                                                .min_size(vec2(ui.available_width(), 24.0)),
+                                        )
+                                    })
+                                    .inner
+                                    .on_hover_text(plugin.name());
+                                if row.clicked() {
+                                    clicked = Some(index);
+                                }
+                                if selected && reveal {
+                                    row.scroll_to_me(None);
+                                }
+                            }
+                            if empty {
+                                ui.weak(if self.filter.is_some() {
+                                    "No plugins of this type."
+                                } else {
+                                    "No plugins added."
+                                });
+                            }
+                            clicked
+                        })
+                })
+            })
+            .inner;
+        if let Some(index) = clicked {
+            self.select(Some(index));
+        }
+    }
+
+    fn draw_details(
+        &mut self,
+        ui: &mut Ui,
+        pal: &Palette,
+        ignore: &Arc<IgnoreList>,
+        runtime: &filesystem::Runtime,
+        config: &Path,
+    ) {
+        let Some(index) = self.selected else {
+            ui.weak(
+                self.filter
+                    .map_or("Choose a module above to get started.", Kind::usage),
+            );
+            return;
+        };
+        let plugin = &mut self.pending[index];
+        ui.add(Label::new(RichText::new(plugin.name()).strong()).truncate())
+            .on_hover_text(plugin.name());
+        ui.label(format!(
+            "{} · {}",
+            plugin.kind.caption(),
+            plugin.kind.label()
+        ));
+        ui.weak(plugin.kind.usage());
+        ui.add_space(4.0);
+        let path = plugin.path.to_string_lossy();
+        ui.allocate_ui_with_layout(
+            vec2(ui.available_width(), ui.spacing().interact_size.y),
+            egui::Layout::right_to_left(egui::Align::Center),
+            |ui| {
+                if ui.button("Copy path").clicked() {
+                    ui.ctx().copy_text(path.to_string());
+                }
+                ui.add(Label::new(path.as_ref()).truncate())
+                    .on_hover_text(path.as_ref());
+            },
+        );
+        if ui.checkbox(&mut plugin.enabled, "Enabled").changed() {
+            self.result = None;
+            self.browser = None;
+        }
+        if plugin.kind == Kind::Packer {
+            ui.horizontal_wrapped(|ui| {
+                ui.label("Archive extension");
+                ui.add(
+                    crate::text_edit::field(&mut plugin.archive_extension, 96.0)
+                        .hint_text("e.g. lst"),
+                )
+                .on_hover_text("Built-in archive formats take precedence.");
+            });
+        }
+        ui.add_space(4.0);
+        let remove = ui
+            .horizontal_wrapped(|ui| {
+                if ui
+                    .add_enabled(plugin.enabled, Button::new("Check interface"))
+                    .on_hover_text("Load this module to check its required exports")
+                    .clicked()
+                {
+                    self.result = Some(check_interface(plugin));
+                }
+                if plugin.kind == Kind::Packer
+                    && ui
+                        .add_enabled(plugin.enabled, Button::new("Configure…"))
+                        .clicked()
+                {
+                    self.result = packer::configure(plugin, config).err().map(Err);
+                }
+                if plugin.kind == Kind::FileSystem {
+                    let label = if self.browser.is_some() {
+                        "Close listing"
+                    } else {
+                        "Browse files"
+                    };
+                    if ui.add_enabled(plugin.enabled, Button::new(label)).clicked() {
+                        self.browser = if self.browser.is_some() {
+                            None
+                        } else {
+                            Some(filesystem::Browser::open(
+                                plugin.clone(),
+                                "\\".into(),
+                                ignore.clone(),
+                                ui.ctx().clone(),
+                                runtime.clone(),
+                                config.to_owned(),
+                            ))
+                        };
+                    }
+                }
+                ui.button("Remove")
+                    .on_hover_text("Remove from this list. The plugin file stays on disk.")
+                    .clicked()
+            })
+            .inner;
+        if remove {
+            self.remove_selected(index);
+        }
+        match &self.result {
+            Some(Ok(message)) => {
+                ui.label(message);
+            }
+            Some(Err(error)) => {
+                ui.colored_label(pal.error, error.to_string());
+            }
+            None => {}
+        }
+        if let Some(browser) = &mut self.browser {
+            ui.separator();
+            browser.draw(ui, ignore);
+        }
+    }
+}
+
+fn check_interface(plugin: &Plugin) -> io::Result<String> {
+    let _module = plugin.load()?;
+    Ok(match crate::win::file_version(&plugin.path) {
+        Some((hi, lo)) => format!(
+            "Interface available. File version {}.{}.{}.{}",
+            hi >> 16,
+            hi & 0xffff,
+            lo >> 16,
+            lo & 0xffff
+        ),
+        None => "Interface available. No file version resource.".into(),
+    })
+}
