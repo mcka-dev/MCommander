@@ -1,3 +1,7 @@
+mod editor;
+mod property_picker;
+pub(crate) use editor::Editor;
+
 use crate::ini::Ini;
 use crate::vfs::{FileEntry, SortColumn};
 use egui::{Align2, FontId, Pos2, Rect, Sense, Stroke, Ui, pos2, vec2};
@@ -216,99 +220,5 @@ pub(crate) fn write(ini: &mut Ini, sets: &[Set]) {
             ini.set(&section, &format!("Right{j}"), column.right as u8);
             ini.set(&section, &format!("Expression{j}"), &column.expression);
         }
-    }
-}
-
-pub(crate) struct Editor {
-    pub(crate) sets: Vec<Set>,
-    /// Old index of each draft set. Deleted sets are cleared from open tabs.
-    pub(crate) original: Vec<Option<usize>>,
-    selected: usize,
-}
-
-impl Editor {
-    pub(crate) fn new(sets: Vec<Set>) -> Self {
-        Self { original: (0..sets.len()).map(Some).collect(), sets, selected: 0 }
-    }
-
-    pub(crate) fn draw(&mut self, ui: &mut Ui) -> Option<usize> {
-        ui.horizontal_wrapped(|ui| {
-            let caption = self.sets.get(self.selected).map_or("No custom column sets", |set| set.name.as_str());
-            egui::ComboBox::from_id_salt("column-set").selected_text(caption).show_ui(ui, |ui| {
-                for (index, set) in self.sets.iter().enumerate() {
-                    ui.selectable_value(&mut self.selected, index, format!("{}  {}", index + 1, set.name));
-                }
-            });
-            let room = self.sets.len() < MAX_SETS;
-            if ui.add_enabled(room, egui::Button::new("New")).clicked() {
-                self.selected = self.sets.len();
-                self.sets.push(Set::default());
-                self.original.push(None);
-            }
-            if ui.add_enabled(room && !self.sets.is_empty(), egui::Button::new("Copy")).clicked() {
-                let mut set = self.sets[self.selected].clone();
-                set.name.push_str(" copy");
-                self.selected = self.sets.len();
-                self.sets.push(set);
-                self.original.push(None);
-            }
-            if ui.add_enabled(!self.sets.is_empty(), egui::Button::new("Delete")).clicked() {
-                self.sets.remove(self.selected);
-                self.original.remove(self.selected);
-                self.selected = self.selected.min(self.sets.len().saturating_sub(1));
-            }
-        });
-        if let Some(set) = self.sets.get_mut(self.selected) {
-            ui.horizontal(|ui| {
-                ui.label("Name");
-                ui.add(crate::text_edit::field(&mut set.name, 240.0));
-                ui.checkbox(&mut set.stretch, "Fit name column");
-                ui.checkbox(&mut set.scroll, "Horizontal scrollbar");
-            });
-            ui.horizontal(|ui| {
-                ui.label("Name column width");
-                ui.add_enabled(!set.stretch, egui::DragValue::new(&mut set.name_width).range(60.0..=1600.0));
-            });
-            let mut action = None;
-            egui::ScrollArea::vertical().max_height(280.0).show(ui, |ui| {
-                let count = set.columns.len();
-                for (index, column) in set.columns.iter_mut().enumerate() {
-                    ui.push_id(index, |ui| {
-                        ui.horizontal(|ui| {
-                        egui::ComboBox::from_id_salt("field").width(112.0)
-                            .selected_text(FIELDS.iter().find(|f| f.0 == column.field).map_or("", |f| f.1))
-                            .show_ui(ui, |ui| {
-                                for &(field, text, _) in &FIELDS {
-                                    ui.selectable_value(&mut column.field, field, text);
-                                }
-                            });
-                        ui.add(crate::text_edit::field(&mut column.title, 112.0).hint_text("Caption"));
-                        ui.add(egui::DragValue::new(&mut column.width).range(20.0..=1600.0)).on_hover_text("Column width");
-                        ui.checkbox(&mut column.right, "Align right");
-                        if ui.add_enabled(index > 0, egui::Button::new("Up")).clicked() {
-                            action = Some((index, Some(index - 1)));
-                        }
-                        if ui.add_enabled(index + 1 < count, egui::Button::new("Down")).clicked() {
-                            action = Some((index, Some(index + 1)));
-                        }
-                        if ui.button("Remove").clicked() { action = Some((index, None)); }
-                        });
-                        ui.horizontal(|ui| {
-                            ui.label("WDX contents");
-                            ui.add(crate::text_edit::field(&mut column.expression, 250.0).hint_text("[=plugin.field.unit]"));
-                        });
-                    });
-                }
-            });
-            match action {
-                Some((index, Some(next))) => set.columns.swap(index, next),
-                Some((index, None)) => { set.columns.remove(index); }
-                None => {}
-            }
-            if ui.add_enabled(set.columns.len() < MAX_COLUMNS, egui::Button::new("Add column")).clicked() {
-                set.columns.push(Column::new(SortColumn::Created, "Created", 126.0));
-            }
-        }
-        crate::dialogs::buttons(ui, &["OK", "Cancel"], Some(0))
     }
 }

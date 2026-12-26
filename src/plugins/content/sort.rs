@@ -67,7 +67,19 @@ impl App {
         std::thread::spawn(move || {
             let result = (|| -> io::Result<_> {
                 let mut values = Vec::with_capacity(rows.len());
-                let default = if let Some(plugin) = plugin {
+                let default = if r.builtin() {
+                    for (_, path, _, _, _, parent, _) in &rows {
+                        if cancel.load(Ordering::Relaxed) {
+                            return Err(io::ErrorKind::Interrupted.into());
+                        }
+                        values.push(if *parent { None } else {
+                            path.as_ref().and_then(|path| {
+                                r.builtin_value(path, &path.metadata().ok()?)
+                            })
+                        });
+                    }
+                    false
+                } else if let Some(plugin) = plugin {
                     let reader = Reader::open(&plugin)?;
                     let default = reader
                         .fields

@@ -24,7 +24,7 @@ impl Kind {
             Self::Packer => "Use this format to open or pack archives.",
             Self::FileSystem => "Find this plugin under Network after saving.",
             Self::Lister => "Use F3 or Ctrl+Q on a supported file after saving.",
-            Self::Content => "Use these fields in custom columns, search or multi-rename.",
+            Self::Content => "After saving, use Add property in Configuration → Custom columns. The fields are also available in search and multi-rename.",
         }
     }
 }

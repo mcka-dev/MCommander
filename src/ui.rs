@@ -1796,7 +1796,7 @@ fn file_list(app: &mut App, ui: &mut Ui, body: Rect, side: Side) {
             let plugins = &app.cfg.plugins;
             wfx_view.as_deref().unwrap_or_else(||&app.cfg.column_sets[index]).draw_row(&painter, list_rect, pos2(name_left + name_w, row_rect.top()), rh, &e, &fnt, color, |field| {
                 if e.is_parent{return None;}
-                if let Location::Wfx{module,dir,..}=&loc && field.resolve(plugins).is_none(){
+                if let Location::Wfx{module,dir,..}=&loc && !field.builtin() && field.resolve(plugins).is_none(){
                     return app.wfx.value(module,dir,&e,field,ui.ctx());
                 }
                 if let Some(path)=path.as_deref(){cache.value(ui.ctx(),plugins,path,&e,field)?.ok().flatten()}
@@ -3582,6 +3582,245 @@ mod tests {
         }
         assert_eq!(std::fs::read(input).unwrap(), b"dragged file");
         assert_eq!(app.tab(Side::Left).targets().len(), 2);
+    }
+
+    #[test]
+    fn custom_columns_pick_a_wdx_property_preview_it_and_persist_the_selected_unit() {
+        let files = tempfile::tempdir().unwrap();
+        let modules = tempfile::tempdir().unwrap();
+        let plugin = crate::plugins::tests::build_fixture(modules.path());
+        std::fs::write(files.path().join("Имя файла.txt"), b"content").unwrap();
+        let (mut app, ctx) = test_app(files.path(), ViewMode::Full);
+        app.cfg.plugins.push(crate::plugins::Plugin::new(plugin, crate::plugins::Kind::Content, true));
+        let file = app.atab().index_of("Имя файла.txt").unwrap();
+        app.atab_mut().set_cursor(file);
+        ctx.all_styles_mut(|style| style.animation_time = 0.0);
+        let render = |app: &mut App, events| render_frame(app, &ctx, egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1400.0, 700.0))),
+            events, ..Default::default()
+        });
+        let settle = |app: &mut App| {
+            render(app, vec![]);
+            render(app, vec![])
+        };
+        let click = |app: &mut App, label| {
+            let pos = dialog_label(&settle(app), label);
+            for pressed in [true, false] {
+                render(app, pointer_button(pos, pressed, egui::Modifiers::NONE));
+            }
+        };
+        let wait_for = |app: &mut App, label| {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(8);
+            loop {
+                if popup_label_visible(&settle(app), label) { break; }
+                assert!(std::time::Instant::now() < deadline, "Missing label: {label}");
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+        };
+        app.exec(&ctx, Cmd::ConfigureColumns);
+        click(&mut app, "New set");
+        click(&mut app, "Add from property…");
+        settle(&mut app);
+        render(&mut app, vec![egui::Event::Text("FIXTURE LABEL".into())]);
+        wait_for(&mut app, "Label");
+        click(&mut app, "short");
+        click(&mut app, "long");
+        wait_for(&mut app, "Preview · Имя файла.txt");
+        wait_for(&mut app, "Пример");
+        click(&mut app, "Add column");
+        wait_for(&mut app, "Пример");
+        assert!(app.cfg.column_sets.is_empty());
+        click(&mut app, "Add from property…");
+        settle(&mut app);
+        render(&mut app, dialog_key(Key::Escape));
+        assert!(popup_label_visible(&settle(&mut app), "Custom columns"));
+        click(&mut app, "OK");
+        let saved = crate::config::Config::load(app.cfg.file.clone());
+        let expected = crate::plugins::content::Reference::parse("[=fixture.Label.long]");
+        assert_eq!(saved.column_sets[0].reference(5), expected);
+        assert!(saved.column_sets[0].reference(6).is_none());
+        app.exec(&ctx, Cmd::ColumnSet(0));
+        wait_for(&mut app, "Пример");
+    }
+
+    #[test]
+    fn custom_columns_show_built_in_property_preview_and_keep_actions_visible_on_small_windows() {
+        let files = tempfile::tempdir().unwrap();
+        std::fs::write(files.path().join("sample.bin"), vec![0; 2048]).unwrap();
+        let (mut app, ctx) = test_app(files.path(), ViewMode::Full);
+        let sample = app.atab().index_of("sample.bin").unwrap();
+        app.atab_mut().set_cursor(sample);
+        ctx.all_styles_mut(|style| style.animation_time = 0.0);
+        let render = |app: &mut App, events| {
+            let mut input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(400.0, 520.0))),
+                events, ..Default::default()
+            };
+            input.viewports.get_mut(&egui::ViewportId::ROOT).unwrap().native_pixels_per_point = Some(1.5);
+            render_frame(app, &ctx, input)
+        };
+        let click = |app: &mut App, label| {
+            render(app, vec![]);
+            let pos = dialog_label(&render(app, vec![]), label);
+            for pressed in [true, false] {
+                render(app, pointer_button(pos, pressed, egui::Modifiers::NONE));
+            }
+        };
+        app.exec(&ctx, Cmd::ConfigureColumns);
+        click(&mut app, "New set");
+        click(&mut app, "Add from property…");
+        render(&mut app, vec![]);
+        render(&mut app, vec![]);
+        render(&mut app, vec![egui::Event::Text("size".into())]);
+        let frame = render(&mut app, vec![]);
+        assert!(popup_label_visible(&frame, "size") && popup_label_visible(&frame, "Number"));
+        assert!(!popup_label_visible(&frame, "name"));
+        for label in ["Add column", "Back"] {
+            assert!(ctx.content_rect().contains(dialog_label(&frame, label)), "{label}");
+        }
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(4);
+        while !popup_label_visible(&render(&mut app, vec![]), "2048") {
+            assert!(std::time::Instant::now() < deadline, "Missing built-in preview");
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        render(&mut app, dialog_key(Key::Enter));
+        render(&mut app, vec![]);
+        let frame = render(&mut app, vec![]);
+        for label in ["OK", "Cancel"] {
+            assert!(popup_label_visible(&frame, label), "{label} must be visible after Enter");
+            assert!(ctx.content_rect().contains(dialog_label(&frame, label)), "{label}");
+        }
+        click(&mut app, "OK");
+        assert_eq!(app.cfg.column_sets[0].reference(5), crate::plugins::content::Reference::parse("[=tc.size.bytes]"));
+        app.exec(&ctx, Cmd::ColumnSet(0));
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(4);
+        loop {
+            let frame = render_frame(&mut app, &ctx, egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1400.0, 620.0))),
+                ..Default::default()
+            });
+            if popup_label_visible(&frame, "2048") { break; }
+            assert!(std::time::Instant::now() < deadline, "Missing built-in value");
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    }
+
+    fn column_dialog_frame(app: &mut App, ctx: &egui::Context, events: Vec<egui::Event>) -> egui::FullOutput {
+        let draw = |app: &mut App, events| render_frame(app, ctx, egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1240.0, 720.0))),
+            events, ..Default::default()
+        });
+        draw(app, events);
+        draw(app, vec![])
+    }
+
+    fn click_column_control(app: &mut App, ctx: &egui::Context, label: &str) {
+        let frame = column_dialog_frame(app, ctx, vec![]);
+        let (text, _) = painted_text(&frame, Rect::EVERYTHING)
+            .skip_while(|(t, _)| !matches!(t.galley.text(), "Custom columns" | "Choose a file property"))
+            .find(|(t, _)| t.galley.text() == label)
+            .unwrap_or_else(|| panic!("Missing {label}"));
+        let pos = text.pos + text.galley.size() * 0.5;
+        for pressed in [true, false] {
+            column_dialog_frame(app, ctx, pointer_button(pos, pressed, egui::Modifiers::NONE));
+        }
+    }
+
+    #[test]
+    fn custom_columns_scroll_to_the_reordered_row_in_a_full_set() {
+        let files = tempfile::tempdir().unwrap();
+        let (mut app, ctx) = test_app(files.path(), ViewMode::Full);
+        ctx.all_styles_mut(|style| style.animation_time = 0.0);
+        app.cfg.theme = crate::config::ThemeMode::Dark;
+        app.reapply_theme();
+        let mut ini = String::from("[ColumnSet0]\nName=Photos\n");
+        for i in 0..30 {
+            ini.push_str(&format!("Field{i}=2\nTitle{i}=Property {i}\n"));
+        }
+        app.cfg.column_sets = crate::custom_columns::read(&crate::ini::Ini::parse(&ini));
+        app.exec(&ctx, Cmd::ConfigureColumns);
+        column_dialog_frame(&mut app, &ctx, vec![]);
+        for _ in 0..30 {
+            column_dialog_frame(&mut app, &ctx, modified_key(Key::PageDown, egui::Modifiers::CTRL));
+        }
+        let frame = column_dialog_frame(&mut app, &ctx, vec![]);
+        let pane = dialog_label(&frame, "Column settings").x;
+        let row_y = |name| painted_text(&frame, Rect::EVERYTHING).find(|(t, clip)|
+            t.pos.x < pane - 64.0 && t.galley.text() == name && clip.contains(t.pos)
+        ).unwrap_or_else(|| panic!("Row not visible: {name}")).0.pos.y;
+        assert!(row_y("Property 29") < row_y("Property 0"));
+        click_column_control(&mut app, &ctx, "OK");
+        let mut saved = crate::ini::Ini::default();
+        crate::custom_columns::write(&mut saved, &app.cfg.column_sets);
+        assert_eq!(saved.get("ColumnSet0", "Title29"), Some("Property 0"));
+    }
+    #[test]
+    fn custom_columns_keep_rows_aligned_and_edit_only_the_selected_draft() {
+        let files = tempfile::tempdir().unwrap();
+        let (mut app, ctx) = test_app(files.path(), ViewMode::Full);
+        ctx.all_styles_mut(|style| style.animation_time = 0.0);
+        app.cfg.column_sets.push(crate::custom_columns::Set::default());
+        app.exec(&ctx, Cmd::ConfigureColumns);
+        let render = |app: &mut App, events| column_dialog_frame(app, &ctx, events);
+        let settle = |app: &mut App| column_dialog_frame(app, &ctx, vec![]);
+        let click = |app: &mut App, label| click_column_control(app, &ctx, label);
+        let frame = settle(&mut app);
+        assert_eq!(dialog_label(&frame, "Columns").y, dialog_label(&frame, "Column settings").y);
+        click(&mut app, "Rename");
+        settle(&mut app);
+        render(&mut app, vec![egui::Event::Text("Фото".into())]);
+        render(&mut app, dialog_key(Key::Enter));
+        assert!(popup_label_visible(&settle(&mut app), "1. Фото"));
+        click(&mut app, "Name");
+        click(&mut app, "Remove");
+        click(&mut app, "Fit name to available space");
+        assert!(popup_label_visible(&settle(&mut app), "160 px"));
+        click(&mut app, "Modified");
+        render(&mut app, modified_key(Key::PageUp, egui::Modifiers::CTRL));
+        let frame = settle(&mut app);
+        assert!(dialog_label(&frame, "Modified").y < dialog_label(&frame, "100 px").y);
+        click(&mut app, "Add column");
+        click(&mut app, "Created");
+        let frame = settle(&mut app);
+        assert!(popup_label_visible(&frame, "Created"));
+        click(&mut app, "Cancel");
+        assert_eq!(app.cfg.column_sets, vec![crate::custom_columns::Set::default()]);
+    }
+
+    #[test]
+    fn custom_columns_picker_keeps_the_table_and_actions_stable_while_filtering() {
+        let files = tempfile::tempdir().unwrap();
+        let (mut app, ctx) = test_app(files.path(), ViewMode::Full);
+        ctx.all_styles_mut(|style| style.animation_time = 0.0);
+        app.cfg.column_sets.push(crate::custom_columns::Set::default());
+        app.exec(&ctx, Cmd::ConfigureColumns);
+        let render = |app: &mut App, events| column_dialog_frame(app, &ctx, events);
+        let settle = |app: &mut App| column_dialog_frame(app, &ctx, vec![]);
+        let click = |app: &mut App, label| click_column_control(app, &ctx, label);
+        click(&mut app, "Add from property…");
+        let frame = settle(&mut app);
+        let back = dialog_label(&frame, "Back");
+        for (header, value) in [("Property", "name"), ("Source", "Built-in (tc)"), ("Type", "Text")] {
+            let left = |label: &str| painted_text(&frame, Rect::EVERYTHING).find(|(t, _)| t.galley.text() == label).unwrap().0.pos.x;
+            assert!((left(header) - left(value)).abs() <= 1.0, "{header}");
+        }
+        render(&mut app, vec![egui::Event::Text("size".into())]);
+        let frame = settle(&mut app);
+        assert_eq!(dialog_label(&frame, "Back"), back);
+        assert!(popup_label_visible(&frame, "bytes"));
+        render(&mut app, vec![egui::Event::Text("zzz".into())]);
+        let frame = settle(&mut app);
+        assert_eq!(dialog_label(&frame, "Back"), back);
+        assert!(popup_label_visible(&frame, "No properties match. Try another source or search term."));
+        render(&mut app, dialog_key(Key::Enter));
+        click(&mut app, "Back");
+        click(&mut app, "Choose property…");
+        click(&mut app, "Number");
+        assert!(popup_label_visible(&settle(&mut app), "bytes"));
+        click(&mut app, "Insert");
+        assert!(popup_label_visible(&settle(&mut app), "[=tc.size.bytes]"));
+        click(&mut app, "OK");
+        assert_eq!(app.cfg.column_sets[0].reference(1), crate::plugins::content::Reference::parse("[=tc.size.bytes]"));
     }
 
     #[test]
@@ -9749,8 +9988,9 @@ mod tests {
         right_click(&mut app, at);
         let popup = app.popup.as_ref().unwrap();
         assert_eq!(popup.sel, 0);
-        assert_eq!(popup.items.iter().map(|item| item.detail.as_str()).collect::<Vec<_>>(), ["Ctrl+F1", "Ctrl+F2", "Ctrl+Shift+F1"]);
-        assert_eq!(popup.items.iter().map(|i| i.label.as_str()).collect::<Vec<_>>(), ["Brief", "Full", "Thumbnail View"]);
+        assert_eq!(popup.items[..3].iter().map(|item| item.detail.as_str()).collect::<Vec<_>>(), ["Ctrl+F1", "Ctrl+F2", "Ctrl+Shift+F1"]);
+        assert_eq!(popup.items[..3].iter().map(|i| i.label.as_str()).collect::<Vec<_>>(), ["Brief", "Full", "Thumbnail View"]);
+        assert_eq!(popup.items.last().unwrap().cmd, Some(Cmd::ConfigureColumns));
         assert!(popup.items[0].checked);
         assert!(!popup.items[1].checked && !popup.items[2].checked);
         assert_eq!(app.active, Side::Left);
@@ -9771,7 +10011,15 @@ mod tests {
         let popup = app.popup.as_ref().unwrap();
         assert_eq!(popup.sel, 2);
         assert!(popup.items[2].checked);
+        draw_frame(&mut app, &ctx, dialog_key(Key::ArrowDown));
         choose_next(&mut app);
+        assert_eq!(app.tab(Side::Left).view, ViewMode::Brief);
+        let at = header_at(&app);
+        right_click(&mut app, at);
+        draw_frame(&mut app, &ctx, dialog_key(Key::ArrowUp));
+        draw_frame(&mut app, &ctx, dialog_key(Key::Enter));
+        assert!(matches!(app.dialog, Some(crate::dialogs::Dialog::CustomColumns(_))));
+        draw_frame(&mut app, &ctx, dialog_key(Key::Escape));
         assert_eq!(app.tab(Side::Left).view, ViewMode::Brief);
         assert_eq!(app.tab(Side::Right).view, ViewMode::Brief);
     }

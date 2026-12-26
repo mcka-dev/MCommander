@@ -4908,7 +4908,13 @@ impl App {
                 Err(error) => self.error(format!("Could not open the Start menu settings: {error}")),
             },
             ConfigureShortcuts => self.dialog = Some(Dialog::Shortcuts(crate::shortcuts::Editor::new(self.cfg.shortcuts.clone()))),
-            ConfigureColumns => self.dialog = Some(Dialog::CustomColumns(crate::custom_columns::Editor::new(self.cfg.column_sets.clone()))),
+            ConfigureColumns => {
+                let index = match self.atab().view {
+                    ViewMode::Custom(index) => index,
+                    _ => 0,
+                };
+                self.dialog = Some(Dialog::CustomColumns(crate::custom_columns::Editor::new(self.cfg.column_sets.clone(), index)));
+            }
             ConfigureViews(rules) => self.dialog = Some(Dialog::ViewModes(crate::view_modes::Editor::new(self.cfg.view_modes.clone(), rules))),
             ToggleAutoView => {
                 let mut modes = self.cfg.view_modes.clone();
@@ -6332,6 +6338,8 @@ impl App {
             items.push(PopupItem { checked, ..PopupItem::new(&set.name, "", Cmd::ColumnSet(index)) });
         }
         self.add_named_view_items(side, &mut items);
+        items.push(PopupItem::separator());
+        items.push(PopupItem::new("Configure custom columns…", "", Cmd::ConfigureColumns));
         if let Some(index) = items.iter().rposition(|item| item.checked) { selected = index; }
         self.open_popup_with_placement(items, PopupPlacement::Point(pos), selected);
     }

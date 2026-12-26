@@ -1826,8 +1826,18 @@ pub fn draw(app: &mut App, ctx: &Context) {
             }
         }
         Dialog::CustomColumns(editor) => {
-            let (r, esc) = modal(ctx, "dlg-custom-columns", "Custom columns", &pal, 590.0, |ui| editor.draw(ui));
+            let picking = editor.is_picking();
+            let width = (ctx.content_rect().width() - 40.0).clamp(236.0, 756.0);
+            let title = if picking { "Choose a file property" } else { "Custom columns" };
+            let (r, esc) = modal_layout(ctx, "dlg-custom-columns", title, &pal, width, |ui| {
+                let tab = app.panels[app.active.index()].tab();
+                editor.draw(ui, &pal, &app.cfg.plugins, tab, &mut app.content_cache)
+            });
             match (r, esc) {
+                (_, true) if picking => {
+                    editor.close_picker();
+                    true
+                }
                 (Some(0), false) => {
                     let remap = |view| {
                         if let crate::config::ViewMode::Custom(index) = view {

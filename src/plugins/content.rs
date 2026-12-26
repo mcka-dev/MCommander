@@ -110,6 +110,13 @@ impl Reference {
         self.plugin.eq_ignore_ascii_case("tc")
     }
 
+    pub(crate) fn expression(&self) -> String {
+        match &self.unit {
+            Some(unit) => format!("[={}.{}.{unit}]", self.plugin, self.field),
+            None => format!("[={}.{}]", self.plugin, self.field),
+        }
+    }
+
     pub(crate) fn builtin_field_supported(&self) -> bool {
         Self::BUILTIN_FIELDS.iter().any(|(name, units)| {
             name.eq_ignore_ascii_case(&self.field)
@@ -546,7 +553,7 @@ impl Drop for Reader {
 
 #[derive(Clone, Debug, Hash, PartialEq, Eq)]
 struct Request {
-    plugin: PathBuf,
+    plugin: Option<PathBuf>,
     path: PathBuf,
     stamp: (u64, Option<std::time::SystemTime>),
     substitute: Option<u32>,
@@ -605,15 +612,15 @@ impl Cache {
                 if cancel.load(Ordering::Relaxed) {
                     break;
                 }
-                let reader = match readers.entry(request.plugin.clone()) {
-                    std::collections::hash_map::Entry::Occupied(slot) => Ok(slot.into_mut()),
-                    std::collections::hash_map::Entry::Vacant(slot) => {
-                        Reader::open(&Plugin::new(request.plugin.clone(), Kind::Content, true))
-                            .map(|reader| slot.insert(reader))
-                    }
-                };
-                let answer = reader
-                    .and_then(|reader| {
+                let result = if let Some(plugin) = &request.plugin {
+                    let reader = match readers.entry(plugin.clone()) {
+                        std::collections::hash_map::Entry::Occupied(slot) => Ok(slot.into_mut()),
+                        std::collections::hash_map::Entry::Vacant(slot) => {
+                            Reader::open(&Plugin::new(slot.key().clone(), Kind::Content, true))
+                                .map(|reader| slot.insert(reader))
+                        }
+                    };
+                    reader.and_then(|reader| {
                         if let Some(attrs) = request.substitute {
                             reader.substitute(
                                 &request.path,
@@ -629,6 +636,11 @@ impl Cache {
                             Ok(None)
                         }
                     })
+                } else {
+                    request.path.metadata()
+                        .map(|metadata| request.field.builtin_value(&request.path, &metadata))
+                };
+                let answer = result
                     .map(|found| found.map(|value| value.to_string()))
                     .map_err(|error| error.to_string());
                 if report.send((request, answer)).is_err() {
@@ -670,14 +682,20 @@ impl Cache {
         field: Reference,
         substitute: bool,
     ) -> Option<Answer> {
-        let Some(plugin) = field.resolve(plugins) else {
-            return Some(Err(format!("Content plugin {} is unavailable.", field.plugin)));
+        let plugin = if field.builtin() {
+            if substitute { return Some(Ok(None)); }
+            None
+        } else {
+            let Some(plugin) = field.resolve(plugins) else {
+                return Some(Err(format!("Content plugin {} is unavailable.", field.plugin)));
+            };
+            Some(plugin.path.clone())
         };
         if self.send.is_none() {
             self.start(ctx);
         }
         let key = Request {
-            plugin: plugin.path.clone(),
+            plugin,
             path: path.into(),
             stamp: (entry.size, entry.modified),
             substitute: substitute.then_some(entry.attrs),
