@@ -149,8 +149,9 @@ pub fn draw(app: &mut App, ui: &mut Ui) {
             let mid = Rect::from_min_size(left.right_top(), vec2(thickness, full.height()));
             (left, mid, Rect::from_min_max(mid.right_top(), full.max))
         };
-        draw_half(app, ui, left, Side::Left);
-        draw_half(app, ui, right, Side::Right);
+        app.panel_rects = [left, right];
+        if left.is_positive() { draw_half(app, ui, left, Side::Left); }
+        if right.is_positive() { draw_half(app, ui, right, Side::Right); }
         middle_bar(app, ui, mid, full);
         drop_folders::draw(app, ui);
         draw_drag_overlay(app, ui);
@@ -5213,6 +5214,176 @@ mod tests {
 
         app.cfg.plugins[0].enabled = false;
         assert!(crate::search::EntryFilter::parse(">Documents", &app.cfg.search_presets, &app.cfg.plugins).is_err());
+    }
+
+    #[test]
+    fn p1_imported_wdx_chain_waits_for_selection_before_copy_and_stops_on_error() {
+        use crate::plugins::{Kind, Plugin, tests::build_fixture};
+
+        let project = tempfile::tempdir().unwrap();
+        let bin = tempfile::tempdir().unwrap();
+        let root = project.path().join("source");
+        let target = project.path().join("target");
+        std::fs::create_dir(&root).unwrap();
+        std::fs::create_dir(&target).unwrap();
+        std::fs::write(root.join("alpha.txt"), b"short").unwrap();
+        std::fs::write(root.join("отчет.txt"), b"matched").unwrap();
+        let profile = project.path().join("wincmd.ini");
+        std::fs::write(&profile, concat!(
+            "\u{feff}[Searches]\n",
+            "Reports_SearchFor=*.txt\nReports_plugin=tc.size.bytes > 5 & fixture.Label.long contains пример\n",
+            "Broken_SearchFor=*.txt\nBroken_plugin=fixture.Absent = value\n",
+            "Empty_SearchFor=*.txt\nEmpty_plugin=fixture.Label.long contains nonexistent\n",
+        )).unwrap();
+        let (ini, missing) = crate::ini::Ini::load_tc_profile(&profile).unwrap();
+        assert!(missing.is_empty());
+        let (mut app, ctx) = test_app(&root, ViewMode::Brief);
+        app.cfg.plugins.push(Plugin::new(build_fixture(bin.path()), Kind::Content, true));
+        let (skipped, audit) = app.cfg.import_tc_audit(&ini);
+        assert!(skipped.is_empty(), "{skipped:?}");
+        assert!(audit.contains("Reports_plugin — Recognized saved search setting"));
+        let side = app.active;
+        app.exec(&ctx, Cmd::GotoPath(target.display().to_string()));
+        app.exec(&ctx, Cmd::SwitchPanel);
+        assert_eq!(app.active, side.other());
+
+        let wait = |app: &mut App, complete: fn(&App) -> bool| {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(8);
+            while !complete(app) {
+                assert!(std::time::Instant::now() < deadline, "selection chain timed out");
+                draw_frame(app, &ctx, vec![]);
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+        };
+        app.run_command_line("SELECTFILES >Reports, cm_Copy", false);
+        assert!(app.dialog.is_none());
+        wait(&mut app, |app| app.dialog.is_some());
+        let Some(crate::dialogs::Dialog::Transfer { sources, .. }) = &app.dialog else {
+            panic!("The chain must open the copy dialog");
+        };
+        assert_eq!(sources.len(), 1);
+        assert!(app.atab().entries.iter().any(|entry| entry.selected && entry.name == "отчет.txt"));
+        assert!(app.atab().entries.iter().all(|entry| !entry.selected || entry.name == "отчет.txt"));
+
+        app.dialog = None;
+        app.exec(&ctx, Cmd::UnselectAll);
+        app.run_command_line("SELECTFILES >Broken, cm_Copy", false);
+        wait(&mut app, |app| app.selection_result.is_some());
+        assert_eq!(app.selection_result, Some(false));
+        assert!(matches!(&app.dialog, Some(crate::dialogs::Dialog::Message { error: true, .. })));
+        assert!(std::fs::read_dir(target).unwrap().next().is_none());
+        app.dialog = None;
+        app.run_command_line("SELECTFILES >Empty, cm_Copy", false);
+        wait(&mut app, |app| app.selection_result.is_some());
+        assert_eq!(app.selection_result, Some(false));
+        assert!(app.dialog.is_none());
+
+        let alpha = app.atab().index_of("alpha.txt").unwrap();
+        app.atab_mut().set_cursor(alpha);
+        app.run_command_line("SELECTFILES *.missing, cm_Copy", false);
+        assert!(app.dialog.is_none());
+        app.run_command_line("SELECTFILES alpha.txt", false);
+        app.run_command_line("SELECTFILES alpha.txt, cm_Copy", false);
+        assert!(matches!(&app.dialog, Some(crate::dialogs::Dialog::Transfer { sources, .. }) if sources.len() == 1));
+
+        app.dialog = None;
+        app.run_command_line("SELECTFILES >Reports, cm_Copy", false);
+        assert_eq!(app.button_chains.len(), 1);
+        app.exec(&ctx, Cmd::GotoPath(project.path().display().to_string()));
+        wait(&mut app, |app| app.button_chains.is_empty());
+        assert!(app.dialog.is_none());
+    }
+
+    #[test]
+    fn p1_copy_parameters_preflight_changes_and_copy_only_the_filtered_files() {
+        let project = tempfile::tempdir().unwrap();
+        let root = project.path().join("source");
+        let target = project.path().join("target, folder");
+        std::fs::create_dir(&root).unwrap();
+        std::fs::create_dir(&target).unwrap();
+        std::fs::write(root.join("отчет.txt"), b"report").unwrap();
+        std::fs::write(root.join("skip.bin"), b"skip").unwrap();
+        let (mut app, ctx) = test_app(&root, ViewMode::Brief);
+        app.exec(&ctx, Cmd::SelectAll);
+        app.run_command_line("cm_ClearAll, 905 /V1P1G", false);
+        assert!(app.atab().entries.iter().any(|entry| entry.selected));
+        assert!(app.jobs.is_empty());
+        app.dialog = None;
+        app.run_command_line(&format!(r#"905 /V1B1T="{}\"W="*.txt"G"#, target.display()), false);
+        assert!(app.dialog.is_none());
+        assert!(app.jobs[0].background);
+        wait_for_job(&app.jobs[0], |progress| progress.finished);
+        assert!(app.jobs[0].progress().errors.is_empty());
+        assert_eq!(std::fs::read(target.join("отчет.txt")).unwrap(), b"report");
+        assert!(!target.join("skip.bin").exists());
+        assert!(root.join("отчет.txt").is_file());
+    }
+
+    #[test]
+    fn p1_openattributes_restores_a_saved_wdx_field_and_unit_before_writing() {
+        use crate::plugins::{Kind, Plugin, tests::build_fixture};
+        let project = tempfile::tempdir().unwrap();
+        let bin = tempfile::tempdir().unwrap();
+        std::fs::write(project.path().join("отчет.txt"), b"content").unwrap();
+        let (mut app, ctx) = test_app(project.path(), ViewMode::Brief);
+        app.cfg.plugins.push(Plugin::new(build_fixture(bin.path()), Kind::Content, true));
+        app.cfg.tool_profiles = crate::ini::Ini::parse(
+            "[AttrProfile:Report]\nPlugin=fixture\nField=Label\nUnit=long\nValue=\"я\"\n",
+        );
+        app.exec(&ctx, Cmd::SelectAll);
+        app.run_command_line("OPENATTRIBUTES <Report>", false);
+        assert!(matches!(app.dialog, Some(crate::dialogs::Dialog::Attributes(_))));
+        app.dialog = None;
+        app.run_command_line("OPENATTRIBUTES =<Report>", false);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(8);
+        loop {
+            if let Some(crate::dialogs::Dialog::Message { text, error, .. }) = &app.dialog {
+                assert!(!error, "{text}");
+                assert_eq!(text, "Changed 1 item(s).");
+                break;
+            }
+            assert!(std::time::Instant::now() < deadline, "WDX write timed out");
+            draw_frame(&mut app, &ctx, vec![]);
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert_eq!(std::fs::read(project.path().join("отчет.txt")).unwrap(), b"content");
+    }
+
+    #[test]
+    fn p1_tc_tab_commands_preserve_tab_identity_and_panel_scope() {
+        let temp = tempfile::tempdir().unwrap();
+        let (mut app, ctx) = test_app(temp.path(), ViewMode::Full);
+        let side = app.active;
+        let initial = app.atab().id;
+        app.run_command_line("cm_OpenNewTab, cm_MoveTabLeft, cm_SetTabOptionPathResets", false);
+        let duplicate = app.atab().id;
+        assert_ne!(initial, duplicate);
+        let panel = &app.panels[side.index()];
+        assert_eq!(panel.active, 0);
+        assert_eq!(panel.tabs[1].id, initial);
+        assert_eq!(panel.tab().locked_root.as_ref(), Some(&panel.tab().loc));
+
+        app.run_command_line("5001 -1", false);
+        assert_eq!(app.atab().id, initial);
+        app.run_command_line("3028", false);
+        assert_eq!(app.panels[side.other().index()].tabs.len(), 2);
+        assert_eq!(app.panels[side.other().index()].active, 0);
+        app.run_command_line("cm_ExchangeWithTabs", false);
+        assert_eq!(app.panels[side.other().index()].tab().id, initial);
+        app.exec(&ctx, Cmd::SwitchPanel);
+        app.run_command_line("cm_SrcActivateTab1 1, cm_SetTabOptionNormal", false);
+        assert_eq!(app.atab().id, duplicate);
+        assert!(app.atab().locked_name.is_none());
+        assert!(app.atab().locked_root.is_none());
+        app.run_command_line("cm_100Percent", false);
+        draw_frame(&mut app, &ctx, vec![]);
+        assert!(app.panel_rects[app.active.index()].is_positive());
+        assert!(!app.panel_rects[app.active.other().index()].is_positive());
+        let config = crate::config::Config::load(app.cfg.file.clone());
+        assert_eq!(config.divider, if app.active == Side::Left { 1.0 } else { 0.0 });
+        app.run_command_line("cm_50Percent", false);
+        draw_frame(&mut app, &ctx, vec![]);
+        assert!(app.panel_rects.iter().all(|rect| rect.is_positive()));
     }
 
     #[test]

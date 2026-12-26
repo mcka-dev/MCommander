@@ -169,6 +169,65 @@ struct CompareState {
     cache: Option<Arc<Mutex<ContentCache>>>,
     cancel: Arc<AtomicBool>,
     ignored: Arc<crate::ignore_list::IgnoreList>,
+    filter: Option<SyncFilter>,
+}
+
+struct SyncFilter {
+    rule: crate::search::EntryFilter,
+    matcher: crate::search::ContentMatcher,
+    scope: FilterScope,
+    invert: bool,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FilterScope {
+    Either,
+    Both,
+    Left,
+    LeftOrSingle,
+    Right,
+    RightOrSingle,
+}
+
+impl FilterScope {
+    const ALL: [Self; 6] = [Self::Either, Self::Both, Self::Left, Self::LeftOrSingle, Self::Right, Self::RightOrSingle];
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Either => "Either side",
+            Self::Both => "Both sides or single file",
+            Self::Left => "Left side",
+            Self::LeftOrSingle => "Left side or single file",
+            Self::Right => "Right side",
+            Self::RightOrSingle => "Right side or single file",
+        }
+    }
+
+    fn includes(self, left: Option<bool>, right: Option<bool>) -> bool {
+        match self {
+            Self::Either => left == Some(true) || right == Some(true),
+            Self::Both => left.unwrap_or(true) && right.unwrap_or(true) && (left.is_some() || right.is_some()),
+            Self::Left => left == Some(true),
+            Self::LeftOrSingle => left.or(right) == Some(true),
+            Self::Right => right == Some(true),
+            Self::RightOrSingle => right.or(left) == Some(true),
+        }
+    }
+}
+
+impl SyncFilter {
+    fn matches(&self, root: &Path, file: Option<&(String, u64, Option<SystemTime>)>, cancel: &AtomicBool) -> Result<Option<bool>, String> {
+        let Some((relative, _, _)) = file else { return Ok(None); };
+        let path = root.join(relative);
+        let check = || -> io::Result<bool> {
+            let metadata = path.symlink_metadata()?;
+            if !metadata.is_file() || crate::safe_output::is_reparse(&metadata) {
+                return Err(io::Error::other("File changed during comparison."));
+            }
+            self.rule.matches_path_with(&path, &metadata, cancel, Some(&self.matcher))
+        };
+        check().map(Some).map_err(|error| format!("{}: {error}", path.display()))
+    }
 }
 
 impl CompareState {
@@ -274,42 +333,47 @@ fn compare_with(left: &Path, right: &Path, subdirs: bool, mask: &MaskSet, ignore
                 && !rpath.is_some_and(|path| options.ignored.hides(&path, false))
         });
     }
-    keys.into_iter()
-        .map(|k| {
-            options.check()?;
-            let a = l.get(k);
-            let b = r.get(k);
-            let state = match (a, b) {
-                (Some(_), None) => State::LeftOnly,
-                (None, Some(_)) => State::RightOnly,
-                (Some((left_path, sa, ta)), Some((right_path, sb, tb))) => {
-                    let order = compare_dates(*ta, *tb);
-                    if ignore_date || order.is_eq() {
-                        if (sa == sb || (options.cache.is_some() && !options.methods.is_empty())) && options.matches(left.join(left_path), right.join(right_path), (*sa, *ta), (*sb, *tb))? {
-                            State::Equal
-                        } else {
-                            State::Differ
-                        }
-                    } else if order.is_gt() {
-                        State::LeftNewer
+    let mut items = Vec::new();
+    for k in keys {
+        options.check()?;
+        let a = l.get(k);
+        let b = r.get(k);
+        if let Some(filter) = &options.filter {
+            let left_matches = filter.matches(left, a, &options.cancel)?;
+            let right_matches = filter.matches(right, b, &options.cancel)?;
+            if filter.scope.includes(left_matches, right_matches) == filter.invert { continue; }
+        }
+        let state = match (a, b) {
+            (Some(_), None) => State::LeftOnly,
+            (None, Some(_)) => State::RightOnly,
+            (Some((left_path, sa, ta)), Some((right_path, sb, tb))) => {
+                let order = compare_dates(*ta, *tb);
+                if ignore_date || order.is_eq() {
+                    if (sa == sb || (options.cache.is_some() && !options.methods.is_empty())) && options.matches(left.join(left_path), right.join(right_path), (*sa, *ta), (*sb, *tb))? {
+                        State::Equal
                     } else {
-                        State::RightNewer
+                        State::Differ
                     }
+                } else if order.is_gt() {
+                    State::LeftNewer
+                } else {
+                    State::RightNewer
                 }
-                (None, None) => State::Equal,
-            };
-            let rel = a.or(b).map(|(s, _, _)| s.clone()).unwrap_or_default();
-            Ok(Item {
-                rel,
-                left_rel: a.map(|(path, _, _)| path.clone()),
-                right_rel: b.map(|(path, _, _)| path.clone()),
-                left: a.map(|(_, s, t)| (*s, *t)),
-                right: b.map(|(_, s, t)| (*s, *t)),
-                state,
-                action: default_action(state),
-            })
-        })
-        .collect()
+            }
+            (None, None) => State::Equal,
+        };
+        let rel = a.or(b).map(|(s, _, _)| s.clone()).unwrap_or_default();
+        items.push(Item {
+            rel,
+            left_rel: a.map(|(path, _, _)| path.clone()),
+            right_rel: b.map(|(path, _, _)| path.clone()),
+            left: a.map(|(_, s, t)| (*s, *t)),
+            right: b.map(|(_, s, t)| (*s, *t)),
+            state,
+            action: default_action(state),
+        });
+    }
+    Ok(items)
 }
 
 pub enum SyncResult {
@@ -337,10 +401,13 @@ pub struct SyncTool {
     left: String,
     right: String,
     mask: String,
+    filter_scope: FilterScope,
+    invert_filter: bool,
     subdirs: bool,
     ignore_date: bool,
     by_content: bool,
     pub(crate) plugins: Vec<crate::plugins::Plugin>,
+    pub(crate) presets: Vec<crate::search::Preset>,
     methods: Vec<crate::plugins::content::Method>,
     choices: Option<Vec<crate::plugins::content::Method>>,
     any_method: bool,
@@ -364,10 +431,12 @@ impl SyncTool {
             left: left.to_string_lossy().into_owned(),
             right: right.to_string_lossy().into_owned(),
             mask: "*.*".into(),
+            filter_scope: FilterScope::Either,
+            invert_filter: false,
             subdirs: true,
             ignore_date: false,
             by_content: false,
-            plugins: Vec::new(), methods: Vec::new(), choices: None, any_method: false,
+            plugins: Vec::new(), presets: Vec::new(), methods: Vec::new(), choices: None, any_method: false,
             asymmetric: false,
             profile_name: String::new(),
             content_cache: Arc::default(),
@@ -392,6 +461,9 @@ impl SyncTool {
             self.right = profiles.get_or(section, "Right", &self.right).to_owned();
         }
         self.mask = profiles.get_or(section, "Mask", "*.*").into();
+        self.filter_scope = profiles.get_i64(section, "FilterScope").and_then(|value| usize::try_from(value).ok())
+            .and_then(|index| FilterScope::ALL.get(index)).copied().unwrap_or(FilterScope::Either);
+        self.invert_filter = profiles.get_bool(section, "InvertFilter", false);
         self.subdirs = profiles.get_bool(section, "Subdirectories", true);
         self.ignore_date = profiles.get_bool(section, "IgnoreDate", false);
         self.by_content = profiles.get_bool(section, "ByContent", false);
@@ -404,6 +476,8 @@ impl SyncTool {
         profiles.set(section, "Left", &self.left);
         profiles.set(section, "Right", &self.right);
         profiles.set(section, "Mask", &self.mask);
+        profiles.set(section, "FilterScope", self.filter_scope as u8);
+        profiles.set(section, "InvertFilter", self.invert_filter as u8);
         profiles.set(section, "Subdirectories", self.subdirs as u8);
         profiles.set(section, "IgnoreDate", self.ignore_date as u8);
         profiles.set(section, "ByContent", self.by_content as u8);
@@ -421,13 +495,36 @@ impl SyncTool {
             self.status = "Both directories must exist.".into();
             return;
         }
+        let filter = if self.mask.trim_start().starts_with(['>', '<']) {
+            match crate::search::EntryFilter::parse(&self.mask, &self.presets, &self.plugins) {
+                Ok(rule) => Some(rule),
+                Err(error) => {
+                    self.status = format!("Comparison stopped. {error}");
+                    return;
+                }
+            }
+        } else {
+            None
+        };
         let (tx, rx) = channel();
         self.cancel = Arc::default();
-        let state = CompareState { methods: self.methods.clone(), any:self.any_method, cache: self.by_content.then(|| self.content_cache.clone()), cancel: self.cancel.clone(), ignored: self.ignored.clone() };
-        let (subdirs, ignore, asymmetric, mask, ctx) = (self.subdirs, self.ignore_date, self.asymmetric, MaskSet::parse(&self.mask), ctx.clone());
+        let methods = self.methods.clone();
+        let any = self.any_method;
+        let cache = self.by_content.then(|| self.content_cache.clone());
+        let cancel = self.cancel.clone();
+        let ignored = self.ignored.clone();
+        let scope = self.filter_scope;
+        let invert = self.invert_filter;
+        let mask = MaskSet::parse(if filter.is_some() { "*.*" } else { &self.mask });
+        let (subdirs, ignore, asymmetric, ctx) = (self.subdirs, self.ignore_date, self.asymmetric, ctx.clone());
         std::thread::spawn(move || {
             let result = (|| {
                 if asymmetric { validate_mirror_roots(&l, &r)?; }
+                let filter = if let Some(rule) = filter {
+                    let matcher = rule.content_matcher().map_err(|error| error.to_string())?;
+                    Some(SyncFilter { rule, matcher, scope, invert })
+                } else { None };
+                let state = CompareState { methods, any, cache, cancel, ignored, filter };
                 let mut items = compare_with(&l, &r, subdirs, &mask, ignore, &state)?;
                 if asymmetric {
                     for item in &mut items {
@@ -659,12 +756,27 @@ impl SyncTool {
             ui.label("Left:");
             changed |= ui.add(crate::text_edit::field(&mut self.left, f32::INFINITY)).changed();
             ui.end_row();
+            if self.mask.trim_start().starts_with(['>', '<']) {
+                ui.label("Search filter:");
+                ui.horizontal(|ui| {
+                    egui::ComboBox::from_id_salt("sync-filter-scope").selected_text(self.filter_scope.label()).show_ui(ui, |ui| {
+                        for scope in FilterScope::ALL {
+                            changed |= ui.selectable_value(&mut self.filter_scope, scope, scope.label()).changed();
+                        }
+                    });
+                    changed |= ui.checkbox(&mut self.invert_filter, "Invert").changed();
+                });
+                ui.end_row();
+            }
             ui.label("Right:");
             changed |= ui.add(crate::text_edit::field(&mut self.right, f32::INFINITY)).changed();
             ui.end_row();
             ui.label("Files:");
             ui.horizontal(|ui| {
                 changed |= ui.add(crate::text_edit::field(&mut self.mask, 160.0)).changed();
+                if !self.presets.is_empty() {
+                    changed |= crate::dialogs::search_filter_choices(ui, "sync-filter-presets", &mut self.mask, &self.presets);
+                }
                 changed |= ui.checkbox(&mut self.subdirs, "Subdirectories").changed();
                 changed |= ui.checkbox(&mut self.ignore_date, "Ignore date (size only)").changed();
                 changed |= ui.checkbox(&mut self.by_content, "By content").changed();
@@ -775,7 +887,6 @@ pub(crate) fn import_tc_profiles(source: &crate::ini::Ini, profiles: &mut crate:
         let directions = display & 13;
         if blocks.next().is_some() || compare & !15 != 0 || display & !63 != 0
             || display & 48 != 48 || !matches!(directions, 0 | 13)
-            || mask.trim_start().starts_with(['<', '>'])
         {
             note(key, "Skipped synchronization profile with unsupported compare, display or mask settings");
             continue;
@@ -804,6 +915,44 @@ impl Drop for SyncTool {
     fn drop(&mut self) {
         self.stop();
     }
+}
+
+#[test]
+fn p1_sync_preset_keeps_both_files_when_the_search_matches_only_one_side() {
+    let temp = tempfile::tempdir().unwrap();
+    let left = temp.path().join("left");
+    let right = temp.path().join("right");
+    std::fs::create_dir(&left).unwrap();
+    std::fs::create_dir(&right).unwrap();
+    std::fs::write(left.join("paired.txt"), b"a").unwrap();
+    std::fs::write(right.join("paired.txt"), b"longer").unwrap();
+    std::fs::write(right.join("excluded.txt"), b"b").unwrap();
+    let source = crate::ini::Ini::parse(&format!(
+        "[Searches]\nShared_SearchFor=*.txt\nShared_plugin=tc.size.bytes > 3\n\
+         [SyncOptions]\nWork_L={}\nWork_R={}\nWork_Wcs=>Shared\nWork_Flags=11|63|-8\n",
+        left.display(), right.display(),
+    ));
+    let mut config = crate::config::Config::default();
+    assert!(config.import_tc_audit(&source).0.is_empty());
+    let mut sync = SyncTool::new(&left, &right);
+    sync.presets = config.search_presets;
+    assert!(sync.load_profile(&config.tool_profiles, "SyncProfile:Work", true));
+    sync.start(&egui::Context::default());
+    let items = sync.running.take().unwrap().recv_timeout(std::time::Duration::from_secs(8)).unwrap().unwrap();
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0].rel, "paired.txt");
+    assert!(items[0].left.is_some() && items[0].right.is_some());
+    assert_eq!(items[0].action, Action::ToRight);
+    sync.filter_scope = FilterScope::Both;
+    sync.start(&egui::Context::default());
+    let items = sync.running.take().unwrap().recv_timeout(std::time::Duration::from_secs(8)).unwrap().unwrap();
+    assert!(items.is_empty());
+    sync.invert_filter = true;
+    let mut settings = crate::ini::Ini::default();
+    sync.save_profile(&mut settings, "SyncProfile:Filter");
+    let mut restored = SyncTool::new(&left, &right);
+    assert!(restored.load_profile(&settings, "SyncProfile:Filter", true));
+    assert!(restored.filter_scope == FilterScope::Both && restored.invert_filter);
 }
 
 struct Color;
@@ -925,7 +1074,7 @@ mod tests {
     }
 
     fn compare(left: &Path, right: &Path, subdirs: bool, mask: &MaskSet, ignore_date: bool) -> Result<Vec<Item>, String> {
-        compare_with(left, right, subdirs, mask, ignore_date, &CompareState { methods: vec![], any:false, cache: None, cancel: Arc::default(), ignored: Arc::default() })
+        compare_with(left, right, subdirs, mask, ignore_date, &CompareState { methods: vec![], any:false, cache: None, cancel: Arc::default(), ignored: Arc::default(), filter: None })
     }
 
     impl SyncTool {
@@ -1059,7 +1208,7 @@ mod tests {
         touch(&left.join("a"), b"a", 10);
         touch(&right.join("a"), b"b", 10);
         let mask = MaskSet::parse("*.*");
-        let state = CompareState { methods: vec![], any:false, cache: Some(Arc::default()), cancel: Arc::default(), ignored: Arc::default() };
+        let state = CompareState { methods: vec![], any:false, cache: Some(Arc::default()), cancel: Arc::default(), ignored: Arc::default(), filter: None };
         assert_eq!(compare(&left, &right, true, &mask, false).unwrap()[0].state, State::Equal);
         let items = compare_with(&left, &right, true, &mask, false, &state).unwrap();
         assert_eq!((items[0].state, items[0].action), (State::Differ, Action::None));
@@ -1079,7 +1228,7 @@ mod tests {
         touch(&right.join("same.txt"), b"old", 20);
         touch(&left.join("ordinary.txt"), b"ordinary", 10);
         let ignored = Arc::new(crate::ignore_list::IgnoreList::parse(&right.join("same.txt").to_string_lossy()));
-        let state = CompareState { methods: vec![], any:false, cache: None, cancel: Arc::default(), ignored };
+        let state = CompareState { methods: vec![], any:false, cache: None, cancel: Arc::default(), ignored, filter: None };
         let items = compare_with(&left, &right, true, &MaskSet::parse("*"), false, &state).unwrap();
         assert_eq!(items.len(), 1);
         assert_eq!(items[0].rel, "ordinary.txt");

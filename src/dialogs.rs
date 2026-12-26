@@ -57,7 +57,7 @@ pub enum InputKind {
     TreeRename,
     /// New folder inside `App::tree_target`.
     TreeMkDir,
-    SelectGroup { select: bool, include_dirs: bool },
+    SelectGroup { select: bool, folders: Option<bool> },
     CustomFilter,
 }
 
@@ -67,6 +67,7 @@ pub struct AttrState {
     field: Option<usize>,
     unit: usize,
     value: String,
+    profile_name: String,
     pub paths: Vec<PathBuf>,
     pub flags: [Option<bool>; 4],
     pub time: String,
@@ -143,6 +144,7 @@ pub(crate) struct TransferOptions {
     pub branch_base: Option<PathBuf>,
     pub keep_relative: bool,
     pub enqueue: bool,
+    pub background: Option<bool>,
 }
 
 pub enum Dialog {
@@ -251,11 +253,62 @@ pub(crate) fn profile_control(ui: &mut Ui, profiles: &crate::ini::Ini, kind: &st
 }
 
 impl AttrState {
-    pub(crate) fn apply_options(&mut self, args: &str, load: impl Fn(bool) -> Option<PathBuf>) -> Result<bool, String> {
+    fn plugin_fields(plugins: &[crate::plugins::Plugin]) -> Vec<(crate::plugins::Plugin, crate::plugins::content::Field)> {
+        plugins.iter().filter(|plugin| plugin.enabled && plugin.kind == crate::plugins::Kind::Content)
+            .filter_map(|plugin| crate::plugins::content::Reader::open(plugin).ok().map(|reader| (plugin, reader)))
+            .flat_map(|(plugin, mut reader)| std::mem::take(&mut reader.fields).into_iter().filter(|field| field.flags & 1 != 0)
+                .map(move |field| (plugin.clone(), field)))
+            .collect()
+    }
+
+    fn load_profile(&mut self, profiles: &crate::ini::Ini, section: &str, plugins: &[crate::plugins::Plugin]) -> Result<(), String> {
+        let plugin = profiles.get(section, "Plugin").ok_or("Unknown plugin attributes profile.")?;
+        let field = profiles.get(section, "Field").ok_or("The profile has no plugin field.")?;
+        let units = profiles.get_or(section, "Unit", "");
+        let value = profiles.get_or(section, "Value", "");
+        let value = value.strip_prefix('"').and_then(|value| value.strip_suffix('"')).unwrap_or(value);
+        let fields = self.fields.get_or_insert_with(|| Self::plugin_fields(plugins));
+        let (index, (_, field)) = fields.iter().enumerate().find(|(_, (module, property))|
+            module.name().eq_ignore_ascii_case(plugin) && property.name.eq_ignore_ascii_case(field))
+            .ok_or("The saved plugin field is unavailable or read-only.")?;
+        let unit = if units.is_empty() {
+            0
+        } else {
+            field.units.iter().position(|name| name.eq_ignore_ascii_case(units)).ok_or("The saved plugin unit is unavailable.")?
+        };
+        crate::plugins::content::operations::encode(field.kind, value, &mut [0; 8192]).map_err(|error| error.to_string())?;
+        self.field = Some(index);
+        self.unit = unit;
+        self.value = value.to_owned();
+        Ok(())
+    }
+
+    fn save_profile(&self, profiles: &mut crate::ini::Ini, section: &str) -> Result<(), String> {
+        let (plugin, field) = self.field.and_then(|index| self.fields.as_ref()?.get(index))
+            .ok_or("Choose an editable plugin field first.")?;
+        if self.value.contains(['\r', '\n']) { return Err("The profile value must fit on one line.".into()); }
+        crate::plugins::content::operations::encode(field.kind, &self.value, &mut [0; 8192]).map_err(|error| error.to_string())?;
+        profiles.set(section, "Plugin", plugin.name());
+        profiles.set(section, "Field", &field.name);
+        profiles.set(section, "Unit", field.units.get(self.unit).map_or("", String::as_str));
+        profiles.set(section, "Value", format!("\"{}\"", self.value));
+        Ok(())
+    }
+
+    pub(crate) fn apply_options(
+        &mut self, args: &str, profiles: &crate::ini::Ini, plugins: &[crate::plugins::Plugin], load: impl Fn(bool) -> Option<PathBuf>,
+    ) -> Result<bool, String> {
         use chrono::{Local, NaiveDate, NaiveTime};
         use std::os::windows::fs::MetadataExt;
         self.flags = [None; 4];
         let (immediate, args) = args.trim_start().strip_prefix('=').map_or((false, args), |tail| (true, tail));
+        if let Some(name) = args.trim().strip_prefix('<').and_then(|value| value.strip_suffix('>')) {
+            let name = name.trim();
+            if name.is_empty() || name.contains(['<', '>']) { return Err("Enter a plugin attributes profile name.".into()); }
+            self.load_profile(profiles, &format!("AttrProfile:{name}"), plugins)?;
+            self.profile_name = name.to_owned();
+            return Ok(immediate);
+        }
         let mut tokens = args.split_whitespace().peekable();
         while let Some(token) = tokens.next() {
             let lower = token.to_ascii_lowercase();
@@ -411,7 +464,7 @@ impl Dialog {
 
     pub(crate) fn wfx_attributes(side:Side,module:Arc<PathBuf>,dir:String,entries:Vec<crate::vfs::FileEntry>)->Self {
         let time=entries.first().and_then(|e|e.modified).map(format::datetime_secs).unwrap_or_default();
-        let state=AttrState{fields:None,field:None,unit:0,value:String::new(),flags:[None;4],time,set_time:false,recursive:false,paths:Vec::new()};
+        let state=AttrState{fields:None,field:None,unit:0,value:String::new(),profile_name:String::new(),flags:[None;4],time,set_time:false,recursive:false,paths:Vec::new()};
         Self::WfxAttributes{side,module,dir,entries,state}
     }
 
@@ -430,7 +483,7 @@ impl Dialog {
             };
         }
         let time = metas.first().and_then(|m| m.modified().ok()).map(format::datetime_secs).unwrap_or_default();
-        Dialog::Attributes(AttrState { fields: None, field: None, unit: 0, value:String::new(), paths, flags, time, set_time: false, recursive: false })
+        Dialog::Attributes(AttrState { fields: None, field: None, unit: 0, value:String::new(), profile_name: String::new(), paths, flags, time, set_time: false, recursive: false })
     }
 }
 
@@ -1592,11 +1645,7 @@ pub fn draw(app: &mut App, ctx: &Context) {
                     let caption=st.field.and_then(|i|st.fields.as_ref()?.get(i)).map(|(p,f)|format!("{} · {}",p.name(),f.name)).unwrap_or_else(||"File attributes".into());
                     ui.menu_button(caption,|ui|{
                         ui.selectable_value(&mut st.field,None,"File attributes");
-                        let list=st.fields.get_or_insert_with(|| {
-                            app.cfg.plugins.iter().filter(|p|p.enabled && p.kind==crate::plugins::Kind::Content)
-                                .filter_map(|p|crate::plugins::content::Reader::open(p).ok().map(|r|(p,r)))
-                                .flat_map(|(p,r)|r.fields.clone().into_iter().filter(|f|f.flags&1!=0).map(move |f|(p.clone(),f))).collect()
-                        });
+                        let list = st.fields.get_or_insert_with(|| AttrState::plugin_fields(&app.cfg.plugins));
                         for (i,(p,f)) in list.iter().enumerate() {
                             if ui.selectable_value(&mut st.field,Some(i),format!("{} · {}",p.name(),f.name)).changed(){
                                 st.value.clear(); st.unit=0; ui.close();
@@ -1604,6 +1653,16 @@ pub fn draw(app: &mut App, ctx: &Context) {
                         }
                         if list.is_empty(){ui.label("No editable plugin fields.");}
                     });
+                    match profile_control(ui, &app.cfg.tool_profiles, "AttrProfile:", &mut st.profile_name) {
+                        Some(ProfileAction::Load(section)) => {
+                            if let Err(error) = st.load_profile(&app.cfg.tool_profiles, &section, &app.cfg.plugins) { app.toast(error); }
+                        }
+                        Some(ProfileAction::Save(section)) => match st.save_profile(&mut app.cfg.tool_profiles, &section) {
+                            Ok(()) => app.save_config(),
+                            Err(error) => app.toast(error),
+                        },
+                        None => {}
+                    }
                     if let Some((p,f))=st.field.and_then(|i|st.fields.as_ref()?.get(i)) {
                         if !f.units.is_empty() {
                             egui::ComboBox::from_id_salt("unit").show_index(ui,&mut st.unit,f.units.len(),|i|&f.units[i]);
@@ -2264,9 +2323,9 @@ fn finish_input(app: &mut App, ctx: &Context, kind: InputKind, value: String, op
                 app.launch_file_program(&path, false);
             }
         }
-        InputKind::SelectGroup { select, include_dirs } => {
+        InputKind::SelectGroup { select, folders } => {
             Config::push_history(&mut app.cfg.select_history, &value);
-            app.select_by_filter(&value, select, include_dirs);
+            app.select_group_by_filter(&value, select, folders);
         }
         InputKind::CustomFilter => {
             Config::push_history(&mut app.cfg.select_history, &value);
@@ -2276,14 +2335,16 @@ fn finish_input(app: &mut App, ctx: &Context, kind: InputKind, value: String, op
     }
 }
 
-fn search_filter_choices(ui: &mut Ui, id: &str, spec: &mut String, presets: &[crate::search::Preset]) {
+pub(crate) fn search_filter_choices(ui: &mut Ui, id: &str, spec: &mut String, presets: &[crate::search::Preset]) -> bool {
     egui::ComboBox::from_id_salt(id).selected_text("Saved searches").show_ui(ui, |ui| {
         for preset in presets {
             if ui.selectable_label(spec.strip_prefix('>') == Some(&preset.name), &preset.name).clicked() {
                 *spec = format!(">{}", preset.name);
+                return true;
             }
         }
-    });
+        false
+    }).inner.unwrap_or(false)
 }
 
 fn create_archive_dirs(archive: &std::path::Path, inner: &str, names: &[String], cancel: &AtomicBool) -> std::io::Result<()> {

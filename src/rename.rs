@@ -110,8 +110,7 @@ pub(crate) fn import_tc_profiles(source: &crate::ini::Ini, profiles: &mut crate:
                 if let Some(after_escape) = tail.strip_prefix('[') {
                     rest = after_escape;
                 } else if let Some((tag, after)) = tail.split_once(']')
-                    && (matches!(tag, "N" | "E" | "C" | "P" | "G" | "Y" | "M" | "D" | "h" | "m" | "s")
-                        || crate::plugins::content::Reference::parse(&format!("[{tag}]")).is_some())
+                    && supported_tc_tag(tag)
                 {
                     rest = after;
                 } else {
@@ -137,6 +136,18 @@ pub(crate) fn import_tc_profiles(source: &crate::ini::Ini, profiles: &mut crate:
         note(key, "Imported rename profile");
         note(&mask_key, "Used rename mask");
         note(&ext_key, "Used extension mask");
+    }
+}
+
+fn supported_tc_tag(tag: &str) -> bool {
+    let mut chars = tag.chars();
+    let head = chars.next();
+    let spec = chars.as_str();
+    match head {
+        Some('N' | 'E' | 'A' | 'P' | 'G') => spec.is_empty() || range(spec).is_some(),
+        Some('C') => counter(spec, &Rules::default()).is_some(),
+        Some('=') => crate::plugins::content::Reference::parse(&format!("[{tag}]")).is_some(),
+        _ => matches!(tag, "S" | "Y" | "y" | "M" | "D" | "h" | "m" | "s" | "YMD" | "ymd" | "hms"),
     }
 }
 
@@ -194,33 +205,75 @@ impl UndoBatch {
         execute_moves(plan)
     }
 }
+enum RangeEnd {
+    Index(i32),
+    Length(i32),
+    Last,
+}
+
+fn range(spec: &str) -> Option<(i32, RangeEnd)> {
+    let number = |value: &str| {
+        let digits = value.strip_prefix('-').unwrap_or(value);
+        // TC interprets a leading zero or space as a padding request.
+        (!digits.is_empty() && !digits.starts_with('0') && digits.bytes().all(|b| b.is_ascii_digit()))
+            .then(|| value.parse::<i32>().ok()).flatten()
+    };
+    if let Some((from, count)) = spec.split_once(',') {
+        return Some((number(from)?, RangeEnd::Length(number(count).filter(|n| *n > 0)?)));
+    }
+    let head = spec.strip_prefix('-').unwrap_or(spec);
+    if let Some((offset, _)) = head.char_indices().find(|&(_, ch)| ch == '-') {
+        let split = offset + spec.len() - head.len();
+        let from = number(&spec[..split])?;
+        let end = &spec[split + 1..];
+        let end = if end.is_empty() {
+            RangeEnd::Last
+        } else if from < 0 && !end.starts_with('-') {
+            RangeEnd::Index(-number(end)?)
+        } else {
+            RangeEnd::Index(number(end)?)
+        };
+        Some((from, end))
+    } else {
+        let from = number(spec)?;
+        Some((from, RangeEnd::Index(from)))
+    }
+}
+
 /// Characters `from..to` (1-based, inclusive; negative counts from the end).
-fn substr(s: &str, spec: &str) -> String {
+fn substr(s: &str, spec: &str) -> Result<String, String> {
+    if spec.is_empty() { return Ok(s.to_owned()); }
+    let (from, end) = range(spec).ok_or("Unsupported character range in rename mask")?;
     let chars: Vec<char> = s.chars().collect();
     let n = chars.len() as i64;
-    let idx = |v: i64| -> i64 { if v < 0 { n + v + 1 } else { v } };
-    let parse = |t: &str| t.trim().parse::<i64>().ok();
-    let (from, to) = if let Some((a, len)) = spec.split_once(',') {
-        let a = idx(parse(a).unwrap_or(1));
-        (a, a + parse(len).unwrap_or(n) - 1)
-    } else if let Some(rest) = spec.strip_prefix('-') {
-        // "[N-3-]" style: negative start.
-        match rest.split_once('-') {
-            Some((a, b)) => (idx(-parse(a).unwrap_or(1)), if b.is_empty() { n } else { idx(parse(b).unwrap_or(n)) }),
-            None => (idx(-parse(rest).unwrap_or(1)), idx(-parse(rest).unwrap_or(1))),
-        }
-    } else if let Some((a, b)) = spec.split_once('-') {
-        (idx(parse(a).unwrap_or(1)), if b.is_empty() { n } else { idx(parse(b).unwrap_or(n)) })
-    } else {
-        let a = idx(parse(spec).unwrap_or(1));
-        (a, a)
+    let idx = |v: i32| -> i64 { if v < 0 { n + i64::from(v) + 1 } else { i64::from(v) } };
+    let from = idx(from);
+    let to = match end {
+        RangeEnd::Index(index) => idx(index),
+        RangeEnd::Length(count) => from + i64::from(count) - 1,
+        RangeEnd::Last => n,
     };
     let from = from.max(1);
     let to = to.min(n);
     if from > to {
-        return String::new();
+        return Ok(String::new());
     }
-    chars[(from - 1) as usize..to as usize].iter().collect()
+    Ok(chars[(from - 1) as usize..to as usize].iter().collect())
+}
+
+fn counter(spec: &str, rules: &Rules) -> Option<(i64, i64, usize)> {
+    if spec.is_empty() {
+        return Some((rules.counter_start, rules.counter_step, rules.counter_digits.min(260)));
+    }
+    let (numbers, digits) = match spec.split_once(':') {
+        Some((numbers, width)) => (numbers, width.parse::<usize>().ok().filter(|n| *n <= 260)?),
+        None => (spec, rules.counter_digits.min(260)),
+    };
+    let (start, step) = match numbers.split_once('+') {
+        Some((start, step)) => (start, step.parse().ok()?),
+        None => (numbers, rules.counter_step),
+    };
+    Some((if start.is_empty() { rules.counter_start } else { start.parse().ok()? }, step, digits))
 }
 
 fn two(v: u32) -> String {
@@ -228,8 +281,8 @@ fn two(v: u32) -> String {
 }
 
 /// Expands placeholders: [N] [N2-5] [N2,3] [E] [C] [C10+5:3] [P] [G] [Y] [M] [D] [h] [m] [s] [[.
-pub fn expand(mask: &str, path: &Path, e: &FileEntry, index: usize, rules: &Rules) -> String {
-    expand_with_content(mask, path, e, index, rules, None).expect("only WDX substitutions can fail")
+pub fn expand(mask: &str, path: &Path, e: &FileEntry, index: usize, rules: &Rules) -> Result<String, String> {
+    expand_with_content(mask, path, e, index, rules, None)
 }
 
 fn expand_with_content(mask: &str, path: &Path, e: &FileEntry, index: usize, rules: &Rules,
@@ -267,34 +320,26 @@ fn expand_with_content(mask: &str, path: &Path, e: &FileEntry, index: usize, rul
                     raw
                 }
             }
-            'N' if spec.is_empty() => stem.to_string(),
-            'N' => substr(stem, spec),
-            'E' if spec.is_empty() => ext.to_string(),
-            'E' => substr(ext, spec),
+            'N' => substr(stem, spec)?,
+            'E' => substr(ext, spec)?,
+            'A' => substr(&e.name, spec)?,
             'C' => {
-                let (mut s, mut step, mut digits) = (rules.counter_start, rules.counter_step, rules.counter_digits);
-                if !spec.is_empty() {
-                    let (nums, d) = spec.split_once(':').unwrap_or((spec, ""));
-                    let (a, b) = nums.split_once('+').unwrap_or((nums, ""));
-                    if let Ok(v) = a.parse() {
-                        s = v;
-                    }
-                    if let Ok(v) = b.parse() {
-                        step = v;
-                    }
-                    if let Ok(v) = d.parse() {
-                        digits = v;
-                    }
-                }
-                format!("{:0width$}", s + step * index as i64, width = digits)
+                let (start, step, digits) = counter(spec, rules).ok_or("Unsupported counter in rename mask")?;
+                let value = i128::from(start) + i128::from(step) * index as i128;
+                format!("{value:0digits$}")
             }
-            'P' => path.parent().and_then(|p| p.file_name()).map(|n| n.to_string_lossy().into_owned()).unwrap_or_default(),
-            'G' => path
-                .parent()
-                .and_then(|p| p.parent())
-                .and_then(|p| p.file_name())
-                .map(|n| n.to_string_lossy().into_owned())
-                .unwrap_or_default(),
+            'P' | 'G' => {
+                let parent = path.parent();
+                let folder = if head == 'G' { parent.and_then(Path::parent) } else { parent };
+                let name = folder.and_then(Path::file_name).map(|name| name.to_string_lossy()).unwrap_or_default();
+                substr(&name, spec)?
+            }
+            'S' if spec.is_empty() => e.size.to_string(),
+            _ if matches!(tag, "YMD" | "ymd" | "hms") => dt.map(|d| {
+                let format = match tag { "YMD" => "%Y%m%d", "ymd" => "%y%m%d", _ => "%H%M%S" };
+                d.format(format).to_string()
+            }).unwrap_or_default(),
+            'y' => dt.map(|d| d.format("%y").to_string()).unwrap_or_default(),
             'Y' => dt.map(|d| d.year().to_string()).unwrap_or_default(),
             'M' => dt.map(|d| two(d.month())).unwrap_or_default(),
             'D' => dt.map(|d| two(d.day())).unwrap_or_default(),
@@ -991,9 +1036,30 @@ mod tests {
         assert_eq!(new_name(p, &e, 2, &r).unwrap(), "IMG-20.JPG");
         let r = Rules { name_mask: "[[x]] [N]".into(), ..Rules::default() };
         assert_eq!(new_name(p, &e, 0, &r).unwrap(), "[x]] IMG_1234.JPG");
-        assert_eq!(substr("abcdef", "-2-"), "ef");
-        assert_eq!(substr("abcdef", "2"), "b");
-        assert_eq!(substr("abcdef", "3-"), "cdef");
+        assert_eq!(substr("abcdef", "-2-").unwrap(), "ef");
+        assert_eq!(substr("abcdef", "2").unwrap(), "b");
+        assert_eq!(substr("abcdef", "3-").unwrap(), "cdef");
+        assert_eq!(substr("안aбcde", "-4-2").unwrap(), "бcd");
+        assert_eq!(substr("안aбcde", "2--2").unwrap(), "aбcd");
+    }
+
+    #[test]
+    fn p1_tc_rename_import_preserves_substrings_and_counter_syntax() {
+        let src = crate::ini::Ini::parse(concat!(
+            "[Rename]\n", "Photos_name=[P1-3]-[N-4-2]-[C10+5:3]\n",
+            "Photos_ext=[E1-2]\n", "Photos_params=0|1|1|1\n",
+            "Padded_name=[N02-9]\nPadded_ext=[E]\nPadded_params=0|1|1|1\n",
+        ));
+        let mut profiles = crate::ini::Ini::default();
+        let mut diagnostics = Vec::new();
+        import_tc_profiles(&src, &mut profiles, |k, v| diagnostics.push((k.to_owned(), v.to_owned())));
+        assert!(profiles.section("RenameProfile:Photos").is_some());
+        assert!(profiles.section("RenameProfile:Padded").is_none());
+        let rules = Rules {
+            name_mask: "[P1-3]-[N-4-2]-[C10+5:3]".into(), ext_mask: "[E1-2]".into(), ..Rules::default()
+        };
+        assert_eq!(new_name(Path::new(r"C:\trip\안aбcde.txt"), &entry("안aбcde.txt"), 2, &rules).unwrap(), "tri-бcd-020.tx");
+        assert!(diagnostics.iter().any(|(key, _)| key == "Padded_params"));
     }
 
     #[test]

@@ -867,20 +867,56 @@ impl Tab {
         }
     }
 
-    /// Num+ / Num-: (un)select entries matching a mask. Returns how many changed.
-    pub fn select_mask(&mut self, spec: &str, state: bool, include_dirs: bool) -> usize {
+    /// Num+ / Num-: (un)select entries matching a mask.
+    pub fn select_mask(&mut self, spec: &str, state: bool, folders: Option<bool>) -> (usize, bool) {
         let mask = MaskSet::parse(spec);
-        let mut n = 0;
+        let mut changed = 0;
+        let mut matched = false;
         for e in self.entries.iter_mut().filter(|e| !e.is_parent) {
-            if e.is_dir && !include_dirs {
+            if folders.is_some_and(|folders| folders != e.is_dir) {
                 continue;
             }
-            if mask.matches(&e.name, e.is_dir) && e.selected != state {
-                e.selected = state;
-                n += 1;
+            if mask.matches(&e.name, e.is_dir) {
+                matched = true;
+                if e.selected != state {
+                    e.selected = state;
+                    changed += 1;
+                }
             }
         }
-        n
+        (changed, matched)
+    }
+
+    pub fn select_same_name(&mut self, state: bool, include_extension: bool) {
+        let name_key = |entry: &FileEntry| {
+            if include_extension {
+                entry.name.to_lowercase()
+            } else {
+                crate::format::split_ext(&entry.name, entry.is_dir).0.to_lowercase()
+            }
+        };
+        let Some(current) = self.cursor_entry().filter(|entry| !entry.is_parent) else { return };
+        let name = name_key(current);
+        for entry in self.entries.iter_mut().filter(|entry| !entry.is_parent) {
+            if name_key(entry) == name {
+                entry.selected = state;
+            }
+        }
+    }
+
+    pub fn mark_from_cursor(&mut self, stride: i32, count: Option<usize>, folders: Option<bool>, selected: Option<bool>) {
+        if stride == 0 { return; }
+        let mut index = self.cursor;
+        let mut remaining = count.unwrap_or(usize::MAX);
+        while remaining != 0 {
+            let Some(entry) = self.entries.get_mut(index) else { break };
+            if !entry.is_parent && folders.is_none_or(|folders| folders == entry.is_dir) {
+                entry.selected = selected.unwrap_or(!entry.selected);
+                remaining -= 1;
+            }
+            let Some(next) = index.checked_add_signed(stride as isize) else { break };
+            index = next;
+        }
     }
 
     pub fn select_same_ext(&mut self, state: bool) {
@@ -1216,7 +1252,8 @@ mod tests {
         let (_d, mut tab, _) = tab_with_files();
         let names: Vec<_> = tab.entries.iter().map(|e| e.name.as_str()).collect();
         assert_eq!(names, ["..", "zdir", "a.rs", "b.txt", "c.TXT", "d.md"]);
-        assert_eq!(tab.select_mask("*.txt", true, false), 2);
+        assert_eq!(tab.select_mask("*.txt", true, Some(false)), (2, true));
+        assert_eq!(tab.select_mask("*.txt", true, Some(false)), (0, true));
         assert_eq!(tab.stats().sel_files, 2);
         tab.invert(false);
         let sel: Vec<_> = tab.entries.iter().filter(|e| e.selected).map(|e| e.name.as_str()).collect();

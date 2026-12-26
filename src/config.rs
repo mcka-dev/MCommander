@@ -708,7 +708,7 @@ impl Config {
             associations: crate::associations::read(ini, &search_presets, &plugins),
             association_extra_actions: ini.get("Configuration", "AssociationExtraActions") == Some("1"),
             tool_profiles: Ini { sections: ini.sections.iter().filter(|section| {
-                section.name.starts_with("RenameProfile:") || section.name.starts_with("SyncProfile:")
+                ["RenameProfile:", "SyncProfile:", "AttrProfile:"].iter().any(|prefix| section.name.starts_with(prefix))
             }).cloned().collect() },
             file_colors: crate::file_colors::read(ini, &search_presets, &plugins),
             file_colors_enabled: b("ColorFilters", true),
@@ -730,12 +730,13 @@ impl Config {
             sync_change_dir_mode: ini.get_i64("Configuration", "SyncChangeDirMode").filter(|mode| (0..=7).contains(mode))
                 .map_or(d.sync_change_dir_mode, |mode| mode as u8),
             stacked_divider: ini.get("Layout", "StackedDivider").and_then(|v| v.parse::<f32>().ok())
-                .filter(|value| value.is_finite()).unwrap_or(0.5).clamp(0.1, 0.9),
+                .filter(|value| value.is_finite()).unwrap_or(0.5).clamp(0.0, 1.0),
             divider: ini
                 .get("Layout", "divider")
-                .and_then(|v| v.parse().ok())
+                .and_then(|v| v.parse::<f32>().ok())
+                .filter(|value| value.is_finite())
                 .unwrap_or(0.5f32)
-                .clamp(0.1, 0.9),
+                .clamp(0.0, 1.0),
             separate_tree: ini.get_i64("Layout", "SeparateTree").map_or(d.separate_tree, |v| v.clamp(0, 2) as u8),
             tree_width: ini
                 .get("Layout", "SeparateTreeWidth")
@@ -1232,7 +1233,7 @@ impl Config {
         });
         let (presets, skipped) = crate::search::import_presets(ini);
         for incoming in presets {
-            for suffix in ["SearchFor", "SearchIn", "SearchText", "SearchFlags"] {
+            for suffix in ["SearchFor", "SearchIn", "SearchText", "SearchFlags", "plugin"] {
                 let key = format!("{}_{suffix}", incoming.name);
                 if ini.get("Searches", &key).is_some() {
                     audit.note("Searches", &key, "Recognized saved search setting");

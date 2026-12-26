@@ -63,7 +63,7 @@ pub(crate) fn expand(
             rest = tail;
         }
         expanded.push_str(rest);
-        let name = rename::expand(&expanded, path, &entry, 0, &rename::Rules::default());
+        let name = rename::expand(&expanded, path, &entry, 0, &rename::Rules::default())?;
         if name.trim().is_empty() {
             return Err("The template produced an empty name.".into());
         }

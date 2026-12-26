@@ -184,21 +184,89 @@ pub enum Step {
     Unknown(String),
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct TransferSwitches {
+    pub target: Option<String>,
+    pub filter: Option<String>,
+    pub verify: Option<bool>,
+    pub relative: Option<bool>,
+    pub background: Option<u8>,
+    pub go: bool,
+}
+
+impl TransferSwitches {
+    fn parse(mut input: &str) -> Option<Self> {
+        let mut options = Self::default();
+        let mut seen = 0u8;
+        input = input.strip_prefix('/')?;
+        while !input.is_empty() {
+            input = input.trim_start();
+            input = input.strip_prefix('/').unwrap_or(input);
+            let (flag, tail) = input.split_at_checked(1)?;
+            input = tail;
+            let flag = flag.as_bytes()[0].to_ascii_uppercase();
+            let slot = b"TVWRBG".iter().position(|&known| known == flag)?;
+            if seen & (1 << slot) != 0 { return None; }
+            seen |= 1 << slot;
+            if matches!(flag, b'T' | b'W') {
+                let mut tail = input.strip_prefix("=\"")?;
+                let mut value = String::new();
+                loop {
+                    let (part, rest) = tail.split_once('"')?;
+                    value.push_str(part);
+                    if let Some(after_quote) = rest.strip_prefix('"') {
+                        value.push('"');
+                        tail = after_quote;
+                    } else {
+                        input = rest;
+                        break;
+                    }
+                }
+                if flag == b'T' {
+                    if value.is_empty() { return None; }
+                    options.target = Some(value);
+                } else {
+                    options.filter = Some(value);
+                }
+            } else {
+                let digit = input.as_bytes().first().copied().filter(u8::is_ascii_digit);
+                if digit.is_some() { input = &input[1..]; }
+                let enabled = matches!(digit, None | Some(b'1'));
+                match flag {
+                    b'V' if enabled || digit == Some(b'0') => options.verify = Some(enabled),
+                    b'R' if enabled || digit == Some(b'0') => options.relative = Some(enabled),
+                    b'G' if enabled || digit == Some(b'0') => options.go = enabled,
+                    b'B' => options.background = Some(digit.filter(|n| (b'0'..=b'2').contains(n))? - b'0'),
+                    _ => return None,
+                }
+            }
+        }
+        (seen != 0).then_some(options)
+    }
+}
+
 pub fn parse_action(cmd: &str) -> Action {
     let t = cmd.trim();
     if t.is_empty() || t == "-2" {
         return Action::Nothing;
     }
-    let parameter_steps = split_commands(t);
+    let (parameter_steps, balanced) = split_commands(t);
+    let internal_action = || {
+        if balanced {
+            Action::Internal(parameter_steps.iter().map(|step| parse_step(step)).collect())
+        } else {
+            Action::Internal(vec![Step::Unknown("Unclosed quotation mark".into())])
+        }
+    };
     if parameter_steps.first().and_then(|step| parameterized(step)).is_some() {
-        return Action::Internal(parameter_steps.iter().map(|step| parse_step(step)).collect());
+        return internal_action();
     }
     let first_step = parameter_steps.first().map_or(t, String::as_str);
     let (first, rest) = first_step.split_once(char::is_whitespace).map_or((first_step, ""), |(a, b)| (a, b.trim()));
     let lower = first.to_ascii_lowercase();
     let internal = lower.starts_with("cm_") || lower.starts_with("em_") || lower == "cd" || first.chars().all(|c| c.is_ascii_digit());
     if internal {
-        return Action::Internal(parameter_steps.iter().map(|s| parse_step(s)).collect());
+        return internal_action();
     }
     let unquoted = t.trim_matches('"');
     if unquoted.to_ascii_lowercase().ends_with(".bar") {
@@ -220,9 +288,11 @@ pub(crate) fn is_internal_line(line: &str) -> bool {
     let head = |step: &str| step.split(char::is_whitespace).next().unwrap_or_default().to_ascii_lowercase();
     let named = |name: &str| (name.starts_with("cm_") || name.starts_with("em_")) && !name.contains(['.', '/', '\\']);
     let first = line.split(|c: char| c.is_whitespace() || c == ',').next().unwrap_or_default().to_ascii_lowercase();
-    if named(&first) { return true; }
+    if named(&first) || first.bytes().all(|b| b.is_ascii_digit()) && commands::tc_command(&first).is_some() {
+        return true;
+    }
     if line.contains(',') {
-        let steps = split_commands(line);
+        let (steps, _) = split_commands(line);
         if let Some(step) = steps.first() {
             return parameterized(step).is_some() || steps.len() > 1
                 && (crate::commands::tc_command(&head(step)).is_some()
@@ -233,7 +303,7 @@ pub(crate) fn is_internal_line(line: &str) -> bool {
 }
 
 /// Splits `cd "c:\a,b",cm_SelectAll` at the commas outside quotes.
-fn split_commands(t: &str) -> Vec<String> {
+fn split_commands(t: &str) -> (Vec<String>, bool) {
     let mut out = Vec::new();
     let mut cur = String::new();
     let mut quoted = false;
@@ -248,7 +318,7 @@ fn split_commands(t: &str) -> Vec<String> {
         }
     }
     out.push(cur);
-    out.into_iter().map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect()
+    (out.into_iter().map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect(), !quoted)
 }
 
 fn parse_step(s: &str) -> Step {
@@ -291,6 +361,53 @@ pub(crate) fn parameterized(input: &str) -> Option<Cmd> {
     let value = raw.strip_prefix('"').and_then(|initial| initial.strip_suffix('"'))
         .filter(|inside| !inside.contains('"')).unwrap_or(raw);
     if value.is_empty() { return None; }
+    if let Some(entry) = commands::tc_command(name) {
+        let letter = |value: &str| {
+            let value = value.trim_end_matches(':');
+            (value.len() == 1 && value.as_bytes()[0].is_ascii_alphabetic())
+                .then(|| char::from(value.as_bytes()[0].to_ascii_uppercase()))
+        };
+        let drive = match entry.cmd {
+            Cmd::DriveMenu(side) => Some(Some(side)),
+            Cmd::DriveMenuSource => Some(None),
+            _ => None,
+        };
+        if let Some(side) = drive {
+            use crate::commands::PanelRef;
+            let panel = side.map_or(PanelRef::Source, |side| match side {
+                crate::panel::Side::Left => PanelRef::Left,
+                crate::panel::Side::Right => PanelRef::Right,
+            });
+            let special = match value {
+                "\\" => Some(Cmd::Root),
+                "." => Some(Cmd::Parent),
+                "[" => Some(Cmd::OpenSourcePlace(crate::win::places::Place::Network)),
+                _ => None,
+            };
+            if let Some(special) = special {
+                return Some(Cmd::PanelCommand(panel, Box::new(special)));
+            }
+            let letter = letter(value).or_else(|| {
+                let ascii = value.parse::<u8>().ok()?;
+                ascii.is_ascii_uppercase().then(|| char::from(ascii))
+            })?;
+            return Some(side.map_or(Cmd::GotoSourceDrive(letter), |side| Cmd::GotoDrive(side, letter)));
+        }
+        if matches!(entry.cmd, Cmd::SearchInDirectory { .. }) {
+            return Some(Cmd::SearchInDirectory { drive: Some(letter(value)?) });
+        }
+        if let Cmd::ViewModesMenu(panel) = entry.cmd {
+            return Some(match value.parse::<usize>() {
+                Ok(index) => Cmd::NumberedViewMode(panel, index),
+                Err(_) => Cmd::NamedViewMode(panel, value.into()),
+            });
+        }
+    }
+    if raw.starts_with('/') && let Some(entry) = commands::tc_command(name)
+        && matches!(entry.cmd, Cmd::Copy | Cmd::Move)
+    {
+        return Some(Cmd::TransferOptions { moving: entry.cmd == Cmd::Move, switches: TransferSwitches::parse(raw)? });
+    }
     if raw.starts_with('/') && let Some(entry) = commands::tc_command(name)
         && matches!(entry.cmd, Cmd::Pack | Cmd::MovePack | Cmd::Unpack)
     {
@@ -303,6 +420,54 @@ pub(crate) fn parameterized(input: &str) -> Option<Cmd> {
             Cmd::PanelCommand(side, inner) => (Some(*side), inner.as_ref()),
             other => (None, other),
         };
+        if let Cmd::ActivateTab(panel, _) = cmd {
+            return Some(match parameter {
+                0 => entry.cmd.clone(),
+                n if n > 0 => Cmd::ActivateTab(*panel, n as usize - 1),
+                n => Cmd::ActivateTabFromEnd(*panel, n.unsigned_abs() as usize),
+            });
+        }
+        if entry.id == 540 {
+            return match parameter {
+                0 => Some(Cmd::Reread),
+                1..=3 => Some(Cmd::RereadWithOptions { icons: parameter & 1 != 0, view: parameter & 2 != 0 }),
+                _ => None,
+            };
+        }
+        if matches!(entry.id, 909 | 910) {
+            return match entry.id {
+                909 if (-100..=100).contains(&parameter) => Some(Cmd::SplitFromSource { percent: parameter, relative: true }),
+                910 if (0..=100).contains(&parameter) => Some(Cmd::SplitFromSource { percent: parameter, relative: false }),
+                _ => None,
+            };
+        }
+        if matches!(cmd, Cmd::ToggleFileColors | Cmd::ToggleIgnoreList | Cmd::SetWatchDirs(None)) {
+            return match parameter {
+                0 => Some(cmd.clone()),
+                -1 | 1 | 2 => Some(match cmd {
+                    Cmd::ToggleFileColors => Cmd::SetFileColors(parameter == 1),
+                    Cmd::ToggleIgnoreList => Cmd::SetIgnoreList(parameter == 1),
+                    _ => Cmd::SetWatchDirs(Some(parameter == 1)),
+                }),
+                _ => None,
+            };
+        }
+        if let Cmd::MarkFromCursor { count: Some(_), selected, .. } = cmd {
+            return (parameter > 0).then_some(Cmd::MarkFromCursor {
+                stride: 1, count: Some(parameter as usize), folders: None, selected: *selected,
+            });
+        }
+        if matches!(entry.id, 523 | 524 | 3301..=3306) {
+            if parameter == 0 { return Some(entry.cmd.clone()); }
+            let (folders, selected) = match cmd {
+                Cmd::MarkEntries { folders, selected } => (*folders, *selected),
+                Cmd::SelectAll => (None, Some(true)),
+                Cmd::UnselectAll => (None, Some(false)),
+                Cmd::UnselectConfigured => return Some(Cmd::UnselectConfiguredFromCursor(parameter)),
+                _ => return None,
+            };
+            return Some(Cmd::MarkFromCursor { stride: parameter, count: None, folders, selected });
+        }
         if let Cmd::ToggleVisibility(item) = cmd {
             return match parameter {
                 0 => Some(cmd.clone()),
@@ -326,6 +491,12 @@ pub(crate) fn parameterized(input: &str) -> Option<Cmd> {
             return Some(Cmd::SetQuickView { separate: *cmd == Cmd::QuickViewSeparate, enabled: parameter == 1 });
         }
         if matches!(cmd, Cmd::SortBy(_) | Cmd::ReverseSort | Cmd::SortColumnNumber(_)) {
+            let valid = match cmd {
+                Cmd::SortBy(_) => matches!(parameter, 0..=2 | 4..=6 | 8 | 9),
+                Cmd::ReverseSort => matches!(parameter, -1..=2 | 8 | 9),
+                _ => (0..=15).contains(&parameter),
+            };
+            if !valid { return None; }
             let action = Cmd::SortParameter(Box::new(cmd.clone()), parameter);
             return Some(if let Some(p) = panel { Cmd::PanelCommand(p, Box::new(action)) } else { action });
         }

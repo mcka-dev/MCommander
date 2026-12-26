@@ -315,6 +315,7 @@ pub struct App {
     pub(crate) wfx_requests: std::collections::VecDeque<crate::plugins::filesystem::Request>,
     bg_rx: Receiver<BgMsg>,
     watcher: DirWatcher,
+    watch_override: Option<bool>,
     pub(crate) update_check: Option<crate::update::Check>,
     next_update_check: Instant,
     pub hwnd: Option<windows::Win32::Foundation::HWND>,
@@ -336,7 +337,8 @@ pub struct App {
     pub steps: VecDeque<Step>,
     step_at: Instant,
     pub size_cancel: Arc<AtomicBool>,
-    selection_cancel: Arc<AtomicBool>,
+    pub(crate) selection_cancel: Arc<AtomicBool>,
+    pub(crate) selection_result: Option<bool>,
     dir_size_scans: Vec<Arc<DirSizeScan>>,
     pub window_rect: Option<egui::Rect>,
     pub maximized: bool,
@@ -511,6 +513,7 @@ impl App {
             update_check: None,
             next_update_check: Instant::now() + crate::update::INITIAL_DELAY,
             watcher: DirWatcher::new(ctx.clone()),
+            watch_override: None,
             hwnd,
             toast: None,
             quick_view: false,
@@ -531,6 +534,7 @@ impl App {
             step_at: Instant::now() + Duration::from_millis(400),
             size_cancel: Arc::new(AtomicBool::new(false)),
             selection_cancel: Arc::new(AtomicBool::new(false)),
+            selection_result: Some(true),
             dir_size_scans: Vec::new(),
             window_rect: None,
             maximized: cfg.maximized,
@@ -655,6 +659,7 @@ impl App {
                     let mut sync = crate::sync::SyncTool::new(left.as_deref().unwrap_or(&cwd), right.as_deref().unwrap_or(&cwd));
                     sync.ignored = self.ignored.clone();
                     sync.plugins = self.cfg.plugins.clone();
+                    sync.presets = self.cfg.search_presets.clone();
                     let section = if name.is_empty() { "SyncProfile:<Last>".into() } else { format!("SyncProfile:{name}") };
                     if !sync.load_profile(&self.cfg.tool_profiles, &section, !name.is_empty()) && !name.is_empty() {
                         return Err(format!("Unknown synchronization profile: {name}"));
@@ -1350,7 +1355,7 @@ impl App {
         self.watcher.set_metadata(self.cfg.refresh.metadata);
         for side in [Side::Left, Side::Right] {
             let tab = self.tab(side);
-            let watch = self.cfg.refresh.changes && !tab.branch
+            let watch = self.watch_override.unwrap_or(self.cfg.refresh.changes) && !tab.branch
                 && self.cfg.refresh.allows(&tab.loc, self.is_slow(&tab.loc), false);
             let dir = tab.loc.fs_path().filter(|_| watch).map(Path::to_path_buf);
             self.watcher.watch(side.index(), dir.as_deref());
@@ -2134,17 +2139,24 @@ impl App {
                     Err(error) => self.error(format!("{}: {error}", path.display())),
                 },
                 BgMsg::FilteredSelection { tab_id, loaded_at, request, rows, select, failures } => {
-                    if Arc::ptr_eq(&request, &self.selection_cancel)
-                        && let Some(tab) = self.panels.iter_mut().flat_map(|panel| &mut panel.tabs)
-                            .find(|tab| tab.id == tab_id && tab.loaded_at == loaded_at)
+                    if !Arc::ptr_eq(&request, &self.selection_cancel) || request.load(std::sync::atomic::Ordering::Relaxed) {
+                        continue;
+                    }
+                    self.selection_result = Some(false);
+                    if failures != 0 {
+                        self.error(format!("Selection was not changed. Could not read {failures} item(s)."));
+                    } else if let Some(tab) = self.panels.iter_mut().flat_map(|panel| &mut panel.tabs)
+                        .find(|tab| tab.id == tab_id && tab.loaded_at == loaded_at)
                     {
-                        let count = rows.len();
+                        let mut count = 0;
                         for entry in &mut tab.entries {
-                            if rows.contains(&(entry.name.clone(), entry.full_path.clone())) {
+                            if entry.selected != select && rows.contains(&(entry.name.clone(), entry.full_path.clone())) {
                                 entry.selected = select;
+                                count += 1;
                             }
                         }
-                        self.toast(format!("{} {count} item(s), {failures} could not be read",
+                        self.selection_result = Some(!select || !rows.is_empty());
+                        self.toast(format!("{} {count} item(s)",
                             if select { "Selected" } else { "Unselected" }));
                     }
                 }
@@ -3765,6 +3777,12 @@ impl App {
             ActivateTab(panel, index) => {
                 self.activate_folder_tab(panel.side(side), index, false);
             }
+            ActivateTabFromEnd(panel, offset) => {
+                let side = panel.side(side);
+                if let Some(index) = self.panels[side.index()].tabs.len().checked_sub(offset) {
+                    self.activate_folder_tab(side, index, false);
+                }
+            }
             Up | Down => {
                 // In the thumbnails grid Up/Down move by a whole row.
                 let tab = self.atab_mut();
@@ -3881,6 +3899,16 @@ impl App {
                 self.drive_requested.clear();
                 self.refresh_panel(side, ListingTarget::Reread);
             }
+            RereadWithOptions { icons, view } => {
+                if icons {
+                    self.icons = IconCache::new(ctx.clone());
+                    self.exec(ctx, Reread);
+                }
+                if view {
+                    self.atab_mut().mode.location = None;
+                    self.update_view_modes(ctx);
+                }
+            }
             OpenTransferQueue => self.transfer_queue.visible = true,
             QueueTransfer { moving } => {
                 self.transfer_dialog(moving, false);
@@ -3913,6 +3941,10 @@ impl App {
                 let r = self.tab(Side::Right).loc.clone();
                 self.go(Side::Left, r, None);
                 self.go(Side::Right, l, None);
+            }
+            ExchangeTabs => {
+                self.panels.swap(0, 1);
+                self.update_watches();
             }
             HistoryBack => self.history_step(side, -1),
             HistoryForward => self.history_step(side, 1),
@@ -4091,10 +4123,15 @@ impl App {
                 };
                 self.dialog = Some(Dialog::input(InputKind::CustomFilter, "Show only files matching:", current, self.cfg.select_history.clone()));
             }
-            ToggleIgnoreList => {
-                self.cfg.ignore_enabled = !self.cfg.ignore_enabled;
+            ToggleIgnoreList | SetIgnoreList(_) => {
+                self.cfg.ignore_enabled = match cmd { SetIgnoreList(enabled) => enabled, _ => !self.cfg.ignore_enabled };
                 self.update_ignore_list();
                 self.save_config();
+            }
+            SetWatchDirs(enabled) => {
+                let current = self.watch_override.unwrap_or(self.cfg.refresh.changes);
+                self.watch_override = Some(enabled.unwrap_or(!current));
+                self.update_watches();
             }
             ToggleHidden => {
                 let show = !(self.cfg.show_hidden && self.cfg.show_system);
@@ -4214,7 +4251,8 @@ impl App {
                 let p = &mut self.panels[side.index()];
                 p.insert_tab_after(p.active, nt, true);
             }
-            OpenDirInNewTab => {
+            OpenDirInNewTab | OpenDirInOtherTab => {
+                let target = if cmd == OpenDirInOtherTab { other } else { side };
                 let t = self.atab();
                 let loc = match t.cursor_entry() {
                     // Search results can come from different directories.
@@ -4222,7 +4260,7 @@ impl App {
                         let path = e.full_path.as_deref();
                         if let Some(provider) = path.and_then(|path| t.loc.provider_result(path)) {
                             let loc = if e.is_dir { provider } else { provider.parent().map_or_else(|| t.loc.clone(), |(parent, _)| parent) };
-                            self.open_new_tab(side, loc, None, false, None);
+                            self.open_new_tab(target, loc, None, false, None);
                             return;
                         }
                         let Some(folder) = (if e.is_dir { path } else { path.and_then(Path::parent) }) else { return };
@@ -4231,7 +4269,7 @@ impl App {
                     Some(e) if e.is_dir && !e.is_parent => t.loc.entry_dir(e).unwrap_or_else(|| t.loc.clone()),
                     _ => t.loc.clone(),
                 };
-                self.open_new_tab(side, loc, None, false, None);
+                self.open_new_tab(target, loc, None, false, None);
             }
             CurrentTab(action) => self.tab_action(side, self.atab().id, action),
             TabAt(side, id, action) => self.tab_action(side, id, action),
@@ -4256,17 +4294,25 @@ impl App {
                     self.calc_dir_sizes(side, vec![c]);
                 }
             }
-            SelectGroup | UnselectGroup => {
-                let select = cmd == SelectGroup;
-                let include_dirs = !select || self.cfg.num_plus_selects_dirs;
-                let prompt = match (select, include_dirs) {
-                    (true, true) => "Select files and folders matching:",
-                    (true, false) => "Select files matching:",
-                    (false, _) => "Unselect files and folders matching:",
+            SelectGroup | UnselectGroup | UnselectGroupConfigured | SelectGroupByType { .. } => {
+                let configured = (!self.cfg.num_plus_selects_dirs).then_some(false);
+                let (select, folders) = match cmd {
+                    SelectGroup => (true, configured),
+                    UnselectGroupConfigured => (false, configured),
+                    SelectGroupByType { select, folders } => (select, folders),
+                    _ => (false, None),
+                };
+                let prompt = match (select, folders) {
+                    (true, None) => "Select files and folders matching:",
+                    (true, Some(false)) => "Select files matching:",
+                    (true, Some(true)) => "Select folders matching:",
+                    (false, None) => "Unselect files and folders matching:",
+                    (false, Some(false)) => "Unselect files matching:",
+                    (false, Some(true)) => "Unselect folders matching:",
                 };
                 let default = self.cfg.select_history.first().cloned().unwrap_or_else(|| "*.*".into());
                 self.dialog = Some(Dialog::input(
-                    InputKind::SelectGroup { select, include_dirs },
+                    InputKind::SelectGroup { select, folders },
                     prompt,
                     default,
                     self.cfg.select_history.clone(),
@@ -4277,6 +4323,14 @@ impl App {
                 self.atab_mut().select_all(true, dirs);
             }
             UnselectAll => self.atab_mut().select_all(false, true),
+            UnselectConfigured | UnselectConfiguredFromCursor(_) => {
+                let folders = (!self.cfg.num_plus_selects_dirs).then_some(false);
+                let action = match cmd {
+                    UnselectConfiguredFromCursor(stride) => MarkFromCursor { stride, count: None, folders, selected: Some(false) },
+                    _ => MarkEntries { folders, selected: Some(false) },
+                };
+                self.exec(ctx, action);
+            }
             MarkEntries { folders, selected } => {
                 for entry in &mut self.atab_mut().entries {
                     if !entry.is_parent && folders.is_none_or(|folders| folders == entry.is_dir) {
@@ -4284,6 +4338,9 @@ impl App {
                     }
                 }
             }
+            MarkName { select, include_extension } => self.atab_mut().select_same_name(select, include_extension),
+            MarkFromCursor { stride, count, folders, selected } =>
+                self.atab_mut().mark_from_cursor(stride, count, folders, selected),
             InvertSelection => {
                 let dirs = self.cfg.num_plus_selects_dirs;
                 self.atab_mut().invert(dirs);
@@ -4310,6 +4367,7 @@ impl App {
                     let mut sync = crate::sync::SyncTool::new(l, r);
                     sync.ignored = self.ignored.clone();
                     sync.plugins = self.cfg.plugins.clone();
+                    sync.presets = self.cfg.search_presets.clone();
                     self.dialog = Some(Dialog::Sync(Box::new(sync)));
                 }
                 _ => self.error("Synchronize needs a normal directory in both panels."),
@@ -4323,6 +4381,7 @@ impl App {
                 let mut sync = crate::sync::SyncTool::new(left, right);
                 sync.ignored = self.ignored.clone();
                     sync.plugins = self.cfg.plugins.clone();
+                sync.presets = self.cfg.search_presets.clone();
                 let section = if name.is_empty() { "SyncProfile:<Last>".into() } else { format!("SyncProfile:{name}") };
                 if !sync.load_profile(&self.cfg.tool_profiles, &section, !name.is_empty()) && !name.is_empty() {
                     self.error(format!("Unknown synchronization profile: {name}"));
@@ -4469,6 +4528,7 @@ impl App {
                 let sources = self.sources(side);
                 self.drop_at_target(sources, crate::ui::DropTarget::Folder(location), Modifiers::CTRL | Modifiers::SHIFT);
             }
+            TransferOptions { moving, switches } => self.transfer_options(moving, switches),
             Rename => self.start_rename(),
             RenameSelected => {
                 let tab = self.atab();
@@ -4476,6 +4536,7 @@ impl App {
                 let single = marked.next().filter(|_| marked.next().is_none());
                 self.start_inline_rename(single.map_or(tab.cursor, |(index, _)| index));
             }
+            RenameAtCursor => self.start_inline_rename(self.atab().cursor),
             MkDir | MkDirOther => {
                 let target = if cmd == MkDirOther { side.other() } else { side };
                 let tab = self.tab(target);
@@ -4568,7 +4629,7 @@ impl App {
                     return;
                 }
                 let Dialog::Attributes(mut state) = Dialog::attributes(paths) else { unreachable!() };
-                match state.apply_options(&args, |other| {
+                match state.apply_options(&args, &self.cfg.tool_profiles, &self.cfg.plugins, |other| {
                     let tab = self.tab(if other { side.other() } else { side });
                     tab.cursor_entry().filter(|entry| !entry.is_parent).and_then(|entry| tab.loc.child_path(entry))
                 }) {
@@ -4610,14 +4671,21 @@ impl App {
                     self.dialog = Some(Dialog::MultiRename(Box::new(tool)));
                 }
             }
-            Search => {
+            Search | SearchInDirectory { .. } => {
                 let tab = self.atab();
-                if matches!(tab.loc, Location::Network(_) | Location::Shell { .. }) {
+                let start = match cmd {
+                    SearchInDirectory { drive: Some(drive) } => Location::fs(format!("{drive}:\\")),
+                    SearchInDirectory { drive: None } => tab.cursor_entry()
+                        .filter(|entry| entry.is_dir && !entry.is_parent)
+                        .and_then(|entry| tab.loc.entry_dir(entry))
+                        .unwrap_or_else(|| tab.loc.clone()),
+                    _ => tab.loc.clone(),
+                };
+                if matches!(start, Location::Network(_) | Location::Shell { .. }) {
                     self.error("Open a folder before starting a search.");
                     return;
                 }
-                let start = tab.loc.clone();
-                let selected = tab.entries.iter().filter(|e| e.selected && !e.is_parent).map(|e| {
+                let selected = tab.entries.iter().filter(|e| cmd == Search && e.selected && !e.is_parent).map(|e| {
                     e.full_path.clone().unwrap_or_else(|| match start.fs_path() {
                         Some(dir) => dir.join(&e.name),
                         None => PathBuf::from(&e.name),
@@ -4855,6 +4923,13 @@ impl App {
                     self.set_named_view(panel.side(self.active), Some(mode.id));
                 }
             }
+            NamedViewMode(panel, name) => {
+                if let Some(mode) = self.cfg.view_modes.profiles.iter().find(|mode| mode.name.eq_ignore_ascii_case(&name)) {
+                    self.set_named_view(panel.side(side), Some(mode.id));
+                } else {
+                    self.error(format!("No view mode named {name}."));
+                }
+            }
             ViewModesMenu(panel) => {
                 let side = panel.side(self.active);
                 self.open_view_mode_menu(side, self.panel_rects[side.index()].left_top() + egui::vec2(4.0, 60.0));
@@ -4885,8 +4960,9 @@ impl App {
                 let parameter = ctx.input(|i| if i.modifiers.shift { 8 } else if i.modifiers.ctrl { 4 } else { 3 });
                 self.exec(ctx, SortParameter(Box::new(SortColumnNumber(index)), parameter));
             }
-            ToggleTheme => {
-                self.cfg.theme = if self.dark { ThemeMode::Light } else { ThemeMode::Dark };
+            ToggleTheme | SetDarkMode(_) => {
+                let dark = match cmd { SetDarkMode(dark) => dark, _ => !self.dark };
+                self.cfg.theme = if dark { ThemeMode::Dark } else { ThemeMode::Light };
                 self.apply_theme(ctx);
                 self.save_config();
             }
@@ -5163,8 +5239,8 @@ impl App {
                 self.sync_paused_at = None;
                 self.sync_last_missing = None;
             }
-            ToggleFileColors => {
-                self.cfg.file_colors_enabled = !self.cfg.file_colors_enabled;
+            ToggleFileColors | SetFileColors(_) => {
+                self.cfg.file_colors_enabled = match cmd { SetFileColors(enabled) => enabled, _ => !self.cfg.file_colors_enabled };
                 self.save_config();
             }
             ToggleStackedPanels => {
@@ -5175,6 +5251,21 @@ impl App {
                 let divider = if self.cfg.stacked_panels { &mut self.cfg.stacked_divider } else { &mut self.cfg.divider };
                 *divider = f32::from(percent) / 100.0;
                 self.save_config();
+            }
+            SplitFromSource { percent, relative } => {
+                let left = if self.cfg.stacked_panels { self.cfg.stacked_divider } else { self.cfg.divider };
+                let current = if side == Side::Left { left } else { 1.0 - left };
+                let source = if relative {
+                    ((current * 100.0).round() as i32 + percent).clamp(0, 100)
+                } else {
+                    percent.clamp(0, 100)
+                };
+                let left = if side == Side::Left { source } else { 100 - source };
+                self.exec(ctx, SetPanelSplit(left as u8));
+            }
+            ReloadIcons { bars_only } => {
+                if bars_only { self.bar_icons.clear(); }
+                self.icons = IconCache::new(ctx.clone());
             }
             MenuOpen(i) => {
                 let i = i % self.menu_count();
@@ -5215,52 +5306,62 @@ impl App {
         }
     }
 
-    pub(crate) fn select_by_filter(&mut self, spec: &str, select: bool, include_dirs: bool) {
+    pub(crate) fn select_by_filter(&mut self, spec: &str, select: bool, include_dirs: bool) -> bool {
+        self.select_group_by_filter(spec, select, (!include_dirs).then_some(false))
+    }
+
+    pub(crate) fn select_group_by_filter(&mut self, spec: &str, select: bool, folders: Option<bool>) -> bool {
         use std::sync::atomic::Ordering;
         self.selection_cancel.store(true, Ordering::Relaxed);
         if !spec.trim_start().starts_with(['<', '>']) {
-            let changed = self.atab_mut().select_mask(spec, select, include_dirs);
+            let (changed, matched) = self.atab_mut().select_mask(spec, select, folders);
             self.toast(format!("{} {changed} item(s)", if select { "Selected" } else { "Unselected" }));
-            return;
+            return !select || matched;
         }
         let filter = match crate::search::EntryFilter::parse(spec, &self.cfg.search_presets, &self.cfg.plugins) {
             Ok(filter) => filter,
             Err(error) => {
                 self.error(error);
-                return;
+                return false;
             }
         };
-        self.select_matching_entries(filter, select, include_dirs, false);
+        self.select_matching_entries(filter, select, folders != Some(false), folders == Some(true))
     }
 
-    fn select_matching_entries(&mut self, filter: crate::search::EntryFilter, select: bool, include_dirs: bool, folders_only: bool) {
+    /// Returns whether a chain can continue or wait for the pending selection.
+    fn select_matching_entries(&mut self, filter: crate::search::EntryFilter, select: bool, include_dirs: bool, folders_only: bool) -> bool {
         use std::sync::atomic::Ordering;
         self.selection_cancel.store(true, Ordering::Relaxed);
         let cancel = Arc::new(AtomicBool::new(false));
-        self.selection_cancel = cancel.clone();
         let tab = self.atab();
         if !filter.reads_contents() {
             let mut changed = 0;
+            let mut matched = false;
             for entry in &mut self.atab_mut().entries {
-                if (include_dirs || !entry.is_dir) && (!folders_only || entry.is_dir) && entry.selected != select
+                if (include_dirs || !entry.is_dir) && (!folders_only || entry.is_dir)
                     && filter.matches(entry, None, &cancel, None).unwrap_or(false)
                 {
-                    entry.selected = select;
-                    changed += 1;
+                    matched = true;
+                    if entry.selected != select {
+                        entry.selected = select;
+                        changed += 1;
+                    }
                 }
             }
             self.toast(format!("{} {changed} item(s)", if select { "Selected" } else { "Unselected" }));
-            return;
+            return !select || matched;
         }
         if tab.loc.fs_path().is_none() && !matches!(tab.loc, Location::Results { origin: None, .. }) {
             self.error("Content selection requires files accessible through the file system.");
-            return;
+            return false;
         }
         let loc = tab.loc.clone();
         let tab_id = tab.id;
         let loaded_at = tab.loaded_at;
-        let candidates: Vec<_> = tab.entries.iter().filter(|e| !e.is_parent && e.selected != select
+        let candidates: Vec<_> = tab.entries.iter().filter(|e| !e.is_parent
             && (!folders_only || e.is_dir) && (!e.is_dir || include_dirs && filter.requires_path())).cloned().collect();
+        self.selection_cancel = cancel.clone();
+        self.selection_result = None;
         let tx = self.bg_tx.clone();
         let ctx = self.ctx_clone();
         std::thread::spawn(move || {
@@ -5279,6 +5380,7 @@ impl App {
             let _ = tx.send(BgMsg::FilteredSelection { tab_id, loaded_at, request: cancel, rows, select, failures });
             ctx.request_repaint();
         });
+        true
     }
 
     fn page_step(&self) -> isize {
@@ -5291,6 +5393,41 @@ impl App {
     }
 
     // ---- dialogs that prepare operations ------------------------------------------------
+
+    fn transfer_options(&mut self, moving: bool, switches: crate::buttonbar::TransferSwitches) {
+        self.transfer_dialog(moving, false);
+        let Some(Dialog::Transfer { mut target, label, sources, src_dir, mut verify, mut extra, init, .. }) = self.dialog.take() else {
+            self.error("These transfer options require a supported file or folder selection.");
+            return;
+        };
+        if let Some(path) = switches.target {
+            target = vfs::expand_env(&path);
+            if !target.contains("://") {
+                target = target.replace('/', "\\");
+                if target.ends_with('\\') { target.push_str("*.*"); }
+            }
+        }
+        if let Some(filter) = switches.filter { extra.filter = filter; }
+        if let Some(relative) = switches.relative { extra.keep_relative = relative; }
+        if let Some(mode) = switches.background {
+            extra.enqueue = mode == 2;
+            extra.background = Some(mode != 0);
+        }
+        if let Some(enabled) = switches.verify {
+            if enabled && (!sources.iter().all(|source| matches!(source, Source::Fs(_)))
+                || !matches!(parse_target(&target, src_dir.as_deref(), sources.len()), Ok((Dest::Dir(_), _))))
+            {
+                self.error("Verification requires local file-system sources and destination.");
+                return;
+            }
+            verify = enabled;
+        }
+        if switches.go {
+            self.start_transfer(moving, sources, &target, src_dir, verify, extra);
+        } else {
+            self.dialog = Some(Dialog::Transfer { mv: moving, sources, label, target, src_dir, verify, extra, init });
+        }
+    }
 
     fn transfer_dialog(&mut self, mv: bool, same_dir: bool) {
         let side = self.active;
@@ -5409,7 +5546,10 @@ impl App {
                     self.transfer_queue.visible = true;
                     self.ctx_clone().request_repaint();
                 } else {
-                    self.start_job(request);
+                    let id = self.start_job(request);
+                    if let Some(background) = extra.background && let Some(job) = self.jobs.iter_mut().find(|job| job.id == id) {
+                        job.background = background;
+                    }
                 }
             }
             Err(e) => self.error(e),
@@ -6069,7 +6209,7 @@ impl App {
                 self.activate_folder_tab(side, index, true);
                 return;
             }
-            Duplicate | CopyToOther => {
+            Duplicate | CopyToOther | CopyToOtherBackground => {
                 let loading = tab.loading.as_ref() == Some(&tab.loc);
                 let copy = tab.duplicate();
                 let (dest, after) = if action == Duplicate {
@@ -6099,12 +6239,45 @@ impl App {
                 panel.tabs[index].locked_root = None;
                 return;
             }
-            LockWithNavigation => {
+            LockWithNavigation | ToggleLockWithNavigation | SetLock { .. } => {
                 let tab = &mut panel.tabs[index];
-                if tab.locked_root.is_none() {
+                let (locked, allow_navigation) = match action {
+                    ToggleLockWithNavigation => (tab.locked_root.is_none(), true),
+                    SetLock { locked, allow_navigation } => (locked, allow_navigation),
+                    _ => (true, true),
+                };
+                if locked {
                     tab.locked_name.get_or_insert_with(String::new);
-                    tab.locked_root = Some(tab.loc.clone());
+                    if allow_navigation {
+                        tab.locked_root.get_or_insert_with(|| tab.loc.clone());
+                    } else {
+                        tab.locked_root = None;
+                    }
+                } else {
+                    tab.locked_name = None;
+                    tab.locked_root = None;
                 }
+                return;
+            }
+            ReturnToLockedPath => {
+                if let Some(root) = tab.locked_root.clone() {
+                    panel.active = index;
+                    self.go(side, root, None);
+                }
+                return;
+            }
+            Move { right } => {
+                let sibling = if right { index + 1 } else { index.saturating_sub(1) };
+                if sibling < panel.tabs.len() && sibling != index {
+                    panel.tabs.swap(index, sibling);
+                    if panel.active == index { panel.active = sibling; }
+                    else if panel.active == sibling { panel.active = index; }
+                }
+                return;
+            }
+            ContextMenu => {
+                let position = self.panel_rects[side.index()].left_top() + egui::vec2(4.0, 32.0);
+                self.open_tab_menu(side, index, position);
                 return;
             }
             Close => {

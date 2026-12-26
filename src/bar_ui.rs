@@ -10,6 +10,7 @@ use crate::vfs::Location;
 use egui::{Color32, Pos2, Rect, RichText, Sense, Stroke, StrokeKind, Ui, pos2, vec2};
 use std::path::{Path, PathBuf};
 use std::collections::VecDeque;
+use std::sync::{Arc, atomic::{AtomicBool, Ordering}};
 use std::time::{Duration, Instant};
 
 /// Size of a button in the bar under the menu.
@@ -44,6 +45,7 @@ enum ChainWait {
     Timer { until: Instant, side: Side, tab: u64 },
     Listing { side: Side, tab: u64, generation: u64 },
     Connection { side: Side },
+    Selection { token: Arc<AtomicBool>, side: Side, tab: u64, loaded_at: Instant, generation: u64 },
 }
 
 impl App {
@@ -238,6 +240,16 @@ impl App {
                     if self.connecting.is_none() && (self.active != side || self.tab(side).loc.remote().is_none()) { return; }
                     self.connecting.is_some()
                 }
+                ChainWait::Selection { ref token, side, tab, loaded_at, generation } => {
+                    let current = self.tab(side);
+                    if self.active != side || current.id != tab || current.loaded_at != loaded_at
+                        || current.listing_generation != generation || !Arc::ptr_eq(token, &self.selection_cancel)
+                        || token.load(Ordering::Relaxed) || self.selection_result == Some(false)
+                    {
+                        return;
+                    }
+                    self.selection_result.is_none()
+                }
             };
             if pending {
                 self.button_chains.push(chain);
@@ -250,6 +262,7 @@ impl App {
             let generation = self.tab(side).listing_generation;
             let tab_id = self.tab(side).id;
             let connecting = self.connecting;
+            let selection = Arc::clone(&self.selection_cancel);
             match step {
                 Step::Wait(ms) if !chain.steps.is_empty() || !chain.other_path.is_empty() => {
                     let delay = Duration::from_millis(ms);
@@ -271,6 +284,11 @@ impl App {
                         let _ = std::fs::remove_file(list);
                     }
                 }
+                Step::Cmd(Cmd::SelectBySpec(spec)) => {
+                    if !self.select_by_filter(&spec, true, self.cfg.num_plus_selects_dirs) {
+                        return;
+                    }
+                }
                 Step::Cmd(cmd) => self.exec(ctx, cmd),
                 Step::Cd(path) => {
                     if !self.goto_typed_path(self.active, &path) { return; }
@@ -281,7 +299,12 @@ impl App {
             if chain.steps.is_empty() && chain.other_path.is_empty() { continue; }
             let active = self.active;
             let tab = self.tab(active);
-            if self.connecting.is_some() && self.connecting != connecting {
+            if !Arc::ptr_eq(&selection, &self.selection_cancel) && self.selection_result.is_none() {
+                chain.wait = Some(ChainWait::Selection {
+                    token: self.selection_cancel.clone(), side: active, tab: tab.id,
+                    loaded_at: tab.loaded_at, generation: tab.listing_generation,
+                });
+            } else if self.connecting.is_some() && self.connecting != connecting {
                 chain.wait = Some(ChainWait::Connection { side: active });
             } else if tab.loading.is_some() && (tab.id != tab_id || tab.listing_generation != generation) {
                 chain.wait = Some(ChainWait::Listing { side: active, tab: tab.id, generation: tab.listing_generation });
