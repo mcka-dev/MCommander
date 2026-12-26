@@ -5,6 +5,7 @@ pub mod admin_listing;
 pub(crate) mod drop_target;
 pub(crate) mod file_dialog;
 pub mod file_operation;
+pub(crate) mod ntfs_security;
 pub mod instance;
 pub(crate) mod lister_menu;
 mod menu_site;

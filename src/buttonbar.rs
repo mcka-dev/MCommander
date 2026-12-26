@@ -189,6 +189,7 @@ pub(crate) struct TransferSwitches {
     pub target: Option<String>,
     pub filter: Option<String>,
     pub verify: Option<bool>,
+    pub permissions: Option<bool>,
     pub relative: Option<bool>,
     pub background: Option<u8>,
     pub go: bool,
@@ -205,7 +206,7 @@ impl TransferSwitches {
             let (flag, tail) = input.split_at_checked(1)?;
             input = tail;
             let flag = flag.as_bytes()[0].to_ascii_uppercase();
-            let slot = b"TVWRBG".iter().position(|&known| known == flag)?;
+            let slot = b"TVWRBGP".iter().position(|&known| known == flag)?;
             if seen & (1 << slot) != 0 { return None; }
             seen |= 1 << slot;
             if matches!(flag, b'T' | b'W') {
@@ -234,6 +235,7 @@ impl TransferSwitches {
                 let enabled = matches!(digit, None | Some(b'1'));
                 match flag {
                     b'V' if enabled || digit == Some(b'0') => options.verify = Some(enabled),
+                    b'P' if enabled || digit == Some(b'0') => options.permissions = Some(enabled),
                     b'R' if enabled || digit == Some(b'0') => options.relative = Some(enabled),
                     b'G' if enabled || digit == Some(b'0') => options.go = enabled,
                     b'B' => options.background = Some(digit.filter(|n| (b'0'..=b'2').contains(n))? - b'0'),

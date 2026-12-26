@@ -17,7 +17,7 @@ pub(crate) struct Control {
 }
 
 impl Control {
-    fn set(&self, paused: bool, kibps: u64) {
+    pub(crate) fn set(&self, paused: bool, kibps: u64) {
         *self.limits.lock().unwrap() = Limits { paused, kibps };
         self.changed.notify_all();
     }

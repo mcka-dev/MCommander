@@ -19,6 +19,10 @@ pub(crate) fn move_new(source: &Path, target: &Path) -> io::Result<()> {
 
 /// Keep the old contents in place until the rename. Restore read-only if it fails.
 pub(crate) fn replace(source: &Path, target: &Path) -> io::Result<()> {
+    replace_with(target, || fs::rename(source, target))
+}
+
+pub(crate) fn replace_with(target: &Path, rename: impl FnOnce() -> io::Result<()>) -> io::Result<()> {
     let restore = match fs::symlink_metadata(target) {
         Ok(meta) if meta.is_dir() => return Err(io::ErrorKind::IsADirectory.into()),
         Ok(meta) if !is_reparse(&meta) && meta.permissions().readonly() => {
@@ -32,7 +36,7 @@ pub(crate) fn replace(source: &Path, target: &Path) -> io::Result<()> {
         Err(e) if e.kind() == io::ErrorKind::NotFound => None,
         Err(e) => return Err(e),
     };
-    let result = fs::rename(source, target);
+    let result = rename();
     if let (Err(error), Some(original)) = (&result, restore) {
         fs::set_permissions(target, original).map_err(|restore| {
             io::Error::other(format!(

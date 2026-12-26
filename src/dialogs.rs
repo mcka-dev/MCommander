@@ -143,6 +143,7 @@ pub(crate) struct TransferOptions {
     pub filter: String,
     pub branch_base: Option<PathBuf>,
     pub keep_relative: bool,
+    pub copy_ntfs_permissions: bool,
     pub enqueue: bool,
     pub background: Option<bool>,
 }
@@ -1364,6 +1365,10 @@ pub fn draw(app: &mut App, ctx: &Context) {
                 ui.label(RichText::new("Wildcards rename on the fly: *.bak, new_*.*, h?.txt").weak().small());
                 if sources.iter().all(|s| matches!(s, Source::Fs(_))) {
                     ui.checkbox(verify, "Verify after copying");
+                    if !*mv {
+                        ui.checkbox(&mut extra.copy_ntfs_permissions, "Copy NTFS permissions")
+                            .on_hover_text("Keep the source owner and access rules. Inherited rules become explicit on the copy.");
+                    }
                 }
                 egui::CollapsingHeader::new("Filter options").show(ui, |ui| {
                         let label = ui.label("Only files of this type");

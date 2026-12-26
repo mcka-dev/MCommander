@@ -5642,16 +5642,20 @@ mod tests {
         std::fs::write(root.join("skip.bin"), b"skip").unwrap();
         let (mut app, ctx) = test_app(&root, ViewMode::Brief);
         app.exec(&ctx, Cmd::SelectAll);
-        app.run_command_line("cm_ClearAll, 905 /V1P1G", false);
+        app.run_command_line("cm_ClearAll, 905 /V1Q1G", false);
         assert!(app.atab().entries.iter().any(|entry| entry.selected));
         assert!(app.jobs.is_empty());
         app.dialog = None;
-        app.run_command_line(&format!(r#"905 /V1B1T="{}\"W="*.txt"G"#, target.display()), false);
+        let source_file = root.join("отчет.txt");
+        let _ = crate::win::ntfs_security::test_dacl(&source_file, "D:P(A;;FA;;;OW)(A;;FR;;;BU)").unwrap();
+        let original_acl = crate::win::ntfs_security::test_sddl(&source_file).unwrap();
+        app.run_command_line(&format!(r#"905 /V1P1B1T="{}\"W="*.txt"G"#, target.display()), false);
         assert!(app.dialog.is_none());
         assert!(app.jobs[0].background);
         wait_for_job(&app.jobs[0], |progress| progress.finished);
         assert!(app.jobs[0].progress().errors.is_empty());
         assert_eq!(std::fs::read(target.join("отчет.txt")).unwrap(), b"report");
+        assert_eq!(crate::win::ntfs_security::test_sddl(&target.join("отчет.txt")).unwrap(), original_acl);
         assert!(!target.join("skip.bin").exists());
         assert!(root.join("отчет.txt").is_file());
     }
@@ -5775,6 +5779,9 @@ mod tests {
         draw_frame(&mut app, &ctx, dialog_key(Key::Tab));
         let focused = ctx.memory(|m| m.focused()).and_then(|id| ctx.read_response(id)).unwrap();
         assert!(focused.rect.contains(dialog_label(&frame, "Verify after copying")));
+        draw_frame(&mut app, &ctx, dialog_key(Key::Tab));
+        let focused = ctx.memory(|m| m.focused()).and_then(|id| ctx.read_response(id)).unwrap();
+        assert!(focused.rect.contains(dialog_label(&frame, "Copy NTFS permissions")));
         for _ in 0..3 {
             draw_frame(&mut app, &ctx, dialog_key(Key::Tab));
             if ctx.memory(|m| m.focused()).and_then(|id| ctx.read_response(id)).is_some_and(|r| r.rect.contains(cancel)) {

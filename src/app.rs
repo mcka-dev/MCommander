@@ -5434,6 +5434,13 @@ impl App {
         }
         if let Some(filter) = switches.filter { extra.filter = filter; }
         if let Some(relative) = switches.relative { extra.keep_relative = relative; }
+        if let Some(permissions) = switches.permissions {
+            if permissions && (moving || !sources.iter().all(|source| matches!(source, Source::Fs(_)))) {
+                self.error("Copying NTFS permissions requires file-system sources in a copy operation.");
+                return;
+            }
+            extra.copy_ntfs_permissions = permissions;
+        }
         if let Some(mode) = switches.background {
             extra.enqueue = mode == 2;
             extra.background = Some(mode != 0);
@@ -5536,6 +5543,10 @@ impl App {
             Ok((dest, mask)) => {
                 let all_local = sources.iter().all(|source| matches!(source, Source::Fs(_)));
                 let all_remote = sources.iter().all(|source| matches!(source, Source::Remote { .. }));
+                if extra.copy_ntfs_permissions && (mv || !all_local || !matches!(dest, Dest::Dir(_))) {
+                    self.error("Copying NTFS permissions requires a file-system source and destination.");
+                    return;
+                }
                 let ignored = !self.ignored.is_empty() && ((matches!(dest, Dest::Dir(_)) && (all_local || all_remote))
                     || matches!(dest, Dest::Remote { .. }) && (all_local || all_remote)
                     || matches!(dest, Dest::Archive { .. }) && all_local);
@@ -5547,17 +5558,20 @@ impl App {
                     let preset = extra.filter.trim().strip_prefix('>').and_then(|name| {
                         self.cfg.search_presets.iter().find(|p| p.name.eq_ignore_ascii_case(name.trim())).cloned()
                     });
-                    OpKind::FilteredTransfer {
-                        moving: mv,
-                        verify,
-                        rules: Box::new(crate::ops::TransferRules {
+                    let rules = Box::new(crate::ops::TransferRules {
                             spec: extra.filter,
                             preset,
                             plugins: self.cfg.plugins.clone(),
                             relative_to: extra.branch_base.filter(|_| extra.keep_relative),
                             ignored: self.ignored.clone(),
-                        }),
+                    });
+                    if extra.copy_ntfs_permissions {
+                        OpKind::CopyWithPermissions { verify, rules: Some(rules) }
+                    } else {
+                        OpKind::FilteredTransfer { moving: mv, verify, rules }
                     }
+                } else if extra.copy_ntfs_permissions {
+                    OpKind::CopyWithPermissions { verify, rules: None }
                 } else if verify {
                     OpKind::VerifiedTransfer { moving: mv }
                 } else if mv {

@@ -5,6 +5,7 @@
 //! from FTP/SFTP servers live in [`remote`].
 
 pub(crate) mod extraction;
+mod ntfs;
 mod remote;
 
 use crate::archive::{self, AddItem, ArchiveIndex};
@@ -48,6 +49,7 @@ pub enum OpKind {
     CreateDirs(Vec<PathBuf>),
     Rename(PathBuf, PathBuf),
     Copy,
+    CopyWithPermissions { verify: bool, rules: Option<Box<TransferRules>> },
     /// Clipboard copies into the source directory get an unused sibling name.
     Paste,
     /// Copy, overwriting existing targets without asking (temporary copies
@@ -176,7 +178,7 @@ impl Job {
         let title = match &request.kind {
             OpKind::CreateDir(_) | OpKind::CreateDirs(_) => "Creating folder",
             OpKind::Rename(..) => "Renaming",
-            OpKind::Copy | OpKind::Paste | OpKind::CopyReplace | OpKind::VerifiedTransfer { moving: false }
+            OpKind::Copy | OpKind::CopyWithPermissions { .. } | OpKind::Paste | OpKind::CopyReplace | OpKind::VerifiedTransfer { moving: false }
                 | OpKind::FilteredTransfer { moving: false, .. } => "Copying",
             OpKind::Move | OpKind::VerifiedTransfer { moving: true } | OpKind::FilteredTransfer { moving: true, .. } => "Moving",
             OpKind::Delete { .. } => "Deleting",
@@ -217,7 +219,10 @@ impl Job {
             sh: shared.clone(),
             ctx,
             overwrite_all: matches!(request.kind, OpKind::CopyReplace | OpKind::Unpack { overwrite: true, .. }),
-            verify: matches!(request.kind, OpKind::VerifiedTransfer { .. } | OpKind::FilteredTransfer { verify: true, .. }),
+            verify: matches!(request.kind, OpKind::VerifiedTransfer { .. } | OpKind::FilteredTransfer { verify: true, .. }
+                | OpKind::CopyWithPermissions { verify: true, .. }),
+            copy_permissions: matches!(request.kind, OpKind::CopyWithPermissions { .. }),
+            copy_audit: false,
             skip_all: false,
             older_all: false,
             equal_dates: false,
@@ -348,6 +353,8 @@ struct Worker {
     ctx: egui::Context,
     overwrite_all: bool,
     verify: bool,
+    copy_permissions: bool,
+    copy_audit: bool,
     skip_all: bool,
     older_all: bool,
     equal_dates: bool,
@@ -410,6 +417,7 @@ impl Worker {
             OpKind::Rename(from, to) => self.retry_denied(crate::safe_output::move_new(from, to), Action::Move(from, to)),
             OpKind::Copy | OpKind::Paste | OpKind::CopyReplace | OpKind::Move => self.run_transfer(&req, req.kind == OpKind::Move),
             OpKind::VerifiedTransfer { moving } => self.run_transfer(&req, *moving),
+            OpKind::CopyWithPermissions { rules, .. } => self.run_secure_transfer(&req, rules.as_deref()),
             OpKind::FilteredTransfer { moving, rules, .. } => self.run_filtered_transfer(&req, *moving, rules),
             OpKind::Delete { recycle } => self.run_delete(&req.sources, *recycle),
             OpKind::Pack { archive, move_files, settings } => self.run_pack(&req.sources, archive, *move_files, settings),
@@ -791,6 +799,9 @@ impl Worker {
             p.files_total = planned.len() as u64;
             p.bytes_total = bytes;
         });
+        if self.copy_permissions {
+            return self.copy_secure_selection(dest, planned, directories);
+        }
         for (_, relative, _, create_empty) in &directories {
             if !create_empty { continue; }
             if self.cancelled() { return Err(CANCELLED.into()); }
@@ -979,6 +990,9 @@ impl Worker {
 
     /// Copies a file or directory tree. Returns false if anything was skipped.
     fn copy_item(&mut self, src: &Path, target: &Path) -> R<bool> {
+        if self.copy_permissions {
+            return self.copy_secure_item(src, target, None);
+        }
         self.hold_transfer(0);
         if self.cancelled() { return Err(CANCELLED.into()); }
         let meta = std::fs::symlink_metadata(src).map_err(|e| format!("{}: {e}", src.display()))?;
@@ -1126,12 +1140,6 @@ impl Worker {
             return Ok(false);
         }
         let base = self.sh.progress.lock().unwrap().bytes_done;
-        self.update(|p| {
-            p.current = src.to_string_lossy().into_owned();
-            p.target = target.to_string_lossy().into_owned();
-            p.cur_done = 0;
-            p.cur_total = size;
-        });
         let destination_missing = matches!(target.symlink_metadata(), Err(e) if e.kind() == std::io::ErrorKind::NotFound);
         let cancel = self.sh.cancel.flag();
         let original_stamp = if move_source && matches!(publish, Publication::KeepPrevious(_)) {
@@ -1142,19 +1150,7 @@ impl Worker {
         let source_is_current = || original_stamp.is_none_or(|stamp| src.symlink_metadata().is_ok_and(|info| file_stamp(&info) == stamp));
         let explicit_publication = !matches!(publish, Publication::Replace);
         let result = prepare_copy_to(target, cancel, publish, |temp| {
-            let mut last = 0u64;
-            let unbuffered = self.copy_policy.unbuffered_large_copy && size >= 64 * 1024 * 1024;
-            copy_file_with_progress(src, temp, cancel, unbuffered, |done| {
-                self.update(|p| {
-                    p.cur_done = done;
-                    p.bytes_done = base + done;
-                });
-                self.hold_transfer(done.saturating_sub(last));
-                last = done;
-            })?;
-            if self.verify {
-                verify_copy(src, temp, cancel)?;
-            }
+            self.copy_data(src, temp, target, size, base)?;
             if !source_is_current() {
                 return Err(std::io::Error::other("Source changed during copy"));
             }
@@ -1190,6 +1186,28 @@ impl Worker {
             }
         });
         Ok(ok)
+    }
+
+    fn copy_data(&self, src: &Path, staged: &Path, target: &Path, size: u64, base: u64) -> std::io::Result<()> {
+        self.update(|p| {
+            p.current = src.to_string_lossy().into_owned();
+            p.target = target.to_string_lossy().into_owned();
+            p.cur_done = 0;
+            p.cur_total = size;
+        });
+        let cancel = self.sh.cancel.flag();
+        let mut last = 0u64;
+        let unbuffered = self.copy_policy.unbuffered_large_copy && size >= 64 * 1024 * 1024;
+        copy_file_with_progress(src, staged, cancel, unbuffered, self.copy_permissions, |done| {
+            self.update(|p| {
+                p.cur_done = done;
+                p.bytes_done = base + done;
+            });
+            self.hold_transfer(done.saturating_sub(last));
+            last = done;
+        })?;
+        if self.verify { verify_copy(src, staged, cancel)?; }
+        Ok(())
     }
 
     fn move_item(&mut self, src: &Path, target: &Path) -> R<bool> {
@@ -2223,7 +2241,7 @@ fn auto_rename_inner(name: &str, existing: &HashSet<&str>) -> String {
 
 #[cfg(test)]
 fn copy_staged(src: &Path, dst: &Path, cancel: &AtomicBool, progress: impl FnMut(u64)) -> std::io::Result<()> {
-    prepare_copy(dst, cancel, |temp| copy_file_with_progress(src, temp, cancel, false, progress))
+    prepare_copy(dst, cancel, |temp| copy_file_with_progress(src, temp, cancel, false, false, progress))
 }
 
 fn verify_copy(source: &Path, staged: &Path, cancel: &AtomicBool) -> std::io::Result<()> {
@@ -2246,24 +2264,7 @@ fn prepare_copy_to(dst: &Path, cancel: &AtomicBool, publish: Publication, copy: 
         if cancel.load(Ordering::Relaxed) {
             return Err(std::io::ErrorKind::Interrupted.into());
         }
-        match publish {
-            Publication::Replace => crate::safe_output::replace(&temp, dst),
-            Publication::New => crate::safe_output::move_new(&temp, dst),
-            Publication::KeepPrevious(previous) => {
-                let current = dst.symlink_metadata()?;
-                if file_stamp(&current) != previous.previous {
-                    return Err(std::io::Error::other("The destination changed after the conflict was resolved"));
-                }
-                crate::safe_output::move_new(dst, &previous.backup)?;
-                if let Err(error) = crate::safe_output::move_new(&temp, dst) {
-                    if let Err(restore) = crate::safe_output::move_new(&previous.backup, dst) {
-                        return Err(std::io::Error::other(format!("{error}. Previous file remains at {} ({restore})", previous.backup.display())));
-                    }
-                    return Err(error);
-                }
-                Ok(())
-            }
-        }
+        publish_copy(dst, publish, |replace| if replace { std::fs::rename(&temp, dst) } else { crate::safe_output::move_new(&temp, dst) })
     });
     if result.is_err() {
         clear_readonly(&temp);
@@ -2271,11 +2272,32 @@ fn prepare_copy_to(dst: &Path, cancel: &AtomicBool, publish: Publication, copy: 
     result
 }
 
+fn publish_copy(dst: &Path, publish: Publication, rename: impl FnOnce(bool) -> std::io::Result<()>) -> std::io::Result<()> {
+    match publish {
+            Publication::Replace => crate::safe_output::replace_with(dst, || rename(true)),
+            Publication::New => rename(false),
+            Publication::KeepPrevious(previous) => {
+                let current = dst.symlink_metadata()?;
+                if file_stamp(&current) != previous.previous {
+                    return Err(std::io::Error::other("The destination changed after the conflict was resolved"));
+                }
+                crate::safe_output::move_new(dst, &previous.backup)?;
+                if let Err(error) = rename(false) {
+                    if let Err(restore) = crate::safe_output::move_new(&previous.backup, dst) {
+                        return Err(std::io::Error::other(format!("{error}. Previous file remains at {} ({restore})", previous.backup.display())));
+                    }
+                    return Err(error);
+                }
+                Ok(())
+            }
+    }
+}
+
 /// CopyFileExW with a progress callback and cancellation.
-fn copy_file_with_progress(src: &Path, dst: &Path, cancel: &AtomicBool, unbuffered: bool, mut progress: impl FnMut(u64)) -> std::io::Result<()> {
+fn copy_file_with_progress(src: &Path, dst: &Path, cancel: &AtomicBool, unbuffered: bool, copying_permissions: bool, mut progress: impl FnMut(u64)) -> std::io::Result<()> {
     use windows::Win32::Foundation::HANDLE;
     use windows::Win32::Storage::FileSystem::{
-        COPY_FILE_ALLOW_DECRYPTED_DESTINATION, COPY_FILE_NO_BUFFERING, COPYPROGRESSROUTINE_PROGRESS, CopyFileExW, LPPROGRESS_ROUTINE_CALLBACK_REASON,
+        COPY_FILE_ALLOW_DECRYPTED_DESTINATION, COPY_FILE_FAIL_IF_EXISTS, COPY_FILE_NO_BUFFERING, COPYPROGRESSROUTINE_PROGRESS, CopyFileExW, LPPROGRESS_ROUTINE_CALLBACK_REASON,
         PROGRESS_CANCEL, PROGRESS_CONTINUE,
     };
     struct Ctx<'a> {
@@ -2300,6 +2322,7 @@ fn copy_file_with_progress(src: &Path, dst: &Path, cancel: &AtomicBool, unbuffer
     let s = crate::win::wide_path(src);
     let d = crate::win::wide_path(dst);
     let mut ctx = Ctx { progress: &mut progress, cancel };
+    let flags = if copying_permissions { COPY_FILE_FAIL_IF_EXISTS } else { COPY_FILE_ALLOW_DECRYPTED_DESTINATION };
     unsafe {
         CopyFileExW(
             windows::core::PCWSTR(s.as_ptr()),
@@ -2307,7 +2330,7 @@ fn copy_file_with_progress(src: &Path, dst: &Path, cancel: &AtomicBool, unbuffer
             Some(cb),
             Some(&mut ctx as *mut Ctx as *const core::ffi::c_void),
             None,
-            COPY_FILE_ALLOW_DECRYPTED_DESTINATION | if unbuffered { COPY_FILE_NO_BUFFERING } else { Default::default() },
+            flags | if unbuffered { COPY_FILE_NO_BUFFERING } else { Default::default() },
         )
     }
     .map_err(|e| std::io::Error::from_raw_os_error((e.code().0 & 0xFFFF) as i32))
