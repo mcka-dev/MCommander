@@ -373,15 +373,26 @@ impl RemoteFs for FtpFs {
     }
 
     fn download_from(&mut self, path: &str, offset: u64, out: &mut dyn Write, progress: Progress) -> io::Result<()> {
+        let source_rejection_kind = |error: &FtpError| match error {
+            FtpError::UnexpectedResponse(reply) => match reply.status.code() {
+                450 => Some(io::ErrorKind::PermissionDenied),
+                550 => Some(io::ErrorKind::NotFound),
+                _ => None,
+            },
+            _ => None,
+        };
         let path = self.native(path);
         let timeout = self.timeout;
         let ascii = self.ascii;
-        self.run(async |ftp| {
+        let mut source_rejection = None;
+        let result = self.run(async |ftp| {
             if offset != 0 {
                 let offset = usize::try_from(offset).map_err(|error| FtpError::ConnectionError(io::Error::other(error)))?;
                 ftp_wait(timeout, ftp.resume_transfer(offset)).await?;
             }
-            let mut stream = ftp_wait(timeout, ftp.retr_as_stream(path)).await?;
+            let mut stream = ftp_wait(timeout, ftp.retr_as_stream(path)).await.inspect_err(|error| {
+                source_rejection = source_rejection_kind(error);
+            })?;
             let mut buf = vec![0; 256 * 1024];
             let mut done = 0;
             let mut text = AsciiLines::default();
@@ -400,8 +411,16 @@ impl RemoteFs for FtpFs {
             if ascii {
                 out.write_all(text.convert(&[], false)).map_err(FtpError::ConnectionError)?;
             }
-            ftp_wait(timeout, stream.finish()).await
-        }).map_err(io_err)
+            let result = ftp_wait(timeout, stream.finish()).await;
+            if done == 0 && let Err(error) = &result {
+                source_rejection = source_rejection_kind(error);
+            }
+            result
+        });
+        result.map_err(|error| match source_rejection {
+            Some(kind) => super::source_open_error(io::Error::new(kind, describe(&error))),
+            None => io_err(error),
+        })
     }
 
     fn upload(&mut self, path: &str, input: &mut dyn Read, progress: Progress) -> io::Result<()> {

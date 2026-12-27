@@ -132,8 +132,8 @@ fn destination(sess: &mut JobSession, parent: &str, name: &str, source: &str) ->
 
 /// Do not repeat a rename after a lost reply. Restore the backup only when
 /// the destination is known to be vacant, and report any recovery location.
-fn publish_remote(
-    sess: &mut JobSession, stage: &RemoteStage, source: &str, parent: &str, name: &str, approved: Option<&RemoteEntry>,
+fn publish_remote_with_previous(
+    sess: &mut JobSession, stage: &RemoteStage, source: &str, parent: &str, name: &str, approved: Option<&RemoteEntry>, keep_as: Option<&str>,
 ) -> std::io::Result<Option<String>> {
     let target = remote::join(parent, name);
     let old = destination(sess, parent, name, source)?;
@@ -155,8 +155,18 @@ fn publish_remote(
         }
         return Err(error);
     }
-    Ok((old.is_some() && sess.call_once(|fs| fs.remove_file(&stage.backup)).is_err())
-        .then(|| format!("Transfer completed. Check for the previous file at {}", stage.backup)))
+    if old.is_none() { return Ok(None); }
+    let cleanup = if let Some(keep_as) = keep_as {
+        destination(sess, parent, keep_as, &stage.backup).and_then(|existing| {
+            if existing.is_some() {
+                return Err(std::io::ErrorKind::AlreadyExists.into());
+            }
+            sess.call_once(|fs| fs.rename(&stage.backup, &remote::join(parent, keep_as)))
+        })
+    } else {
+        sess.call_once(|fs| fs.remove_file(&stage.backup))
+    };
+    Ok(cleanup.is_err().then(|| format!("Transfer completed. Check for the previous file at {}", stage.backup)))
 }
 
 fn recover_remote(
@@ -229,7 +239,9 @@ impl Worker {
     /// Walks remote sources. With `follow_links`, links to directories are
     /// entered (downloads); without, a link is an item of its own (deletes
     /// must remove the link, never what it points to).
-    fn plan_remote(&mut self, sess: &mut JobSession, sources: &[Source], mask: &str, follow_links: bool) -> R<Vec<Item>> {
+    fn plan_remote(&mut self, sess: &mut JobSession, sources: &[Source], mask: &str, follow_links: bool,
+        failed: &mut HashSet<usize>,
+    ) -> R<Vec<Item>> {
         let mut plan = Vec::new();
         for (top, (_, path, is_dir, is_link, size, modified)) in remote_sources(sources).into_iter().enumerate() {
             let name = remote::split(path).map(|(_, n)| n).unwrap_or_default();
@@ -252,13 +264,20 @@ impl Worker {
                     first = false;
                     continue;
                 }
-                let listed = if depth < MAX_DEPTH { sess.call(|fs| fs.list(&src)) } else { Ok(Vec::new()) };
+                let listed = if depth < MAX_DEPTH { sess.call(|fs| fs.list(&src)) }
+                    else { Err(io::Error::other("The remote folder tree is too deep.")) };
                 let mut children = match listed {
                     Ok(list) => list,
-                    // A link we guessed to be a directory may point to a file.
-                    Err(_) if first && !follow_links => Vec::new(),
                     Err(e) => {
-                        self.error(format!("{src}: {e}"));
+                        if self.cancelled() { return Err(CANCELLED.into()); }
+                        if self.copy_policy.transfer.skip_unreadable
+                            && matches!(e.kind(), io::ErrorKind::PermissionDenied | io::ErrorKind::NotFound)
+                        {
+                            self.update(|p| p.transfer_skipped = true);
+                        } else {
+                            self.error(format!("{src}: {e}"));
+                        }
+                        failed.insert(top);
                         first = false;
                         continue;
                     }
@@ -431,13 +450,21 @@ impl Worker {
                 continue;
             }
             if !item.is_dir && filter.entries.reads_contents() {
-                use std::io::Seek;
-                let mut data = sess.call(|fs| {
+                let data = sess.call(|fs| {
                     let mut file = tempfile::tempfile()?;
                     fs.download(&item.src, &mut file, &mut |_| !self.cancelled())?;
                     file.rewind()?;
                     Ok(file)
-                }).map_err(|error| error.to_string())?;
+                });
+                let mut data = match data {
+                    Ok(file) => file,
+                    Err(_) if self.cancelled() => return Err(CANCELLED.into()),
+                    Err(error) if self.copy_policy.transfer.skip_unreadable && remote::source_cannot_be_opened(&error) => {
+                        self.skip_unreadable_source(item.size);
+                        continue;
+                    }
+                    Err(error) => return Err(format!("{}: {error}", item.src)),
+                };
                 if !filter.entries.matches_reader(&mut data, self.sh.cancel.flag()).map_err(|error| error.to_string())? {
                     continue;
                 }
@@ -478,13 +505,13 @@ impl Worker {
         let Some((conn, ..)) = remote_sources(sources).first().copied() else { return Ok(()) };
         let conn = conn.clone();
         let mut sess = self.open_download_session(&conn)?;
-        let mut plan = self.plan_remote(&mut sess, sources, mask, filtered.is_none())?;
+        let mut failed = HashSet::new();
+        let mut plan = self.plan_remote(&mut sess, sources, mask, filtered.is_none(), &mut failed)?;
         if let Some(filter) = filtered {
             plan = self.filter_remote_plan(&mut sess, &conn, plan, sources, &Dest::Dir(dir.to_owned()), filter)?;
         }
         self.add_totals(&plan);
         std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
-        let mut failed = HashSet::new();
         for item in &plan {
             if self.cancelled() {
                 return Err(CANCELLED.into());
@@ -532,15 +559,27 @@ impl Worker {
             can_resume && info.is_file() && !crate::safe_output::is_reparse(info) && info.len() > 0 && info.len() < item.size
         });
         let mut resume = None;
-        let resolution = if let Some(partial) = partial {
+        let resolution = if let Some(partial) = partial.filter(|_| matches!(self.overwrite_mode, OverwriteMode::Ask | OverwriteMode::KeepQueueChoice)) {
             let conflict = Conflict {
                 target: target.to_string_lossy().into_owned(), src_size: item.size, src_time: item.modified,
                 dst_size: partial.len(), dst_time: partial.modified().ok(), local_files: None,
                 allow_append: false, allow_rename_existing: false, allow_resume: true,
             };
-            match self.ask_conflict(conflict) {
-                Choice::Resume => { resume = Some(partial); Resolution::Write }
-                Choice::Write => Resolution::Write,
+            let choice = self.ask_conflict(conflict);
+            if matches!(choice, Choice::Write | Choice::Resume)
+                && let Some(rejected) = self.reject_local_replacement(&target, &partial)
+            {
+                if rejected == Resolution::Cancel { return Err(CANCELLED.into()); }
+                self.skip_file(item.size);
+                return Ok(false);
+            }
+            match choice {
+                Choice::Resume => {
+                    let stamp = file_stamp(&partial);
+                    resume = Some(partial);
+                    Resolution::Write(Some(stamp))
+                }
+                Choice::Write => Resolution::Write(Some(file_stamp(&partial))),
                 Choice::Rename => Resolution::RenameTo(unique_name(&target)),
                 Choice::RenameCopied(name) => self.conflict_name(&target, &name).map_or(Resolution::Skip, Resolution::RenameTo),
                 Choice::Skip | Choice::Append | Choice::Displace(_) => Resolution::Skip,
@@ -549,15 +588,16 @@ impl Worker {
         } else {
             self.resolve(&target, item.size, item.modified)
         };
-        match resolution {
-            Resolution::Write => {}
+        let publication = match resolution {
+            Resolution::Write(expected) => Publication::for_destination(expected),
             Resolution::Skip => {
                 self.skip_file(item.size);
                 return Ok(false);
             }
-            Resolution::RenameTo(p) => target = p,
-            Resolution::Cancel | Resolution::Append | Resolution::Displace(_) => return Err(CANCELLED.into()),
-        }
+            Resolution::RenameTo(p) => { target = p; Publication::New }
+            Resolution::Displace(previous) => Publication::KeepPrevious(previous),
+            Resolution::Cancel | Resolution::Append => return Err(CANCELLED.into()),
+        };
         let parent = target.parent().unwrap_or_else(|| Path::new("."));
         let base = self.start_file(&format!("{}{}", conn.url_prefix(), item.src), &target.to_string_lossy(), item.size);
         let mut progress = self.file_progress(base);
@@ -591,7 +631,8 @@ impl Worker {
             file.as_file().sync_all()?;
             let (handle, temp) = file.into_parts();
             drop(handle);
-            crate::safe_output::replace(&temp, &target)?;
+            publish_copy(&target, publication, |replace| if replace { std::fs::rename(&temp, &target) }
+                else { crate::safe_output::move_new(&temp, &target) })?;
             Ok(())
         });
         match result {
@@ -601,6 +642,10 @@ impl Worker {
             }
             Err(_) if self.cancelled() => {
                 Err(CANCELLED.into())
+            }
+            Err(error) if self.copy_policy.transfer.skip_unreadable && remote::source_cannot_be_opened(&error) => {
+                self.skip_unreadable_source(item.size);
+                Ok(false)
             }
             Err(e) => {
                 self.error(format!("{}: {e}", item.src));
@@ -742,7 +787,12 @@ impl Worker {
         self.add_totals(&plan);
         let mut sess = self.open_session(conn)?;
         let mut cache = HashMap::new();
-        self.ensure_remote_dir(&mut sess, &mut cache, dir)?;
+        if self.copy_policy.transfer.selected_target_folders {
+            let rows = sess.call(|fs| fs.list(dir)).map_err(|error| format!("{dir}: {error}"))?;
+            cache.insert(dir.to_owned(), rows.into_iter().map(|row| (row.name.clone(), row)).collect());
+        } else {
+            self.ensure_remote_dir(&mut sess, &mut cache, dir)?;
+        }
         let mut failed = HashSet::new();
         for item in &plan {
             if self.cancelled() {
@@ -880,6 +930,7 @@ impl Worker {
         };
         let mut approved = None;
         let mut resume = None;
+        let mut keep_as = None;
         if let Some(e) = existing {
             let shown = format!("{}{}", conn.url_prefix(), remote::join(parent, &name));
             if e.is_dir {
@@ -890,7 +941,7 @@ impl Worker {
             let can_resume = !ascii && !e.is_link && e.size > 0 && e.size < item.size;
             match self.ask_conflict(Conflict {
                 target: shown, src_size: item.size, src_time: item.modified, dst_size: e.size, dst_time: e.modified,
-                local_files: None, allow_append: false, allow_rename_existing: false, allow_resume: can_resume,
+                local_files: None, allow_append: false, allow_rename_existing: !e.is_link, allow_resume: can_resume,
             }) {
                 Choice::Resume if can_resume => resume = Some(e),
                 Choice::Write => approved = Some(e),
@@ -902,15 +953,22 @@ impl Worker {
                     let names = Self::listing(sess, cache, parent);
                     name = unique_remote_name(&name, |n| names.contains_key(n));
                 }
-                Choice::Cancel | Choice::RenameCopied(_) | Choice::Displace(_) | Choice::Append | Choice::Resume => return Err(CANCELLED.into()),
+                Choice::Displace(None) => {
+                    let names = Self::listing(sess, cache, parent);
+                    keep_as = Some(unique_remote_name(&name, |candidate| names.keys().any(|name| name.eq_ignore_ascii_case(candidate))));
+                    approved = Some(e);
+                }
+                Choice::Cancel | Choice::RenameCopied(_) | Choice::Displace(Some(_)) | Choice::Append | Choice::Resume => return Err(CANCELLED.into()),
             }
         }
         let target = remote::join(parent, &name);
         let base = self.start_file(&item.src, &format!("{}{target}", conn.url_prefix()), item.size);
-        let mut file = match std::fs::File::open(&item.src) {
-            Ok(f) => f,
-            Err(e) => {
-                self.error(format!("{}: {e}", item.src));
+        let mut file = match self.source_read(Path::new(&item.src), item.size, std::fs::File::open(&item.src)) {
+            Ok(Some(file)) => file,
+            Ok(None) => return Ok(false),
+            Err(error) if error == CANCELLED => return Err(error),
+            Err(error) => {
+                self.error(error);
                 self.skip_file(item.size);
                 return Ok(false);
             }
@@ -939,20 +997,21 @@ impl Worker {
                 if self.cancelled() {
                     return Err(std::io::ErrorKind::Interrupted.into());
                 }
-                publish_remote(sess, &stage, &stage.data, parent, &name, approved.as_ref())
+                publish_remote_with_previous(sess, &stage, &stage.data, parent, &name, approved.as_ref(), keep_as.as_deref())
             });
             stage.cleanup(sess);
             result
         })();
         match result {
             Ok(warning) => {
+                let complete = warning.is_none() || keep_as.is_none();
                 if let Some(warning) = warning {
                     self.error(warning);
                 }
                 let entry = RemoteEntry { name: name.clone(), is_dir: false, is_link: false, size: item.size, modified: item.modified, mode: None };
                 Self::listing(sess, cache, parent).insert(name, entry);
                 self.finish_file(base, item.size);
-                Ok(true)
+                Ok(complete)
             }
             Err(e) => {
                 cache.remove(parent);
@@ -1001,12 +1060,17 @@ impl Worker {
             };
             let mut approved = None;
             let mut new_name = new_name;
+            let mut keep_as = None;
             if let Some(e) = existing {
                 if e.is_dir || is_dir {
                     self.error(format!("{target}: already exists"));
                     continue;
                 }
-                match self.ask(&format!("{}{target}", conn.url_prefix()), size, modified, e.size, e.modified) {
+                match self.ask_conflict(Conflict {
+                    target: format!("{}{target}", conn.url_prefix()), src_size: size, src_time: modified,
+                    dst_size: e.size, dst_time: e.modified, local_files: None, allow_append: false,
+                    allow_rename_existing: !e.is_link, allow_resume: false,
+                }) {
                     Choice::Write => approved = Some(e),
                     Choice::Skip => {
                         self.update(|p| p.files_done += 1);
@@ -1016,7 +1080,12 @@ impl Worker {
                         let names = Self::listing(&mut sess, &mut cache, dir);
                         new_name = unique_remote_name(&new_name, |n| names.contains_key(n));
                     }
-                    Choice::Cancel | Choice::RenameCopied(_) | Choice::Displace(_) | Choice::Append | Choice::Resume => return Err(CANCELLED.into()),
+                    Choice::Displace(None) => {
+                        let names = Self::listing(&mut sess, &mut cache, dir);
+                        keep_as = Some(unique_remote_name(&new_name, |candidate| names.keys().any(|name| name.eq_ignore_ascii_case(candidate))));
+                        approved = Some(e);
+                    }
+                    Choice::Cancel | Choice::RenameCopied(_) | Choice::Displace(Some(_)) | Choice::Append | Choice::Resume => return Err(CANCELLED.into()),
                 }
             }
             if self.cancelled() {
@@ -1024,7 +1093,7 @@ impl Worker {
             }
             let result = if let Some(approved) = &approved {
                 RemoteStage::create(&mut sess, dir).and_then(|stage| {
-                    let result = publish_remote(&mut sess, &stage, path, dir, &new_name, Some(approved));
+                    let result = publish_remote_with_previous(&mut sess, &stage, path, dir, &new_name, Some(approved), keep_as.as_deref());
                     stage.cleanup(&mut sess);
                     result
                 })
@@ -1062,7 +1131,8 @@ impl Worker {
         if remote_sources(sources).iter().any(|(conn, ..)| conn.id != src_conn.id) {
             return Err("Select files from a single server.".into());
         }
-        let mut plan = self.plan_remote(&mut src, sources, mask, filtered.is_none())?;
+        let mut failed = HashSet::new();
+        let mut plan = self.plan_remote(&mut src, sources, mask, filtered.is_none(), &mut failed)?;
         if let Some(filter) = filtered {
             let target = Dest::Remote { conn: dest.clone(), dir: dir.into() };
             plan = self.filter_remote_plan(&mut src, &src_conn, plan, sources, &target, filter)?;
@@ -1075,10 +1145,14 @@ impl Worker {
         }
         let mut dst = self.open_session(dest)?;
         let mut cache = HashMap::new();
-        self.ensure_remote_dir(&mut dst, &mut cache, dir)?;
+        if self.copy_policy.transfer.selected_target_folders {
+            let rows = dst.call(|fs| fs.list(dir)).map_err(|error| format!("{dir}: {error}"))?;
+            cache.insert(dir.to_owned(), rows.into_iter().map(|row| (row.name.clone(), row)).collect());
+        } else {
+            self.ensure_remote_dir(&mut dst, &mut cache, dir)?;
+        }
         let tmp_dir = tempfile::tempdir().map_err(|e| e.to_string())?;
         let tmp = tmp_dir.path().join("transfer");
-        let mut failed = HashSet::new();
         for item in &plan {
             if self.cancelled() {
                 let _ = std::fs::remove_file(&tmp);
@@ -1113,8 +1187,12 @@ impl Worker {
                     let _ = std::fs::remove_file(&tmp);
                     return Err(CANCELLED.into());
                 }
-                self.error(format!("{}: {e}", item.src));
-                self.skip_file(item.size);
+                if self.copy_policy.transfer.skip_unreadable && remote::source_cannot_be_opened(&e) {
+                    self.skip_unreadable_source(item.size);
+                } else {
+                    self.error(format!("{}: {e}", item.src));
+                    self.skip_file(item.size);
+                }
                 failed.insert(item.top);
                 continue;
             }
@@ -1140,12 +1218,12 @@ impl Worker {
         let Some((conn, ..)) = remote_sources(sources).first().copied() else { return Ok(()) };
         let conn = conn.clone();
         let mut sess = self.open_session(&conn)?;
-        let plan = self.plan_remote(&mut sess, sources, "*.*", false)?;
+        let mut failed = HashSet::new();
+        let plan = self.plan_remote(&mut sess, sources, "*.*", false, &mut failed)?;
         self.update(|p| {
             p.counting = false;
             p.files_total = plan.len() as u64;
         });
-        let mut failed = HashSet::new();
         // Contents before their directories.
         for item in plan.iter().rev() {
             if self.cancelled() {
@@ -1181,7 +1259,9 @@ impl Worker {
 
     /// Deletes one top-level source on the server (after a move).
     fn remove_remote_tree(&mut self, sess: &mut JobSession, src: &Source) -> bool {
-        let Ok(plan) = self.plan_remote(sess, std::slice::from_ref(src), "*.*", false) else { return false };
+        let mut failed = HashSet::new();
+        let Ok(plan) = self.plan_remote(sess, std::slice::from_ref(src), "*.*", false, &mut failed) else { return false };
+        if !failed.is_empty() { return false; }
         let mut ok = true;
         for item in plan.iter().rev() {
             let before = self.sh.progress.lock().unwrap().files_done;
@@ -1602,7 +1682,12 @@ mod tests {
     }
 
     fn run(req: OpRequest) -> Progress {
-        let job = Job::start(1, req, egui::Context::default(), None);
+        run_with_behavior(req, TransferBehavior::default())
+    }
+
+    fn run_with_behavior(req: OpRequest, transfer: TransferBehavior) -> Progress {
+        let job = Job::start_controlled(1, req, egui::Context::default(), None, None,
+            CopyPolicy { transfer, ..Default::default() });
         let t0 = Instant::now();
         loop {
             let p = job.progress();
@@ -1614,6 +1699,52 @@ mod tests {
             }
             assert!(t0.elapsed() < std::time::Duration::from_secs(60), "job timed out");
             std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    }
+
+    #[test]
+    fn parameterized_remote_rename_keeps_both_versions_and_skip_keeps_local_destination() {
+        for protocol in [crate::remote::Protocol::Ftp, crate::remote::Protocol::Sftp] {
+            let root = fixture();
+            let local = tempfile::tempdir().unwrap();
+            let config = tempfile::tempdir().unwrap();
+            let trust = trust_in(config.path());
+            let mut params = ConnParams::new(protocol, "127.0.0.1");
+            let server = if protocol == crate::remote::Protocol::Sftp {
+                let server = servers::sftp(root.path(), "u", "p");
+                trust.store.save_host_key("127.0.0.1", server.port, &server.host_key.to_openssh().unwrap()).unwrap();
+                params.port = server.port;
+                params.user = "u".into();
+                params.password = Some(Secret("p".into()));
+                Some(server)
+            } else {
+                params.port = servers::ftp(root.path(), None);
+                None
+            };
+            let connection = Connection::new(params.clone(), "test".into(), trust.clone(), remote::connect(&params, &trust).unwrap());
+            let source = local.path().join("hello.txt");
+            std::fs::write(&source, b"new contents").unwrap();
+            let result = run_with_behavior(OpRequest {
+                kind: OpKind::Copy, sources: vec![Source::Fs(source.clone())],
+                dest: Some(Dest::Remote { conn: connection.clone(), dir: "/".into() }), mask: "*.*".into(),
+            }, TransferBehavior { overwrite: Some(OverwriteMode::RenameTarget), ..Default::default() });
+            assert!(result.errors.is_empty(), "{protocol:?}: {:?}", result.errors);
+            assert_eq!(std::fs::read(root.path().join("hello.txt")).unwrap(), b"new contents");
+            assert_eq!(std::fs::read(root.path().join("hello(1).txt")).unwrap(), b"hello world");
+            assert_eq!(std::fs::read(&source).unwrap(), b"new contents");
+
+            let output = local.path().join("download");
+            std::fs::create_dir(&output).unwrap();
+            std::fs::write(output.join("missing.txt"), b"keep existing").unwrap();
+            let result = run_with_behavior(OpRequest {
+                kind: OpKind::Copy,
+                sources: vec![remote_src(&connection, "/missing.txt", false), remote_src(&connection, "/hello.txt", false)],
+                dest: Some(Dest::Dir(output.clone())), mask: "*.*".into(),
+            }, TransferBehavior { overwrite: Some(OverwriteMode::Replace), skip_unreadable: true, ..Default::default() });
+            assert!(result.errors.is_empty() && result.transfer_skipped, "{protocol:?}: {:?}", result.errors);
+            assert_eq!(std::fs::read(output.join("missing.txt")).unwrap(), b"keep existing");
+            assert_eq!(std::fs::read(output.join("hello.txt")).unwrap(), b"new contents");
+            drop(server);
         }
     }
 

@@ -226,6 +226,10 @@ impl Worker {
         if self.cancelled() {
             return Err(CANCELLED.into());
         }
+        if self.copy_policy.transfer.skip_unreadable {
+            let Some(meta) = self.source_read(src, 0, src.symlink_metadata())? else { return Ok(false); };
+            if !self.source_readable(src, &meta)? { return Ok(false); }
+        }
         let input = self.secure_io(src, security::Source::open(src, self.copy_audit))?;
         self.secure_io(src, security::check_volume(&input.file))?;
         let meta = self.secure_io(src, input.file.metadata())?;
@@ -288,7 +292,7 @@ impl Worker {
             Publication::New
         } else {
             match self.resolve_local(Some(src), &target, meta.len(), meta.modified().ok(), false) {
-                Resolution::Write => Publication::Replace,
+                Resolution::Write(expected) => Publication::for_destination(expected),
                 Resolution::Skip => {
                     self.skip_file(meta.len());
                     return Ok(false);
@@ -301,7 +305,7 @@ impl Worker {
                 Resolution::Cancel | Resolution::Append => return Err(CANCELLED.into()),
             }
         };
-        if matches!(publish, Publication::Replace) {
+        if matches!(publish, Publication::Replace | Publication::ReplaceChecked(_)) {
             self.secure_io(
                 &target,
                 security::check_file_replacement(&input.file, &target),
@@ -343,6 +347,10 @@ impl Worker {
             fs::create_dir(staged)?;
             for child in children(source, selection)? {
                 self.check_secure_cancel()?;
+                if self.copy_policy.transfer.skip_unreadable {
+                    let Some(info) = self.source_read(&child, 0, child.symlink_metadata()).map_err(io::Error::other)? else { continue; };
+                    if !self.source_readable(&child, &info).map_err(io::Error::other)? { continue; }
+                }
                 let name = child.file_name().unwrap();
                 let input = security::Source::open(&child, self.copy_audit)?;
                 self.stage_secure_item(

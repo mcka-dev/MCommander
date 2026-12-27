@@ -150,6 +150,8 @@ pub struct Progress {
     pub started: Instant,
     /// Names of top-level sources that were fully processed (to unselect them).
     pub done_sources: Vec<String>,
+    pub(crate) transfer_skipped: bool,
+    pub(crate) overwrite_mode: OverwriteMode,
 }
 
 struct Shared {
@@ -219,6 +221,8 @@ impl Job {
                 cancelled: false,
                 started: Instant::now(),
                 done_sources: Vec::new(),
+                transfer_skipped: false,
+                overwrite_mode: OverwriteMode::Ask,
             }),
             cancel: Arc::default(),
             decision: Mutex::new(None),
@@ -230,17 +234,17 @@ impl Job {
             owner: owner.map_or(0, |hwnd| hwnd.0 as isize),
             sh: shared.clone(),
             ctx,
-            overwrite_all: matches!(request.kind, OpKind::CopyReplace | OpKind::Unpack { overwrite: true, .. }),
+            overwrite_mode: copy_policy.transfer.overwrite.unwrap_or_else(|| {
+                if matches!(request.kind, OpKind::CopyReplace | OpKind::Unpack { overwrite: true, .. }) {
+                    OverwriteMode::Replace
+                } else {
+                    OverwriteMode::Ask
+                }
+            }),
             verify: matches!(request.kind, OpKind::VerifiedTransfer { .. } | OpKind::FilteredTransfer { verify: true, .. }
                 | OpKind::CopyWithPermissions { verify: true, .. }),
             copy_permissions: matches!(request.kind, OpKind::CopyWithPermissions { .. }),
             copy_audit: false,
-            skip_all: false,
-            older_all: false,
-            equal_dates: false,
-            size_order: None,
-            rename_all: false,
-            displace_all: None,
             started: Instant::now(),
             control: control.clone(),
             copy_policy,
@@ -254,7 +258,7 @@ impl Job {
     }
 
     pub(crate) fn completed_chain_step(&self, progress: &Progress) -> bool {
-        !progress.cancelled && progress.errors.is_empty()
+        !progress.cancelled && progress.errors.is_empty() && !progress.transfer_skipped
             && self.chain_sources.is_none_or(|count| count > 0 && progress.done_sources.len() >= count)
     }
 
@@ -282,7 +286,7 @@ impl Job {
 
 #[derive(PartialEq)]
 enum Resolution {
-    Write,
+    Write(Option<FileStamp>),
     Skip,
     RenameTo(PathBuf),
     Append,
@@ -309,7 +313,9 @@ struct DisplacedFile {
     previous: (u64, u64, u64, u32),
 }
 
-fn file_stamp(meta: &std::fs::Metadata) -> (u64, u64, u64, u32) {
+type FileStamp = (u64, u64, u64, u32);
+
+fn file_stamp(meta: &std::fs::Metadata) -> FileStamp {
     use std::os::windows::fs::MetadataExt;
     (meta.file_size(), meta.creation_time(), meta.last_write_time(), meta.file_attributes())
 }
@@ -387,8 +393,73 @@ impl MoveSource {
 
 enum Publication {
     Replace,
+    ReplaceChecked(FileStamp),
     New,
     KeepPrevious(DisplacedFile),
+}
+
+impl Publication {
+    fn for_destination(expected: Option<FileStamp>) -> Self {
+        expected.map_or(Self::New, Self::ReplaceChecked)
+    }
+
+    fn check(&self, path: &Path) -> std::io::Result<()> {
+        if let Self::ReplaceChecked(expected) = *self
+            && !path.symlink_metadata().is_ok_and(|meta| file_stamp(&meta) == expected)
+        {
+            return Err(std::io::Error::other("The destination changed after the conflict was resolved"));
+        }
+        Ok(())
+    }
+}
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum OverwriteMode {
+    KeepQueueChoice,
+    #[default]
+    Ask,
+    Replace,
+    Skip,
+    Older,
+    RenameCopied,
+    RenameTarget,
+    Larger,
+    Smaller,
+    RenameOlder,
+    OlderOrEqual,
+}
+
+impl OverwriteMode {
+    pub(crate) fn from_command(number: u8) -> Option<Self> {
+        [
+            Self::KeepQueueChoice, Self::Ask, Self::Replace, Self::Skip, Self::Older,
+            Self::RenameCopied, Self::RenameTarget, Self::Larger, Self::Smaller, Self::RenameOlder,
+        ].get(usize::from(number)).copied()
+    }
+
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            Self::KeepQueueChoice => "Keep the queue's choice",
+            Self::Ask => "Ask before replacing",
+            Self::Replace => "Replace all",
+            Self::Skip => "Skip existing files",
+            Self::Older => "Replace older files",
+            Self::RenameCopied => "Rename the incoming file",
+            Self::RenameTarget => "Rename the existing file",
+            Self::Larger => "Copy larger files",
+            Self::Smaller => "Copy smaller files",
+            Self::RenameOlder => "Rename older existing files",
+            Self::OlderOrEqual => "Replace older or equally dated files",
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct TransferBehavior {
+    pub overwrite: Option<OverwriteMode>,
+    pub skip_unreadable: bool,
+    pub overwrite_protected: bool,
+    pub selected_target_folders: bool,
+    pub additional_targets: Vec<Dest>,
 }
 
 #[derive(Clone)]
@@ -401,13 +472,15 @@ pub(crate) struct CopyPolicy {
     pub confirm_nonempty_delete: bool,
     pub packers: crate::plugins::packer::Packers,
     pub external_packers: archive::external::Profiles,
+    pub transfer: TransferBehavior,
 }
 
 impl Default for CopyPolicy {
     fn default() -> Self {
         Self { preserve_folder_times: true, unbuffered_large_copy: false, copy_file_comments: false,
             confirm_protected_overwrite: true, confirm_protected_delete: true,
-            confirm_nonempty_delete: true, packers: Default::default(), external_packers: Default::default() }
+            confirm_nonempty_delete: true, packers: Default::default(), external_packers: Default::default(),
+            transfer: TransferBehavior::default() }
     }
 }
 
@@ -416,16 +489,10 @@ struct Worker {
     owner: isize,
     sh: Arc<Shared>,
     ctx: egui::Context,
-    overwrite_all: bool,
+    overwrite_mode: OverwriteMode,
     verify: bool,
     copy_permissions: bool,
     copy_audit: bool,
-    skip_all: bool,
-    older_all: bool,
-    equal_dates: bool,
-    size_order: Option<std::cmp::Ordering>,
-    rename_all: bool,
-    displace_all: Option<bool>,
     started: Instant,
     control: Option<Arc<crate::transfer_queue::Control>>,
     copy_policy: CopyPolicy,
@@ -463,9 +530,77 @@ impl Worker {
         }
     }
 
-    fn run(mut self, req: OpRequest) {
+    fn run(mut self, mut req: OpRequest) {
         self.hold_transfer(0);
-        let result = if self.cancelled() { Err(CANCELLED.into()) } else { match &req.kind {
+        let result = if self.copy_policy.transfer.additional_targets.is_empty() {
+            self.perform(&req)
+        } else {
+            let targets = std::mem::take(&mut self.copy_policy.transfer.additional_targets);
+            self.run_selected_destinations(&mut req, targets)
+        };
+        let cancelled = self.cancelled() || matches!(&result, Err(e) if e == CANCELLED);
+        if let Err(e) = result {
+            if e != CANCELLED {
+                self.error(e);
+            }
+        }
+        self.update(|p| {
+            p.finished = true;
+            p.cancelled = cancelled;
+            p.overwrite_mode = self.overwrite_mode;
+            p.conflict = None;
+            p.volume = None;
+            p.admin_request = None;
+        });
+        self.ctx.request_repaint();
+    }
+
+    fn run_selected_destinations(&mut self, req: &mut OpRequest, targets: Vec<Dest>) -> R<()> {
+        let count = targets.len() + 1;
+        let mut targets = targets.into_iter();
+        let mut completed: Option<Vec<String>> = None;
+        for index in 0..count {
+            self.update(|p| {
+                p.title = format!("Copying to folder {} of {count}", index + 1);
+                p.counting = true;
+                p.files_done = 0;
+                p.bytes_done = 0;
+            });
+            let result = self.perform(req);
+            let mut rows = Vec::new();
+            self.update(|p| rows = std::mem::take(&mut p.done_sources));
+            if let Some(previous) = &mut completed {
+                previous.retain(|name| rows.contains(name));
+            } else {
+                completed = Some(rows);
+            }
+            if result.is_err() || !self.sh.progress.lock().unwrap().errors.is_empty() {
+                return result;
+            }
+            req.dest = targets.next();
+        }
+        self.update(|p| p.done_sources = completed.unwrap_or_default());
+        Ok(())
+    }
+
+    fn perform(&mut self, req: &OpRequest) -> R<()> {
+        if self.cancelled() { return Err(CANCELLED.into()); }
+        if self.copy_policy.transfer.selected_target_folders
+            && let Some(Dest::Dir(path)) = &req.dest
+            && (!path.is_dir() || !path.canonicalize().is_ok_and(|current| current == *path))
+        {
+            return Err(format!("The selected destination folder changed: {}", path.display()));
+        }
+        if self.copy_policy.transfer.selected_target_folders && let Some(Dest::Dir(path)) = &req.dest {
+            for source in &req.sources {
+                if let Source::Fs(source) = source && source.is_dir()
+                    && source.canonicalize().is_ok_and(|source| is_inside(path, &source))
+                {
+                    return Err(format!("Cannot copy a folder into itself: {}", path.display()));
+                }
+            }
+        }
+        match &req.kind {
             OpKind::CreateDir(path) => self.create_dir(path),
             OpKind::CreateDirs(paths) => {
                 self.update(|p| {
@@ -485,30 +620,16 @@ impl Worker {
                     self.finish_comment(comment, to, true);
                 })
             }
-            OpKind::Copy | OpKind::Paste | OpKind::CopyReplace | OpKind::Move => self.run_transfer(&req, req.kind == OpKind::Move),
+            OpKind::Copy | OpKind::Paste | OpKind::CopyReplace | OpKind::Move => self.run_transfer(req, req.kind == OpKind::Move),
             OpKind::WebDownload(download) => self.download_web(download),
-            OpKind::VerifiedTransfer { moving } => self.run_transfer(&req, *moving),
-            OpKind::CopyWithPermissions { rules, .. } => self.run_secure_transfer(&req, rules.as_deref()),
-            OpKind::FilteredTransfer { moving, rules, .. } => self.run_filtered_transfer(&req, *moving, rules),
+            OpKind::VerifiedTransfer { moving } => self.run_transfer(req, *moving),
+            OpKind::CopyWithPermissions { rules, .. } => self.run_secure_transfer(req, rules.as_deref()),
+            OpKind::FilteredTransfer { moving, rules, .. } => self.run_filtered_transfer(req, *moving, rules),
             OpKind::Delete { recycle } => self.run_delete(&req.sources, *recycle),
             OpKind::Pack { archive, move_files, settings } => self.run_pack(&req.sources, archive, *move_files, settings),
-            OpKind::Unpack { separate, paths, code_page, .. } => self.unpack(&req, *separate, *paths, *code_page),
+            OpKind::Unpack { separate, paths, code_page, .. } => self.unpack(req, *separate, *paths, *code_page),
             OpKind::CopyPairs(pairs) => self.run_pairs(pairs),
-        }};
-        let cancelled = self.cancelled() || matches!(&result, Err(e) if e == CANCELLED);
-        if let Err(e) = result {
-            if e != CANCELLED {
-                self.error(e);
-            }
         }
-        self.update(|p| {
-            p.finished = true;
-            p.cancelled = cancelled;
-            p.conflict = None;
-            p.volume = None;
-            p.admin_request = None;
-        });
-        self.ctx.request_repaint();
     }
 
     fn create_dir(&self, path: &Path) -> R<()> {
@@ -526,8 +647,9 @@ impl Worker {
         };
         let (target, expected, publication) = if let Some(stamp) = existing {
             match self.resolve_local(None, target, 0, None, false) {
-                Resolution::Write => (target.clone(), Some(stamp), Publication::Replace),
+                Resolution::Write(_) => (target.clone(), Some(stamp), Publication::Replace),
                 Resolution::RenameTo(path) => (path, None, Publication::New),
+                Resolution::Displace(previous) => (target.clone(), Some(stamp), Publication::KeepPrevious(previous)),
                 Resolution::Skip => return Ok(()),
                 _ => return Err(CANCELLED.into()),
             }
@@ -698,12 +820,16 @@ impl Worker {
     }
 
     fn resolve_local(&mut self, source: Option<&Path>, target: &Path, src_size: u64, src_time: Option<SystemTime>, allow_append: bool) -> Resolution {
-        use crate::format::{ATTR_HIDDEN, ATTR_READONLY, ATTR_SYSTEM};
-        use std::os::windows::fs::MetadataExt;
-
-        let Ok(dst) = std::fs::symlink_metadata(target) else { return Resolution::Write };
+        let dst = match target.symlink_metadata() {
+            Ok(meta) => meta,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Resolution::Write(None),
+            Err(error) => {
+                self.error(format!("{}: {error}", target.display()));
+                return Resolution::Skip;
+            }
+        };
         let allow_rename_existing = dst.is_file() && !crate::safe_output::is_reparse(&dst)
-            && source.is_some_and(|p| p.symlink_metadata().is_ok_and(|m| m.is_file() && !crate::safe_output::is_reparse(&m)));
+            && source.is_none_or(|p| p.symlink_metadata().is_ok_and(|m| m.is_file() && !crate::safe_output::is_reparse(&m)));
         let conflict = Conflict {
             target: target.to_string_lossy().into_owned(), src_size, src_time, dst_size: dst.len(), dst_time: dst.modified().ok(),
             local_files: source.map(|source| [target.to_owned(), source.to_owned()]),
@@ -712,26 +838,13 @@ impl Worker {
             allow_resume: false,
         };
         let choice = self.ask_conflict(conflict);
-        if self.copy_policy.confirm_protected_overwrite && matches!(choice, Choice::Write | Choice::Displace(_) | Choice::Append) {
-            let unchanged = || target.symlink_metadata().is_ok_and(|current| file_stamp(&current) == file_stamp(&dst));
-            if !unchanged() {
-                self.error(format!("The destination changed and was kept: {}", target.display()));
-                return Resolution::Skip;
-            }
-            if dst.file_attributes() & (ATTR_READONLY | ATTR_HIDDEN | ATTR_SYSTEM) != 0 {
-                match self.confirm_change(Change::Replace, target, &dst) {
-                    Ok(true) => {}
-                    Ok(false) => return Resolution::Skip,
-                    Err(error) if error == CANCELLED => return Resolution::Cancel,
-                    Err(error) => {
-                        self.error(error);
-                        return Resolution::Skip;
-                    }
-                }
-            }
+        if matches!(choice, Choice::Write | Choice::Displace(_) | Choice::Append)
+            && let Some(rejected) = self.reject_local_replacement(target, &dst)
+        {
+            return rejected;
         }
         match choice {
-            Choice::Write => Resolution::Write,
+            Choice::Write => Resolution::Write(Some(file_stamp(&dst))),
             Choice::Skip => Resolution::Skip,
             Choice::Rename => Resolution::RenameTo(unique_name(target)),
             Choice::RenameCopied(name) => {
@@ -749,6 +862,32 @@ impl Worker {
             Choice::Append | Choice::Resume => Resolution::Skip,
             Choice::Cancel => Resolution::Cancel,
         }
+    }
+
+    fn reject_local_replacement(&self, target: &Path, snapshot: &std::fs::Metadata) -> Option<Resolution> {
+        use crate::format::{ATTR_HIDDEN, ATTR_READONLY, ATTR_SYSTEM};
+        use std::os::windows::fs::MetadataExt;
+        if !target.symlink_metadata().is_ok_and(|current| file_stamp(&current) == file_stamp(snapshot)) {
+            self.error(format!("The destination changed and was kept: {}", target.display()));
+            return Some(Resolution::Skip);
+        }
+        if self.copy_policy.confirm_protected_overwrite && !self.copy_policy.transfer.overwrite_protected
+            && snapshot.file_attributes() & (ATTR_READONLY | ATTR_HIDDEN | ATTR_SYSTEM) != 0
+        {
+            match self.confirm_change(Change::Replace, target, snapshot) {
+                Ok(true) => {}
+                Ok(false) => {
+                    self.update(|p| p.transfer_skipped = true);
+                    return Some(Resolution::Skip);
+                }
+                Err(error) if error == CANCELLED => return Some(Resolution::Cancel),
+                Err(error) => {
+                    self.error(error);
+                    return Some(Resolution::Skip);
+                }
+            }
+        }
+        None
     }
 
     fn conflict_name(&self, target: &Path, name: &str) -> Option<PathBuf> {
@@ -779,30 +918,45 @@ impl Worker {
     }
 
     fn ask_conflict(&mut self, conflict: Conflict) -> Choice {
-        if self.overwrite_all {
-            return Choice::Write;
+        let choice = self.conflict_choice(conflict);
+        if choice == Choice::Skip {
+            self.update(|p| p.transfer_skipped = true);
         }
-        if self.skip_all {
-            return Choice::Skip;
-        }
-        if self.older_all {
-            let older = Self::age_order(&conflict).is_some_and(|order| order.is_gt() || self.equal_dates && order.is_eq());
-            return if older { Choice::Write } else { Choice::Skip };
-        }
-        if let Some(order) = self.size_order {
-            return if conflict.src_size.cmp(&conflict.dst_size) == order { Choice::Write } else { Choice::Skip };
-        }
-        if self.rename_all {
-            return Choice::Rename;
-        }
-        if let Some(only_older) = self.displace_all {
-            return if conflict.allow_rename_existing
-                && (!only_older || Self::age_order(&conflict).is_some_and(|order| order.is_gt()))
+        choice
+    }
+
+    fn conflict_choice(&mut self, conflict: Conflict) -> Choice {
+        use OverwriteMode as Mode;
+        if let Some(choice) = match self.overwrite_mode {
+            Mode::Ask | Mode::KeepQueueChoice => None,
+            Mode::Replace => Some(Choice::Write),
+            Mode::Skip => Some(Choice::Skip),
+            mode @ (Mode::Older | Mode::OlderOrEqual) => {
+                let order = if self.copy_policy.transfer.overwrite == Some(Mode::Older) {
+                    conflict.src_time.zip(conflict.dst_time).map(|(src, dst)| src.cmp(&dst))
+                } else {
+                    Self::age_order(&conflict)
+                };
+                Some(if order.is_some_and(|order| order.is_gt() || mode == Mode::OlderOrEqual && order.is_eq()) {
+                    Choice::Write
+                } else { Choice::Skip })
+            }
+            mode @ (Mode::Larger | Mode::Smaller) => {
+                let order = conflict.src_size.cmp(&conflict.dst_size);
+                Some(if mode == Mode::Larger && order.is_gt() || mode == Mode::Smaller && order.is_lt() {
+                    Choice::Write
+                } else { Choice::Skip })
+            }
+            Mode::RenameCopied => Some(Choice::Rename),
+            mode @ (Mode::RenameTarget | Mode::RenameOlder) => Some(if conflict.allow_rename_existing
+                && (mode == Mode::RenameTarget || conflict.src_time.zip(conflict.dst_time).is_some_and(|(src, dst)| src > dst))
             {
                 Choice::Displace(None)
             } else {
                 Choice::Skip
-            };
+            }),
+        } {
+            return choice;
         }
         *self.sh.decision.lock().unwrap() = None;
         self.update(|p| p.conflict = Some(conflict.clone()));
@@ -813,33 +967,32 @@ impl Worker {
             Decision::Resume => Choice::Skip,
             Decision::Overwrite => Choice::Write,
             Decision::OverwriteAll => {
-                self.overwrite_all = true;
+                self.overwrite_mode = Mode::Replace;
                 Choice::Write
             }
             Decision::OverwriteOlder | Decision::OverwriteOlderOrEqual => {
-                self.older_all = true;
-                self.equal_dates = decision == Decision::OverwriteOlderOrEqual;
-                self.ask_conflict(conflict)
+                self.overwrite_mode = if decision == Decision::OverwriteOlderOrEqual { Mode::OlderOrEqual } else { Mode::Older };
+                self.conflict_choice(conflict)
             }
             Decision::CopyLarger | Decision::CopySmaller => {
-                self.size_order = Some(if decision == Decision::CopyLarger { std::cmp::Ordering::Greater } else { std::cmp::Ordering::Less });
-                self.ask_conflict(conflict)
+                self.overwrite_mode = if decision == Decision::CopyLarger { Mode::Larger } else { Mode::Smaller };
+                self.conflict_choice(conflict)
             }
             Decision::Skip => Choice::Skip,
             Decision::SkipAll => {
-                self.skip_all = true;
+                self.overwrite_mode = Mode::Skip;
                 Choice::Skip
             }
             Decision::AutoRename => Choice::Rename,
             Decision::RenameCopied(name) => Choice::RenameCopied(name),
             Decision::RenameExisting(name) => Choice::Displace(Some(name)),
             Decision::AutoRenameExisting | Decision::RenameOlderExisting => {
-                self.displace_all = Some(decision == Decision::RenameOlderExisting);
-                self.ask_conflict(conflict)
+                self.overwrite_mode = if decision == Decision::RenameOlderExisting { Mode::RenameOlder } else { Mode::RenameTarget };
+                self.conflict_choice(conflict)
             }
             Decision::Append => Choice::Append,
             Decision::AutoRenameAll => {
-                self.rename_all = true;
+                self.overwrite_mode = Mode::RenameCopied;
                 Choice::Rename
             }
             Decision::Cancel | Decision::AsAdministrator | Decision::ConfirmChange { .. } | Decision::VolumeFolder(_) => Choice::Cancel,
@@ -895,7 +1048,7 @@ impl Worker {
             let mut work = vec![(root.clone(), relative)];
             while let Some((source, relative)) = work.pop() {
                 if self.cancelled() { return Err(CANCELLED.into()); }
-                let info = std::fs::symlink_metadata(&source).map_err(|e| format!("{}: {e}", source.display()))?;
+                let Some(info) = self.source_read(&source, 0, source.symlink_metadata())? else { continue; };
                 if crate::safe_output::is_reparse(&info) || rules.ignored.hides(&source, info.is_dir()) {
                     continue;
                 }
@@ -906,9 +1059,9 @@ impl Worker {
                     {
                         let directory = crate::archive::safe_join(dest, &relative.to_string_lossy()).ok_or("Unsafe filtered destination.")?;
                         if rules.ignored.hides(&directory, true) { continue; }
-                        let list = std::fs::read_dir(&source).map_err(|e| format!("{}: {e}", source.display()))?;
+                        let Some(list) = self.source_read(&source, 0, source.read_dir())? else { continue; };
                         for item in list {
-                            let item = item.map_err(|e| format!("{}: {e}", source.display()))?;
+                            let Some(item) = self.source_read(&source, 0, item)? else { continue; };
                             work.push((item.path(), relative.join(item.file_name())));
                         }
                         let top = source == *root;
@@ -956,7 +1109,7 @@ impl Worker {
         let mut populated = HashSet::new();
         for (source, relative, top_level, size, modified) in planned {
             if self.cancelled() { return Err(CANCELLED.into()); }
-            let checked = std::fs::symlink_metadata(&source).map_err(|e| format!("{}: {e}", source.display()))?;
+            let Some(checked) = self.source_read(&source, size, source.symlink_metadata())? else { continue; };
             if !checked.is_file() || crate::safe_output::is_reparse(&checked)
                 || checked.len() != size || checked.modified().ok() != modified
             {
@@ -1093,7 +1246,10 @@ impl Worker {
     /// Merge files individually, so a failed move never escalates cleanup
     /// into a recursive delete of files that were not transferred.
     fn transfer_dir(&mut self, src: &Path, target: &Path, moving: bool, modified: Option<SystemTime>) -> R<bool> {
-        let children = std::fs::read_dir(src).and_then(|rd| rd.collect::<std::io::Result<Vec<_>>>());
+        let children = src.read_dir().and_then(|rd| rd.collect::<std::io::Result<Vec<_>>>());
+        if self.copy_policy.transfer.skip_unreadable && let Err(error) = &children {
+            return self.source_read::<()>(src, 0, Err(std::io::Error::other(error.to_string()))).map(|_| false);
+        }
         let mut children = match children.and_then(|list| std::fs::create_dir_all(target).map(|_| list)) {
             Ok(list) => list,
             Err(e) if self.verify => return Err(format!("{}: {e}", target.display())),
@@ -1145,7 +1301,7 @@ impl Worker {
         }
         self.hold_transfer(0);
         if self.cancelled() { return Err(CANCELLED.into()); }
-        let meta = std::fs::symlink_metadata(src).map_err(|e| format!("{}: {e}", src.display()))?;
+        let Some(meta) = self.source_read(src, 0, src.symlink_metadata())? else { return Ok(false); };
         if let Some(result) = self.transfer_wsl_symlink(src, target, &meta, false) {
             return result;
         }
@@ -1158,9 +1314,10 @@ impl Worker {
             }
             return self.transfer_dir(src, target, false, meta.modified().ok());
         }
+        if !self.source_readable(src, &meta)? { return Ok(false); }
         let mut target = target.to_path_buf();
         let publish = match self.resolve_local(Some(src), &target, meta.len(), meta.modified().ok(), !self.verify) {
-            Resolution::Write => Publication::Replace,
+            Resolution::Write(expected) => Publication::for_destination(expected),
             Resolution::Skip => {
                 self.skip_file(meta.len());
                 return Ok(false);
@@ -1236,6 +1393,32 @@ impl Worker {
         });
     }
 
+    fn source_read<T>(&self, path: &Path, size: u64, result: std::io::Result<T>) -> R<Option<T>> {
+        match result {
+            Ok(value) => Ok(Some(value)),
+            Err(_) if self.cancelled() => Err(CANCELLED.into()),
+            Err(_) if self.copy_policy.transfer.skip_unreadable => {
+                self.skip_unreadable_source(size);
+                Ok(None)
+            }
+            Err(error) => Err(format!("{}: {error}", path.display())),
+        }
+    }
+
+    fn skip_unreadable_source(&self, size: u64) {
+        self.skip_file(size);
+        self.update(|p| p.transfer_skipped = true);
+    }
+
+    fn source_readable(&self, path: &Path, meta: &std::fs::Metadata) -> R<bool> {
+        if !self.copy_policy.transfer.skip_unreadable { return Ok(true); }
+        if meta.is_dir() {
+            Ok(self.source_read(path, 0, path.read_dir())?.is_some())
+        } else {
+            Ok(self.source_read(path, meta.len(), std::fs::File::open(path))?.is_some())
+        }
+    }
+
     fn append_file(&mut self, source: &Path, target: &Path, source_meta: &std::fs::Metadata) -> R<bool> {
         use std::io::{Read, Write};
         let target_meta = target.symlink_metadata().map_err(|error| error.to_string())?;
@@ -1299,7 +1482,8 @@ impl Worker {
             None
         };
         let source_is_current = || original_stamp.is_none_or(|stamp| src.symlink_metadata().is_ok_and(|info| file_stamp(&info) == stamp));
-        let explicit_publication = !matches!(publish, Publication::Replace);
+        let explicit_publication = matches!(publish, Publication::KeepPrevious(_) | Publication::ReplaceChecked(_))
+            || self.copy_policy.transfer != TransferBehavior::default();
         let result = prepare_copy_to(target, cancel, publish, |temp| {
             self.copy_data(src, temp, target, size, base)?;
             if !source_is_current() {
@@ -1370,29 +1554,37 @@ impl Worker {
         if self.cancelled() { return Err(CANCELLED.into()); }
         use windows::Win32::Foundation::{ERROR_GEN_FAILURE, ERROR_NOT_SAME_DEVICE};
 
-        let meta = std::fs::symlink_metadata(src).map_err(|e| format!("{}: {e}", src.display()))?;
+        let Some(meta) = self.source_read(src, 0, src.symlink_metadata())? else { return Ok(false); };
         if let Some(result) = self.transfer_wsl_symlink(src, target, &meta, true) {
             return result;
         }
         if same_path(src, target) {
             return Ok(true);
         }
+        if !self.source_readable(src, &meta)? { return Ok(false); }
         if meta.is_dir() && is_inside(target, src) {
             return Err(format!("Cannot move {} into its own subdirectory", src.display()));
         }
         let case_rename = src.to_string_lossy().eq_ignore_ascii_case(&target.to_string_lossy());
         let mut target = target.to_path_buf();
         let mut require_new = false;
+        let mut expected = None;
+        if self.copy_policy.transfer.skip_unreadable && meta.is_dir() && !case_rename
+            && (target.is_dir() || target.symlink_metadata().is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound))
+        {
+            return self.transfer_dir(src, &target, true, meta.modified().ok());
+        }
         if target.exists() && !case_rename {
             if meta.is_dir() && target.is_dir() {
                 return self.transfer_dir(src, &target, true, None);
             }
             match self.resolve_local(Some(src), &target, meta.len(), meta.modified().ok(), false) {
-                Resolution::Write => {
+                Resolution::Write(stamp) => {
                     if target.is_dir() {
                         self.error(format!("{}: a directory with this name exists", target.display()));
                         return Ok(false);
                     }
+                    expected = stamp;
                 }
                 Resolution::Skip => {
                     self.skip_file(meta.len());
@@ -1409,12 +1601,13 @@ impl Worker {
             p.target = target.to_string_lossy().into_owned();
         });
         let comment = self.transfer_comment(src, self.copy_policy.copy_file_comments && meta.is_file());
-        let result = if require_new {
+        let publication = if case_rename { Publication::Replace } else { Publication::for_destination(expected) };
+        let result = if require_new || !case_rename && expected.is_none() {
             crate::safe_output::move_new(src, &target)
         } else if meta.is_dir() || case_rename {
             std::fs::rename(src, &target)
         } else {
-            crate::safe_output::replace(src, &target)
+            publication.check(&target).and_then(|()| crate::safe_output::replace(src, &target))
         };
         // WSL UNC can report ERROR_GEN_FAILURE for a cross-device rename.
         // Confirm the Linux mounts before falling back to copy-and-delete.
@@ -1426,11 +1619,11 @@ impl Worker {
                 return self.transfer_dir(src, &target, true, meta.modified().ok());
             }
             if meta.is_file() {
-                return self.copy_file(src, &target, meta.len(), true, if require_new { Publication::New } else { Publication::Replace });
+                return self.copy_file(src, &target, meta.len(), true, publication);
             }
             return Ok(self.copy_item(src, &target)? && !self.cancelled() && self.remove_fs(src)?);
         }
-        let ok = if self.verify || require_new {
+        let ok = if self.verify || require_new || expected.is_some() {
             self.item_done(result.map_err(|e| format!("{}: {e}", target.display())))?
         } else {
             self.item_done(self.retry_denied(result, Action::Move(src, &target)))?
@@ -1651,19 +1844,20 @@ impl Worker {
                     self.error(format!("Unsafe path in archive skipped: {}", it.path));
                     return Ok(true);
                 };
-                match self.resolve(&target, it.size, it.modified) {
-                    Resolution::Write => {}
+                let publication = match self.resolve(&target, it.size, it.modified) {
+                    Resolution::Write(expected) => Publication::for_destination(expected),
                     Resolution::Skip => {
                         complete = false;
                         self.skip_file(it.size);
                         return Ok(true);
                     }
-                    Resolution::RenameTo(p) => target = p,
-                    Resolution::Cancel | Resolution::Append | Resolution::Displace(_) => {
+                    Resolution::RenameTo(p) => { target = p; Publication::New }
+                    Resolution::Displace(previous) => Publication::KeepPrevious(previous),
+                    Resolution::Cancel | Resolution::Append => {
                         cancelled = true;
                         return Ok(false);
                     }
-                }
+                };
                 if same_path(&target, &idx.path) {
                     complete = false;
                     self.error("Cannot write an archive member over its own archive.".into());
@@ -1677,6 +1871,9 @@ impl Worker {
                 });
                 let res = (|| -> std::io::Result<Option<tempfile::TempPath>> {
                     let (mut out, tmp, local) = batch.open(&target)?;
+                    if !local && self.copy_policy.transfer != TransferBehavior::default() {
+                        return Err(std::io::Error::other("The file could not be staged in the destination folder."));
+                    }
                     extraction::write_entry(data, &mut out, &mut buf, it.size, |done, n| {
                         self.update(|p| {
                             p.cur_done = done;
@@ -1693,7 +1890,8 @@ impl Worker {
                         return Err(std::io::ErrorKind::Interrupted.into());
                     }
                     if local {
-                        crate::safe_output::replace(&tmp, &target)?;
+                        publish_copy(&target, publication, |replace| if replace { std::fs::rename(&tmp, &target) }
+                            else { crate::safe_output::move_new(&tmp, &target) })?;
                         Ok(None)
                     } else {
                         Ok(Some(tmp))
@@ -1895,10 +2093,28 @@ impl Worker {
 
     fn write_zip_entries(&mut self, archive_path: &Path, mut add: Vec<AddItem>, settings: &archive::PackSettings,
         expected: Option<crate::archive_edit::Stamp>, skipped: &mut HashSet<PathBuf>) -> R<Vec<AddItem>> {
+        let mut renames = std::collections::HashMap::new();
+        if self.copy_policy.transfer.skip_unreadable {
+            let mut readable = Vec::with_capacity(add.len());
+            for item in add {
+                let info = self.source_read(&item.source, 0, item.source.symlink_metadata())?;
+                if let Some(info) = info && self.source_readable(&item.source, &info)? {
+                    readable.push(item);
+                } else {
+                    skipped.extend(item.source.ancestors().map(Path::to_path_buf));
+                }
+            }
+            add = readable;
+        }
         if expected.is_some() {
             let idx = self.open_archive(archive_path, None)?;
             let members: std::collections::HashMap<_, _> = idx.items.iter().filter(|i| !i.is_dir).map(|i| (i.path.as_str(), i)).collect();
-            let existing = idx.items.iter().map(|i| i.path.as_str()).collect();
+            let mut reserved: HashSet<_> = idx.items.iter().map(|i| i.path.to_lowercase())
+                .chain(add.iter().map(|item| item.name.to_lowercase())).collect();
+            let can_rename = idx.format == archive::Format::Zip && !settings.external && !self.copy_policy.packers.handles(archive_path);
+            if !can_rename && matches!(self.overwrite_mode, OverwriteMode::RenameTarget | OverwriteMode::RenameOlder) {
+                return Err("Renaming existing archive members during copy requires the built-in ZIP writer.".into());
+            }
             let mut keep = Vec::new();
             for item in add {
                 if let Some(old) = members.get(item.name.as_str()) {
@@ -1906,17 +2122,31 @@ impl Worker {
                     let size = meta.as_ref().map(|m| m.len()).unwrap_or(0);
                     // Show the conflict against the archive member.
                     let pseudo = archive_path.join(item.name.replace('/', "\\"));
-                    match self.ask(&pseudo.to_string_lossy(), size, meta.and_then(|m| m.modified().ok()), old.size, old.modified) {
+                    match self.ask_conflict(Conflict {
+                        target: pseudo.to_string_lossy().into_owned(), src_size: size, src_time: meta.and_then(|m| m.modified().ok()),
+                        dst_size: old.size, dst_time: old.modified, local_files: None,
+                        allow_append: false, allow_rename_existing: can_rename, allow_resume: false,
+                    }) {
                         Choice::Write => keep.push(item),
                         Choice::Skip => {
                             self.skip_file(size);
                             // Never recursively delete a source tree containing skipped entries.
                             skipped.extend(item.source.ancestors().map(Path::to_path_buf));
                         }
-                        Choice::Rename => keep.push(AddItem { name: auto_rename_inner(&item.name, &existing), ..item }),
+                        Choice::Rename => {
+                            let name = auto_rename_inner(&item.name, &reserved);
+                            reserved.insert(name.to_lowercase());
+                            keep.push(AddItem { name, ..item });
+                        }
+                        Choice::Displace(None) if can_rename => {
+                            let name = auto_rename_inner(&item.name, &reserved);
+                            reserved.insert(name.to_lowercase());
+                            renames.insert(item.name.clone(), name);
+                            keep.push(item);
+                        }
                         Choice::RenameCopied(name) if valid_renamed_component(&name) => {
                             let name = item.name.rsplit_once('/').map_or_else(|| name.clone(), |(parent, _)| format!("{parent}/{name}"));
-                            if existing.contains(name.as_str()) { return Err(format!("{name} already exists in the archive.")); }
+                            if !reserved.insert(name.to_lowercase()) { return Err(format!("{name} already exists in the archive.")); }
                             keep.push(AddItem { name, ..item });
                         }
                         _ => return Err(CANCELLED.into()),
@@ -1933,7 +2163,7 @@ impl Worker {
             p.target = archive_path.to_string_lossy().into_owned();
         });
         if !add.is_empty() {
-            self.pack_archive(archive_path, &add, settings, expected)?;
+            self.pack_archive(archive_path, &add, settings, expected, &renames)?;
         }
         Ok(add)
     }
@@ -1995,7 +2225,8 @@ impl Worker {
     }
 
     fn pack_archive(&self, path: &Path, add: &[AddItem], settings: &archive::PackSettings,
-        expected: Option<crate::archive_edit::Stamp>) -> R<()> {
+        expected: Option<crate::archive_edit::Stamp>, renames: &std::collections::HashMap<String, String>,
+    ) -> R<()> {
         let error = |e: std::io::Error| {
             if self.cancelled() || e.kind() == std::io::ErrorKind::Interrupted { CANCELLED.to_string() }
             else { format!("{}: {e}", settings.wcx_output.destination(path).display()) }
@@ -2021,7 +2252,8 @@ impl Worker {
             }
             Err(e) => return Err(error(e)),
         };
-        archive::write_pack_with(out, path, add, &mut self.archive_progress(), self.sh.cancel.flag(), settings).map_err(error)?;
+        archive::write_pack_with_renames(out, path, add, renames, &mut self.archive_progress(), self.sh.cancel.flag(), settings)
+            .map_err(error)?;
         let format = archive::format_of(&path.to_string_lossy()).unwrap_or(archive::Format::Zip);
         archive::verify_staged(&tmp, format, settings, self.sh.cancel.flag()).map_err(error)?;
         if self.cancelled() {
@@ -2109,7 +2341,7 @@ impl Worker {
         if settings.wcx_output == archive::WcxOutput::Media {
             self.pack_on_media(archive_path, &add, &fs, settings.plugin_encrypt)?;
         } else {
-            self.pack_archive(archive_path, &add, settings, None)?;
+            self.pack_archive(archive_path, &add, settings, None, &std::collections::HashMap::new())?;
         }
         self.finish_pack(&fs, &manifest, &HashSet::new())
     }
@@ -2462,12 +2694,16 @@ pub fn unique_name(target: &Path) -> PathBuf {
         .unwrap()
 }
 
-fn auto_rename_inner(name: &str, existing: &HashSet<&str>) -> String {
+fn auto_rename_inner(name: &str, existing: &HashSet<String>) -> String {
     let (stem, ext) = match name.rfind('.') {
         Some(i) if i > 0 && !name[i..].contains('/') => (&name[..i], &name[i..]),
         _ => (name, ""),
     };
-    (1..).map(|i| format!("{stem}({i}){ext}")).find(|n| !existing.contains(n.as_str())).unwrap()
+    (1..).map(|i| format!("{stem}({i}){ext}")).find(|n| {
+        let folded = n.to_lowercase();
+        let prefix = format!("{folded}/");
+        !existing.contains(&folded) && !existing.iter().any(|entry| entry.starts_with(&prefix))
+    }).unwrap()
 }
 
 #[cfg(test)]
@@ -2504,8 +2740,9 @@ fn prepare_copy_to(dst: &Path, cancel: &AtomicBool, publish: Publication, copy: 
 }
 
 fn publish_copy(dst: &Path, publish: Publication, rename: impl FnOnce(bool) -> std::io::Result<()>) -> std::io::Result<()> {
+    publish.check(dst)?;
     match publish {
-            Publication::Replace => crate::safe_output::replace_with(dst, || rename(true)),
+            Publication::Replace | Publication::ReplaceChecked(_) => crate::safe_output::replace_with(dst, || rename(true)),
             Publication::New => rename(false),
             Publication::KeepPrevious(previous) => {
                 let current = dst.symlink_metadata()?;
@@ -2570,6 +2807,45 @@ pub(crate) fn copy_file_with_progress(src: &Path, dst: &Path, cancel: &AtomicBoo
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parameterized_overwrite_renames_previous_entries_inside_a_zip() {
+        let work = tempfile::tempdir().unwrap();
+        let archive = work.path().join("packed.zip");
+        let source = work.path().join("data.txt");
+        let output = work.path().join("verify");
+        std::fs::create_dir(&output).unwrap();
+        let request = || OpRequest {
+            kind: OpKind::Copy,
+            sources: vec![Source::Fs(source.clone())],
+            dest: Some(Dest::Archive { archive: archive.clone(), inner: String::new() }),
+            mask: "*.*".into(),
+        };
+        std::fs::write(&source, b"previous").unwrap();
+        assert!(run(request()).errors.is_empty());
+        std::fs::write(&source, b"incoming").unwrap();
+        let job = Job::start_controlled(1, request(), egui::Context::default(), None, None, CopyPolicy {
+            transfer: TransferBehavior { overwrite: Some(OverwriteMode::RenameTarget), ..Default::default() },
+            ..Default::default()
+        });
+        let started = Instant::now();
+        loop {
+            let status = job.progress();
+            assert!(status.conflict.is_none(), "Unattended archive update asked for confirmation");
+            if status.finished {
+                assert!(job.completed_chain_step(&status), "{:?}", status.errors);
+                break;
+            }
+            assert!(started.elapsed().as_secs() < 8);
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        let index = ArchiveIndex::open(&archive).unwrap();
+        for (name, expected) in [("data.txt", b"incoming"), ("data(1).txt", b"previous")] {
+            archive::extract_one(&index, name, &output.join(name)).unwrap();
+            assert_eq!(std::fs::read(output.join(name)).unwrap(), expected);
+        }
+        assert_eq!(std::fs::read(&source).unwrap(), b"incoming");
+    }
 
     #[test]
     fn wcx_media_move_keeps_a_replacement_directory_at_the_source_path() {

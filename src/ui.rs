@@ -4026,6 +4026,207 @@ mod tests {
         }
     }
 
+    fn finish_command_transfers(app: &mut App, ctx: &egui::Context) -> Vec<String> {
+        use std::time::{Duration, Instant};
+        let deadline = Instant::now() + Duration::from_secs(8);
+        let mut errors = Vec::new();
+        loop {
+            draw_frame(app, ctx, vec![]);
+            if matches!(app.dialog, Some(crate::dialogs::Dialog::Message { error: true, .. })) {
+                if let Some(crate::dialogs::Dialog::Message { text, .. }) = app.dialog.take() {
+                    errors.push(text);
+                }
+            }
+            if app.jobs.is_empty() && app.button_chains.is_empty() && app.transfer_queue.active.is_none() {
+                break;
+            }
+            assert!(Instant::now() < deadline, "Operation did not finish");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        errors
+    }
+
+    #[test]
+    fn parameterized_overwrite_modes_keep_the_intended_version_and_gate_the_chain() {
+        use std::time::{Duration, SystemTime};
+        for (mode, source_is_newer, source, expected, backup) in [
+            (2, false, "new data", "new data", None),
+            (3, true, "new data", "old", None),
+            (4, true, "new data", "new data", None),
+            (4, false, "new data", "old", None),
+            (5, false, "new data", "old", Some("new data")),
+            (6, false, "new data", "new data", Some("old")),
+            (7, false, "new data", "new data", None),
+            (7, true, "n", "old", None),
+            (8, false, "n", "n", None),
+            (8, true, "new data", "old", None),
+            (9, true, "new data", "new data", Some("old")),
+            (9, false, "new data", "old", None),
+        ] {
+            let work = tempfile::tempdir().unwrap();
+            let from = work.path().join("from");
+            let to = work.path().join("to");
+            std::fs::create_dir(&from).unwrap();
+            std::fs::create_dir(&to).unwrap();
+            let source_file = from.join("данные.txt");
+            let target_file = to.join("данные.txt");
+            std::fs::write(&source_file, source).unwrap();
+            std::fs::write(&target_file, "old").unwrap();
+            let earlier = SystemTime::UNIX_EPOCH + Duration::from_secs(2_000_000);
+            let later = earlier + Duration::from_secs(60);
+            for (file, date) in [
+                (&source_file, if source_is_newer { later } else { earlier }),
+                (&target_file, if source_is_newer { earlier } else { later }),
+            ] { std::fs::File::options().write(true).open(file).unwrap().set_modified(date).unwrap(); }
+            let (mut app, ctx) = test_app(&from, ViewMode::Full);
+            app.go(Side::Left, Location::fs(&to), None);
+            app.run_command_line(&format!(r#"SELECTFILES *.txt,cm_Copy /O{mode}G,cm_MkDir /N="finished"G"#), false);
+            assert!(finish_command_transfers(&mut app, &ctx).is_empty(), "/O{mode}");
+            assert_eq!(std::fs::read_to_string(&source_file).unwrap(), source);
+            assert_eq!(std::fs::read_to_string(&target_file).unwrap(), expected, "/O{mode}");
+            assert_eq!(std::fs::read_to_string(to.join("данные(1).txt")).ok().as_deref(), backup, "/O{mode}");
+            assert_eq!(from.join("finished").is_dir(), expected == source || backup.is_some(), "/O{mode}");
+        }
+    }
+
+    #[test]
+    fn parameterized_copy_skips_locked_sources_but_reports_write_errors_and_obeys_h0() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let work = tempfile::tempdir().unwrap();
+        let from = work.path().join("from");
+        let to = work.path().join("to");
+        std::fs::create_dir(&from).unwrap();
+        std::fs::create_dir(&to).unwrap();
+        let locked = from.join("locked.txt");
+        std::fs::write(&locked, b"source locked").unwrap();
+        std::fs::write(to.join("locked.txt"), b"keep original").unwrap();
+        std::fs::write(from.join("readable.txt"), b"source readable").unwrap();
+        std::fs::write(from.join("blocked.txt"), b"another source").unwrap();
+        std::fs::create_dir(to.join("blocked.txt")).unwrap();
+        let (mut app, ctx) = test_app(&from, ViewMode::Full);
+        app.go(Side::Left, Location::fs(&to), None);
+        let guard = std::fs::File::options().write(true).share_mode(0).open(&locked).unwrap();
+        app.run_command_line(r#"SELECTFILES locked.txt,SELECTFILES readable.txt,cm_Copy /S1O2G,cm_MkDir /N="finished"G"#, false);
+        assert!(finish_command_transfers(&mut app, &ctx).is_empty());
+        assert_eq!(std::fs::read(to.join("locked.txt")).unwrap(), b"keep original");
+        assert_eq!(std::fs::read(to.join("readable.txt")).unwrap(), b"source readable");
+        assert!(!from.join("finished").exists());
+        drop(guard);
+        assert_eq!(std::fs::read(&locked).unwrap(), b"source locked");
+
+        app.run_command_line(&format!(r#"cm_ClearAll,SELECTFILES blocked.txt,cm_Copy /T="{}\"S1O2G,cm_MkDir /N="write succeeded"G"#, to.display()), false);
+        let errors = finish_command_transfers(&mut app, &ctx);
+        assert_eq!(errors.len(), 1);
+        assert!(errors[0].contains("blocked.txt"));
+        assert!(!from.join("write succeeded").exists());
+        assert_eq!(std::fs::read(from.join("blocked.txt")).unwrap(), b"another source");
+
+        let protected = to.join("locked.txt");
+        let mut permissions = protected.metadata().unwrap().permissions();
+        permissions.set_readonly(true);
+        std::fs::set_permissions(&protected, permissions).unwrap();
+        app.run_command_line("cm_ClearAll,SELECTFILES locked.txt,cm_Copy /H0O2G", false);
+        wait_for_job(&app.jobs[0], |progress| progress.confirmation.is_some());
+        app.jobs[0].decide(crate::ops::Decision::Cancel);
+        assert!(finish_command_transfers(&mut app, &ctx).is_empty());
+        assert_eq!(std::fs::read(&protected).unwrap(), b"keep original");
+        assert!(protected.metadata().unwrap().permissions().readonly());
+        app.run_command_line("cm_ClearAll,SELECTFILES locked.txt,cm_Copy /H1O2G", false);
+        assert!(finish_command_transfers(&mut app, &ctx).is_empty());
+        assert_eq!(std::fs::read(&protected).unwrap(), b"source locked");
+        std::fs::write(&protected, b"again").unwrap();
+        let mut permissions = protected.metadata().unwrap().permissions();
+        permissions.set_readonly(true);
+        std::fs::set_permissions(&protected, permissions).unwrap();
+        app.cfg.confirm_protected_overwrite = false;
+        app.run_command_line("cm_ClearAll,SELECTFILES locked.txt,cm_Copy /H0O2G", false);
+        assert!(finish_command_transfers(&mut app, &ctx).is_empty());
+        assert_eq!(std::fs::read(protected).unwrap(), b"source locked");
+    }
+
+    #[test]
+    fn parameterized_copy_all_targets_runs_only_after_confirmation_and_keeps_captured_targets() {
+        let work = tempfile::tempdir().unwrap();
+        let from = work.path().join("from");
+        let to = work.path().join("to");
+        std::fs::create_dir(&from).unwrap();
+        for name in ["chosen one", "chosen two", "exclude"] { std::fs::create_dir_all(to.join(name)).unwrap(); }
+        std::fs::write(from.join("report.txt"), b"source").unwrap();
+        crate::win::create_shortcut(&to.join("chosen two"), &to.join("second.lnk")).unwrap();
+        let (mut app, ctx) = test_app(&from, ViewMode::Full);
+        app.go(Side::Left, Location::fs(&to), None);
+        for entry in &mut app.tab_mut(Side::Left).entries {
+            entry.selected = matches!(entry.name.as_str(), "chosen one" | "chosen two" | "second.lnk");
+        }
+        let command = r#"SELECTFILES report.txt,cm_Copy /A1O2,cm_MkDir /N="finished"G"#;
+        app.run_command_line(command, false);
+        assert!(matches!(app.dialog, Some(crate::dialogs::Dialog::ChainStep { .. })));
+        draw_frame(&mut app, &ctx, vec![]);
+        draw_frame(&mut app, &ctx, dialog_key(Key::Escape));
+        assert!(app.dialog.is_none() && app.jobs.is_empty());
+        assert!(!to.join("chosen one/report.txt").exists());
+        assert!(!from.join("finished").exists());
+        app.run_command_line(command, false);
+        draw_frame(&mut app, &ctx, vec![]);
+        draw_frame(&mut app, &ctx, vec![]);
+        draw_frame(&mut app, &ctx, dialog_key(Key::Enter));
+        assert!(finish_command_transfers(&mut app, &ctx).is_empty());
+        for name in ["chosen one", "chosen two"] {
+            assert_eq!(std::fs::read(to.join(name).join("report.txt")).unwrap(), b"source");
+            assert_eq!(std::fs::read_dir(to.join(name)).unwrap().count(), 1);
+        }
+        assert!(!to.join("report.txt").exists() && !to.join("exclude/report.txt").exists());
+        assert_eq!(std::fs::read(from.join("report.txt")).unwrap(), b"source");
+        assert!(from.join("finished").is_dir());
+    }
+
+    #[test]
+    fn parameterized_copy_all_targets_cancellation_keeps_the_rest_of_the_batch_untouched() {
+        use std::time::{Duration, Instant};
+        let work = tempfile::tempdir().unwrap();
+        let from = work.path().join("from");
+        let to = work.path().join("to");
+        std::fs::create_dir(&from).unwrap();
+        for dir in ["one", "two"] {
+            std::fs::create_dir_all(to.join(dir)).unwrap();
+            std::fs::write(to.join(dir).join("report.txt"), dir).unwrap();
+        }
+        std::fs::write(from.join("report.txt"), b"keep source").unwrap();
+        let (mut app, ctx) = test_app(&from, ViewMode::Full);
+        app.go(Side::Left, Location::fs(&to), None);
+        app.run_command_line(r#"SELECTFILESDL *,SELECTFILES report.txt,cm_Copy /AO1G,cm_MkDir /N="completed"G"#, false);
+        let deadline = Instant::now() + Duration::from_secs(8);
+        loop {
+            draw_frame(&mut app, &ctx, vec![]);
+            if let Some(job) = app.jobs.iter().find(|job| job.progress().conflict.is_some()) {
+                job.cancel();
+                break;
+            }
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(finish_command_transfers(&mut app, &ctx).is_empty());
+        for dir in ["one", "two"] {
+            assert_eq!(std::fs::read_to_string(to.join(dir).join("report.txt")).unwrap(), dir);
+        }
+        assert_eq!(std::fs::read(from.join("report.txt")).unwrap(), b"keep source");
+        assert!(!from.join("completed").exists());
+    }
+
+    #[test]
+    fn parameterized_confirmed_folder_chain_continues_in_the_new_directory() {
+        let work = tempfile::tempdir().unwrap();
+        let (mut app, ctx) = test_app(work.path(), ViewMode::Full);
+        app.run_command_line(r#"cm_MkDir /N="entered"L2,cm_MkDir /N="child"G"#, false);
+        assert!(matches!(app.dialog, Some(crate::dialogs::Dialog::ChainStep { .. })));
+        draw_frame(&mut app, &ctx, vec![]);
+        draw_frame(&mut app, &ctx, vec![]);
+        draw_frame(&mut app, &ctx, dialog_key(Key::Enter));
+        assert!(finish_command_transfers(&mut app, &ctx).is_empty());
+        assert_eq!(app.atab().loc, Location::fs(work.path().join("entered")));
+        assert!(work.path().join("entered/child").is_dir());
+    }
+
     #[test]
     fn parameterized_chain_does_not_continue_after_copy_skip_or_cancellation() {
         use std::time::{Duration, Instant};

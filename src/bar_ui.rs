@@ -42,6 +42,23 @@ pub(crate) struct CommandChain {
     following: Option<Box<CommandChain>>,
 }
 
+pub(crate) struct ConfirmationChain {
+    chain: CommandChain,
+    side: Side,
+    tabs: [(u64, crate::vfs::Location); 2],
+}
+
+impl ConfirmationChain {
+    pub(crate) fn matches(&self, app: &App) -> bool {
+        self.side == app.active && self.tabs == app.chain_tabs()
+    }
+}
+
+pub(crate) struct ChainWork {
+    job: u64,
+    ticket: u64,
+}
+
 enum ChainWait {
     Timer { until: Instant, side: Side, tab: u64 },
     Listing { side: Side, active: Side, tab: u64, generation: u64 },
@@ -268,7 +285,7 @@ impl App {
                     }
                     if self.active != side || [Side::Left, Side::Right].into_iter().zip(tabs).any(|(side, (id, loc))| {
                         let tab = self.tab(side);
-                        tab.id != *id || tab.loc != *loc || tab.loading.as_ref().is_some_and(|target| target != loc)
+                        tab.id != *id || tab.loading.as_ref().unwrap_or(&tab.loc) != loc
                     }) {
                         return;
                     }
@@ -287,8 +304,7 @@ impl App {
             let generation = self.tab(side).listing_generation;
             let tab_id = self.tab(side).id;
             let connecting = self.connecting;
-            let last_job = self.jobs.last().map_or(0, |job| job.id);
-            let queued = self.transfer_queue.last_ticket;
+            let work = self.chain_work();
             let selection = Arc::clone(&self.selection_cancel);
             let requires_job = matches!(&step,
                 Step::Cmd(Cmd::FolderOptions { switches, .. }) if switches.go
@@ -336,21 +352,20 @@ impl App {
                 }
                 Step::Unknown(_) => return,
             }
-            if self.dialog.is_some() { return; }
+            if self.dialog.is_some() {
+                if chain.has_continuation() {
+                    let confirmation = ConfirmationChain { chain, side: self.active, tabs: self.chain_tabs() };
+                    self.attach_confirmation_chain(confirmation);
+                }
+                return;
+            }
             if !chain.has_continuation() { continue; }
             let active = self.active;
             let tab = self.tab(active);
-            let jobs: Vec<_> = self.jobs.iter().filter(|job| job.id > last_job).map(|job| job.id).collect();
-            let tickets = self.transfer_queue.tickets_after(queued);
-            if requires_job && jobs.is_empty() && tickets.is_empty() { return; }
-            if !jobs.is_empty() || !tickets.is_empty() {
-                chain.wait = Some(ChainWait::Jobs {
-                    pending: jobs, tickets, side: active, failed: false,
-                    tabs: [Side::Left, Side::Right].map(|side| {
-                        let tab = self.tab(side);
-                        (tab.id, tab.loc.clone())
-                    }),
-                });
+            let wait = self.chain_job_wait(work);
+            if requires_job && wait.is_none() { return; }
+            if wait.is_some() {
+                chain.wait = wait;
             } else if !Arc::ptr_eq(&selection, &self.selection_cancel) && self.selection_result.is_none() {
                 chain.wait = Some(ChainWait::Selection {
                     token: self.selection_cancel.clone(), side: active, tab: tab.id,
@@ -392,6 +407,45 @@ impl App {
         }
     }
 
+    pub(crate) fn chain_tabs(&self) -> [(u64, crate::vfs::Location); 2] {
+        [Side::Left, Side::Right].map(|side| {
+            let tab = self.tab(side);
+            (tab.id, tab.loc.clone())
+        })
+    }
+
+    pub(crate) fn chain_work(&self) -> ChainWork {
+        ChainWork {
+            job: self.jobs.last().map_or(0, |job| job.id),
+            ticket: self.transfer_queue.last_ticket,
+        }
+    }
+
+    fn chain_job_wait(&self, since: ChainWork) -> Option<ChainWait> {
+        let pending: Vec<_> = self.jobs.iter().filter(|job| job.id > since.job).map(|job| job.id).collect();
+        let tickets = self.transfer_queue.tickets_after(since.ticket);
+        if pending.is_empty() && tickets.is_empty() { return None; }
+        Some(ChainWait::Jobs { pending, tickets, side: self.active, tabs: self.chain_tabs(), failed: false })
+    }
+
+    pub(crate) fn attach_confirmation_chain(&mut self, confirmation: ConfirmationChain) {
+        if let Some(dialog) = self.dialog.as_ref()
+            && dialog.accepts_command_chain()
+        {
+            let dialog = Box::new(self.dialog.take().unwrap());
+            self.dialog = Some(crate::dialogs::Dialog::ChainStep { dialog, confirmation: Box::new(confirmation) });
+        }
+    }
+
+    pub(crate) fn finish_chain_confirmation(&mut self, mut confirmation: ConfirmationChain, since: ChainWork) {
+        if self.dialog.is_some() {
+            self.attach_confirmation_chain(confirmation);
+        } else if let Some(wait) = self.chain_job_wait(since) {
+            confirmation.chain.wait = Some(wait);
+            self.button_chains.push(confirmation.chain);
+        }
+    }
+
     pub(crate) fn finish_button_chain_job(&mut self, id: u64, completed: bool) {
         for chain in &mut self.button_chains {
             if let Some(ChainWait::Jobs { pending, failed, .. }) = &mut chain.wait
@@ -399,6 +453,20 @@ impl App {
             {
                 pending.swap_remove(index);
                 *failed |= !completed;
+            }
+        }
+    }
+
+    pub(crate) fn retarget_button_chain_job(&mut self, id: u64, previous: [(u64, crate::vfs::Location); 2]) {
+        let next = [Side::Left, Side::Right].map(|side| {
+            let tab = self.tab(side);
+            (tab.id, tab.loading.as_ref().unwrap_or(&tab.loc).clone())
+        });
+        for chain in &mut self.button_chains {
+            if let Some(ChainWait::Jobs { pending, tabs, .. }) = &mut chain.wait
+                && pending.contains(&id) && *tabs == previous
+            {
+                tabs.clone_from(&next);
             }
         }
     }

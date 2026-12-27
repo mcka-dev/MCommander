@@ -1,4 +1,4 @@
-use crate::ops::{Dest, OpKind, OpRequest};
+use crate::ops::{Dest, OpKind, OpRequest, OverwriteMode, TransferBehavior};
 use crate::remote::Cancellation;
 use std::collections::VecDeque;
 use std::sync::{Arc, Condvar, Mutex};
@@ -46,7 +46,8 @@ impl Control {
 
 #[derive(Default)]
 pub(crate) struct Queue {
-    tasks: VecDeque<(u64, OpRequest)>,
+    tasks: VecDeque<(u64, OpRequest, TransferBehavior)>,
+    overwrite: OverwriteMode,
     pub(crate) last_ticket: u64,
     pub active: Option<u64>,
     pub control: Arc<Control>,
@@ -59,27 +60,35 @@ pub(crate) struct Queue {
 impl Queue {
     pub(crate) fn enqueue(&mut self, requests: impl IntoIterator<Item = OpRequest>) {
         for request in requests {
-            self.last_ticket += 1;
-            self.tasks.push_back((self.last_ticket, request));
+            self.enqueue_with_behavior(request, TransferBehavior::default());
         }
+    }
+
+    pub(crate) fn enqueue_with_behavior(&mut self, request: OpRequest, behavior: TransferBehavior) {
+        self.last_ticket += 1;
+        self.tasks.push_back((self.last_ticket, request, behavior));
     }
 
     pub(crate) fn tickets_after(&self, marker: u64) -> Vec<u64> {
-        self.tasks.iter().map(|(ticket, _)| *ticket).filter(|&ticket| ticket > marker).collect()
+        self.tasks.iter().map(|(ticket, ..)| *ticket).filter(|&ticket| ticket > marker).collect()
     }
 
-    pub fn next(&mut self) -> Option<(u64, OpRequest)> {
+    pub fn next(&mut self) -> Option<(u64, OpRequest, TransferBehavior)> {
         if self.paused || self.active.is_some() {
             return None;
         }
-        let next = self.tasks.pop_front()?;
+        let (ticket, request, mut behavior) = self.tasks.pop_front()?;
+        if behavior.overwrite == Some(OverwriteMode::KeepQueueChoice) {
+            behavior.overwrite = Some(self.overwrite);
+        }
         self.selected = self.selected.saturating_sub(1);
-        Some(next)
+        Some((ticket, request, behavior))
     }
 
-    pub fn finished(&mut self, job: u64) {
+    pub fn finished(&mut self, job: u64, overwrite: Option<OverwriteMode>) {
         if self.active == Some(job) {
             self.active = None;
+            self.overwrite = if self.tasks.is_empty() { OverwriteMode::Ask } else { overwrite.unwrap_or_default() };
         }
     }
 
@@ -102,8 +111,10 @@ impl Queue {
                 ui.add(egui::ProgressBar::new(fraction(progress.bytes_done, progress.bytes_total)));
             }
             egui::ScrollArea::vertical().max_height(240.0).show(ui, |ui| {
-                for (i, (_, request)) in queue.tasks.iter().enumerate() {
-                    if ui.selectable_label(i == queue.selected, description(request)).clicked() {
+                for (i, (_, request, behavior)) in queue.tasks.iter().enumerate() {
+                    let label = if behavior.additional_targets.is_empty() { description(request) }
+                        else { format!("Copy {} item(s) to {} selected folders", request.sources.len(), behavior.additional_targets.len() + 1) };
+                    if ui.selectable_label(i == queue.selected, label).clicked() {
                         queue.selected = i;
                     }
                 }
@@ -134,7 +145,7 @@ impl Queue {
                     queue.selected += 1;
                 }
                 if ui.add_enabled(exists, egui::Button::new("Remove")).clicked() {
-                    removed = queue.tasks.remove(selected).map(|(ticket, _)| ticket);
+                    removed = queue.tasks.remove(selected).map(|(ticket, ..)| ticket);
                     queue.selected = selected.min(queue.tasks.len().saturating_sub(1));
                 }
                 abort = ui.add_enabled(active.is_some(), egui::Button::new("Cancel active")).clicked();
@@ -177,16 +188,35 @@ mod tests {
         queue.tasks.swap(0, 1);
         queue.tasks.remove(2);
         queue.paused = false;
-        let (ticket, next) = queue.next().unwrap();
+        let (ticket, next, _) = queue.next().unwrap();
         assert_eq!(ticket, 2);
         assert_eq!(next.dest, request(r"D:\b").dest);
         queue.active = Some(12);
         assert!(queue.next().is_none());
-        queue.finished(13);
+        queue.finished(13, None);
         assert!(queue.next().is_none());
-        queue.finished(12);
+        queue.finished(12, None);
         assert_eq!(queue.next().unwrap().1.dest, request(r"C:\a").dest);
         assert!(queue.next().is_none());
+    }
+
+    #[test]
+    fn overwrite_mode_zero_keeps_the_queue_choice_and_one_resets_it() {
+        let mut queue = Queue::default();
+        let request = OpRequest { kind: OpKind::Copy, sources: vec![], dest: None, mask: "*.*".into() };
+        for mode in [OverwriteMode::Replace, OverwriteMode::KeepQueueChoice, OverwriteMode::Ask] {
+            queue.enqueue_with_behavior(request.clone(), TransferBehavior { overwrite: Some(mode), ..Default::default() });
+        }
+        let (_, _, behavior) = queue.next().unwrap();
+        assert_eq!(behavior.overwrite, Some(OverwriteMode::Replace));
+        queue.active = Some(1);
+        queue.finished(1, Some(OverwriteMode::Replace));
+        let (_, _, behavior) = queue.next().unwrap();
+        assert_eq!(behavior.overwrite, Some(OverwriteMode::Replace));
+        queue.active = Some(2);
+        queue.finished(2, Some(OverwriteMode::Replace));
+        let (_, _, behavior) = queue.next().unwrap();
+        assert_eq!(behavior.overwrite, Some(OverwriteMode::Ask));
     }
 
     #[test]

@@ -1762,10 +1762,12 @@ impl App {
 
     /// Starts a background file operation; returns its id.
     pub fn start_job(&mut self, req: OpRequest) -> u64 {
-        self.start_job_with_control(req, None)
+        self.start_job_with_control(req, None, Default::default())
     }
 
-    fn start_job_with_control(&mut self, req: OpRequest, control: Option<Arc<crate::transfer_queue::Control>>) -> u64 {
+    fn start_job_with_control(&mut self, req: OpRequest, control: Option<Arc<crate::transfer_queue::Control>>,
+        transfer: crate::ops::TransferBehavior,
+    ) -> u64 {
         self.atab_mut().history_used();
         if !matches!(req.kind, OpKind::CreateDir(_) | OpKind::Rename(..)) {
             for side in [Side::Left, Side::Right] {
@@ -1799,6 +1801,7 @@ impl App {
             confirm_nonempty_delete: self.cfg.confirm_nonempty_delete,
             packers: self.zips.packers.clone(),
             external_packers: self.cfg.external_packers.clone(),
+            transfer,
         };
         let job = Job::start_controlled(id, req, self.ctx_clone(), self.hwnd, control, policy);
         self.jobs.push(job);
@@ -1879,8 +1882,7 @@ impl App {
         let mut play_sound = false;
         for (i, p) in finished.into_iter().rev() {
             let job = self.jobs.remove(i);
-            self.finish_button_chain_job(job.id, job.completed_chain_step(&p));
-            self.transfer_queue.finished(job.id);
+            self.transfer_queue.finished(job.id, (!p.cancelled && p.errors.is_empty()).then_some(p.overwrite_mode));
             play_sound |= operation_sound_due(
                 job.log_categories,
                 p.errors.is_empty() && !p.cancelled && p.files_done > 0,
@@ -1902,9 +1904,18 @@ impl App {
                     JobAfter::TreeRenamed(from, to) => self.tree_renamed(&from, &to),
                     JobAfter::OpenCreatedFolder { side, tab, directory, path } => {
                         if self.tab(side).id == tab && self.tab(side).loc == directory && self.tab(side).loading.is_none() {
-                            self.go(side, Location::fs(path), None);
+                            let previous = self.chain_tabs();
+                            let requested = Location::fs(path);
+                            self.go(side, requested.clone(), None);
+                            let tab = self.tab(side);
+                            if tab.loading.as_ref().unwrap_or(&tab.loc) == &requested {
+                                self.retarget_button_chain_job(job.id, previous);
+                            } else {
+                                self.finish_button_chain_job(job.id, false);
+                            }
                         } else {
                             self.refresh(side);
+                            self.finish_button_chain_job(job.id, false);
                         }
                     }
                     JobAfter::Focus(side, path) => {
@@ -1922,8 +1933,10 @@ impl App {
                         }
                     }
                 }
+                self.finish_button_chain_job(job.id, job.completed_chain_step(&p));
                 continue;
             }
+            self.finish_button_chain_job(job.id, job.completed_chain_step(&p));
             self.refresh_all();
             self.reload_trees();
             if !p.errors.is_empty() && !job.quiet_error {
@@ -2352,8 +2365,8 @@ impl App {
             t.poll(ctx);
         }
         self.poll_jobs();
-        if self.dialog.is_none() && let Some((ticket, request)) = self.transfer_queue.next() {
-            let id = self.start_job_with_control(request, Some(self.transfer_queue.control.clone()));
+        if self.dialog.is_none() && let Some((ticket, request, behavior)) = self.transfer_queue.next() {
+            let id = self.start_job_with_control(request, Some(self.transfer_queue.control.clone()), behavior);
             self.transfer_queue.active = Some(id);
             self.update_button_chain_ticket(ticket, Some(id));
         }
@@ -5874,6 +5887,23 @@ impl App {
         }
         if let Some(filter) = switches.filter { extra.filter = filter; }
         if let Some(relative) = switches.relative { extra.keep_relative = relative; }
+        extra.behavior.overwrite = switches.overwrite;
+        extra.behavior.skip_unreadable = switches.skip_unreadable;
+        extra.behavior.overwrite_protected = switches.overwrite_protected;
+        if switches.all_target_folders {
+            if moving {
+                self.error("Copying to selected folders is available only for Copy.");
+                return;
+            }
+            match self.selected_transfer_targets(self.active.other()) {
+                Ok(targets) => {
+                    let mask = target.trim_matches('"').rsplit(['\\', '/']).next().unwrap_or_default();
+                    target = if mask.is_empty() { "*.*".into() } else { mask.into() };
+                    extra.selected_targets = Some(targets);
+                }
+                Err(error) => { self.error(error); return; }
+            }
+        }
         if let Some(permissions) = switches.permissions {
             if permissions && (moving || !sources.iter().all(|source| matches!(source, Source::Fs(_)))) {
                 self.error("Copying NTFS permissions requires file-system sources in a copy operation.");
@@ -5886,8 +5916,11 @@ impl App {
             extra.background = Some(mode != 0);
         }
         if let Some(enabled) = switches.verify {
-            if enabled && (!sources.iter().all(|source| matches!(source, Source::Fs(_)))
-                || !matches!(parse_target(&target, src_dir.as_deref(), sources.len()), Ok((Dest::Dir(_), _))))
+            let file_system_target = extra.selected_targets.as_ref().map_or_else(
+                || matches!(parse_target(&target, src_dir.as_deref(), sources.len()), Ok((Dest::Dir(_), _))),
+                |targets| targets.iter().all(|target| matches!(target, Dest::Dir(_))),
+            );
+            if enabled && (!sources.iter().all(|source| matches!(source, Source::Fs(_))) || !file_system_target)
             {
                 self.error("Verification requires local file-system sources and destination.");
                 return;
@@ -5899,6 +5932,44 @@ impl App {
         } else {
             self.dialog = Some(Dialog::Transfer { mv: moving, sources, label, target, src_dir, verify, extra, init });
         }
+    }
+
+    fn selected_transfer_targets(&self, side: Side) -> Result<Vec<Dest>, String> {
+        let tab = self.tab(side);
+        let mut targets = Vec::new();
+        let mut local_paths = HashSet::new();
+        for entry in tab.entries.iter().filter(|entry| entry.selected && !entry.is_parent) {
+            let location = if entry.is_dir {
+                tab.loc.entry_dir(entry)
+            } else if entry.ext().eq_ignore_ascii_case("lnk") {
+                let path = tab.loc.child_path(entry).ok_or("The selected shortcut is not accessible in Windows.")?;
+                let path = win::shortcut_path(&path).map_err(|error| format!("{}: {error}", entry.name))?;
+                if path.as_os_str().is_empty() || !path.is_absolute() {
+                    return Err(format!("The selected shortcut does not point to a folder: {}", entry.name));
+                }
+                Some(Location::fs(path))
+            } else if tab.branch || matches!(tab.loc, Location::Results { origin: None, .. }) {
+                tab.loc.child_path(entry).and_then(|path| path.parent().map(Location::fs))
+            } else {
+                continue;
+            };
+            let Some(location) = location else { return Err(format!("Cannot use {} as a copy destination.", entry.name)); };
+            let target = if let Some(path) = location.fs_path() {
+                let canonical = path.canonicalize().map_err(|error| format!("{}: {error}", path.display()))?;
+                if !canonical.is_dir() {
+                    return Err(format!("The selected copy destination is not a folder: {}", path.display()));
+                }
+                if !local_paths.insert(canonical.to_string_lossy().to_lowercase()) { continue; }
+                Dest::Dir(canonical)
+            } else if let Some((conn, dir)) = location.remote() {
+                Dest::Remote { conn: conn.clone(), dir: dir.into() }
+            } else {
+                return Err(format!("Cannot copy to the selected folder: {}", entry.name));
+            };
+            if !targets.contains(&target) { targets.push(target); }
+        }
+        if targets.is_empty() { return Err("Select one or more folders in the target panel.".into()); }
+        Ok(targets)
     }
 
     fn transfer_dialog(&mut self, mv: bool, same_dir: bool) {
@@ -5974,16 +6045,31 @@ impl App {
         });
     }
 
-    pub(crate) fn start_transfer(&mut self, mv: bool, sources: Vec<Source>, target: &str, src_dir: Option<PathBuf>, verify: bool, extra: crate::dialogs::TransferOptions) {
-        let parsed = match self.parse_remote_target(target, sources.len()) {
+    pub(crate) fn start_transfer(&mut self, mv: bool, sources: Vec<Source>, target: &str, src_dir: Option<PathBuf>, verify: bool, mut extra: crate::dialogs::TransferOptions) {
+        let selected_targets = extra.selected_targets.take();
+        let parsed = if let Some(targets) = selected_targets {
+            let mut targets = targets.into_iter();
+            let dest = targets.next().expect("selected transfer destination");
+            extra.behavior.selected_target_folders = true;
+            extra.behavior.additional_targets = targets.collect();
+            extra.enqueue = true;
+            let mask = target.trim();
+            let mask = if mask.is_empty() { "*.*" } else { mask };
+            if !vfs::valid_file_name(&mask.replace(['*', '?'], "_")) {
+                self.error("Enter a file name or mask for the selected folders.");
+                return;
+            }
+            Ok((dest, mask.into()))
+        } else { match self.parse_remote_target(target, sources.len()) {
             Some(r) => r,
             None => parse_target(target, src_dir.as_deref(), sources.len()),
-        };
+        }};
         match parsed {
             Ok((dest, mask)) => {
                 let all_local = sources.iter().all(|source| matches!(source, Source::Fs(_)));
                 let all_remote = sources.iter().all(|source| matches!(source, Source::Remote { .. }));
-                if extra.copy_ntfs_permissions && (mv || !all_local || !matches!(dest, Dest::Dir(_))) {
+                let all_local_targets = matches!(dest, Dest::Dir(_)) && extra.behavior.additional_targets.iter().all(|target| matches!(target, Dest::Dir(_)));
+                if extra.copy_ntfs_permissions && (mv || !all_local || !all_local_targets) {
                     self.error("Copying NTFS permissions requires a file-system source and destination.");
                     return;
                 }
@@ -6021,11 +6107,11 @@ impl App {
                 };
                 let request = OpRequest { kind, sources, dest: Some(dest), mask };
                 if extra.enqueue {
-                    self.transfer_queue.enqueue([request]);
+                    self.transfer_queue.enqueue_with_behavior(request, extra.behavior);
                     self.transfer_queue.visible = true;
                     self.ctx_clone().request_repaint();
                 } else {
-                    let id = self.start_job(request);
+                    let id = self.start_job_with_control(request, None, extra.behavior);
                     if let Some(background) = extra.background && let Some(job) = self.jobs.iter_mut().find(|job| job.id == id) {
                         job.background = background;
                     }

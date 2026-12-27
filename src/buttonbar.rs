@@ -202,13 +202,17 @@ pub(crate) struct TransferSwitches {
     pub permissions: Option<bool>,
     pub relative: Option<bool>,
     pub background: Option<u8>,
+    pub overwrite: Option<crate::ops::OverwriteMode>,
+    pub skip_unreadable: bool,
+    pub overwrite_protected: bool,
+    pub all_target_folders: bool,
     pub go: bool,
 }
 
 impl TransferSwitches {
     fn parse(mut input: &str) -> Option<Self> {
         let mut options = Self::default();
-        let mut seen = 0u8;
+        let mut seen = 0u16;
         input = input.strip_prefix('/')?;
         while !input.is_empty() {
             input = input.trim_start();
@@ -216,7 +220,7 @@ impl TransferSwitches {
             let (flag, tail) = input.split_at_checked(1)?;
             input = tail;
             let flag = flag.as_bytes()[0].to_ascii_uppercase();
-            let slot = b"TVWRBGP".iter().position(|&known| known == flag)?;
+            let slot = b"TVWRBGPOSHA".iter().position(|&known| known == flag)?;
             if seen & (1 << slot) != 0 { return None; }
             seen |= 1 << slot;
             if matches!(flag, b'T' | b'W') {
@@ -244,6 +248,10 @@ impl TransferSwitches {
                 if digit.is_some() { input = &input[1..]; }
                 let enabled = matches!(digit, None | Some(b'1'));
                 match flag {
+                    b'O' => options.overwrite = Some(crate::ops::OverwriteMode::from_command(digit? - b'0')?),
+                    b'S' if enabled || digit == Some(b'0') => options.skip_unreadable = enabled,
+                    b'H' if enabled || digit == Some(b'0') => options.overwrite_protected = enabled,
+                    b'A' if enabled || digit == Some(b'0') => options.all_target_folders = enabled,
                     b'V' if enabled || digit == Some(b'0') => options.verify = Some(enabled),
                     b'P' if enabled || digit == Some(b'0') => options.permissions = Some(enabled),
                     b'R' if enabled || digit == Some(b'0') => options.relative = Some(enabled),

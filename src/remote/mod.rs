@@ -25,6 +25,29 @@ use std::time::{Duration, SystemTime};
 pub(crate) use cancellation::Cancellation;
 pub use trust::TrustStore;
 
+#[derive(Debug)]
+struct SourceOpenError(io::Error);
+
+impl std::fmt::Display for SourceOpenError {
+    fn fmt(&self, output: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.0.fmt(output)
+    }
+}
+
+impl std::error::Error for SourceOpenError {}
+
+fn source_open_error(error: io::Error) -> io::Error {
+    if matches!(error.kind(), io::ErrorKind::NotFound | io::ErrorKind::PermissionDenied) {
+        io::Error::new(error.kind(), SourceOpenError(error))
+    } else {
+        error
+    }
+}
+
+pub(crate) fn source_cannot_be_opened(error: &io::Error) -> bool {
+    error.get_ref().is_some_and(|error| error.is::<SourceOpenError>())
+}
+
 /// How long to wait for a server before giving up (connect, replies, data).
 pub const TIMEOUT: Duration = Duration::from_secs(30);
 

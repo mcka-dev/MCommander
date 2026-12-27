@@ -173,9 +173,12 @@ pub(crate) struct TransferOptions {
     pub copy_ntfs_permissions: bool,
     pub enqueue: bool,
     pub background: Option<bool>,
+    pub behavior: crate::ops::TransferBehavior,
+    pub selected_targets: Option<Vec<crate::ops::Dest>>,
 }
 
 pub enum Dialog {
+    ChainStep { dialog: Box<Dialog>, confirmation: Box<crate::bar_ui::ConfirmationChain> },
     CommandBrowser { filter: String, focus: u8 },
     WfxRequest { request: crate::plugins::filesystem::Request, first: bool, resume: Option<Box<Dialog>> },
     WfxBusy(Arc<AtomicBool>),
@@ -418,6 +421,15 @@ impl AttrState {
 }
 
 impl Dialog {
+    pub(crate) fn accepts_command_chain(&self) -> bool {
+        matches!(self,
+            Self::Transfer { .. } | Self::Pack { .. } | Self::Unpack { .. } | Self::DeleteCheck(_)
+                | Self::Confirm { action: ConfirmAction::Delete(..) | ConfirmAction::DeleteIncludingIgnored(_), .. }
+                | Self::Input { kind: InputKind::MkDir | InputKind::MkDirOther | InputKind::FolderOptions(..)
+                    | InputKind::TreeRename | InputKind::TreeMkDir, .. }
+        )
+    }
+
     pub(crate) fn apply_archive_options(&mut self, mut args: &str) -> bool {
         while !args.is_empty() {
             let Some(flag) = args.strip_prefix('/').and_then(|s| s.chars().next()).filter(char::is_ascii) else { return false };
@@ -736,6 +748,7 @@ const HELP_TOPICS: [(&str, &str); 7] = [
 
 fn help_topic(dialog: Option<&Dialog>) -> usize {
     match dialog {
+        Some(Dialog::ChainStep { dialog, .. }) => help_topic(Some(dialog)),
         Some(Dialog::Transfer { .. } | Dialog::Confirm { .. }) => 1,
         Some(Dialog::Pack { .. } | Dialog::Unpack { .. } | Dialog::FileParts { .. }) => 2,
         Some(Dialog::Sync(_) | Dialog::Compare(_)) => 3,
@@ -767,8 +780,18 @@ pub fn draw(app: &mut App, ctx: &Context) {
         return;
     }
     let pal = app.pal.clone();
-    let mut dialog = app.dialog.take().unwrap();
+    let (mut dialog, confirmation) = match app.dialog.take().unwrap() {
+        Dialog::ChainStep { dialog, confirmation } => (*dialog, Some(confirmation)),
+        dialog => (dialog, None),
+    };
+    if confirmation.as_ref().is_some_and(|chain| !chain.matches(app)) {
+        app.toast("Command sequence stopped because the panel changed.");
+        return;
+    }
+    let work = confirmation.as_ref().map(|_| app.chain_work());
+    let mut accepted = false;
     let keep = match &mut dialog {
+        Dialog::ChainStep { .. } => unreachable!("nested command confirmation"),
         Dialog::WfxAttributes{side,module,dir,entries,state}=>{
             let info=app.wfx.info(module).unwrap_or_default();
             let (action,escape)=modal(ctx,"wfx-attr","Change attributes",&pal,420.0,|ui|{
@@ -1253,14 +1276,16 @@ pub fn draw(app: &mut App, ctx: &Context) {
                             action: ConfirmAction::DeleteIncludingIgnored(sources) });
                     }
                 }
-                return;
+                accepted = true;
+                false
+            } else {
+                let (response, esc) = modal(ctx, "dlg-check-ignored-delete", "Permanently delete", &pal, 420.0, |ui| {
+                    ui.spinner();
+                    ui.label("Checking selected folders for ignored items…");
+                    buttons(ui, &["Cancel"], None)
+                });
+                response.is_none() && !esc
             }
-            let (response, esc) = modal(ctx, "dlg-check-ignored-delete", "Permanently delete", &pal, 420.0, |ui| {
-                ui.spinner();
-                ui.label("Checking selected folders for ignored items…");
-                buttons(ui, &["Cancel"], None)
-            });
-            response.is_none() && !esc
         }
         Dialog::Confirm { title, text, action } => {
             let can_recycle = matches!(action, ConfirmAction::Delete(_, true));
@@ -1286,6 +1311,7 @@ pub fn draw(app: &mut App, ctx: &Context) {
             });
             match (r, esc) {
                 (Some((0, permanent)), false) => {
+                    accepted = true;
                     match action {
                         ConfirmAction::WfxTransfer(transfer,background) => {
                             let transfer = crate::plugins::filesystem::Transfer {
@@ -1374,9 +1400,10 @@ pub fn draw(app: &mut App, ctx: &Context) {
                 buttons(ui, &["OK", "Cancel"], Some(0))
             });
             match (r, esc) {
-                (Some(0), _) => {
+                (Some(0), false) => {
                     let (kind, value) = (kind.clone(), text.clone());
                     finish_input(app, ctx, kind, value, *opened);
+                    accepted = true;
                     false
                 }
                 (Some(_), _) | (_, true) => false,
@@ -1388,7 +1415,12 @@ pub fn draw(app: &mut App, ctx: &Context) {
             *init = false;
             let title = if *mv { "Move / rename" } else { "Copy" };
             let (r, esc) = modal(ctx, "dlg-transfer", title, &pal, 520.0, |ui| {
-                ui.label(label.as_str());
+                if let Some(targets) = &extra.selected_targets {
+                    ui.label(format!("Copy to {} selected folder(s)", targets.len()));
+                    ui.label("File name or mask");
+                } else {
+                    ui.label(label.as_str());
+                }
                 let id = egui::Id::unique("dlg-transfer-target");
                 // Select the file name part (after the last backslash), like TC.
                 let start = target.rfind('\\').map(|i| target[..=i].chars().count()).unwrap_or(0);
@@ -1403,16 +1435,33 @@ pub fn draw(app: &mut App, ctx: &Context) {
                             .on_hover_text("Keep the source owner and access rules. Inherited rules become explicit on the copy.");
                     }
                 }
-                egui::CollapsingHeader::new("Filter options").show(ui, |ui| {
-                        let label = ui.label("Only files of this type");
-                        ui.add(crate::text_edit::field(&mut extra.filter, f32::INFINITY).hint_text("*.*"))
-                            .labelled_by(label.id);
-                        if !app.cfg.search_presets.is_empty() {
-                            search_filter_choices(ui, "transfer-filter-presets", &mut extra.filter, &app.cfg.search_presets);
-                        }
-                        if extra.branch_base.is_some() {
-                            ui.checkbox(&mut extra.keep_relative, "Keep relative paths");
-                        }
+                let behavior = &mut extra.behavior;
+                let show_options = behavior.overwrite.is_some() || behavior.skip_unreadable || behavior.overwrite_protected;
+                egui::CollapsingHeader::new("Transfer options").default_open(show_options).show(ui, |ui| {
+                    use crate::ops::OverwriteMode;
+                    let label = ui.label("Only files of this type");
+                    ui.add(crate::text_edit::field(&mut extra.filter, f32::INFINITY).hint_text("*.*"))
+                        .labelled_by(label.id);
+                    if !app.cfg.search_presets.is_empty() {
+                        search_filter_choices(ui, "transfer-filter-presets", &mut extra.filter, &app.cfg.search_presets);
+                    }
+                    if extra.branch_base.is_some() {
+                        ui.checkbox(&mut extra.keep_relative, "Keep relative paths");
+                    }
+                    ui.horizontal(|ui| {
+                        let label = ui.label("Overwrite");
+                        let mut mode = behavior.overwrite.unwrap_or_default();
+                        egui::ComboBox::from_id_salt("transfer-overwrite").selected_text(mode.label()).show_ui(ui, |ui| {
+                            for code in 0..=9 {
+                                let choice = OverwriteMode::from_command(code).unwrap();
+                                if ui.selectable_value(&mut mode, choice, choice.label()).clicked() {
+                                    behavior.overwrite = Some(mode);
+                                }
+                            }
+                        }).response.labelled_by(label.id);
+                    });
+                    ui.checkbox(&mut behavior.skip_unreadable, "Skip files that cannot be opened for reading");
+                    ui.checkbox(&mut behavior.overwrite_protected, "Allow replacing protected files");
                 });
                 if ui.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::F2)) {
                     return Some(2);
@@ -1424,6 +1473,7 @@ pub fn draw(app: &mut App, ctx: &Context) {
                     let (mv, sources, target, src_dir) = (*mv, std::mem::take(sources), target.clone(), src_dir.clone());
                     extra.enqueue |= choice == 2;
                     app.start_transfer(mv, sources, &target, src_dir, *verify, std::mem::take(extra));
+                    accepted = true;
                     false
                 }
                 (Some(_), _) | (_, true) => false,
@@ -1611,6 +1661,7 @@ pub fn draw(app: &mut App, ctx: &Context) {
                         mask: "*.*".into(),
                     };
                     app.start_job(req);
+                    accepted = true;
                     false
                 }
                 (Some(_), _) | (_, true) => false,
@@ -1701,9 +1752,10 @@ pub fn draw(app: &mut App, ctx: &Context) {
                 buttons(ui, &["OK", "Cancel"], Some(0))
             });
             match (r, esc) {
-                (Some(0), _) => {
+                (Some(0), false) => {
                     let (a, t, s) = (std::mem::take(archives), target.clone(), *separate);
                     app.start_unpack(a, &t, std::mem::take(mask), s, *paths, *overwrite, *code_page);
+                    accepted = true;
                     false
                 }
                 (Some(_), _) | (_, true) => false,
@@ -2248,7 +2300,11 @@ pub fn draw(app: &mut App, ctx: &Context) {
         | Dialog::Connecting { .. } => crate::remote_ui::draw_dialog(app, ctx, &mut dialog),
     };
     if keep && app.dialog.is_none() {
-        app.dialog = Some(dialog);
+        app.dialog = Some(if let Some(confirmation) = confirmation {
+            Dialog::ChainStep { dialog: Box::new(dialog), confirmation }
+        } else { dialog });
+    } else if accepted && let Some(confirmation) = confirmation {
+        app.finish_chain_confirmation(*confirmation, work.unwrap());
     }
 }
 

@@ -364,6 +364,26 @@ pub(crate) fn create_shortcut(target: &Path, shortcut: &Path) -> std::io::Result
     crate::safe_output::move_new(&file, shortcut)
 }
 
+pub(crate) fn shortcut_path(shortcut: &Path) -> std::io::Result<PathBuf> {
+    use std::os::windows::ffi::OsStringExt;
+    use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx, CoUninitialize, IPersistFile, STGM_READ};
+    use windows::Win32::UI::Shell::{IShellLinkW, ShellLink, SLGP_RAWPATH};
+    use windows::core::Interface;
+
+    unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok() }.map_err(std::io::Error::other)?;
+    let result: windows::core::Result<PathBuf> = (|| unsafe {
+        let link: IShellLinkW = CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER)?;
+        let persist: IPersistFile = link.cast()?;
+        persist.Load(pcwstr(&wide_path(shortcut)), STGM_READ)?;
+        let mut path = vec![0u16; 32768];
+        link.GetPath(&mut path, std::ptr::null_mut(), SLGP_RAWPATH.0 as u32)?;
+        let length = path.iter().position(|&char| char == 0).unwrap_or(path.len());
+        Ok(PathBuf::from(std::ffi::OsString::from_wide(&path[..length])))
+    })();
+    unsafe { CoUninitialize() };
+    result.map_err(std::io::Error::other)
+}
+
 // Only explicit preview verbs are eligible. Never fall through to "open" on executable files.
 fn preview_verb(path: &Path, mut registered: impl FnMut(&str, &str) -> bool) -> Option<&'static str> {
     let ext = path.extension()?.to_str()?;

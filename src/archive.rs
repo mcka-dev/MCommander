@@ -901,7 +901,7 @@ pub(crate) fn rebuild_checked(
     check_destination: impl FnOnce() -> io::Result<()>,
 ) -> io::Result<()> {
     let (out, tmp) = temp_output(archive.parent().unwrap_or(Path::new(".")))?;
-    let result = write_zip(out, archive, keep, add, progress, cancel, &PackSettings::default());
+    let result = write_zip(out, archive, keep, add, &HashMap::new(), progress, cancel, &PackSettings::default());
     if cancel.load(Ordering::Relaxed) {
         return Err(io::ErrorKind::Interrupted.into());
     }
@@ -1041,6 +1041,7 @@ fn write_zip(
     archive: &Path,
     keep: &dyn Fn(&str) -> bool,
     add: &[AddItem],
+    renames: &HashMap<String, String>,
     progress: &mut ProgressFn,
     cancel: &AtomicBool,
     settings: &PackSettings,
@@ -1063,6 +1064,10 @@ fn write_zip(
             let norm = normalize_inner(&name).ok_or_else(|| io::Error::other("Invalid ZIP path."))?;
             if !originals.insert(norm.to_lowercase()) || replaced.get(norm.as_str()).is_some_and(|dir| *dir != f.is_dir()) {
                 return Err(io::Error::other(format!("Ambiguous ZIP entry: {norm}")));
+            }
+            if let Some(new_name) = renames.get(&norm) {
+                writer.raw_copy_file_rename(f, new_name).map_err(other)?;
+                continue;
             }
             if !keep(&norm) || replaced.contains_key(norm.as_str()) {
                 continue;
@@ -1105,6 +1110,12 @@ pub fn write_pack(out: File, archive: &Path, add: &[AddItem], progress: &mut Pro
 
 pub(crate) fn write_pack_with(out: File, archive: &Path, add: &[AddItem], progress: &mut ProgressFn,
     cancel: &AtomicBool, settings: &PackSettings) -> io::Result<()> {
+    write_pack_with_renames(out, archive, add, &HashMap::new(), progress, cancel, settings)
+}
+
+pub(crate) fn write_pack_with_renames(out: File, archive: &Path, add: &[AddItem], renames: &HashMap<String, String>,
+    progress: &mut ProgressFn, cancel: &AtomicBool, settings: &PackSettings,
+) -> io::Result<()> {
     let format = format_of(&archive.to_string_lossy()).unwrap_or(Format::Zip);
     if cancel.load(Ordering::Relaxed) { return Err(io::ErrorKind::Interrupted.into()); }
     let mut names = HashSet::new();
@@ -1119,7 +1130,7 @@ pub(crate) fn write_pack_with(out: File, archive: &Path, add: &[AddItem], progre
         return Err(io::Error::other("Select encryption supported by the archive format and enter a password."));
     }
     match format {
-        Format::Zip => write_zip(out, archive, &|_| true, add, progress, cancel, settings),
+        Format::Zip => write_zip(out, archive, &|_| true, add, renames, progress, cancel, settings),
         Format::Windows(_) | Format::Legacy(_) | Format::Stream(_) | Format::Wcx => Err(io::Error::other("This archive format is read-only.")),
         Format::Rar => Err(io::Error::other("RAR archives can only be read, not created.")),
         Format::SevenZ => {
