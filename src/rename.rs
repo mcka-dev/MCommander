@@ -168,12 +168,12 @@ pub struct RenameTool {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-struct FileIdentity {
+pub(crate) struct FileIdentity {
     volume: u32,
     index: u64,
 }
 
-fn file_identity(path: &Path) -> std::io::Result<FileIdentity> {
+pub(crate) fn file_identity(path: &Path) -> std::io::Result<FileIdentity> {
     use std::os::windows::{fs::OpenOptionsExt, io::AsRawHandle};
     use windows::Win32::Foundation::HANDLE;
     use windows::Win32::Storage::FileSystem::{

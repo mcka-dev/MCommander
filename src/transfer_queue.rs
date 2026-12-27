@@ -136,6 +136,9 @@ impl Queue {
 }
 
 fn description(request: &OpRequest) -> String {
+    if let OpKind::WebDownload(download) = &request.kind {
+        return format!("Download → {}", download.target.display());
+    }
     let moving = matches!(request.kind, OpKind::Move | OpKind::VerifiedTransfer { moving: true } | OpKind::FilteredTransfer { moving: true, .. });
     let target = match &request.dest {
         Some(Dest::Dir(path)) => path.display().to_string(),

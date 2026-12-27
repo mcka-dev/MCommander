@@ -8,11 +8,13 @@ mod cancellation;
 pub(crate) mod download_list;
 pub mod ftp;
 pub(crate) mod ftp_listing;
+pub(crate) mod ftp_proxy;
 #[cfg(test)]
 pub mod live_tests;
 pub mod sftp;
 pub mod sites;
 pub mod trust;
+pub(crate) mod web_download;
 
 use std::io::{self, Read, Write};
 use std::path::PathBuf;
@@ -165,6 +167,7 @@ pub struct ConnParams {
     pub ftp_list_utc_offset: i16,
     /// Optional pattern for nonstandard data returned by LIST.
     pub ftp_list_pattern: String,
+    pub(crate) ftp_proxy: ftp_proxy::Proxy,
     pub timeout_seconds: u16,
     pub transfer_mode: TransferMode,
     pub ascii_masks: String,
@@ -200,6 +203,7 @@ impl ConnParams {
             ftp_listing: FtpListing::Auto,
             ftp_list_utc_offset: 0,
             ftp_list_pattern: String::new(),
+            ftp_proxy: ftp_proxy::Proxy::default(),
             timeout_seconds: TIMEOUT.as_secs() as u16,
             transfer_mode: TransferMode::Binary,
             ascii_masks: "*.txt *.htm*".into(),

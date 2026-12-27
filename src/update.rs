@@ -1,7 +1,7 @@
 //! Checks the stable release used by the download link in the README.
 
+use crate::win::HttpHandle as Handle;
 use std::{
-    ffi::c_void,
     io,
     ptr::null_mut,
     sync::mpsc::{self, Receiver},
@@ -69,24 +69,6 @@ impl Check {
                 Poll::Result(Err("Update check stopped.".into()))
             }
         }
-    }
-}
-
-struct Handle(*mut c_void);
-
-impl Handle {
-    fn new(raw: *mut c_void) -> io::Result<Self> {
-        if raw.is_null() {
-            Err(io::Error::last_os_error())
-        } else {
-            Ok(Self(raw))
-        }
-    }
-}
-
-impl Drop for Handle {
-    fn drop(&mut self) {
-        let _ = unsafe { WinHttpCloseHandle(self.0) };
     }
 }
 

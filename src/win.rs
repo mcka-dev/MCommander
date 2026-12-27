@@ -51,6 +51,24 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use windows::core::PCWSTR;
 
+pub(crate) struct HttpHandle(pub(crate) *mut c_void);
+
+impl HttpHandle {
+    pub(crate) fn new(raw: *mut c_void) -> std::io::Result<Self> {
+        if raw.is_null() {
+            Err(std::io::Error::last_os_error())
+        } else {
+            Ok(Self(raw))
+        }
+    }
+}
+
+impl Drop for HttpHandle {
+    fn drop(&mut self) {
+        let _ = unsafe { windows::Win32::Networking::WinHttp::WinHttpCloseHandle(self.0) };
+    }
+}
+
 const WINDOWS_EPOCH_OFFSET: std::time::Duration = std::time::Duration::from_secs(11_644_473_600);
 
 fn time_from_ticks(ticks: u64) -> Option<std::time::SystemTime> {
@@ -185,6 +203,38 @@ pub fn shell_network_folders(host: Option<&str>) -> Result<Vec<(String, Option<p
         CoUninitialize();
         result.map_err(|e| e.message())
     }
+}
+
+pub(crate) fn network_drive_dialog(hwnd: Option<HWND>, disconnect: bool) -> std::io::Result<bool> {
+    use windows::Win32::NetworkManagement::WNet::{
+        RESOURCETYPE_DISK, WNetConnectionDialog, WNetDisconnectDialog,
+    };
+    let owner = hwnd.ok_or_else(|| std::io::Error::other("The main window is unavailable."))?;
+    let status = unsafe {
+        if disconnect {
+            WNetDisconnectDialog(Some(owner), RESOURCETYPE_DISK.0)
+        } else {
+            WNetConnectionDialog(owner, RESOURCETYPE_DISK.0)
+        }
+    };
+    network_dialog_result(status.0)
+}
+
+fn network_dialog_result(status: u32) -> std::io::Result<bool> {
+    match status {
+        0 => Ok(true),
+        u32::MAX => Ok(false),
+        code => Err(std::io::Error::from_raw_os_error(code as i32)),
+    }
+}
+
+#[test]
+fn network_drive_dialog_distinguishes_success_cancel_and_provider_failure() {
+    assert!(network_dialog_result(0).unwrap());
+    assert!(!network_dialog_result(u32::MAX).unwrap());
+    assert_eq!(network_dialog_result(5).unwrap_err().raw_os_error(), Some(5));
+    assert!(network_drive_dialog(None, false).is_err());
+    assert!(network_drive_dialog(None, true).is_err());
 }
 
 /// Volume label; may block on slow or disconnected drives, so call it off the UI thread.

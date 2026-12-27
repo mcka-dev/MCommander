@@ -51,6 +51,7 @@ impl QuickSearchMode {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ViewMode {
     Full,
+    Comments,
     Brief,
     Thumbs,
     Tree,
@@ -250,6 +251,7 @@ pub struct Config {
     pub verify_copy: bool,
     pub(crate) preserve_folder_times: bool,
     pub(crate) unbuffered_large_copy: bool,
+    pub(crate) copy_file_comments: bool,
     pub(crate) confirm_drag_transfer: bool,
     pub(crate) single_click_open: bool,
     pub(crate) operation_sound: String,
@@ -364,6 +366,7 @@ impl Default for Config {
             verify_copy: false,
             preserve_folder_times: true,
             unbuffered_large_copy: false,
+            copy_file_comments: false,
             confirm_drag_transfer: true,
             single_click_open: false,
             operation_sound: String::new(),
@@ -495,6 +498,7 @@ pub(crate) fn view_from_ini(mode: &str, column_sets: usize) -> Option<ViewMode> 
     match mode {
         "brief" => Some(ViewMode::Brief),
         "full" => Some(ViewMode::Full),
+        "comments" => Some(ViewMode::Comments),
         "thumbs" => Some(ViewMode::Thumbs),
         "tree" => Some(ViewMode::Tree),
         _ => mode.strip_prefix("custom:")?.parse::<usize>().ok().filter(|&index| index < column_sets).map(ViewMode::Custom),
@@ -507,6 +511,7 @@ pub(crate) fn view_to_ini(view: ViewMode) -> String {
         ViewMode::Thumbs => "thumbs".into(),
         ViewMode::Tree => "tree".into(),
         ViewMode::Full => "full".into(),
+        ViewMode::Comments => "comments".into(),
         ViewMode::Custom(index) => format!("custom:{index}"),
     }
 }
@@ -664,6 +669,7 @@ impl Config {
             verify_copy: b("VerifyCopy", d.verify_copy),
             preserve_folder_times: b("PreserveFolderTimes", d.preserve_folder_times),
             unbuffered_large_copy: b("UnbufferedLargeCopy", d.unbuffered_large_copy),
+            copy_file_comments: b("CopyFileComments", d.copy_file_comments),
             confirm_drag_transfer: b("ConfirmDragTransfer", d.confirm_drag_transfer),
             single_click_open: b("SingleClickOpen", d.single_click_open),
             operation_sound: s("OperationSound", ""),
@@ -818,6 +824,7 @@ impl Config {
             ("VerifyCopy", self.verify_copy),
             ("PreserveFolderTimes", self.preserve_folder_times),
             ("UnbufferedLargeCopy", self.unbuffered_large_copy),
+            ("CopyFileComments", self.copy_file_comments),
             ("ConfirmDragTransfer", self.confirm_drag_transfer),
             ("SingleClickOpen", self.single_click_open),
             ("MCommanderCheckForUpdates", self.check_for_updates),

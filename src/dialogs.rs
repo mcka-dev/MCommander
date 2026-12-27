@@ -190,6 +190,7 @@ pub enum Dialog {
     CreateChecksums { dir: PathBuf, files: Vec<PathBuf>, algorithm: Algorithm, options: crate::checksum::CreateOptions },
     ChecksumVerification(ChecksumDialog),
     FileChange(FileChange),
+    FileComment(crate::comments::Dialog),
     FileParts { source: PathBuf, dest: String, size: Option<String> },
     MimeFile { source: PathBuf, dest: String, encode: bool, lines: String, bytes: String },
     Print(Box<crate::printing::State>),
@@ -945,6 +946,7 @@ pub fn draw(app: &mut App, ctx: &Context) {
                 }
             }
         }
+        Dialog::FileComment(state) => state.draw(app, ctx),
         Dialog::Message { title, text, error } => {
             let (r, esc) = modal_layout(ctx, "dlg-msg", title, &pal, 440.0, |ui| {
                 let color = if *error { pal.error } else { pal.text };
@@ -3010,6 +3012,7 @@ fn options_fields(ui: &mut Ui, cfg: &mut Config, font_error: &mut Option<String>
                 ui.checkbox(&mut cfg.confirm_nonempty_delete, "Confirm deleting non-empty folders");
                 ui.checkbox(&mut cfg.preserve_folder_times, "Preserve folder modification times");
                 ui.checkbox(&mut cfg.unbuffered_large_copy, "Bypass the Windows file cache for copies of 64 MiB or more");
+                ui.checkbox(&mut cfg.copy_file_comments, "Copy file comments");
                 let sound = ui.label("Operation sound");
                 ui.add(crate::text_edit::field(&mut cfg.operation_sound, 320.0).hint_text("Full path to a WAV file (optional)"))
                     .labelled_by(sound.id);

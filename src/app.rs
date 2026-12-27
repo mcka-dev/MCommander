@@ -1736,6 +1736,7 @@ impl App {
         let policy = crate::ops::CopyPolicy {
             preserve_folder_times: self.cfg.preserve_folder_times,
             unbuffered_large_copy: self.cfg.unbuffered_large_copy,
+            copy_file_comments: self.cfg.copy_file_comments,
             confirm_protected_overwrite: self.cfg.confirm_protected_overwrite,
             confirm_protected_delete: self.cfg.confirm_protected_delete,
             confirm_nonempty_delete: self.cfg.confirm_nonempty_delete,
@@ -4017,15 +4018,19 @@ impl App {
                 }
             }
             MapNetworkDrive | DisconnectNetworkDrive => {
-                let _ = win::spawn_detached(
-                    "rundll32.exe",
-                    if cmd == MapNetworkDrive {
-                        "shell32.dll,SHHelpShortcuts_RunDLL Connect"
-                    } else {
-                        "shell32.dll,SHHelpShortcuts_RunDLL Disconnect"
-                    },
-                    None,
-                );
+                let disconnect = cmd == DisconnectNetworkDrive;
+                match win::network_drive_dialog(self.hwnd, disconnect) {
+                    Ok(true) => {
+                        self.drives = win::drives();
+                        self.drive_requested.clear();
+                        self.refresh_all();
+                    }
+                    Ok(false) => {}
+                    Err(error) => {
+                        let action = if disconnect { "disconnect" } else { "map" };
+                        self.error(format!("Could not {action} the network drive. {error}"));
+                    }
+                }
             }
             Brief | Full | Thumbnails => {
                 self.atab_mut().view = match cmd {
@@ -4034,6 +4039,11 @@ impl App {
                     _ => ViewMode::Full,
                 };
                 self.atab_mut().follow_cursor = true;
+            }
+            Comments(panel) => {
+                let tab = self.tab_mut(panel.side(side));
+                tab.view = ViewMode::Comments;
+                tab.follow_cursor = true;
             }
             PanelTree(panel) => {
                 let target = panel.side(side);
@@ -4594,6 +4604,15 @@ impl App {
             UnlockArchive => self.unlock_archive_dialog(),
             Unpack => self.unpack_dialog(),
             TestArchive => self.test_archives(),
+            EditComment => {
+                let tab = self.tab(side);
+                let Some(path) = tab.cursor_entry().filter(|entry| !entry.is_dir && !entry.is_parent)
+                    .and_then(|entry| tab.loc.child_path(entry)).filter(|_| tab.loc.fs_path().is_some()) else {
+                    self.error("Select a regular file in a Windows folder.");
+                    return;
+                };
+                self.dialog = Some(Dialog::FileComment(crate::comments::Dialog::open(ctx, path)));
+            }
             Properties => {
                 let tab = self.atab();
                 if matches!(tab.loc, Location::Wfx { .. }) {
@@ -5415,7 +5434,7 @@ impl App {
         let rows = tab.page_rows.max(1) as isize;
         match tab.view {
             ViewMode::Brief | ViewMode::Thumbs => rows * tab.grid_cols.max(1) as isize,
-            ViewMode::Full | ViewMode::Custom(_) | ViewMode::Tree => (rows - 1).max(1),
+            ViewMode::Full | ViewMode::Custom(_) | ViewMode::Tree | ViewMode::Comments => (rows - 1).max(1),
         }
     }
 
@@ -6358,7 +6377,8 @@ impl App {
     pub(crate) fn open_view_mode_menu(&mut self, side: Side, pos: Pos2) {
         self.active = side;
         let mut selected = 0;
-        let mut items: Vec<_> = [("Brief", Cmd::Brief), ("Full", Cmd::Full), ("Thumbnail View", Cmd::Thumbnails)]
+        let mut items: Vec<_> = [("Brief", Cmd::Brief), ("Full", Cmd::Full), ("Thumbnail View", Cmd::Thumbnails),
+            ("Comments", Cmd::Comments(crate::commands::PanelRef::Source))]
             .into_iter()
             .enumerate()
             .map(|(i, (name, cmd))| {
@@ -6370,7 +6390,7 @@ impl App {
             })
             .collect();
         for (index, set) in self.cfg.column_sets.iter().enumerate().filter(|(_, set)| !set.name.trim().is_empty()) {
-            if items.len() == 3 { items.push(PopupItem::separator()); }
+            if items.len() == 4 { items.push(PopupItem::separator()); }
             let checked = self.atab().view == ViewMode::Custom(index);
             if checked { selected = items.len(); }
             items.push(PopupItem { checked, ..PopupItem::new(&set.name, "", Cmd::ColumnSet(index)) });

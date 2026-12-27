@@ -174,6 +174,7 @@ pub fn categories(request: &OpRequest) -> u16 {
             }
         }),
         OpKind::Pack { .. } | OpKind::Unpack { .. } => ARCHIVES,
+        OpKind::WebDownload(_) => REMOTE,
         _ => TRANSFER,
     };
     if matches!(request.dest, Some(Dest::Remote { .. })) || request.sources.iter().any(|source| matches!(source, Source::Remote { .. })) {

@@ -59,6 +59,12 @@ pub fn from_ini(ini: &Ini) -> Vec<Site> {
         p.ftp_list_utc_offset = sec.get("ftplistutcoffset").and_then(|value| value.parse().ok())
             .filter(|value| super::FTP_LIST_UTC_OFFSET_RANGE.contains(value)).unwrap_or_default();
         p.ftp_list_pattern = sec.get("ftplistpattern").unwrap_or_default().into();
+        p.ftp_proxy = super::ftp_proxy::Proxy {
+            method: super::ftp_proxy::Method::from_code(sec.get("ftpproxymethod").unwrap_or_default()),
+            address: sec.get("ftpproxyaddress").unwrap_or_default().into(),
+            user: sec.get("ftpproxyuser").unwrap_or_default().into(),
+            bypass: sec.get("ftpproxybypass").unwrap_or_default().into(),
+        };
         p.transfer_mode = super::TransferMode::from_code(sec.get("transfermode").unwrap_or("I"));
         if let Some(masks) = sec.get("ascii") {
             p.ascii_masks = masks.into();
@@ -86,6 +92,10 @@ pub fn to_ini(ini: &mut Ini, sites: &[Site]) {
         ini.set(&sec, "ftplisting", p.ftp_listing.code());
         ini.set(&sec, "ftplistutcoffset", p.ftp_list_utc_offset);
         ini.set(&sec, "ftplistpattern", &p.ftp_list_pattern);
+        ini.set(&sec, "ftpproxymethod", p.ftp_proxy.method.code());
+        ini.set(&sec, "ftpproxyaddress", &p.ftp_proxy.address);
+        ini.set(&sec, "ftpproxyuser", &p.ftp_proxy.user);
+        ini.set(&sec, "ftpproxybypass", &p.ftp_proxy.bypass);
         ini.set(&sec, "timeout", p.timeout_seconds);
         ini.set(&sec, "transfermode", p.transfer_mode.code());
         ini.set(&sec, "ascii", &p.ascii_masks);

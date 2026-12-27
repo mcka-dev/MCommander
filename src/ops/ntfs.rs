@@ -275,6 +275,10 @@ impl Worker {
             let children = self.secure_io(src, children(src, selection))?;
             for child in children {
                 let dest = target.join(child.file_name().unwrap());
+                if self.copy_policy.copy_file_comments && crate::comments::is_sidecar(&dest) && dest.is_file() {
+                    self.skip_file(child.metadata().map_or(0, |info| info.len()));
+                    continue;
+                }
                 complete &= self.copy_secure_item(&child, &dest, selection)?;
             }
             // Changing an existing directory ACL could affect children outside the selection.
@@ -304,6 +308,7 @@ impl Worker {
             )?;
         }
         let parent = target.parent().unwrap_or(Path::new("."));
+        let comment = self.transfer_comment(src, self.copy_policy.copy_file_comments && meta.is_file());
         let mut stage = self.secure_io(parent, Stage::new(parent))?;
         let staged = stage.temporary.path().join("item");
         let mut count = 0;
@@ -316,6 +321,7 @@ impl Worker {
                 stage.publish(&staged, &target, meta.is_dir(), publish)
             });
         self.secure_io(&target, stage.finish(result))?;
+        self.finish_comment(comment, &target, false);
         self.update(|p| p.files_done += count);
         Ok(true)
     }

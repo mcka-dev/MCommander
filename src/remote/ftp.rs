@@ -57,16 +57,46 @@ impl FtpFs {
             None => ConnectError::Other(format!("{}:{}: {}", p.host, p.port, describe(&e))),
         };
         let timeout = p.timeout();
+        let proxy = p.ftp_proxy.applies_to(&p.host).then_some(&p.ftp_proxy);
+        if proxy.is_some() && p.protocol == Protocol::FtpsImplicit {
+            return Err(ConnectError::Other("The selected proxy supports FTP and explicit FTPS.".into()));
+        }
         let login = async {
-            let addrs: Vec<_> = ftp_wait(timeout, async {
-                tokio::net::lookup_host((p.host.as_str(), p.port)).await.map_err(FtpError::ConnectionError)
-            }).await?.collect();
-            let addr = addrs.iter().find(|addr| addr.is_ipv4()).or(addrs.first()).copied()
-                .ok_or_else(|| FtpError::ConnectionError(io::Error::other("No address found")))?;
-            let mut ftp = if p.protocol == Protocol::FtpsImplicit {
-                ftp_wait(timeout, AsyncRustlsFtpStream::connect_secure_implicit(addr, connector(p, trust, &seen), &p.host)).await?
+            let (mut ftp, ipv6) = if let Some(proxy) = proxy {
+                let password = (proxy.method != super::ftp_proxy::Method::Socks4 && !proxy.user.is_empty())
+                    .then(|| super::sites::read_credential(&proxy.credential_target()).map(super::Secret)).flatten();
+                let stream = ftp_wait(timeout, async {
+                    proxy.connect(&p.host, p.port, password.as_ref().map(|secret| secret.0.as_str()))
+                        .await.map_err(FtpError::ConnectionError)
+                }).await?;
+                let ftp = ftp_wait(timeout, AsyncRustlsFtpStream::connect_with_stream(stream)).await?;
+                let proxy = proxy.clone();
+                let host = p.host.clone();
+                let ipv6 = host.parse::<std::net::Ipv6Addr>().is_ok();
+                let ftp = ftp.passive_stream_builder(move |address| {
+                    let proxy = proxy.clone();
+                    let host = host.clone();
+                    let password = password.clone();
+                    Box::pin(async move {
+                        ftp_wait(timeout, async {
+                            proxy.connect(&host, address.port(), password.as_ref().map(|secret| secret.0.as_str()))
+                                .await.map_err(FtpError::ConnectionError)
+                        }).await
+                    })
+                });
+                (ftp, ipv6)
             } else {
-                ftp_wait(timeout, AsyncRustlsFtpStream::connect(addr)).await?
+                let addrs: Vec<_> = ftp_wait(timeout, async {
+                    tokio::net::lookup_host((p.host.as_str(), p.port)).await.map_err(FtpError::ConnectionError)
+                }).await?.collect();
+                let addr = addrs.iter().find(|addr| addr.is_ipv4()).or(addrs.first()).copied()
+                    .ok_or_else(|| FtpError::ConnectionError(io::Error::other("No address found")))?;
+                let ftp = if p.protocol == Protocol::FtpsImplicit {
+                    ftp_wait(timeout, AsyncRustlsFtpStream::connect_secure_implicit(addr, connector(p, trust, &seen), &p.host)).await?
+                } else {
+                    ftp_wait(timeout, AsyncRustlsFtpStream::connect(addr)).await?
+                };
+                (ftp, addr.is_ipv6())
             };
             if p.protocol == Protocol::Ftps {
                 ftp = ftp_wait(timeout, ftp.into_secure(connector(p, trust, &seen), &p.host)).await?;
@@ -78,9 +108,9 @@ impl FtpFs {
                 ftp_wait(timeout, ftp.custom_command("PROT P", &[Status::CommandOk])).await
                     .map(|_| ()).or_else(ignore_unsupported)?;
             }
-            if p.passive {
+            if proxy.is_some() || p.passive {
                 // Connect to the control peer even when PASV advertises a private address.
-                ftp.set_mode(if addr.is_ipv6() { Mode::ExtendedPassive } else { Mode::Passive });
+                ftp.set_mode(if ipv6 { Mode::ExtendedPassive } else { Mode::Passive });
                 ftp.set_passive_nat_workaround(true);
             } else {
                 ftp = ftp.active_mode(timeout);

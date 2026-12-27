@@ -84,6 +84,7 @@ pub enum Cmd {
     FrequentFolder(std::path::PathBuf),
     // View
     Brief,
+    Comments(PanelRef),
     Full,
     Thumbnails,
     SortBy(SortColumn),
@@ -213,6 +214,7 @@ pub enum Cmd {
     Unpack,
     TestArchive,
     Properties,
+    EditComment,
     Attributes,
     AttributeOptions(String),
     SyncOpen(String),
@@ -387,6 +389,9 @@ pub fn tc_commands() -> &'static [TcCommand] {
         let c = |name, id, cmd, help| TcCommand { name, id, cmd, help };
         let mut entries = vec![
             c("cm_SrcShort", 301, Brief, "Brief view: only file names"),
+            c("cm_SrcComments", 300, Comments(PanelRef::Source), "Comments in the active panel"),
+            c("cm_LeftComments", 100, Comments(PanelRef::Left), "Comments in the left panel"),
+            c("cm_RightComments", 200, Comments(PanelRef::Right), "Comments in the right panel"),
             c("cm_SrcLong", 302, Full, "Full view: all file details"),
             c("cm_SrcTree", 303, PanelTree(PanelRef::Source), "Directory tree in the active panel"),
             c("cm_LeftTree", 103, PanelTree(PanelRef::Left), "Directory tree in the left panel"),
@@ -528,6 +533,7 @@ pub fn tc_commands() -> &'static [TcCommand] {
             c("cm_Return", 1001, Open, "Enter (open)"),
             c("cm_RenameOnly", 1002, Rename, "Rename in place"),
             c("cm_Properties", 1003, Properties, "Properties"),
+            c("cm_EditComment", 2700, EditComment, "Edit a file comment"),
             c("cm_GoToRoot", 2001, Root, "Go to root directory"),
             c("cm_GoToParent", 2002, Parent, "Go to parent directory"),
             c("cm_GoToDir", 2003, Open, "Open directory or archive"),
@@ -765,7 +771,7 @@ pub fn map_key(key: Key, m: Modifiers, kc: KeyCtx) -> Option<Cmd> {
             Key::F2 if none => return None,
             Key::Tab | Key::ArrowUp | Key::ArrowDown if none => return Some(FocusPanel),
             Key::Home | Key::End | Key::PageUp | Key::PageDown | Key::ArrowLeft | Key::ArrowRight
-            | Key::Backspace | Key::Delete | Key::Insert | Key::Space | Key::A | Key::W | Key::T => return None,
+            | Key::Backspace | Key::Delete | Key::Insert | Key::Space | Key::A | Key::W | Key::T | Key::Z => return None,
             _ => {}
         }
     }
@@ -844,6 +850,7 @@ pub fn map_key(key: Key, m: Modifiers, kc: KeyCtx) -> Option<Cmd> {
         Key::F9 if none => MenuOpen(0),
         Key::F1 if ctrl => Brief,
         Key::F2 if ctrl => Full,
+        Key::F2 if ctrl_shift => Comments(PanelRef::Source),
         Key::F1 if ctrl_shift => Thumbnails,
         Key::F3 if ctrl => SortBy(SortColumn::Name),
         Key::F4 if ctrl => SortBy(SortColumn::Ext),
@@ -856,6 +863,7 @@ pub fn map_key(key: Key, m: Modifiers, kc: KeyCtx) -> Option<Cmd> {
         Key::A if ctrl => SelectAll,
         Key::A if ctrl_shift => CurrentTab(TabAction::List),
         Key::B if ctrl => BranchView,
+        Key::Z if ctrl => EditComment,
         Key::D if ctrl => Hotlist,
         Key::E if ctrl => PrevCommand,
         Key::F if ctrl => FtpConnect,
@@ -906,6 +914,7 @@ pub fn main_menu() -> Vec<(&'static str, Vec<MenuItem>)> {
                 item("Test Archive(s)", "Alt+Shift+F9", TestArchive),
                 item("Compare By Content...", "", CompareContent),
                 item("Properties...", "Alt+Enter", Properties),
+                item("Edit Comment…", "Ctrl+Z", EditComment),
                 item("Calculate Occupied Space...", "Ctrl+L", OccupiedSpace),
                 item("Calculate Folder Sizes", "Alt+Shift+Enter", AllDirSizes),
                 item("Multi-Rename Tool...", "Ctrl+M", MultiRename),
@@ -994,6 +1003,7 @@ pub fn main_menu() -> Vec<(&'static str, Vec<MenuItem>)> {
             vec![
                 item("Brief", "Ctrl+F1", Brief),
                 item("Full", "Ctrl+F2", Full),
+                item("Comments", "Ctrl+Shift+F2", Comments(PanelRef::Source)),
                 item("Tree", "Ctrl+F8", PanelTree(PanelRef::Source)),
                 item("Thumbnails", "Ctrl+Shift+F1", Thumbnails),
                 item("Quick View Panel", "Ctrl+Q", QuickView),
@@ -1176,6 +1186,19 @@ mod tests {
     use super::*;
 
     const CTX: KeyCtx = KeyCtx { editing: false, brief: false };
+
+    #[test]
+    fn file_comment_commands_resolve_by_official_name_and_number() {
+        for (name, id, expected) in [
+            ("cm_LeftComments", "100", Cmd::Comments(PanelRef::Left)),
+            ("cm_RightComments", "200", Cmd::Comments(PanelRef::Right)),
+            ("cm_SrcComments", "300", Cmd::Comments(PanelRef::Source)),
+            ("cm_EditComment", "2700", Cmd::EditComment),
+        ] {
+            assert_eq!(tc_command(name).map(|command| &command.cmd), Some(&expected));
+            assert_eq!(tc_command(id).map(|command| &command.cmd), Some(&expected));
+        }
+    }
 
     #[test]
     fn function_keys() {

@@ -174,6 +174,7 @@ pub fn checked(app: &App, cmd: &Cmd) -> Option<bool> {
         Cmd::Brief => tab.view == ViewMode::Brief,
         Cmd::PanelTree(panel) => app.tab(panel.side(app.active)).view == ViewMode::Tree,
         Cmd::Full => tab.view == ViewMode::Full,
+        Cmd::Comments(panel) => app.tab(panel.side(app.active)).view == ViewMode::Comments,
         Cmd::Thumbnails => tab.view == ViewMode::Thumbs,
         Cmd::SortBy(c) => tab.sort.column == *c,
         Cmd::ReverseSort => tab.sort.reverse,
@@ -1147,6 +1148,25 @@ fn header_sort_command(ui: &Ui, column: SortColumn) -> Cmd {
 
 fn column_header(app: &mut App, ui: &mut Ui, rect: Rect, side: Side, list_width: f32) {
     let pal = app.pal.clone();
+    if app.tab(side).view == ViewMode::Comments {
+        let name_width = comments_name_width(list_width);
+        let (name, comments) = rect.split_left_right_at_x(rect.left() + name_width);
+        let painter = ui.painter().with_clip_rect(rect);
+        painter.rect_filled(rect, 0.0, pal.col_header_bg);
+        painter.vline(name.right() - 0.5, rect.y_range(), Stroke::new(1.0, pal.col_sep));
+        painter.hline(rect.x_range(), rect.bottom() - 0.5, Stroke::new(1.0, pal.border));
+        for (index, (area, title)) in [(name, "Name"), (comments, "Comment")].into_iter().enumerate() {
+            painter.with_clip_rect(area).text(area.left_center() + vec2(4.0, 0.0), Align2::LEFT_CENTER, title, font(app), pal.text);
+            let response = ui.interact(area, egui::Id::unique(("comments-header", side.index(), index)), Sense::click());
+            if response.secondary_clicked() {
+                app.open_view_mode_menu(side, response.interact_pointer_pos().unwrap_or(area.center()));
+            } else if index == 0 && response.clicked() {
+                app.active = side;
+                app.pending.push(header_sort_command(ui, SortColumn::Name));
+            }
+        }
+        return;
+    }
     let full = app.tab(side).view == ViewMode::Full;
     let headers = [
         (SortColumn::Name, "Name"),
@@ -1226,6 +1246,10 @@ fn column_header(app: &mut App, ui: &mut Ui, rect: Rect, side: Side, list_width:
         x += width;
     }
     ui.painter().hline(rect.x_range(), rect.bottom() - 0.5, Stroke::new(1.0, pal.border));
+}
+
+fn comments_name_width(width: f32) -> f32 {
+    (width * 0.4).min(360.0)
 }
 
 fn entry_text_color(app: &mut App, ui: &Ui, loc: &Location, entry: &FileEntry, pal: &crate::theme::Palette, cursor: bool) -> Color32 {
@@ -1400,6 +1424,14 @@ fn file_list(app: &mut App, ui: &mut Ui, body: Rect, side: Side) {
     let pal = app.pal.clone();
     let rh = file_row_height(app);
     let view = app.tab(side).view;
+    if view == ViewMode::Comments {
+        let tab = app.tab_mut(side);
+        if let Some(dir) = tab.loc.fs_path().filter(|_| !tab.branch) {
+            crate::comments::View::update(&mut tab.comments, ui.ctx(), dir, tab.loaded_at);
+        } else {
+            tab.comments = None;
+        }
+    }
     let wfx_view=match &app.tab(side).loc {
         Location::Wfx{module,..} if view==ViewMode::Full =>app.wfx.info(module).and_then(|info|info.view),
         _=>None,
@@ -1426,7 +1458,7 @@ fn file_list(app: &mut App, ui: &mut Ui, body: Rect, side: Side) {
     let trows = cells_in(rect.height(), cell.y);
     let mut tcols = cells_in(rect.width(), cell.x);
     let vscroll = match view {
-        ViewMode::Full | ViewMode::Custom(_) | ViewMode::Tree => n > rows,
+        ViewMode::Full | ViewMode::Custom(_) | ViewMode::Tree | ViewMode::Comments => n > rows,
         ViewMode::Thumbs => n.div_ceil(tcols) > trows,
         ViewMode::Brief => false,
     };
@@ -1470,7 +1502,7 @@ fn file_list(app: &mut App, ui: &mut Ui, body: Rect, side: Side) {
         (0.0, 0.0, 0)
     };
     let max_top = match view {
-        ViewMode::Full | ViewMode::Custom(_) | ViewMode::Tree => n.saturating_sub(rows),
+        ViewMode::Full | ViewMode::Custom(_) | ViewMode::Tree | ViewMode::Comments => n.saturating_sub(rows),
         ViewMode::Brief => n.div_ceil(rows).saturating_sub(ncols_vis) * rows,
         ViewMode::Thumbs => n.div_ceil(tcols).saturating_sub(trows) * tcols,
     };
@@ -1486,7 +1518,7 @@ fn file_list(app: &mut App, ui: &mut Ui, body: Rect, side: Side) {
         tab.grid_cols = if view == ViewMode::Thumbs { tcols } else { ncols_vis };
         if tab.follow_cursor {
             match view {
-                ViewMode::Full | ViewMode::Custom(_) | ViewMode::Tree => {
+                ViewMode::Full | ViewMode::Custom(_) | ViewMode::Tree | ViewMode::Comments => {
                     if tab.cursor < tab.top {
                         tab.top = tab.cursor;
                     } else if tab.cursor >= tab.top + rows {
@@ -1524,7 +1556,7 @@ fn file_list(app: &mut App, ui: &mut Ui, body: Rect, side: Side) {
         if lines != 0 {
             let tab = app.tab_mut(side);
             let step = match view {
-                ViewMode::Full | ViewMode::Custom(_) | ViewMode::Tree => lines.unsigned_abs(),
+                ViewMode::Full | ViewMode::Custom(_) | ViewMode::Tree | ViewMode::Comments => lines.unsigned_abs(),
                 ViewMode::Brief => lines.unsigned_abs() * rows,
                 // One grid row per wheel notch (three "lines").
                 ViewMode::Thumbs => lines.unsigned_abs().div_ceil(3) * tcols,
@@ -1540,7 +1572,7 @@ fn file_list(app: &mut App, ui: &mut Ui, body: Rect, side: Side) {
         }
         let row = ((p.y - list_rect.top()) / rh).floor() as usize;
         let i = match view {
-            ViewMode::Full | ViewMode::Custom(_) | ViewMode::Tree => top + row,
+            ViewMode::Full | ViewMode::Custom(_) | ViewMode::Tree | ViewMode::Comments => top + row,
             ViewMode::Brief => {
                 let col = ((p.x - list_rect.left()) / col_w).floor() as usize;
                 if row >= rows || col >= ncols_vis {
@@ -1690,7 +1722,7 @@ fn file_list(app: &mut App, ui: &mut Ui, body: Rect, side: Side) {
     let cols = columns(app, list_rect.width(), side);
     let loc = app.tab(side).loc.clone();
     let visible_count = match view {
-        ViewMode::Full | ViewMode::Custom(_) | ViewMode::Tree => rows + 1,
+        ViewMode::Full | ViewMode::Custom(_) | ViewMode::Tree | ViewMode::Comments => rows + 1,
         ViewMode::Brief => rows * ncols_vis,
         ViewMode::Thumbs => tcols * (trows + 1),
     };
@@ -1726,9 +1758,11 @@ fn file_list(app: &mut App, ui: &mut Ui, body: Rect, side: Side) {
             continue;
         }
         let (row_rect, name_w) = match view {
-            ViewMode::Full | ViewMode::Custom(_) | ViewMode::Tree => {
+            ViewMode::Full | ViewMode::Custom(_) | ViewMode::Tree | ViewMode::Comments => {
                 let y = list_rect.top() + (i - top) as f32 * rh;
-                let name_width = if custom.is_some() { custom_name_width } else { cols[0] + cols[1] };
+                let name_width = if view == ViewMode::Comments {
+                    comments_name_width(list_rect.width())
+                } else if custom.is_some() { custom_name_width } else { cols[0] + cols[1] };
                 (Rect::from_min_size(pos2(list_rect.left(), y), vec2(list_rect.width(), rh)), name_width)
             }
             ViewMode::Brief => (brief_cell_rect(i - top), col_w),
@@ -1790,7 +1824,17 @@ fn file_list(app: &mut App, ui: &mut Ui, body: Rect, side: Side) {
             active_name = Some(Rect::from_min_size(name_rect.min, vec2(galley.size().x, name_rect.height())).intersect(name_rect));
         }
         name_painter.galley(pos2(name_x, row_rect.center().y - galley.size().y / 2.0), galley, color);
-        if let Some(index) = custom {
+        if view == ViewMode::Comments {
+            if !e.is_parent && let Some(comment) = app.tab(side).comments.as_ref()
+                .and_then(|view| view.entries.get(&e.name.to_lowercase()))
+            {
+                let clip = Rect::from_min_max(pos2(name_left + name_w, row_rect.top()), row_rect.right_bottom())
+                    .intersect(list_rect);
+                painter.with_clip_rect(clip).text(clip.left_center() + vec2(4.0, 0.0), Align2::LEFT_CENTER,
+                    comment.lines().next().unwrap_or_default(), fnt.clone(), color);
+                ui.interact(clip, resp.id.with(("comment", i)), Sense::hover()).on_hover_text(comment);
+            }
+        } else if let Some(index) = custom {
             let path = (!e.is_parent).then(|| loc.child_path(&e)).flatten();
             let cache = &mut app.content_cache;
             let plugins = &app.cfg.plugins;
@@ -1823,6 +1867,8 @@ fn file_list(app: &mut App, ui: &mut Ui, body: Rect, side: Side) {
     }
     if let Some(err) = app.tab(side).error.clone() {
         painter.text(list_rect.center(), Align2::CENTER_CENTER, err, fnt.clone(), pal.error);
+    } else if view == ViewMode::Comments && let Some(error) = app.tab(side).comments.as_ref().and_then(|view| view.error.as_ref()) {
+        painter.text(list_rect.center_top() + vec2(0.0, 30.0), Align2::CENTER_CENTER, error, fnt.clone(), pal.error);
     } else if n == 0 && app.tab(side).loading.is_none() {
         painter.text(list_rect.center_top() + vec2(0.0, 30.0), Align2::CENTER_CENTER, "(empty)", fnt.clone(), pal.text_dim);
     }
@@ -1839,13 +1885,13 @@ fn file_list(app: &mut App, ui: &mut Ui, body: Rect, side: Side) {
         && let Some(index) = renaming
     {
         let page_size = match view {
-            ViewMode::Full | ViewMode::Custom(_) | ViewMode::Tree => rows,
+            ViewMode::Full | ViewMode::Custom(_) | ViewMode::Tree | ViewMode::Comments => rows,
             ViewMode::Brief => rows * ncols_vis,
             ViewMode::Thumbs => trows * tcols,
         };
         if (top..top + page_size).contains(&index) {
             let row_rect = match view {
-                ViewMode::Full | ViewMode::Custom(_) | ViewMode::Tree => {
+                ViewMode::Full | ViewMode::Custom(_) | ViewMode::Tree | ViewMode::Comments => {
                     let width = if custom.is_some() { custom_name_width } else { cols[0] + cols[1] };
                     Rect::from_min_size(pos2(list_rect.left() + 21.0, list_rect.top() + (index - top) as f32 * rh - 1.0), vec2(width.min(list_rect.width()) - 22.0, rh + 2.0))
                 }
@@ -1917,7 +1963,7 @@ fn file_list(app: &mut App, ui: &mut Ui, body: Rect, side: Side) {
     // `unit` = entries per scroll step (a row, a column or a grid row).
     let vtrack = Rect::from_min_max(pos2(list_rect.right(), rect.top()), pos2(rect.right(), list_rect.bottom()));
     match view {
-        ViewMode::Full | ViewMode::Custom(_) | ViewMode::Tree if vscroll => scrollbar(app, ui, vtrack, side, n, rows, true, 1),
+        ViewMode::Full | ViewMode::Custom(_) | ViewMode::Tree | ViewMode::Comments if vscroll => scrollbar(app, ui, vtrack, side, n, rows, true, 1),
         ViewMode::Thumbs if vscroll => scrollbar(app, ui, vtrack, side, n.div_ceil(tcols), trows, true, tcols),
         ViewMode::Brief if hscroll => {
             let track = Rect::from_min_max(pos2(rect.left(), list_rect.bottom()), rect.max);
@@ -2028,7 +2074,7 @@ fn right_button_select(app: &mut App, ui: &Ui, side: Side, list_rect: Rect, inde
             _ => (p.y < list_rect.top(), p.y > list_rect.bottom()),
         };
         let step = match tab.view {
-            ViewMode::Full | ViewMode::Custom(_) | ViewMode::Tree => 1,
+            ViewMode::Full | ViewMode::Custom(_) | ViewMode::Tree | ViewMode::Comments => 1,
             ViewMode::Brief => tab.page_rows.max(1),
             ViewMode::Thumbs => tab.grid_cols.max(1),
         };
@@ -4204,6 +4250,44 @@ mod tests {
 
     fn draw_frame(app: &mut App, ctx: &egui::Context, events: Vec<egui::Event>) -> egui::FullOutput {
         render_frame(app, ctx, egui::RawInput { events, ..Default::default() })
+    }
+
+    #[test]
+    fn comment_keyboard_shortcuts_edit_and_display_the_active_panels_file() {
+        use std::time::{Duration, Instant};
+
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("report.txt"), b"report").unwrap();
+        let (mut app, ctx) = test_app(dir.path(), ViewMode::Full);
+        draw_frame(&mut app, &ctx, vec![]);
+        let row = app.atab().index_of("report.txt").unwrap();
+        app.atab_mut().set_cursor(row);
+        let ctrl = egui::Modifiers { ctrl: true, command: true, ..Default::default() };
+        draw_frame(&mut app, &ctx, modified_key(Key::Z, ctrl));
+        let deadline = Instant::now() + Duration::from_secs(8);
+        while !matches!(app.dialog, Some(crate::dialogs::Dialog::FileComment(crate::comments::Dialog::Editing { .. }))) {
+            assert!(Instant::now() < deadline, "Ctrl+Z did not open the comment editor");
+            draw_frame(&mut app, &ctx, vec![]);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        draw_frame(&mut app, &ctx, vec![egui::Event::Text("First line".into())]);
+        draw_frame(&mut app, &ctx, dialog_key(Key::F2));
+        while app.dialog.is_some() {
+            assert!(Instant::now() < deadline, "F2 did not save the comment");
+            draw_frame(&mut app, &ctx, vec![]);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(std::fs::read(dir.path().join("descript.ion")).unwrap(), b"report.txt First line\r\n");
+        draw_frame(&mut app, &ctx, modified_key(Key::F2, egui::Modifiers { shift: true, ..ctrl }));
+        assert_eq!(app.atab().view, ViewMode::Comments);
+        loop {
+            let frame = draw_frame(&mut app, &ctx, vec![]);
+            if painted_text(&frame, app.list_rects[app.active.index()]).any(|(text, _)| text.galley.text() == "First line") {
+                break;
+            }
+            assert!(Instant::now() < deadline, "The active panel did not display the saved comment");
+            std::thread::sleep(Duration::from_millis(5));
+        }
     }
 
     #[test]
@@ -10241,6 +10325,11 @@ mod tests {
         let popup = app.popup.as_ref().unwrap();
         assert_eq!(popup.sel, 2);
         assert!(popup.items[2].checked);
+        choose_next(&mut app);
+        assert_eq!(app.tab(Side::Left).view, ViewMode::Comments);
+        let at = header_at(&app);
+        right_click(&mut app, at);
+        assert_eq!(app.popup.as_ref().unwrap().sel, 3);
         draw_frame(&mut app, &ctx, dialog_key(Key::ArrowDown));
         choose_next(&mut app);
         assert_eq!(app.tab(Side::Left).view, ViewMode::Brief);

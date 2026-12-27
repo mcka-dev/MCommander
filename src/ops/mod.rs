@@ -55,6 +55,7 @@ pub enum OpKind {
     /// Copy, overwriting existing targets without asking (temporary copies
     /// for viewing, uploading an edited file back).
     CopyReplace,
+    WebDownload(crate::remote::web_download::Download),
     Move,
     VerifiedTransfer { moving: bool },
     FilteredTransfer { moving: bool, verify: bool, rules: Box<TransferRules> },
@@ -183,6 +184,7 @@ impl Job {
             OpKind::Copy | OpKind::CopyWithPermissions { .. } | OpKind::Paste | OpKind::CopyReplace | OpKind::VerifiedTransfer { moving: false }
                 | OpKind::FilteredTransfer { moving: false, .. } => "Copying",
             OpKind::Move | OpKind::VerifiedTransfer { moving: true } | OpKind::FilteredTransfer { moving: true, .. } => "Moving",
+            OpKind::WebDownload(_) => "Downloading",
             OpKind::Delete { .. } => "Deleting",
             OpKind::Pack { .. } => "Packing",
             OpKind::Unpack { .. } => "Unpacking",
@@ -381,6 +383,7 @@ enum Publication {
 pub(crate) struct CopyPolicy {
     pub preserve_folder_times: bool,
     pub unbuffered_large_copy: bool,
+    pub copy_file_comments: bool,
     pub confirm_protected_overwrite: bool,
     pub confirm_protected_delete: bool,
     pub confirm_nonempty_delete: bool,
@@ -390,7 +393,7 @@ pub(crate) struct CopyPolicy {
 
 impl Default for CopyPolicy {
     fn default() -> Self {
-        Self { preserve_folder_times: true, unbuffered_large_copy: false,
+        Self { preserve_folder_times: true, unbuffered_large_copy: false, copy_file_comments: false,
             confirm_protected_overwrite: true, confirm_protected_delete: true,
             confirm_nonempty_delete: true, packers: Default::default(), external_packers: Default::default() }
     }
@@ -464,8 +467,14 @@ impl Worker {
                     Ok(())
                 })
             }
-            OpKind::Rename(from, to) => self.retry_denied(crate::safe_output::move_new(from, to), Action::Move(from, to)),
+            OpKind::Rename(from, to) => {
+                let comment = self.transfer_comment(from, true);
+                self.retry_denied(crate::safe_output::move_new(from, to), Action::Move(from, to)).map(|()| {
+                    self.finish_comment(comment, to, true);
+                })
+            }
             OpKind::Copy | OpKind::Paste | OpKind::CopyReplace | OpKind::Move => self.run_transfer(&req, req.kind == OpKind::Move),
+            OpKind::WebDownload(download) => self.download_web(download),
             OpKind::VerifiedTransfer { moving } => self.run_transfer(&req, *moving),
             OpKind::CopyWithPermissions { rules, .. } => self.run_secure_transfer(&req, rules.as_deref()),
             OpKind::FilteredTransfer { moving, rules, .. } => self.run_filtered_transfer(&req, *moving, rules),
@@ -492,6 +501,80 @@ impl Worker {
 
     fn create_dir(&self, path: &Path) -> R<()> {
         self.retry_denied(std::fs::create_dir_all(path), Action::CreateDir(path))
+    }
+
+    fn download_web(&mut self, download: &crate::remote::web_download::Download) -> R<()> {
+        let target = &download.target;
+        let error = |e: std::io::Error| format!("{} · {e}", target.display());
+        let existing = match target.symlink_metadata() {
+            Ok(meta) if meta.is_file() && !crate::safe_output::is_reparse(&meta) => Some(file_stamp(&meta)),
+            Ok(_) => return Err(format!("{} is not a regular file.", target.display())),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(e) => return Err(error(e)),
+        };
+        let (target, expected, publication) = if let Some(stamp) = existing {
+            match self.resolve_local(None, target, 0, None, false) {
+                Resolution::Write => (target.clone(), Some(stamp), Publication::Replace),
+                Resolution::RenameTo(path) => (path, None, Publication::New),
+                Resolution::Skip => return Ok(()),
+                _ => return Err(CANCELLED.into()),
+            }
+        } else {
+            (target.clone(), None, Publication::New)
+        };
+        let error = |e: std::io::Error| format!("{} · {e}", target.display());
+        let parent = target.parent().ok_or("The destination has no parent folder.")?;
+        self.update(|p| {
+            p.counting = false;
+            p.files_total = 1;
+            p.current = target.file_name().unwrap_or_default().to_string_lossy().into_owned();
+            p.target = target.display().to_string();
+        });
+        self.hold_transfer(0);
+        if self.cancelled() {
+            return Err(CANCELLED.into());
+        }
+        std::fs::create_dir_all(parent).map_err(error)?;
+        let result = prepare_copy_to(&target, self.sh.cancel.flag(), publication, |temp| {
+            let mut out = std::fs::File::create(temp)?;
+            download.stream(&mut out, self.sh.cancel.flag(), |chunk, total| {
+                self.hold_transfer(chunk);
+                self.update(|p| {
+                    p.cur_done += chunk;
+                    p.bytes_done += chunk;
+                    p.cur_total = total.unwrap_or_default();
+                    p.bytes_total = p.cur_total;
+                });
+            })?;
+            out.sync_all()?;
+            if expected.is_some_and(|stamp| !target.symlink_metadata()
+                .is_ok_and(|meta| !crate::safe_output::is_reparse(&meta) && file_stamp(&meta) == stamp))
+            {
+                return Err(std::io::Error::other("The destination changed during the download."));
+            }
+            Ok(())
+        });
+        if let Err(failure) = result {
+            return Err(if self.cancelled() { CANCELLED.into() } else { error(failure) });
+        }
+        self.update(|p| p.files_done = 1);
+        Ok(())
+    }
+
+    fn transfer_comment(&self, source: &Path, enabled: bool) -> Option<crate::comments::Transfer> {
+        if !enabled {
+            return None;
+        }
+        crate::comments::Transfer::read(source).unwrap_or_else(|error| {
+            self.error(format!("Could not read the comment for {}. {error}", source.display()));
+            None
+        })
+    }
+
+    fn finish_comment(&self, comment: Option<crate::comments::Transfer>, target: &Path, moving: bool) {
+        if let Some(comment) = comment && let Err(error) = comment.finish(target, moving) {
+            self.error(format!("Could not transfer the comment for {}. {error}", target.display()));
+        }
     }
 
     fn retry_denied(&self, result: std::io::Result<()>, action: Action<'_>) -> R<()> {
@@ -1026,6 +1109,10 @@ impl Worker {
                 return Err(CANCELLED.into());
             }
             let dst = target.join(child.file_name());
+            if !moving && self.copy_policy.copy_file_comments && crate::comments::is_sidecar(&dst) && dst.is_file() {
+                self.skip_file(child.metadata().map_or(0, |info| info.len()));
+                continue;
+            }
             all_ok &= if moving { self.move_item(&child.path(), &dst)? } else { self.copy_item(&child.path(), &dst)? };
         }
         if self.copy_policy.preserve_folder_times && all_ok && let Some(t) = modified {
@@ -1191,6 +1278,7 @@ impl Worker {
             return Ok(false);
         }
         let base = self.sh.progress.lock().unwrap().bytes_done;
+        let comment = self.transfer_comment(src, self.copy_policy.copy_file_comments);
         let destination_missing = matches!(target.symlink_metadata(), Err(e) if e.kind() == std::io::ErrorKind::NotFound);
         let cancel = self.sh.cancel.flag();
         let original_stamp = if move_source && matches!(publish, Publication::KeepPrevious(_)) {
@@ -1207,6 +1295,7 @@ impl Worker {
             }
             Ok(())
         });
+        let published = result.is_ok();
         // On a cross-volume move the Shell must own both steps if copying was
         // denied. Never infer permission to delete from a Shell copy result.
         let ok = if result.is_err() && (self.verify || !destination_missing || explicit_publication) {
@@ -1236,6 +1325,9 @@ impl Worker {
                 p.bytes_done = base + size;
             }
         });
+        if ok && published {
+            self.finish_comment(comment, target, move_source);
+        }
         Ok(ok)
     }
 
@@ -1304,6 +1396,7 @@ impl Worker {
             p.current = src.to_string_lossy().into_owned();
             p.target = target.to_string_lossy().into_owned();
         });
+        let comment = self.transfer_comment(src, self.copy_policy.copy_file_comments && meta.is_file());
         let result = if require_new {
             crate::safe_output::move_new(src, &target)
         } else if meta.is_dir() || case_rename {
@@ -1331,6 +1424,7 @@ impl Worker {
             self.item_done(self.retry_denied(result, Action::Move(src, &target)))?
         };
         if ok {
+            self.finish_comment(comment, &target, true);
             let (files, bytes) = if meta.is_dir() { self.count_fs(&[target]) } else { (1, meta.len()) };
             self.update(|p| {
                 p.files_done += files;
@@ -2480,6 +2574,74 @@ mod tests {
     }
     use std::io::Write;
     use std::time::Duration;
+
+    #[test]
+    fn local_copy_with_comments_preserves_existing_records_on_cancel_and_merge() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("source");
+        let target = dir.path().join("target");
+        std::fs::create_dir(&source).unwrap();
+        std::fs::create_dir(&target).unwrap();
+        let original = source.join("report.txt");
+        let destination = target.join("report.txt");
+        std::fs::write(&original, b"new data").unwrap();
+        std::fs::write(&destination, b"old data").unwrap();
+        let source_comments = source.join("descript.ion");
+        let target_comments = target.join("descript.ion");
+        std::fs::write(&source_comments, b"report.txt source comment\r\n").unwrap();
+        let destination_records = b"report.txt destination comment\r\nother.log keep\r\n";
+        std::fs::write(&target_comments, destination_records).unwrap();
+        for choice in [Decision::Cancel, Decision::Skip, Decision::Overwrite] {
+            let request = OpRequest { kind: OpKind::Copy, sources: vec![Source::Fs(original.clone())],
+                dest: Some(Dest::Dir(target.clone())), mask: "*.*".into() };
+            let policy = CopyPolicy { copy_file_comments: true, ..Default::default() };
+            let job = Job::start_controlled(1, request, egui::Context::default(), None, None, policy);
+            let limit = Instant::now() + Duration::from_secs(8);
+            loop {
+                let progress = job.progress();
+                if progress.finished {
+                    assert_eq!(progress.cancelled, choice == Decision::Cancel);
+                    assert!(progress.errors.is_empty(), "{:?}", progress.errors);
+                    break;
+                }
+                if progress.conflict.is_some() {
+                    job.decide(choice.clone());
+                }
+                assert!(Instant::now() < limit, "{progress:?}");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            assert_eq!(std::fs::read(&original).unwrap(), b"new data");
+            assert_eq!(std::fs::read(&source_comments).unwrap(), b"report.txt source comment\r\n");
+            if choice == Decision::Overwrite {
+                assert_eq!(std::fs::read(&destination).unwrap(), b"new data");
+                assert_eq!(std::fs::read(&target_comments).unwrap(), b"other.log keep\r\nreport.txt source comment\r\n");
+            } else {
+                assert_eq!(std::fs::read(&destination).unwrap(), b"old data");
+                assert_eq!(std::fs::read(&target_comments).unwrap(), destination_records);
+            }
+        }
+    }
+
+    #[test]
+    fn single_file_rename_updates_its_comment_only_after_success() {
+        let dir = tempfile::tempdir().unwrap();
+        let from = dir.path().join("old name.txt");
+        let to = dir.path().join("new name.txt");
+        let sidecar = dir.path().join("descript.ion");
+        let records = b"\"old name.txt\" keep this\r\nunrelated.txt separate\r\n";
+        std::fs::write(&sidecar, records).unwrap();
+        std::fs::write(&from, "old").unwrap();
+        std::fs::write(&to, "occupied").unwrap();
+        let rename = || run(OpRequest { kind: OpKind::Rename(from.clone(), to.clone()),
+            sources: Vec::new(), dest: None, mask: String::new() });
+        assert!(!rename().errors.is_empty());
+        assert_eq!(std::fs::read(&sidecar).unwrap(), records);
+        assert_eq!(std::fs::read_to_string(&to).unwrap(), "occupied");
+        std::fs::remove_file(&to).unwrap();
+        assert!(rename().errors.is_empty());
+        assert_eq!(std::fs::read_to_string(&to).unwrap(), "old");
+        assert_eq!(std::fs::read(&sidecar).unwrap(), b"unrelated.txt separate\r\n\"new name.txt\" keep this\r\n");
+    }
 
     #[test]
     fn copy_policy_preserves_requested_folder_time_and_uses_uncached_copy_without_changing_content() {

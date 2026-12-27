@@ -324,6 +324,7 @@ pub struct Tab {
     pub(crate) directory_sort: vfs::DirectorySort,
     pub stored_sort: Option<(SortSpec, Vec<SortSpec>)>,
     pub view: ViewMode,
+    pub(crate) comments: Option<crate::comments::View>,
     pub(crate) mode: crate::view_modes::TabMode,
     pub filter: FileFilter,
     /// Quick search filter (Ctrl+S): only matching names are shown.
@@ -376,6 +377,7 @@ impl Tab {
             directory_sort: Default::default(),
             stored_sort: None,
             view,
+            comments: None,
             mode: Default::default(),
             filter: FileFilter::All,
             search_text: String::new(),

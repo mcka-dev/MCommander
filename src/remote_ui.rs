@@ -85,6 +85,8 @@ pub struct SiteEdit {
     pub ftp_list_pattern: String,
     pub ftp_list_sample: String,
     pub ftp_list_preview: Option<Result<String, String>>,
+    ftp_proxy: remote::ftp_proxy::Proxy,
+    ftp_proxy_password: String,
     pub timeout_seconds: u16,
     pub transfer_mode: remote::TransferMode,
     pub ascii_masks: String,
@@ -120,6 +122,8 @@ impl SiteEdit {
             ftp_list_pattern: p.ftp_list_pattern.clone(),
             ftp_list_sample: String::new(),
             ftp_list_preview: None,
+            ftp_proxy: p.ftp_proxy.clone(),
+            ftp_proxy_password: String::new(),
             timeout_seconds: p.timeout_seconds,
             transfer_mode: p.transfer_mode,
             ascii_masks: p.ascii_masks.clone(),
@@ -154,6 +158,12 @@ impl SiteEdit {
         p.ftp_list_utc_offset = self.ftp_list_utc_offset;
         if p.protocol.is_ftp() {
             remote::ftp_listing::Pattern::compile(&self.ftp_list_pattern).map_err(|error| error.to_string())?;
+            p.ftp_proxy = self.ftp_proxy.clone();
+            p.ftp_proxy.address = p.ftp_proxy.address.trim().to_owned();
+            p.ftp_proxy.validate()?;
+            if p.protocol == Protocol::FtpsImplicit && p.ftp_proxy.applies_to(&p.host) {
+                return Err("The selected proxy supports FTP and explicit FTPS.".into());
+            }
         }
         p.ftp_list_pattern.clone_from(&self.ftp_list_pattern);
         p.timeout_seconds = self.timeout_seconds;
@@ -619,11 +629,8 @@ pub fn draw_dialog(app: &mut App, ctx: &Context, dialog: &mut Dialog) -> bool {
             let first = std::mem::take(&mut st.init);
             let (r, esc) = modal(ctx, "dlg-site-edit", "Connection details", &pal, 520.0, |ui| site_form(ui, st, first));
             match (r, esc) {
-                (Some(0), _) => match st.to_site() {
-                    Ok(site) => {
-                        save_site(app, st, site);
-                        false
-                    }
+                (Some(0), _) => match st.to_site().and_then(|site| save_site(app, st, site)) {
+                    Ok(()) => false,
                     Err(e) => {
                         st.error = Some(e);
                         true
@@ -873,6 +880,40 @@ fn site_form(ui: &mut egui::Ui, st: &mut SiteEdit, first: bool) -> Option<usize>
         }
     });
     if st.protocol.is_ftp() {
+        ui.collapsing("FTP proxy", |ui| {
+            use remote::ftp_proxy::Method;
+            egui::Grid::new("site-proxy").spacing([12.0, 6.0]).show(ui, |ui| {
+                ui.label("Method");
+                egui::ComboBox::from_id_salt("proxy-method").selected_text(st.ftp_proxy.method.label()).show_ui(ui, |ui| {
+                    for method in Method::ALL {
+                        ui.selectable_value(&mut st.ftp_proxy.method, method, method.label());
+                    }
+                });
+                ui.end_row();
+                if st.ftp_proxy.method == Method::Direct { return; }
+                ui.label("Address");
+                ui.add(crate::text_edit::custom(egui::TextEdit::singleline(&mut st.ftp_proxy.address)
+                    .desired_width(320.0).hint_text("proxy.example.com:8080").char_limit(320)));
+                ui.end_row();
+                ui.label("User name");
+                ui.add(crate::text_edit::custom(egui::TextEdit::singleline(&mut st.ftp_proxy.user)
+                    .desired_width(320.0).char_limit(255)));
+                ui.end_row();
+                if st.ftp_proxy.method != Method::Socks4 {
+                    ui.label("Password");
+                    ui.add_enabled(!st.ftp_proxy.user.is_empty(),
+                        crate::text_edit::custom(egui::TextEdit::singleline(&mut st.ftp_proxy_password)
+                            .desired_width(320.0).char_limit(255)).password()
+                            .hint_text("Leave blank to keep the saved password"))
+                        .on_hover_text("Saved in Windows Credential Manager for this proxy and user.");
+                    ui.end_row();
+                }
+                ui.label("Bypass for");
+                ui.add(crate::text_edit::custom(egui::TextEdit::singleline(&mut st.ftp_proxy.bypass)
+                    .desired_width(320.0).hint_text("localhost, *.example.com").char_limit(2048)));
+                ui.end_row();
+            });
+        });
         ui.collapsing("Custom FTP LIST format", |ui| {
             ui.label("Use a regular expression with named captures: name, size, type, modified, skip.");
             let edited = ui.add(egui::TextEdit::singleline(&mut st.ftp_list_pattern).desired_width(f32::INFINITY).char_limit(4096)
@@ -907,7 +948,18 @@ fn site_form(ui: &mut egui::Ui, st: &mut SiteEdit, first: bool) -> Option<usize>
     buttons(ui, &["OK", "Cancel"], Some(0))
 }
 
-fn save_site(app: &mut App, st: &SiteEdit, site: Site) {
+fn save_site(app: &mut App, st: &SiteEdit, site: Site) -> Result<(), String> {
+    use remote::ftp_proxy::Method;
+    let proxy = &site.params.ftp_proxy;
+    if matches!(proxy.method, Method::HttpConnect | Method::Socks5)
+        && !proxy.user.is_empty() && !st.ftp_proxy_password.is_empty()
+    {
+        if st.ftp_proxy_password.len() > 255 {
+            return Err("The proxy password exceeds 255 bytes.".into());
+        }
+        sites::write_credential(&proxy.credential_target(), &proxy.user, &st.ftp_proxy_password)
+            .map_err(|_| "Could not save the proxy password in Windows Credential Manager.")?;
+    }
     let target = Site::credential_target(&site.params);
     if site.save_password {
         if !st.password.is_empty() {
@@ -938,6 +990,7 @@ fn save_site(app: &mut App, st: &SiteEdit, site: Site) {
     };
     app.save_config();
     app.dialog = Some(Dialog::Sites { sel: index });
+    Ok(())
 }
 
 fn host_key_text(ui: &mut egui::Ui, pal: &crate::theme::Palette, info: &HostKeyInfo) -> Option<usize> {

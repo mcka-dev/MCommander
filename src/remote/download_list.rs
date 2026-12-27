@@ -45,18 +45,24 @@ pub(crate) fn prepare_file(
     if bytes.len() as u64 > MAX_BYTES {
         return Err("The download list exceeds 1 MiB.".into());
     }
-    let text = crate::ini::decode_text(&bytes);
+    let text = crate::ini::decode_tc_text(&bytes, windows::Win32::Globalization::CP_ACP);
     let lines = parse_entries(&text, base, connections)?;
     lines
         .into_iter()
-        .map(|(index, conn, path, target)| {
-            request(conn, path, target)
-                .map_err(|error| format!("Download list, line {index} · {error}"))
+        .map(|entry| match entry {
+            Entry::Ftp { index, conn, path, target } => request(conn, path, Some(target))
+                .map_err(|error| format!("Download list, line {index} · {error}")),
+            Entry::Web(download) => Ok(OpRequest {
+                kind: OpKind::WebDownload(download), sources: Vec::new(), dest: None, mask: String::new(),
+            }),
         })
         .collect()
 }
 
-type Entry = (usize, Arc<Connection>, String, Option<PathBuf>);
+enum Entry {
+    Ftp { index: usize, conn: Arc<Connection>, path: String, target: PathBuf },
+    Web(super::web_download::Download),
+}
 
 fn parse_entries(
     text: &str,
@@ -76,8 +82,16 @@ fn parse_entries(
         let (url, target) = line.split_once("->").map_or((line, None), |(url, target)| {
             (url.trim(), Some(target.trim()))
         });
+        let target = match target {
+            Some(target) => output_path(base, target).map_err(invalid)?,
+            None => base.to_owned(),
+        };
+        if super::web_download::is_web_url(url) {
+            entries.push(Entry::Web(super::web_download::Download::new(url, target).map_err(invalid)?));
+            continue;
+        }
         if !url.contains("://") {
-            return Err(invalid("Enter an FTP or FTPS URL."));
+            return Err(invalid("Enter an FTP, FTPS, HTTP or HTTPS URL."));
         }
         let params = parse_url(url).map_err(|_| invalid("Invalid FTP or FTPS URL."))?;
         if !params.protocol.is_ftp() || params.remote_dir.is_empty() || params.remote_dir == "/" {
@@ -100,36 +114,28 @@ fn parse_entries(
             })
             .cloned()
             .ok_or_else(|| invalid("Connect to the server before importing this list."))?;
-        let target = match target {
-            Some(target) => {
-                let target = target.trim_matches('"');
-                if target.is_empty() || target.contains(['\r', '\n', '\0']) {
-                    return Err(invalid("Invalid output path."));
-                }
-                let target = crate::vfs::resolve_input_path(base, target);
-                let valid = target
-                    .file_name()
-                    .and_then(|name| name.to_str())
-                    .is_some_and(valid_renamed_component);
-                if !valid {
-                    return Err(invalid(
-                        "The destination must include a valid file or folder name.",
-                    ));
-                }
-                target
-            }
-            None => base.to_owned(),
-        };
         let path = super::normalize(&params.remote_dir, "/");
         if path == "/" || path.contains(['\r', '\n', '\0']) {
             return Err(invalid("Invalid remote path."));
         }
-        entries.push((index + 1, connection, path, Some(target)));
+        entries.push(Entry::Ftp { index: index + 1, conn: connection, path, target });
     }
     if entries.is_empty() {
         return Err("The download list has no entries.".into());
     }
     Ok(entries)
+}
+
+fn output_path(base: &Path, target: &str) -> Result<PathBuf, &'static str> {
+    let target = target.trim_matches('"');
+    if target.is_empty() || target.contains(['\r', '\n', '\0']) {
+        return Err("Invalid output path.");
+    }
+    let target = crate::vfs::resolve_input_path(base, target);
+    if !target.file_name().and_then(|name| name.to_str()).is_some_and(valid_renamed_component) {
+        return Err("The destination must include a valid file or folder name.");
+    }
+    Ok(target)
 }
 
 pub(crate) fn request(

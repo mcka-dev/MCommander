@@ -10,6 +10,7 @@ mod bar_ui;
 mod buttonbar;
 mod checksum;
 mod commands;
+mod comments;
 mod compare_view;
 mod config;
 mod create_names;

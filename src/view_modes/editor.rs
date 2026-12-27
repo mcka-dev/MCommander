@@ -404,6 +404,7 @@ fn color_section(ui: &mut Ui, label: &str, colors: &mut Colors) {
 fn view_name(view: ViewMode, columns: &[crate::custom_columns::Set]) -> &str {
     match view {
         ViewMode::Full => "Full",
+        ViewMode::Comments => "Comments",
         ViewMode::Brief => "Brief",
         ViewMode::Thumbs => "Thumbnails",
         ViewMode::Tree => "Tree",
