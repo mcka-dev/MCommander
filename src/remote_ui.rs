@@ -98,8 +98,10 @@ pub struct SiteEdit {
 }
 
 impl SiteEdit {
-    pub fn new_site() -> SiteEdit {
-        SiteEdit::from_site(None, &Site::new("", ConnParams::new(Protocol::Ftp, "")))
+    pub fn new_site(defaults: &remote::FtpDefaults) -> SiteEdit {
+        let mut params = ConnParams::new(Protocol::Ftp, "");
+        defaults.apply(&mut params);
+        SiteEdit::from_site(None, &Site::new("", params))
     }
 
     pub fn from_site(index: Option<usize>, site: &Site) -> SiteEdit {
@@ -223,6 +225,7 @@ impl App {
                 }
                 let trust = Trust { store: self.trust_store(), accepted: req.accepted.clone() };
                 let conn = Connection::new(req.params, req.name, trust, session);
+                if conn.params.protocol.is_ftp() && self.cfg.ftp_defaults.hidden { conn.set_ftp_hidden(true); }
                 let number = self.remote_drives.last().map_or(1, |drive| drive.number + 1);
                 self.remote_drives.push(RemoteDrive {
                     conn: conn.clone(),
@@ -276,7 +279,20 @@ impl App {
     }
 
     pub(crate) fn connect_url_at(&mut self, text: &str, filter: Option<FileFilter>, side: Side, startup: Option<TabOpen>) -> Result<(), String> {
-        let params = remote::parse_url(text)?;
+        let text = text.trim();
+        if remote::web_download::is_web_url(text) {
+            let folder = self.tab(side).loc.fs_path().or_else(|| self.tab(side.other()).loc.fs_path())
+                .ok_or("Open a local destination folder before downloading a URL.")?;
+            let download = remote::web_download::Download::new(text, folder.to_owned()).map_err(str::to_owned)?;
+            self.transfer_queue.enqueue([crate::ops::OpRequest {
+                kind: crate::ops::OpKind::WebDownload(download), sources: Vec::new(), dest: None, mask: String::new(),
+            }]);
+            self.transfer_queue.visible = true;
+            self.ctx_clone().request_repaint();
+            return Ok(());
+        }
+        let mut params = remote::parse_url(text)?;
+        self.cfg.ftp_defaults.apply(&mut params);
         let text = text.trim();
         let address = text.split_once("://").map_or(text, |(_, address)| address);
         let end = address.find('/').unwrap_or(address.len());
@@ -590,7 +606,7 @@ pub fn draw_dialog(app: &mut App, ctx: &Context, dialog: &mut Dialog) -> bool {
                     false
                 }
                 Some("new") => {
-                    app.dialog = Some(Dialog::SiteEdit(Box::new(SiteEdit::new_site())));
+                    app.dialog = Some(Dialog::SiteEdit(Box::new(SiteEdit::new_site(&app.cfg.ftp_defaults))));
                     false
                 }
                 Some("dup") => {
@@ -651,7 +667,7 @@ pub fn draw_dialog(app: &mut App, ctx: &Context, dialog: &mut Dialog) -> bool {
                 let id = egui::Id::unique("dlg-quick-url");
                 crate::dialogs::focus_select_modal(ui, id, first, 0, text.chars().count());
                 ui.add(crate::text_edit::field(text, f32::INFINITY).id(id));
-                ui.label(RichText::new("Examples: ftp.example.com   sftp://me@nas:22/home/me   ftps://user@host   ftpis://host:990").weak().small());
+                ui.label(RichText::new("FTP, FTPS, SFTP or an HTTP/HTTPS file URL").weak().small());
                 if !history.is_empty() {
                     ui.horizontal_wrapped(|ui| {
                         ui.label(RichText::new("Recent:").weak());
@@ -665,7 +681,7 @@ pub fn draw_dialog(app: &mut App, ctx: &Context, dialog: &mut Dialog) -> bool {
                 if let Some(e) = error.as_ref() {
                     ui.colored_label(pal.error, e);
                 }
-                buttons(ui, &["Connect", "Cancel"], Some(0))
+                buttons(ui, &[if remote::web_download::is_web_url(text.trim()) { "Download" } else { "Connect" }, "Cancel"], Some(0))
             });
             match (r, esc) {
                 (Some(0), _) => {

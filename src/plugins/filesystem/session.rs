@@ -295,6 +295,7 @@ pub(crate) enum Execution {
     Disconnected(Arc<str>),
     Refresh,
     RefreshBoth,
+    TransferSkipped,
     Download,
     Navigate(String),
     MappedFile { path: PathBuf, view:Option<bool> },
@@ -350,6 +351,17 @@ impl Drop for Status {
 }
 
 impl Session {
+    pub(super) fn confirm_transfer(&self, message: String) -> io::Result<bool> {
+        if cancelled() { return Err(io::ErrorKind::Interrupted.into()); }
+        let prompt = PROMPT.with_borrow(Clone::clone)
+            .ok_or_else(|| io::Error::other("The destination requires confirmation."))?;
+        let (reply, response) = mpsc::sync_channel(1);
+        prompt(Request { kind: 9, title: "WFX transfer".into(), message, text: String::new(), limit: 0, reply });
+        let answer = response.recv().map_err(|_| io::ErrorKind::Interrupted)?;
+        if cancelled() { return Err(io::ErrorKind::Interrupted.into()); }
+        Ok(answer.is_some())
+    }
+
     pub(super) fn open(plugin: &Plugin, config: &Path) -> io::Result<Self> {
         let module = plugin.load()?;
         let init = module.symbol(b"FsInitW\0").ok_or_else(|| io::Error::other("This view requires a Unicode WFX plugin."))?;
@@ -465,7 +477,8 @@ impl Session {
         let mut remote = path_buffer(remote)?;
         let mut local = path_buffer(destination.to_str().ok_or(io::ErrorKind::InvalidInput)?)?;
         transfer_result(unsafe { get(remote.as_mut_ptr(), local.as_mut_ptr(), 0, &mut RemoteInfo::from(entry)) })?;
-        let metadata = destination.symlink_metadata()?;
+        let metadata = destination.symlink_metadata().map_err(|error|
+            io::Error::other(format!("The WFX plugin did not write the local file: {error}")))?;
         if !metadata.is_file() || crate::safe_output::is_reparse(&metadata) {
             return Err(io::Error::other("The WFX plugin did not write a regular file."));
         }

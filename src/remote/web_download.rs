@@ -13,6 +13,7 @@ pub(crate) struct Download {
     port: u16,
     secure: bool,
     resource: String,
+    headers: Vec<String>,
     pub target: PathBuf,
 }
 
@@ -20,6 +21,19 @@ pub(crate) fn is_web_url(url: &str) -> bool {
     url.split_once("://").is_some_and(|(scheme, _)| {
         scheme.eq_ignore_ascii_case("https") || scheme.eq_ignore_ascii_case("http")
     })
+}
+
+#[test]
+#[ignore = "requires an HTTPS test URL with a certificate trusted by Windows"]
+fn downloads_https_using_windows_trust() -> io::Result<()> {
+    let url = std::env::var("MCOMMANDER_TEST_HTTPS_URL").map_err(io::Error::other)?;
+    let folder = tempfile::tempdir()?;
+    let download = Download::new(&url, folder.path().join("download.bin")).map_err(io::Error::other)?;
+    assert!(download.secure);
+    let mut bytes = Vec::new();
+    download.stream(&mut bytes, &AtomicBool::new(false), |_, _| {})?;
+    assert!(!bytes.is_empty());
+    Ok(())
 }
 
 impl Download {
@@ -80,8 +94,13 @@ impl Download {
             port: parts.nPort,
             secure,
             resource,
+            headers: Vec::new(),
             target,
         })
+    }
+
+    pub(crate) fn set_headers(&mut self, headers: &[String]) {
+        self.headers = headers.to_vec();
     }
 
     pub(crate) fn stream(
@@ -121,13 +140,14 @@ impl Download {
                 },
             )
         })?;
+        let headers = (!self.headers.is_empty()).then(|| wide(&format!("{}\r\n", self.headers.join("\r\n"))));
         let response = unsafe {
             WinHttpSetOption(
                 Some(request.0),
                 WINHTTP_OPTION_REDIRECT_POLICY,
                 Some(&WINHTTP_OPTION_REDIRECT_POLICY_DISALLOW_HTTPS_TO_HTTP.to_ne_bytes()),
             )?;
-            WinHttpSendRequest(request.0, None, None, 0, 0, 0)
+            WinHttpSendRequest(request.0, headers.as_deref().map(|value| &value[..value.len() - 1]), None, 0, 0, 0)
                 .and_then(|()| WinHttpReceiveResponse(request.0, std::ptr::null_mut()))
         };
         if let Err(failure) = response {

@@ -598,8 +598,15 @@ pub unsafe extern "system" fn ContentGetValueW(
     unit: i32,
     out: *mut u16,
     max: i32,
-    _: i32,
+    flags: i32,
 ) -> i32 {
+    if index == 0 && unsafe { wfx_string(path) }.ends_with("demand.txt") {
+        let text = if flags & 1 != 0 { "Load this value" } else { "Calculated value" };
+        for (i, c) in text.encode_utf16().chain([0]).enumerate() {
+            unsafe { *out.add(i) = c; }
+        }
+        return if flags & 1 != 0 { -4 } else { 11 };
+    }
     if unsafe { wfx_string(path) }.ends_with("stop.txt") {
         WDX_STOP.store(1, std::sync::atomic::Ordering::Release);
         for _ in 0..500 {

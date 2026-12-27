@@ -21,6 +21,7 @@ pub struct FtpFs {
     ftp: Option<AsyncRustlsFtpStream>,
     timeout: std::time::Duration,
     mlsd: bool,
+    show_hidden: bool,
     list_utc_offset: i16,
     list_pattern: Option<Pattern>,
     mfmt: bool,
@@ -150,7 +151,7 @@ impl FtpFs {
             Ok((home, dos, mlsd, has("MFMT")))
         };
         let (home, dos, mlsd, mfmt) = super::runtime().block_on(cancellable(cancel.as_deref(), init)).map_err(fail)?;
-        Ok(FtpFs { ftp: Some(ftp), timeout, mlsd, list_utc_offset: p.ftp_list_utc_offset, list_pattern, mfmt, home, dos, ascii: false, cancel })
+        Ok(FtpFs { ftp: Some(ftp), timeout, mlsd, show_hidden: false, list_utc_offset: p.ftp_list_utc_offset, list_pattern, mfmt, home, dos, ascii: false, cancel })
     }
 
     /// Server path for an internal `/a/b` path.
@@ -199,7 +200,7 @@ impl FtpFs {
         self.command(async |ftp| ftp.cwd(&dir).await).map_err(io_err)?;
         // Some servers refuse MLSD with 550, which could also mean the folder is unreadable.
         let mut refused = false;
-        if self.mlsd {
+        if self.mlsd && !self.show_hidden {
             match self.command(async |ftp| ftp.mlsd(None).await) {
                 Ok(lines) => return Ok(lines.iter().filter_map(|l| parse_mlsx(l)).collect()),
                 Err(FtpError::UnexpectedResponse(r)) if (500..=504).contains(&r.status.code()) => self.mlsd = false,
@@ -207,7 +208,12 @@ impl FtpFs {
                 Err(e) => return Err(io_err(e)),
             }
         }
-        let lines = self.command(async |ftp| ftp.list(None).await).map_err(io_err)?;
+        let argument = self.show_hidden.then_some("-la");
+        let lines = match self.command(async |ftp| ftp.list(argument).await) {
+            Err(FtpError::UnexpectedResponse(reply)) if argument.is_some() && matches!(reply.status.code(), 500..=504 | 550) =>
+                self.command(async |ftp| ftp.list(None).await),
+            result => result,
+        }.map_err(io_err)?;
         if refused {
             self.mlsd = false;
         }
@@ -290,6 +296,10 @@ impl RemoteFs for FtpFs {
 
     fn list(&mut self, dir: &str) -> io::Result<Vec<RemoteEntry>> {
         self.list_lines(dir)
+    }
+
+    fn ftp_show_hidden(&mut self, enabled: bool) {
+        self.show_hidden = enabled;
     }
 
     fn properties(&mut self, path: &str) -> io::Result<RemoteProperties> {

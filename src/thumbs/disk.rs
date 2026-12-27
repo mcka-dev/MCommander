@@ -46,6 +46,10 @@ impl DiskCache {
         Some(IconImage { width, height, rgba })
     }
 
+    pub fn remove(&self, path: &Path, time: SystemTime, resolution: i32) {
+        let _ = std::fs::remove_file(self.file(path, time, resolution));
+    }
+
     pub fn write(&self, path: &Path, time: SystemTime, resolution: i32, image: &IconImage) -> std::io::Result<()> {
         if !(1..=EDGE_LIMIT).contains(&image.width) || !(1..=EDGE_LIMIT).contains(&image.height)
             || image.rgba.len() != image.width * image.height * 4

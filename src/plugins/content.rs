@@ -426,6 +426,12 @@ impl Reader {
         cancel: &AtomicBool,
         display: bool,
     ) -> io::Result<Option<Value>> {
+        self.read_cached_value(path, field, cancel, display, false, false).map(|(value, _)| value)
+    }
+
+    fn read_cached_value(
+        &self, path: &Path, field: &Reference, cancel: &AtomicBool, display: bool, probe: bool, force: bool,
+    ) -> io::Result<(Option<Value>, bool)> {
         let _call = MODULE_CALL.lock().unwrap();
         let module = self.module.as_ref().unwrap();
         let field_index = self
@@ -485,15 +491,14 @@ impl Reader {
         let buf = unsafe {
             std::slice::from_raw_parts_mut(values.as_mut_ptr().cast::<u8>(), std::mem::size_of_val(&values))
         };
-        let mut invoke = || unsafe {
-            get(
-                path_ptr,
-                field_index.index,
-                unit,
-                buf.as_mut_ptr(),
-                buf.len() as i32,
-                0,
-            )
+        let mut invoke = || {
+            let mut read = |flags| unsafe { get(path_ptr, field_index.index, unit, buf.as_mut_ptr(), buf.len() as i32, flags) };
+            let result = read(i32::from(probe));
+            if probe && (result == 0 || force && result == -4) && !cancel.load(Ordering::Relaxed) {
+                read(0)
+            } else {
+                result
+            }
         };
         let result = if let Some(stop) = stop {
             let stop: Stop = unsafe { std::mem::transmute(stop) };
@@ -525,8 +530,13 @@ impl Reader {
         match result {
             -1 => Err(io::Error::other("The WDX plugin rejected the requested field.")),
             -2 => Err(io::Error::other("The WDX plugin could not read this file.")),
-            _ if display => Ok(decode_display(result, buf, wide)),
-            _ => Ok(decode_value(result, buf)),
+            -4 if probe && !force => {
+                let value = decode_display(result, buf, wide)
+                    .unwrap_or_else(|| Value::Text("Press Space to load".into()));
+                Ok((Some(value), true))
+            }
+            _ if display => Ok((decode_display(result, buf, wide), false)),
+            _ => Ok((decode_value(result, buf), false)),
         }
     }
 }
@@ -564,14 +574,22 @@ type Answer = Result<Option<String>, String>;
 
 enum Work {
     Read(Request),
+    Demand(Vec<Request>),
     State(i32, PathBuf),
+}
+
+struct CacheValue {
+    answer: Answer,
+    on_demand: bool,
+    manual: bool,
 }
 
 pub(crate) struct Cache {
     cancel: Arc<AtomicBool>,
     send: Option<mpsc::SyncSender<Work>>,
-    receive: Option<mpsc::Receiver<(Request, Answer)>>,
-    values: HashMap<Request, Option<Answer>>,
+    receive: Option<mpsc::Receiver<(Request, CacheValue)>>,
+    values: HashMap<Request, Option<CacheValue>>,
+    waiting: Vec<Request>,
 }
 
 impl Default for Cache {
@@ -581,6 +599,7 @@ impl Default for Cache {
             send: None,
             receive: None,
             values: HashMap::new(),
+            waiting: Vec::new(),
         }
     }
 }
@@ -600,17 +619,19 @@ impl Cache {
         std::thread::spawn(move || {
             let mut readers: HashMap<PathBuf, Reader> = HashMap::new();
             while let Ok(task) = work.recv() {
-                let request = match task {
+                let (single, requests, manual) = match task {
                     Work::State(kind, path) => {
                         for reader in readers.values() {
                             reader.state(kind, &path);
                         }
                         continue;
                     }
-                    Work::Read(request) => request,
+                    Work::Read(request) => (Some(request), Vec::new(), false),
+                    Work::Demand(requests) => (None, requests, true),
                 };
+                for request in single.into_iter().chain(requests) {
                 if cancel.load(Ordering::Relaxed) {
-                    break;
+                    return;
                 }
                 let result = if let Some(plugin) = &request.plugin {
                     let reader = match readers.entry(plugin.clone()) {
@@ -629,24 +650,26 @@ impl Cache {
                                 request.stamp.1,
                                 attrs,
                                 true,
-                            )
+                            ).map(|value| (value, false))
                         } else if reader.accepts(&request.path)? {
-                            reader.read_value(&request.path, &request.field, &cancel, true)
+                            reader.read_cached_value(&request.path, &request.field, &cancel, true, true, manual)
                         } else {
-                            Ok(None)
+                            Ok((None, false))
                         }
                     })
                 } else {
                     request.path.metadata()
-                        .map(|metadata| request.field.builtin_value(&request.path, &metadata))
+                        .map(|metadata| (request.field.builtin_value(&request.path, &metadata), false))
                 };
-                let answer = result
-                    .map(|found| found.map(|value| value.to_string()))
-                    .map_err(|error| error.to_string());
-                if report.send((request, answer)).is_err() {
-                    break;
+                let result = match result {
+                    Ok((found, on_demand)) => CacheValue { answer: Ok(found.map(|value| value.to_string())), on_demand, manual },
+                    Err(error) => CacheValue { answer: Err(error.to_string()), on_demand: false, manual },
+                };
+                if report.send((request, result)).is_err() {
+                    return;
                 }
                 ctx.request_repaint();
+                }
             }
         });
         self.send = Some(send);
@@ -660,6 +683,50 @@ impl Cache {
             }
             let _ = send.try_send(Work::State(kind, path.to_owned()));
         }
+    }
+
+    pub(crate) fn stop(&mut self) {
+        self.cancel.store(true, Ordering::Relaxed);
+        self.cancel = Arc::default();
+        self.send = None;
+        self.receive = None;
+        self.waiting.clear();
+        self.values.retain(|_, value| value.is_some());
+    }
+
+    pub(crate) fn poll(&mut self) {
+        if let Some(receive) = &self.receive {
+            while let Ok((key, answer)) = receive.try_recv() {
+                self.values.insert(key, Some(answer));
+            }
+        }
+        if !self.waiting.is_empty() && let Some(send) = &self.send
+            && let Err(mpsc::TrySendError::Full(Work::Demand(waiting))) =
+                send.try_send(Work::Demand(std::mem::take(&mut self.waiting)))
+        {
+            self.waiting = waiting;
+        }
+    }
+
+    pub(crate) fn load_on_demand<'a>(
+        &mut self, ctx: &egui::Context, plugins: &[Plugin], fields: &[Reference],
+        files: impl IntoIterator<Item = (PathBuf, &'a crate::vfs::FileEntry)>,
+    ) {
+        self.poll();
+        let fields = fields.iter().filter_map(|field| Some((field.resolve(plugins)?.path.clone(), field)));
+        let fields: Vec<_> = fields.collect();
+        for (path, entry) in files {
+            for (plugin, field) in &fields {
+                let key = Request { plugin: Some(plugin.clone()), path: path.clone(),
+                    stamp: (entry.size, entry.modified), substitute: None, field: (*field).clone() };
+                if self.values.get(&key).is_some_and(|value| value.as_ref().is_some_and(|value| !value.on_demand)) {
+                    continue;
+                }
+                self.waiting.push(key);
+            }
+        }
+        if !self.waiting.is_empty() && self.send.is_none() { self.start(ctx); }
+        self.poll();
     }
 
     pub(crate) fn value(
@@ -701,15 +768,12 @@ impl Cache {
             substitute: substitute.then_some(entry.attrs),
             field,
         };
-        let receive = self.receive.as_ref().unwrap();
-        while let Ok((key, answer)) = receive.try_recv() {
-            self.values.insert(key, Some(answer));
-        }
+        self.poll();
         if let Some(value) = self.values.get(&key) {
-            return value.clone();
+            return value.as_ref().map(|value| value.answer.clone());
         }
         if self.values.len() >= 4096 {
-            self.values.retain(|_, value| value.is_none());
+            self.values.retain(|_, value| value.as_ref().is_none_or(|value| value.manual));
         }
         if self
             .send

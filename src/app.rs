@@ -187,7 +187,7 @@ pub enum BgMsg {
     ProfileName(String),
     ShortcutDropped(std::io::Result<PathBuf>),
     FtpReply { connection: u64, reply: std::io::Result<(u32, String)> },
-    FtpListPrepared(Result<Vec<OpRequest>, String>),
+    FtpListPrepared(Result<Vec<crate::remote::download_list::PreparedJob>, String>),
     PathCompletion { field: Option<Side>, tab: u64, base: PathBuf, draft: String, automatic: bool, choices: Vec<(String, String)> },
     DirSize { scan: Arc<DirSizeScan>, index: usize, name: String, size: Option<u64> },
     DirSizesDone { scan: Arc<DirSizeScan>, error: Option<String> },
@@ -304,6 +304,8 @@ pub struct App {
     pub(crate) active_bar_files: [Option<PathBuf>; 2],
     /// Where each button's picture comes from (by icon and command).
     pub bar_icons: HashMap<(String, String), crate::buttonbar::IconSource>,
+    pub(crate) bar_focus: Option<(crate::buttonbar::BarKind, usize)>,
+    pub(crate) short_names: HashMap<PathBuf, Option<String>>,
     /// Button rectangles drawn this frame, for drops and menus.
     pub bar_hits: Vec<(crate::buttonbar::BarKind, usize, egui::Rect)>,
     pub bar_areas: [egui::Rect; 2],
@@ -320,6 +322,10 @@ pub struct App {
     pub bg_tx: Sender<BgMsg>,
     pub(crate) wfx: crate::plugins::filesystem::Runtime,
     pub(crate) wfx_background: Vec<Arc<AtomicBool>>,
+    pub(crate) wfx_jobs: Vec<(u64, Arc<AtomicBool>, Option<crate::ops::OverwriteMode>)>,
+    ftp_commands: HashMap<u64, Arc<crate::remote::Cancellation>>,
+    ftp_list_review: VecDeque<Vec<crate::remote::download_list::PreparedJob>>,
+    share_session: Option<win::shares::ShareSession>,
     pub(crate) wfx_requests: std::collections::VecDeque<crate::plugins::filesystem::Request>,
     bg_rx: Receiver<BgMsg>,
     watcher: DirWatcher,
@@ -547,6 +553,8 @@ impl App {
             bars: [crate::buttonbar::ButtonBar::default_main(), crate::buttonbar::ButtonBar::default_vertical()],
             active_bar_files: [None, None],
             bar_icons: HashMap::new(),
+            bar_focus: None,
+            short_names: HashMap::new(),
             bar_hits: Vec::new(),
             bar_areas: [egui::Rect::NOTHING; 2],
             bar_anchor: None,
@@ -561,6 +569,10 @@ impl App {
             bg_tx,
             wfx: crate::plugins::filesystem::Runtime::new(hwnd),
             wfx_background:Vec::new(),
+            wfx_jobs: Vec::new(),
+            ftp_commands: HashMap::new(),
+            ftp_list_review: VecDeque::new(),
+            share_session: None,
             wfx_requests: Default::default(),
             bg_rx,
             update_check: None,
@@ -697,12 +709,18 @@ impl App {
                 Standalone::Lister => {
                     let Some(path) = left else { return Err("Supply a file to open in Lister.".into()); };
                     if right.is_some() { return Err("Supply only one file to open in Lister.".into()); }
+                    let (options, plugin) = self.lister_plugin_option(options, false)?;
+                    if options.eq_ignore_ascii_case("T8") {
+                        if !win::try_preview(&path) { return Err("Windows has no preview action for this file.".into()); }
+                        return Ok(());
+                    }
                     let mut display = self.cfg.lister;
                     let mut code_page = self.cfg.lister_code_page;
                     let fullscreen = display.apply_arguments(options, &mut code_page)?;
                     self.open_viewer_with_mode(path, options.bytes().any(|byte| byte.eq_ignore_ascii_case(&b'N')));
                     if let Some(viewer) = self.viewers.last_mut() {
                         viewer.set_preferences(display, code_page);
+                        if let Some(plugin) = &plugin { viewer.set_named_plugin(plugin, &self.cfg.file); }
                         if fullscreen { ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(true)); }
                     }
                 }
@@ -1284,6 +1302,8 @@ impl App {
         let tab = self.tab(side);
         let (id, location) = (tab.id, tab.loc.clone());
         let cancel = Arc::new(AtomicBool::new(false));
+        self.wfx_jobs.push((self.next_job, cancel.clone(), None));
+        self.next_job += 1;
         self.dialog = Some(Dialog::WfxBusy(cancel.clone()));
         let tx = self.bg_tx.clone();
         let ctx = self.ctx_clone();
@@ -1325,12 +1345,28 @@ impl App {
     }
 
     pub(crate) fn wfx_transfer(&mut self, transfer: crate::plugins::filesystem::Transfer, background:bool) {
-        let Some(module) = transfer.module() else { return };
-        self.wfx_action(self.active, &module, move |session| transfer.start(session,background));
-        if background && let Some(Dialog::WfxBusy(cancel))=&self.dialog{
-            self.wfx_background.push(cancel.clone());
-            self.dialog=None;
+        if transfer.options.background == Some(2) {
+            self.transfer_queue.enqueue_wfx(transfer);
+            self.transfer_queue.visible = true;
+            self.ctx_clone().request_repaint();
+        } else {
+            self.start_wfx_transfer(transfer, background);
         }
+    }
+
+    fn start_wfx_transfer(&mut self, transfer: crate::plugins::filesystem::Transfer, background: bool) -> Option<u64> {
+        let module = transfer.module()?;
+        let overwrite = transfer.options.overwrite;
+        self.wfx_action(self.active, &module, move |session| transfer.start(session,background));
+        let Some(Dialog::WfxBusy(cancel)) = &self.dialog else { return None; };
+        let job = self.wfx_jobs.last_mut().expect("started WFX transfer");
+        job.2 = overwrite;
+        let id = job.0;
+        if background {
+            self.wfx_background.push(cancel.clone());
+            self.dialog = None;
+        }
+        Some(id)
     }
 
     pub(crate) fn wfx_delete(&mut self, side: Side, module: &Path, dir: String, entries: Vec<vfs::FileEntry>) {
@@ -1346,6 +1382,7 @@ impl App {
 
     fn refresh_panel(&mut self, side: Side, target: ListingTarget) {
         self.clear_directory_comparison();
+        self.short_names.clear();
         let lo = self.list_opts();
         let loc = self.tab(side).loc.clone();
         if let Some(dir) = loc.fs_path() {
@@ -2089,6 +2126,13 @@ impl App {
                 BgMsg::WfxRequest(request) => self.wfx_requests.push_back(request),
                 BgMsg::WfxDone { side, tab, location, cancel, action } => {
                     use crate::plugins::filesystem::Execution;
+                    if let Some(position) = self.wfx_jobs.iter().position(|(_, token, _)| Arc::ptr_eq(token, &cancel)) {
+                        let (job, _, mode) = self.wfx_jobs.swap_remove(position);
+                        let completed = !cancel.load(Ordering::Relaxed)
+                            && matches!(&action, Ok(Execution::Refresh | Execution::RefreshBoth));
+                        self.transfer_queue.finished(job, action.is_ok().then_some(mode).flatten());
+                        self.finish_button_chain_job(job, completed);
+                    }
                     let background=self.wfx_background.iter().any(|c|Arc::ptr_eq(c,&cancel));
                     self.wfx_background.retain(|c|!Arc::ptr_eq(c,&cancel));
                     if matches!(&self.dialog, Some(Dialog::WfxBusy(current)) if Arc::ptr_eq(current, &cancel)) { self.dialog = None; }
@@ -2101,6 +2145,10 @@ impl App {
                         _ if !background && (self.tab(side).id != tab || self.tab(side).loc != location) => continue,
                         Ok(Execution::Refresh) => self.refresh(side),
                         Ok(Execution::RefreshBoth) => self.refresh_all(),
+                        Ok(Execution::TransferSkipped) => {
+                            self.refresh_all();
+                            self.toast("Some items were skipped.");
+                        }
                         Ok(Execution::Navigate(path)) => match crate::plugins::filesystem::execution_target(&location, &path) {
                             Some(target) => self.go(side, target, None),
                             None => self.error("The WFX plugin returned an invalid destination."),
@@ -2119,21 +2167,24 @@ impl App {
                     }
                 }
                 BgMsg::FtpReply { connection, reply } => {
+                    self.ftp_commands.remove(&connection);
                     if self.atab().loc.remote().is_some_and(|(active, _)| active.id == connection) {
                         match reply {
                             Ok((code, text)) => self.dialog = Some(Dialog::Message {
                                 title: format!("FTP reply · {code}"), text, error: code >= 400,
                             }),
+                            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => self.toast("FTP command cancelled."),
                             Err(error) => self.error(format!("FTP command: {error}")),
                         }
                     }
                 }
                 BgMsg::FtpListPrepared(result) => match result {
                     Ok(requests) => {
-                        let count = requests.len();
-                        self.transfer_queue.enqueue(requests);
-                        self.transfer_queue.visible = true;
-                        self.toast(format!("Queued {count} downloads"));
+                        if requests.iter().any(|(request, _)| request.sources.iter().any(|source| matches!(source, Source::Fs(_)))) {
+                            self.ftp_list_review.push_back(requests);
+                        } else {
+                            self.enqueue_ftp_list(requests);
+                        }
                     }
                     Err(error) => self.error(error),
                 },
@@ -2365,10 +2416,24 @@ impl App {
             t.poll(ctx);
         }
         self.poll_jobs();
-        if self.dialog.is_none() && let Some((ticket, request, behavior)) = self.transfer_queue.next() {
-            let id = self.start_job_with_control(request, Some(self.transfer_queue.control.clone()), behavior);
-            self.transfer_queue.active = Some(id);
-            self.update_button_chain_ticket(ticket, Some(id));
+        self.content_cache.poll();
+        if self.dialog.is_none() && let Some(requests) = self.ftp_list_review.pop_front() {
+            let mut text = requests.iter().take(12).map(|(request, _)| crate::transfer_queue::description(request))
+                .collect::<Vec<_>>().join("\n");
+            if requests.len() > 12 { text.push_str(&format!("\n{} more operations", requests.len() - 12)); }
+            self.dialog = Some(Dialog::Confirm {
+                title: "Run download list".into(), text: format!("Run these {} file operations?\n\n{text}", requests.len()),
+                action: ConfirmAction::RunDownloadList(requests),
+            });
+        }
+        if self.dialog.is_none() && let Some((ticket, request)) = self.transfer_queue.next() {
+            let id = match request {
+                crate::transfer_queue::Request::File(request, behavior) =>
+                    Some(self.start_job_with_control(request, Some(self.transfer_queue.control.clone()), behavior)),
+                crate::transfer_queue::Request::Wfx(transfer) => self.start_wfx_transfer(*transfer, true),
+            };
+            self.transfer_queue.active = id;
+            self.update_button_chain_ticket(ticket, id);
         }
         if let Some(t) = &self.toast {
             if t.at.elapsed() > Duration::from_secs(4) {
@@ -2519,8 +2584,10 @@ impl App {
             return;
         }
         if self.handle_menu_input(ctx, raw_keys) {
+            self.bar_focus = None;
             return;
         }
+        if self.handle_bar_keys(ctx) { return; }
         if self.quick_view && self.panel_preview.wlx.take_input().is_some() {
             self.exec(ctx, Cmd::QuickView);
             return;
@@ -3188,16 +3255,25 @@ impl App {
                 let tx = self.bg_tx.clone();
                 let ctx = self.ctx_clone();
                 std::thread::spawn(move || {
-                    let result = crate::remote::download_list::request(conn, path, Some(local)).map(|request| vec![request]);
+                    let result = crate::remote::download_list::request(conn, path, Some(local))
+                        .map(|request| vec![(request, Default::default())]);
                     let _ = tx.send(BgMsg::FtpListPrepared(result));
                     ctx.request_repaint();
                 });
             }
         } else if let Some(command) = crate::remote::download_list::simple_control(line) {
+            if self.ftp_commands.contains_key(&conn.id) {
+                self.error("An FTP command is already running on this connection.");
+                return;
+            }
+            let cancel = Arc::new(crate::remote::Cancellation::default());
+            self.ftp_commands.insert(conn.id, cancel.clone());
             let tx = self.bg_tx.clone();
             let ctx = self.ctx_clone();
             std::thread::spawn(move || {
-                let reply = conn.with(|session| session.control_reply(&dir, &command));
+                let reply = crate::remote::JobSession::open_cancellable(&conn, cancel.clone())
+                    .and_then(|mut session| session.call_once(|fs| fs.control_reply(&dir, &command)))
+                    .and_then(|reply| cancel.check().map(|()| reply));
                 let _ = tx.send(BgMsg::FtpReply { connection: conn.id, reply });
                 ctx.request_repaint();
             });
@@ -3211,11 +3287,22 @@ impl App {
             .filter_map(|tab| tab.loc.remote().map(|(conn, _)| conn.clone())).collect::<Vec<_>>();
         let tx = self.bg_tx.clone();
         let ctx = self.ctx_clone();
+        let sites = self.cfg.sites.clone();
+        let defaults = self.cfg.ftp_defaults.clone();
+        let trust = crate::remote::Trust { store: self.trust_store(), accepted: Vec::new() };
         std::thread::spawn(move || {
-            let result = crate::remote::download_list::prepare_file(&list, &base, &connections);
+            let result = crate::remote::download_list::prepare(&list, &base, &connections,
+                Some(crate::remote::download_list::SiteOptions { sites: &sites, defaults: &defaults, trust }));
             let _ = tx.send(BgMsg::FtpListPrepared(result));
             ctx.request_repaint();
         });
+    }
+
+    pub(crate) fn enqueue_ftp_list(&mut self, requests: Vec<crate::remote::download_list::PreparedJob>) {
+        let count = requests.len();
+        for (request, behavior) in requests { self.transfer_queue.enqueue_with_behavior(request, behavior); }
+        self.transfer_queue.visible = true;
+        self.toast(format!("Queued {count} file operation(s)"));
     }
 
     pub fn run_command_line(&mut self, line: &str, keep_open: bool) {
@@ -4629,6 +4716,7 @@ impl App {
                 if self.cfg.space_calculates_dirs && calc {
                     self.calc_dir_sizes(side, vec![c]);
                 }
+                self.load_content_fields(ctx, |index, _| index == c);
             }
             SelectGroup | UnselectGroup | UnselectGroupConfigured | SelectGroupByType { .. } | SelectGroupWithCurrentExtension(_) => {
                 let configured = (!self.cfg.num_plus_selects_dirs).then_some(false);
@@ -4902,6 +4990,27 @@ impl App {
                 let sources = self.sources(side);
                 self.drop_at_target(sources, crate::ui::DropTarget::Folder(location), Modifiers::CTRL | Modifiers::SHIFT);
             }
+            ShortcutOptions(options) => {
+                let Some(dir) = self.tab(side.other()).loc.fs_path().or_else(|| self.atab().loc.fs_path()) else {
+                    self.error("Open a Windows destination folder.");
+                    return;
+                };
+                let filter = options.filter.as_deref().map(crate::mask::MaskSet::parse);
+                let sources: Vec<_> = self.sources(side).into_iter().filter_map(|source| match source {
+                    Source::Fs(path) if filter.as_ref().is_none_or(|filter| filter.matches(
+                        &path.file_name().unwrap_or_default().to_string_lossy(), path.is_dir())) => Some(path),
+                    _ => None,
+                }).collect();
+                if sources.is_empty() { self.error("Select Windows files or folders that match the shortcut filter."); return; }
+                let target = options.target.map(|target| vfs::resolve_input_path(dir, &target).to_string_lossy().into_owned())
+                    .unwrap_or_else(|| dir.to_string_lossy().into_owned());
+                if options.go {
+                    self.create_parameterized_shortcuts(sources, &target, options.overwrite);
+                } else {
+                    self.dialog = Some(Dialog::input(InputKind::CreateShortcuts(sources, options.overwrite),
+                        "Destination folder or shortcut name", target, vec![]));
+                }
+            }
             TransferOptions { moving, switches } => self.transfer_options(moving, switches),
             Rename => self.start_rename(),
             RenameSelected => {
@@ -5006,6 +5115,24 @@ impl App {
                         win::show_properties(self.hwnd, &path);
                     }
                 }
+            }
+            EditNtfsSecurity { audit } => {
+                let tab = self.atab();
+                let path = tab.cursor_entry().filter(|entry| !entry.is_parent)
+                    .and_then(|entry| tab.loc.child_path(entry)).or_else(|| tab.loc.fs_path().map(Path::to_owned));
+                let (Some(path), Some(owner)) = (path, self.hwnd) else {
+                    self.error("Select an NTFS file or folder.");
+                    return;
+                };
+                let owner = owner.0 as usize;
+                let (label, page) = if audit { ("NTFS auditing", win::ntfs_editor::Page::Audit) }
+                    else { ("NTFS ownership", win::ntfs_editor::Page::Owner) };
+                self.dialog = Some(crate::dialogs::FileChange::start(ctx, label, 0, move |_| {
+                    match win::ntfs_editor::edit(owner, &path, page) {
+                        Ok(()) => ("Windows security dialog closed.".into(), false, false),
+                        Err(error) => (error.to_string(), true, false),
+                    }
+                }));
             }
             Attributes => {
                 let tab=self.tab(side);
@@ -5321,6 +5448,104 @@ impl App {
                 };
                 self.dialog = Some(Dialog::CustomColumns(crate::custom_columns::Editor::new(self.cfg.column_sets.clone(), index)));
             }
+            LoadContentFields { selected } => {
+                let tab = self.atab();
+                let cursor = tab.cursor;
+                let use_cursor = selected && !tab.entries.iter().any(|entry| entry.selected && !entry.is_parent);
+                self.load_content_fields(ctx, |index, entry| !selected || entry.selected || use_cursor && index == cursor);
+            }
+            StopContentFields => self.content_cache.stop(),
+            FocusButtonBar(kind) => self.focus_button_bar(ctx, kind),
+            ReloadSelectedThumbnails => {
+                let paths: HashSet<_> = self.sources(side).into_iter().filter_map(|source| match source {
+                    Source::Fs(path) if path.is_file() => Some(path),
+                    _ => None,
+                }).collect();
+                self.thumbs.reload(&paths);
+                ctx.request_repaint();
+            }
+            ChangeArchiveEncoding => {
+                let Location::Archive { archive, .. } = &self.atab().loc else {
+                    self.error("Open a ZIP archive to change the file name encoding.");
+                    return;
+                };
+                if crate::archive::format_of(&archive.to_string_lossy()) != Some(crate::archive::Format::Zip) {
+                    self.error("File name encoding can be changed for ZIP archives.");
+                    return;
+                }
+                self.dialog = Some(Dialog::ArchiveEncoding { archive: archive.clone(), code_page: self.zips.packers.name_encoding(archive) });
+            }
+            ShowFileHint => {
+                if let Some(entry) = self.atab().cursor_entry().filter(|entry| !entry.is_parent) {
+                    let details = if entry.is_dir { "Folder".into() } else { format!("{} bytes", crate::format::thousands(entry.size)) };
+                    self.toast(format!("{} · {details}", entry.name_shown()));
+                }
+            }
+            OpenAsUser => {
+                let Some(Source::Fs(path)) = self.atab().cursor_entry().filter(|entry| !entry.is_dir)
+                    .and_then(|_| self.source_at(side, self.atab().cursor))
+                else { self.error("Select a local program."); return; };
+                if let Err(error) = win::shell_execute("runasuser", &path.to_string_lossy(), "", path.parent()) {
+                    self.error(error);
+                }
+            }
+            ShellNewMenu => {
+                let Some(hwnd) = self.hwnd else { return; };
+                let Some(dir) = self.atab().loc.fs_path().map(Path::to_owned) else {
+                    self.error("Open a Windows folder to create a file using the shell.");
+                    return;
+                };
+                let before = self.atab().entries.iter().map(|entry| entry.name.clone()).collect();
+                let point = self.cursor_rects[side.index()].map_or(self.list_rects[side.index()].left_top(), |rect| rect.left_bottom());
+                match win::shell_new_menu(hwnd, &dir, ((point.x * self.ppp) as i32, (point.y * self.ppp) as i32)) {
+                    Ok(win::MenuOutcome::Invoked) => {
+                        self.refresh_all();
+                        self.rename_new_entry(side, &before);
+                    }
+                    Ok(_) => {}
+                    Err(error) => self.error(error),
+                }
+            }
+            AdministerServer => {
+                let host = match &self.atab().loc {
+                    Location::Network(Some(name)) => Some(name.as_str()),
+                    location => location.fs_path().and_then(Path::to_str).and_then(vfs::unc_parts).map(|(host, _)| host),
+                };
+                let target = host.map_or_else(|| r"\\".into(), |host| format!(r"\\{host}\C$"));
+                self.dialog = Some(Dialog::input(InputKind::AdministerServer(side), "Network share", target, vec![]));
+            }
+            ShowFileUser => {
+                let Some(Source::Fs(path)) = self.atab().cursor_entry().filter(|entry| !entry.is_dir)
+                    .and_then(|_| self.source_at(side, self.atab().cursor))
+                else { self.error("Select a local file shared by this computer."); return; };
+                if path.to_str().and_then(vfs::unc_parts).is_some() {
+                    self.error("Select the file on the computer that hosts the share.");
+                    return;
+                }
+                self.dialog = Some(crate::dialogs::FileChange::start(ctx, "Remote file users", 0, move |cancel| {
+                    match win::shares::file_users(&path, cancel) {
+                        Ok(users) if users.is_empty() => ("No remote users have this file open.".into(), false, false),
+                        Ok(users) => (users.join("\n"), false, false),
+                        Err(error) => (error.to_string(), true, error.kind() == std::io::ErrorKind::Interrupted),
+                    }
+                }));
+            }
+            ModernShare => {
+                let Some(hwnd) = self.hwnd else { return; };
+                let paths: Option<Vec<_>> = self.sources(side).into_iter().map(|source| match source {
+                    Source::Fs(path) if path.is_file() => Some(path),
+                    _ => None,
+                }).collect();
+                let Some(paths) = paths.filter(|paths| !paths.is_empty()) else {
+                    self.error("Select Windows files to share.");
+                    return;
+                };
+                self.share_session = None;
+                match win::shares::ShareSession::show(hwnd, paths) {
+                    Ok(session) => self.share_session = Some(session),
+                    Err(error) => self.error(format!("Windows Share: {error}")),
+                }
+            }
             ConfigureViews(rules) => self.dialog = Some(Dialog::ViewModes(crate::view_modes::Editor::new(self.cfg.view_modes.clone(), rules))),
             ToggleAutoView => {
                 let mut modes = self.cfg.view_modes.clone();
@@ -5350,6 +5575,19 @@ impl App {
                 let tab = self.atab();
                 let path = tab.cursor_entry().and_then(|entry| tab.loc.child_path(entry));
                 self.dialog = Some(Dialog::Plugins(crate::plugins::Editor::new(self.cfg.plugins.clone(), path.as_deref())));
+            }
+            UnloadPlugins => {
+                if !self.wfx_jobs.is_empty() || self.jobs.iter().any(|job| !job.progress().finished) {
+                    self.error("Wait for file and plugin operations to finish before unloading plugins.");
+                    return;
+                }
+                self.content_cache.stop();
+                self.content_cache = Default::default();
+                self.wfx.retain(&[]);
+                self.panel_preview.wlx.internal();
+                for viewer in &mut self.viewers { viewer.use_builtin_only(); }
+                self.thumbs.clear();
+                self.toast("Plugins unloaded.");
             }
             ColumnSetAt(panel, index) => {
                 let target = panel.side(side);
@@ -5719,6 +5957,9 @@ impl App {
                     self.disconnect(side);
                 }
             }
+            FtpHiddenFiles | FtpAbort | FtpResumeDownload | FtpSelectTransferMode | FtpAddToList => {
+                self.ftp_panel_command(cmd);
+            }
             FtpDownloadList => {
                 let Some(base) = self.atab().loc.fs_path().or_else(|| self.tab(side.other()).loc.fs_path()) else {
                     self.error("Open a local destination folder before importing a download list.");
@@ -5736,6 +5977,90 @@ impl App {
                 }
             }
             FrequentFolder(path) => self.go(side, Location::fs(path), None),
+        }
+    }
+
+    pub(crate) fn create_parameterized_shortcuts(&mut self, sources: Vec<PathBuf>, target: &str,
+        overwrite: Option<crate::ops::OverwriteMode>,
+    ) {
+        let base = self.tab(self.active.other()).loc.fs_path().or_else(|| self.atab().loc.fs_path());
+        match parse_target(target, base, sources.len()) {
+            Ok((Dest::Dir(dir), mask)) => {
+                self.start_job_with_control(OpRequest { kind: OpKind::CreateShortcuts,
+                    sources: sources.into_iter().map(Source::Fs).collect(), dest: Some(Dest::Dir(dir)), mask },
+                    None, crate::ops::TransferBehavior { overwrite, ..Default::default() });
+            }
+            Err(error) => self.error(error),
+            _ => self.error("Choose a Windows destination folder."),
+        }
+    }
+
+    fn load_content_fields(&mut self, ctx: &egui::Context, include: impl Fn(usize, &vfs::FileEntry) -> bool) {
+        let panel = &self.panels[self.active.index()];
+        let tab = panel.tab();
+        let ViewMode::Custom(index) = tab.view else { return; };
+        let Some(set) = self.cfg.column_sets.get(index) else { return; };
+        let fields = set.content_fields();
+        if fields.is_empty() { return; }
+        let files = tab.entries.iter().enumerate().filter_map(|(index, entry)| {
+            if entry.is_parent || !include(index, entry) { return None; }
+            Some((tab.loc.child_path(entry)?, entry))
+        });
+        self.content_cache.load_on_demand(ctx, &self.cfg.plugins, &fields, files);
+    }
+
+    fn ftp_panel_command(&mut self, command: Cmd) {
+        let Some((connection, _)) = self.atab().loc.remote().filter(|(conn, _)| conn.params.protocol.is_ftp()) else {
+            self.error("Open an FTP or FTPS connection first.");
+            return;
+        };
+        let connection = connection.clone();
+        match command {
+            Cmd::FtpHiddenFiles => {
+                let enabled = !connection.show_hidden(self.cfg.show_hidden);
+                connection.set_ftp_hidden(enabled);
+                self.refresh(self.active);
+                self.toast(if enabled { "Showing hidden FTP files." } else { "Using the standard FTP listing." });
+            }
+            Cmd::FtpAbort => {
+                if let Some(cancel) = self.ftp_commands.get(&connection.id) { cancel.cancel(); }
+                for job in &self.jobs {
+                    if job.ftp_connections.contains(&connection.id) { job.cancel(); }
+                }
+            }
+            Cmd::FtpSelectTransferMode => self.dialog = Some(Dialog::FtpTransferMode(connection)),
+            Cmd::FtpResumeDownload => {
+                let Some(target) = self.tab(self.active.other()).loc.fs_path().map(Path::to_owned) else {
+                    self.error("Open the folder containing the partial downloads in the other panel.");
+                    return;
+                };
+                let sources = self.sources(self.active);
+                if sources.is_empty() || sources.iter().any(|source| !matches!(source,
+                    Source::Remote { conn, is_dir: false, is_link: false, .. } if conn.id == connection.id))
+                {
+                    self.error("Select downloadable files from the active FTP connection.");
+                    return;
+                }
+                self.start_job_with_control(OpRequest { kind: OpKind::Copy, sources, dest: Some(Dest::Dir(target)), mask: "*.*".into() },
+                    None, crate::ops::TransferBehavior { resume_download: true, ..Default::default() });
+            }
+            Cmd::FtpAddToList => {
+                let sources = self.sources(self.active);
+                let urls: Result<Vec<_>, _> = sources.iter().map(|source| match source {
+                    Source::Remote { conn, path, .. } if conn.id == connection.id => crate::remote::download_list::item_url(conn, path),
+                    _ => Err("Select files or folders from the active FTP connection.".into()),
+                }).collect();
+                match urls {
+                    Ok(urls) if !urls.is_empty() => {
+                        let base = self.tab(self.active.other()).loc.fs_path().unwrap_or_else(|| Path::new("."));
+                        self.dialog = Some(Dialog::input(InputKind::FtpAddToList(urls), "Download list", base.join("download-list.txt")
+                            .to_string_lossy().into_owned(), vec![]));
+                    }
+                    Ok(_) => self.error("Select files or folders from the active FTP connection."),
+                    Err(error) => self.error(error),
+                }
+            }
+            _ => unreachable!("FTP panel command"),
         }
     }
 
@@ -5874,6 +6199,11 @@ impl App {
 
     fn transfer_options(&mut self, moving: bool, switches: crate::buttonbar::TransferSwitches) {
         self.transfer_dialog(moving, false);
+        if matches!(self.dialog, Some(Dialog::Confirm { action: ConfirmAction::WfxTransfer(..), .. })) {
+            let Some(Dialog::Confirm { action: ConfirmAction::WfxTransfer(transfer, _), .. }) = self.dialog.take() else { unreachable!() };
+            if let Err(error) = self.wfx_transfer_options(transfer, switches) { self.error(error); }
+            return;
+        }
         let Some(Dialog::Transfer { mut target, label, sources, src_dir, mut verify, mut extra, init, .. }) = self.dialog.take() else {
             self.error("These transfer options require a supported file or folder selection.");
             return;
@@ -5934,7 +6264,91 @@ impl App {
         }
     }
 
+    fn wfx_transfer_options(
+        &mut self, mut transfer: crate::plugins::filesystem::Transfer, switches: crate::buttonbar::TransferSwitches,
+    ) -> Result<(), String> {
+        if switches.permissions == Some(true) {
+            return Err("NTFS access rules require local file-system endpoints.".into());
+        }
+        if switches.filter.as_deref().is_some_and(|filter| filter.trim_start().starts_with('>')) {
+            return Err("Use a file mask for WFX transfers. Saved search filters are unavailable.".into());
+        }
+        let mut options = crate::plugins::filesystem::TransferOptions {
+            overwrite: Some(switches.overwrite.unwrap_or_default()),
+            overwrite_protected: switches.overwrite_protected || !self.cfg.confirm_protected_overwrite,
+            skip_unreadable: switches.skip_unreadable,
+            verify: switches.verify.unwrap_or_default(),
+            filter: switches.filter.as_deref().map(crate::mask::MaskSet::parse),
+            background: if switches.all_target_folders { Some(2) } else { switches.background },
+            selected_targets: switches.all_target_folders,
+            relative: switches.relative.unwrap_or(false) && self.atab().branch,
+            ..Default::default()
+        };
+        if switches.all_target_folders {
+            if transfer.moving { return Err("Copying to selected folders is available only for Copy.".into()); }
+            let mut locations = self.selected_folder_locations(self.active.other())?.into_iter();
+            transfer.target = locations.next().ok_or("Select one or more folders in the target panel.")?;
+            options.additional_targets = locations.collect();
+            if let Some(target) = switches.target {
+                options.mask = target.rsplit(['\\', '/']).next().filter(|mask| !mask.is_empty()).map(str::to_owned);
+            }
+        } else if let Some(target) = switches.target {
+            let target = vfs::expand_env(&target).replace('/', "\\");
+            if let Location::Wfx { .. } = transfer.target {
+                let (base, mask) = target.rsplit_once('\\').ok_or("Enter an absolute WFX path.")?;
+                let base = format!("{base}\\");
+                transfer.target = crate::plugins::filesystem::execution_target(&transfer.target, &base)
+                    .ok_or("Enter a valid WFX destination.")?;
+                if !mask.is_empty() { options.mask = Some(mask.into()); }
+            } else {
+                let (dest, mask) = parse_target(&target, transfer.source.fs_path(), transfer.entries.len())?;
+                let Dest::Dir(path) = dest else { return Err("Choose a local folder or another folder in the same WFX plugin.".into()); };
+                transfer.target = Location::fs(path);
+                options.mask = Some(mask);
+            }
+        }
+        if options.mask.as_ref().is_some_and(|mask| !vfs::valid_file_name(&mask.replace(['*', '?'], "_"))) {
+            return Err("Enter a valid destination file name or mask.".into());
+        }
+        let module = transfer.module().ok_or("Choose a local folder or another folder in the same WFX plugin.")?;
+        if options.additional_targets.iter().any(|target| match target {
+            Location::Wfx { module: target_module, .. } => target_module != &module,
+            location => location.fs_path().is_none() || transfer.source.fs_path().is_some(),
+        }) {
+            return Err("Choose folders supported by the same WFX plugin.".into());
+        }
+        transfer.options = options;
+        let background = switches.background.is_some_and(|mode| mode != 0) || switches.all_target_folders;
+        if switches.go {
+            self.wfx_transfer(transfer, background);
+        } else {
+            let verb = if transfer.moving { "Move" } else { "Copy" };
+            let text = if switches.all_target_folders {
+                format!("{verb} {} item(s) to {} selected folders?", transfer.entries.len(), transfer.options.additional_targets.len() + 1)
+            } else {
+                format!("{verb} {} item(s) to {}?", transfer.entries.len(), transfer.target.display())
+            };
+            self.dialog = Some(Dialog::Confirm { title: verb.into(), text, action: ConfirmAction::WfxTransfer(transfer, background) });
+        }
+        Ok(())
+    }
+
     fn selected_transfer_targets(&self, side: Side) -> Result<Vec<Dest>, String> {
+        let mut targets = Vec::new();
+        for location in self.selected_folder_locations(side)? {
+            let target = if let Some(path) = location.fs_path() {
+                Dest::Dir(path.canonicalize().map_err(|error| format!("{}: {error}", path.display()))?)
+            } else if let Some((conn, dir)) = location.remote() {
+                Dest::Remote { conn: conn.clone(), dir: dir.into() }
+            } else {
+                return Err(format!("Cannot copy to the selected folder: {}", location.display()));
+            };
+            targets.push(target);
+        }
+        Ok(targets)
+    }
+
+    fn selected_folder_locations(&self, side: Side) -> Result<Vec<Location>, String> {
         let tab = self.tab(side);
         let mut targets = Vec::new();
         let mut local_paths = HashSet::new();
@@ -5960,11 +6374,9 @@ impl App {
                     return Err(format!("The selected copy destination is not a folder: {}", path.display()));
                 }
                 if !local_paths.insert(canonical.to_string_lossy().to_lowercase()) { continue; }
-                Dest::Dir(canonical)
-            } else if let Some((conn, dir)) = location.remote() {
-                Dest::Remote { conn: conn.clone(), dir: dir.into() }
+                Location::fs(canonical)
             } else {
-                return Err(format!("Cannot copy to the selected folder: {}", entry.name));
+                location
             };
             if !targets.contains(&target) { targets.push(target); }
         }
@@ -5980,6 +6392,7 @@ impl App {
                 source: source.loc.clone(), target: self.tab(side.other()).loc.clone(), moving: mv,
                 entries: source.targets().into_iter().map(|index| source.entries[index].clone()).collect(),
                 ignore: self.ignored.clone(),
+                options: Default::default(),
             };
             if transfer.entries.is_empty() { return; }
             if transfer.module().is_none() {
@@ -6610,8 +7023,13 @@ impl App {
         }
         let paths: Vec<_> = names.iter().map(|name| vfs::resolve_input_path(&dir, name)).collect();
         if switches.create {
+            let templates = switches.template.as_ref().and_then(|location| match location {
+                Some(location) => Some(vfs::resolve_input_path(&dir, &vfs::expand_env(location))),
+                None => win::places::folder_path(&windows::Win32::UI::Shell::FOLDERID_Templates).ok(),
+            });
             for path in &paths {
-                if let Err(error) = std::fs::File::create_new(path)
+                if path.is_file() { continue; }
+                if let Err(error) = Self::create_edit_file(path, templates.as_deref())
                     && !(error.kind() == std::io::ErrorKind::AlreadyExists && path.is_file())
                 {
                     self.refresh(side);
@@ -6639,6 +7057,32 @@ impl App {
                 }
             }
         }
+    }
+
+    fn create_edit_file(target: &Path, templates: Option<&Path>) -> std::io::Result<()> {
+        let Some(templates) = templates else { return std::fs::File::create_new(target).map(drop); };
+        let files = match templates.read_dir() {
+            Ok(files) => files,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return std::fs::File::create_new(target).map(drop),
+            Err(error) => return Err(error),
+        };
+        let extension = |path: &Path| path.extension().unwrap_or_default().to_string_lossy().to_lowercase();
+        let wanted = extension(target);
+        let mut template = None;
+        for entry in files {
+            let entry = entry?;
+            if entry.file_type()?.is_file() && extension(&entry.path()) == wanted {
+                let path = entry.path();
+                if template.as_ref().is_none_or(|first| &path < first) { template = Some(path); }
+            }
+        }
+        let Some(template) = template else { return std::fs::File::create_new(target).map(drop); };
+        let mut input = std::fs::File::open(template)?;
+        let mut output = tempfile::NamedTempFile::new_in(target.parent().unwrap_or(Path::new(".")))?;
+        std::io::copy(&mut input, output.as_file_mut())?;
+        output.as_file().sync_all()?;
+        let output = output.into_temp_path();
+        crate::safe_output::move_new(&output, target)
     }
 
     fn view_selected(&mut self, builtin_only: bool) {
@@ -6689,6 +7133,20 @@ impl App {
     }
 
     fn view_with_options(&mut self, ctx: &egui::Context, mode: Cmd, options: &str, path: &str) {
+        let (options, plugin) = match self.lister_plugin_option(options, matches!(mode, Cmd::ViewInternal(_))) {
+            Ok(options) => options,
+            Err(error) => { self.error(error); return; }
+        };
+        if options.eq_ignore_ascii_case("T8") {
+            let path = if path.is_empty() {
+                self.atab().cursor_entry().and_then(|entry| self.atab().loc.child_path(entry))
+            } else {
+                let base = self.atab().loc.host_dir().unwrap_or_else(|| PathBuf::from("."));
+                Some(vfs::resolve_input_path(&base, path))
+            };
+            if !path.is_some_and(|path| win::try_preview(&path)) { self.error("Windows has no preview action for this file."); }
+            return;
+        }
         let mut display = self.cfg.lister;
         let mut code_page = self.cfg.lister_code_page;
         let fullscreen = match display.apply_arguments(options, &mut code_page) {
@@ -6720,8 +7178,22 @@ impl App {
         }
         if self.viewers.len() > previous_count && let Some(viewer) = self.viewers.last_mut() {
             viewer.set_preferences(display, code_page);
+            if let Some(plugin) = &plugin { viewer.set_named_plugin(plugin, &self.cfg.file); }
             if fullscreen { ctx.send_viewport_cmd_to(viewer.viewport_id(), egui::ViewportCommand::Fullscreen(true)); }
         }
+    }
+
+    fn lister_plugin_option<'a>(&self, options: &'a str, internal: bool) -> Result<(&'a str, Option<crate::plugins::Plugin>), String> {
+        let Some(index) = options.find(['P', 'p']) else { return Ok((options, None)); };
+        let flags = &options[..index];
+        if internal || flags.contains(['N', 'n']) {
+            return Err("A named Lister plugin is incompatible with the internal-only mode.".into());
+        }
+        let name = &options[index + 1..];
+        let plugin = crate::plugins::lister::enabled(&self.cfg.plugins)
+            .find(|plugin| plugin.name().eq_ignore_ascii_case(name))
+            .ok_or_else(|| format!("Lister plugin {name} is unavailable."))?;
+        Ok((flags, Some(plugin.clone())))
     }
 
     fn view_external_source(&mut self, source: Source) {
@@ -8039,6 +8511,9 @@ impl App {
             add("Open", "Enter", Open);
             add("View", "F3", View);
             add("Edit", "F4", Edit);
+            if !background && tab.loc.remote().is_some_and(|(conn, _)| conn.params.protocol.is_ftp()) {
+                add("Add to FTP Download List…", "", FtpAddToList);
+            }
         }
         add("Copy", "Ctrl+C", ClipCopy);
         add("Cut", "Ctrl+X", ClipCut);

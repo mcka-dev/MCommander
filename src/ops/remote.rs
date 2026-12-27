@@ -528,7 +528,7 @@ impl Worker {
                 }
                 continue;
             }
-            let ascii = use_mode && conn.params.ascii_transfer(&item.src);
+            let ascii = use_mode && conn.ascii_transfer(&item.src);
             if !self.download_file(&mut sess, &conn, item, target, filtered.is_some(), !is_move && !ascii, ascii)? {
                 failed.insert(item.top);
             } else if filtered.is_some() {
@@ -559,7 +559,17 @@ impl Worker {
             can_resume && info.is_file() && !crate::safe_output::is_reparse(info) && info.len() > 0 && info.len() < item.size
         });
         let mut resume = None;
-        let resolution = if let Some(partial) = partial.filter(|_| matches!(self.overwrite_mode, OverwriteMode::Ask | OverwriteMode::KeepQueueChoice)) {
+        let resolution = if self.copy_policy.transfer.resume_download {
+            let partial = partial.ok_or_else(|| format!("{}: select a smaller, existing partial file for binary resume.", target.display()))?;
+            if let Some(rejected) = self.reject_local_replacement(&target, &partial) {
+                if rejected == Resolution::Cancel { return Err(CANCELLED.into()); }
+                self.skip_file(item.size);
+                return Ok(false);
+            }
+            let stamp = file_stamp(&partial);
+            resume = Some(partial);
+            Resolution::Write(Some(stamp))
+        } else if let Some(partial) = partial.filter(|_| matches!(self.overwrite_mode, OverwriteMode::Ask | OverwriteMode::KeepQueueChoice)) {
             let conflict = Conflict {
                 target: target.to_string_lossy().into_owned(), src_size: item.size, src_time: item.modified,
                 dst_size: partial.len(), dst_time: partial.modified().ok(), local_files: None,
@@ -826,7 +836,7 @@ impl Worker {
             } else {
                 None
             };
-            let ascii = use_mode && conn.params.ascii_transfer(&item.rel);
+            let ascii = use_mode && conn.ascii_transfer(&item.rel);
             if !self.upload_file(&mut sess, conn, &mut cache, item, &parent, name, ascii)? {
                 failed.insert(item.top);
             } else if filtered.is_some() && !self.cancelled() {

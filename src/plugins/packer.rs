@@ -2,6 +2,7 @@
 use super::{Kind, Module, Plugin};
 use crate::archive::{AddItem, ArchiveItem, normalize_inner};
 use std::cell::Cell;
+use std::collections::BTreeMap;
 use std::ffi::c_void;
 use std::fs::File;
 use std::io::{self, Read};
@@ -16,6 +17,7 @@ pub(crate) struct Packers {
     plugins: Vec<Plugin>,
     ini: PathBuf,
     external_reader: Option<PathBuf>,
+    name_encodings: BTreeMap<PathBuf, u32>,
 }
 
 impl Packers {
@@ -32,12 +34,33 @@ impl Packers {
                 .collect(),
             ini: config.with_file_name("wcx.ini"),
             external_reader: None,
+            name_encodings: BTreeMap::new(),
         }
     }
 
     pub fn with_external_reader(mut self, reader: Option<PathBuf>) -> Self {
         self.external_reader = reader;
         self
+    }
+
+    pub(crate) fn keep_name_encodings(&mut self, previous: &Self) {
+        self.name_encodings.clone_from(&previous.name_encodings);
+    }
+
+    pub(crate) fn name_encoding(&self, path: &Path) -> Option<u32> {
+        self.name_encodings.get(path).copied()
+    }
+
+    pub(crate) fn set_name_encoding(&mut self, path: &Path, code_page: Option<u32>) {
+        if let Some(code_page) = code_page { self.name_encodings.insert(path.to_owned(), code_page); }
+        else { self.name_encodings.remove(path); }
+    }
+
+    pub(crate) fn require_standard_names(&self, path: &Path) -> io::Result<()> {
+        if self.name_encoding(path).is_some() {
+            return Err(io::Error::other("Set archive name encoding to Automatic before editing the archive."));
+        }
+        Ok(())
     }
     fn find(&self, path: &Path) -> Option<&Plugin> {
         if crate::archive::is_archive_name(path.to_str()?) {
@@ -104,7 +127,7 @@ impl Packers {
                 self.ini.clone(),
                 cancel,
             ),
-            None => crate::archive::ArchiveIndex::for_unpack(path, code_page, self.external_reader.as_deref()),
+            None => crate::archive::ArchiveIndex::for_unpack(path, code_page.or_else(|| self.name_encoding(path)), self.external_reader.as_deref()),
         }
     }
 

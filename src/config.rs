@@ -287,6 +287,15 @@ pub struct Config {
     pub font_size: f32,
     pub show_toolbar: bool,
     pub show_drive_buttons: bool,
+    pub(crate) two_drive_bars: bool,
+    pub(crate) flat_drive_bar: bool,
+    pub(crate) flat_interface: bool,
+    pub(crate) clickable_path: bool,
+    pub(crate) show_file_icons: bool,
+    pub(crate) show_overlay_icons: bool,
+    pub(crate) show_file_tooltips: bool,
+    pub(crate) show_long_names: bool,
+    pub(crate) lowercase_short_names: bool,
     pub(crate) show_drive_combo: bool,
     pub(crate) show_path: bool,
     pub(crate) show_column_headers: bool,
@@ -340,6 +349,7 @@ pub struct Config {
     pub(crate) sftp_profiles_imported: bool,
     /// Saved FTP/SFTP connections.
     pub sites: Vec<crate::remote::sites::Site>,
+    pub(crate) ftp_defaults: crate::remote::FtpDefaults,
     /// URLs typed into "new connection".
     pub ftp_history: Vec<String>,
 }
@@ -405,6 +415,15 @@ impl Default for Config {
             font_size: 12.0,
             show_toolbar: true,
             show_drive_buttons: true,
+            two_drive_bars: true,
+            flat_drive_bar: true,
+            flat_interface: true,
+            clickable_path: true,
+            show_file_icons: true,
+            show_overlay_icons: true,
+            show_file_tooltips: true,
+            show_long_names: true,
+            lowercase_short_names: false,
             show_drive_combo: true,
             show_path: true,
             show_column_headers: true,
@@ -452,6 +471,7 @@ impl Default for Config {
             sftp_profiles_imported: false,
             sites: Vec::new(),
             ftp_history: Vec::new(),
+            ftp_defaults: Default::default(),
         }
     }
 }
@@ -748,6 +768,15 @@ impl Config {
                 .clamp(9.0, 24.0),
             show_toolbar: b("ShowToolbar", true),
             show_drive_buttons: b("ShowDriveButtons", true),
+            two_drive_bars: b("TwoDriveBars", true),
+            flat_drive_bar: b("FlatDriveBar", true),
+            flat_interface: b("FlatInterface", true),
+            clickable_path: b("ClickablePath", true),
+            show_file_icons: b("ShowFileIcons", true),
+            show_overlay_icons: b("ShowOverlayIcons", true),
+            show_file_tooltips: b("ShowFileTooltips", true),
+            show_long_names: b("UseLongNames", true),
+            lowercase_short_names: b("Small83Names", false),
             show_drive_combo: b("ShowDriveCombo", true),
             show_path: b("ShowPanelPath", true),
             show_column_headers: b("ShowColumnHeaders", true),
@@ -811,11 +840,13 @@ impl Config {
             sftp_profiles_imported: b("SftpProfilesImported", false),
             sites: crate::remote::sites::from_ini(ini),
             ftp_history: list("FtpHistory"),
+            ftp_defaults: crate::remote::FtpDefaults::read(ini),
         }
     }
 
     pub fn to_ini(&self) -> Ini {
         let mut ini = self.tool_profiles.clone();
+        self.ftp_defaults.write(&mut ini);
         let c = "Configuration";
         ini.set(c, "Theme", match self.theme {
             ThemeMode::Light => "light",
@@ -850,6 +881,15 @@ impl Config {
             ("RightButtonSelect", self.right_button_select),
             ("ShowToolbar", self.show_toolbar),
             ("ShowDriveButtons", self.show_drive_buttons),
+            ("TwoDriveBars", self.two_drive_bars),
+            ("FlatDriveBar", self.flat_drive_bar),
+            ("FlatInterface", self.flat_interface),
+            ("ClickablePath", self.clickable_path),
+            ("ShowFileIcons", self.show_file_icons),
+            ("ShowOverlayIcons", self.show_overlay_icons),
+            ("ShowFileTooltips", self.show_file_tooltips),
+            ("UseLongNames", self.show_long_names),
+            ("Small83Names", self.lowercase_short_names),
             ("ShowDriveCombo", self.show_drive_combo),
             ("ShowPanelPath", self.show_path),
             ("ShowColumnHeaders", self.show_column_headers),
@@ -1363,7 +1403,7 @@ mod tests {
     fn tc_import_reads_sync_and_rename_profiles_and_reports_unsupported_options() {
         let input = Ini::parse(concat!(
             "[SyncOptions]\nWork_L=C:\\one\nWork_R=D:\\two\nWork_Wcs=*.txt\nWork_Flags=11|63|-8\n",
-            "Restricted_L=C:\\one\nRestricted_R=D:\\two\nRestricted_Wcs=>Shared\nRestricted_Flags=1|63|0|4\n",
+            "Restricted_L=C:\\one\nRestricted_R=D:\\two\nRestricted_Wcs=>Shared\nRestricted_Flags=1|63|0|7\n",
             "[Rename]\nNumber_name=[N]_[C]\nNumber_ext=[E]\nNumber_params=0|9|2|3|0|0|0|0|0\n",
             "Unsupported_name=[N]_[T2]\nUnsupported_ext=[E]\nUnsupported_params=0|1|1|1\n",
         ));

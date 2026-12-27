@@ -167,6 +167,77 @@ fn total7zip_reads_split_unicode_archive() -> io::Result<()> {
 }
 
 #[test]
+#[ignore = "requires Total7zip x64 and the 7-Zip CLI"]
+fn total7zip_copy_keeps_renamed_members_for_o6_and_o9() -> io::Result<()> {
+    isolated_total7zip_test("total7zip_copy_keeps_renamed_members_for_o6_and_o9", || {
+        use crate::ops::{CopyPolicy, Dest, Job, OpKind, OpRequest, OverwriteMode, Source, TransferBehavior};
+        use std::time::UNIX_EPOCH;
+
+        let dir = tempfile::tempdir()?;
+        let packers = total7zip(dir.path(), "7zip_zip")?;
+        let path = dir.path().join("архив.7zip_zip");
+        let name = "данные 한글.txt";
+        let input = dir.path().join(name);
+        let now = UNIX_EPOCH + Duration::from_secs(1_600_000_000);
+        let write = |bytes: &[u8], seconds: u64| -> io::Result<()> {
+            std::fs::write(&input, bytes)?;
+            File::options().write(true).open(&input)?.set_modified(now + Duration::from_secs(seconds))
+        };
+        write(b"original", 0)?;
+        let retained = dir.path().join("retained.txt");
+        std::fs::write(&retained, b"unselected")?;
+        packers.update(
+            &path,
+            &[
+                AddItem { source: input.clone(), name: name.into() },
+                AddItem { source: retained, name: "retained.txt".into() },
+            ],
+            None, None, false, &AtomicBool::new(false),
+        )?;
+        for (mode, age, bytes, skip) in [
+            (OverwriteMode::RenameTarget, 60, b"second".as_slice(), false),
+            (OverwriteMode::RenameOlder, 0, b"skip".as_slice(), true),
+            (OverwriteMode::RenameOlder, 120, b"third".as_slice(), false),
+        ] {
+            write(bytes, age)?;
+            let before = std::fs::read(&path)?;
+            let job = Job::start_controlled(
+                1,
+                OpRequest {
+                    kind: OpKind::Copy, sources: vec![Source::Fs(input.clone())],
+                    dest: Some(Dest::Archive { archive: path.clone(), inner: String::new() }),
+                    mask: "*.*".into(),
+                },
+                egui::Context::default(), None, None,
+                CopyPolicy {
+                    packers: packers.clone(),
+                    transfer: TransferBehavior { overwrite: Some(mode), ..Default::default() },
+                    ..Default::default()
+                },
+            );
+            let progress = finish(&job);
+            assert!(progress.errors.is_empty() && !progress.cancelled, "{progress:?}");
+            assert_eq!(progress.transfer_skipped, skip);
+            assert_eq!(std::fs::read(&input)?, bytes);
+            if skip {
+                assert_eq!(std::fs::read(&path)?, before);
+            }
+        }
+        let index = packers.open(&path, None)?;
+        for (name, bytes) in [
+            (name, b"third".as_slice()), ("данные 한글(1).txt", b"original"), ("данные 한글(2).txt", b"second"),
+            ("retained.txt", b"unselected"),
+        ] {
+            let extracted = dir.path().join("extracted");
+            crate::archive::extract_one(&index, name, &extracted)?;
+            assert_eq!(std::fs::read(&extracted)?, bytes);
+            std::fs::remove_file(extracted)?;
+        }
+        Ok(())
+    })
+}
+
+#[test]
 #[ignore = "requires Total7zip x64, the 7-Zip CLI and an interactive Windows desktop"]
 fn total7zip_reads_encrypted_unicode_archive() -> io::Result<()> {
     isolated_total7zip_test("total7zip_reads_encrypted_unicode_archive", || {

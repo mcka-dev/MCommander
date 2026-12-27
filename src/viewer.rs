@@ -721,6 +721,12 @@ impl ViewerWindow {
         if !self.builtin_only { self.state.lock().unwrap().wlx.configure(plugins, config); }
     }
 
+    pub(crate) fn set_named_plugin(&mut self, plugin: &crate::plugins::Plugin, config: &Path) {
+        let mut viewer = self.state.lock().unwrap();
+        viewer.wlx.configure(std::slice::from_ref(plugin), config);
+        viewer.wlx.force_first();
+    }
+
     pub(crate) fn use_builtin_only(&mut self) {
         self.builtin_only = true;
         let mut v = self.state.lock().unwrap();

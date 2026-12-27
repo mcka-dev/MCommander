@@ -68,6 +68,54 @@ enum ChainWait {
 }
 
 impl App {
+    pub(crate) fn focus_button_bar(&mut self, ctx: &egui::Context, kind: BarKind) {
+        let visible = match kind { BarKind::Main => self.cfg.show_toolbar, BarKind::Vertical => self.cfg.show_middle_bar };
+        if !visible { return; }
+        self.bar_focus = self.bars[kind.index()].buttons.iter().position(|button| button_state(self, button).1
+            && !button.is_separator() && !button.is_break()).map(|index| (kind, index));
+        if self.bar_focus.is_some() {
+            self.focus = crate::app::MainFocus::Panel;
+            ctx.memory_mut(|memory| {
+                if let Some(id) = memory.focused() { memory.surrender_focus(id); }
+            });
+        }
+    }
+
+    pub(crate) fn handle_bar_keys(&mut self, ctx: &egui::Context) -> bool {
+        let Some((kind, index)) = self.bar_focus else { return false; };
+        if !self.main_input_available() || ctx.input(|input| input.pointer.any_pressed()) {
+            self.bar_focus = None;
+            return false;
+        }
+        use egui::{Key, Modifiers};
+        let key = ctx.input_mut(|input| [
+            Key::Escape, Key::Tab, Key::ArrowLeft, Key::ArrowRight, Key::ArrowUp, Key::ArrowDown,
+            Key::Home, Key::End, Key::Enter, Key::Space,
+        ].into_iter().find(|&key| input.consume_key(Modifiers::NONE, key)));
+        let Some(key) = key else { return false; };
+        match key {
+            Key::Escape | Key::Tab => self.bar_focus = None,
+            Key::Enter | Key::Space => {
+                if let Some(button) = self.bars[kind.index()].buttons.get(index).filter(|button| button_state(self, button).1) {
+                    self.bar_anchor = self.bar_hits.iter().find(|(bar, button, _)| *bar == kind && *button == index)
+                        .map(|(_, _, rect)| rect.left_bottom());
+                    self.pending.push(Cmd::RunButton { button: Box::new(button.clone()), dropped: Vec::new() });
+                }
+            }
+            _ => {
+                let candidates = self.bars[kind.index()].buttons.iter().enumerate()
+                    .filter(|(_, button)| !button.is_separator() && !button.is_break() && button_state(self, button).1);
+                let next = match key {
+                    Key::Home => candidates.map(|(i, _)| i).next(),
+                    Key::End => candidates.map(|(i, _)| i).next_back(),
+                    Key::ArrowLeft | Key::ArrowUp => candidates.map(|(i, _)| i).rfind(|&i| i < index),
+                    _ => candidates.map(|(i, _)| i).find(|&i| i > index),
+                };
+                if let Some(next) = next { self.bar_focus = Some((kind, next)); }
+            }
+        }
+        true
+    }
     /// The file a bar is kept in, next to the settings.
     pub fn bar_file(&self, kind: BarKind) -> PathBuf {
         self.active_bar_files[kind.index()].clone().unwrap_or_else(|| self.default_bar_file(kind))
@@ -352,7 +400,7 @@ impl App {
                 }
                 Step::Unknown(_) => return,
             }
-            if self.dialog.is_some() {
+            if self.dialog.is_some() && !matches!(self.dialog, Some(crate::dialogs::Dialog::WfxBusy(_))) {
                 if chain.has_continuation() {
                     let confirmation = ConfirmationChain { chain, side: self.active, tabs: self.chain_tabs() };
                     self.attach_confirmation_chain(confirmation);
@@ -416,13 +464,16 @@ impl App {
 
     pub(crate) fn chain_work(&self) -> ChainWork {
         ChainWork {
-            job: self.jobs.last().map_or(0, |job| job.id),
+            job: self.jobs.last().map_or(0, |job| job.id)
+                .max(self.wfx_jobs.iter().map(|(id, _, _)| *id).max().unwrap_or(0)),
             ticket: self.transfer_queue.last_ticket,
         }
     }
 
     fn chain_job_wait(&self, since: ChainWork) -> Option<ChainWait> {
-        let pending: Vec<_> = self.jobs.iter().filter(|job| job.id > since.job).map(|job| job.id).collect();
+        let pending: Vec<_> = self.jobs.iter().map(|job| job.id)
+            .chain(self.wfx_jobs.iter().map(|(id, _, _)| *id))
+            .filter(|&id| id > since.job).collect();
         let tickets = self.transfer_queue.tickets_after(since.ticket);
         if pending.is_empty() && tickets.is_empty() { return None; }
         Some(ChainWait::Jobs { pending, tickets, side: self.active, tabs: self.chain_tabs(), failed: false })
@@ -438,7 +489,7 @@ impl App {
     }
 
     pub(crate) fn finish_chain_confirmation(&mut self, mut confirmation: ConfirmationChain, since: ChainWork) {
-        if self.dialog.is_some() {
+        if self.dialog.is_some() && !matches!(self.dialog, Some(crate::dialogs::Dialog::WfxBusy(_))) {
             self.attach_confirmation_chain(confirmation);
         } else if let Some(wait) = self.chain_job_wait(since) {
             confirmation.chain.wait = Some(wait);
@@ -788,9 +839,10 @@ fn bar_button(app: &mut App, ui: &mut Ui, rect: Rect, kind: BarKind, index: usiz
     let (on, enabled) = button_state(app, &b);
     let pal = app.pal.clone();
     let dragging_over = app.drag.as_ref().is_some_and(|d| d.active) && ui.rect_contains_pointer(rect);
-    if (enabled && (on || resp.hovered())) || dragging_over {
+    let keyboard_focus = app.bar_focus == Some((kind, index));
+    if (enabled && (on || resp.hovered())) || dragging_over || keyboard_focus {
         let fill = if on { pal.pressed } else { pal.hover };
-        ui.painter().rect(rect, 2.0, fill, Stroke::new(1.0, if dragging_over { pal.accent } else { pal.button_border }), StrokeKind::Inside);
+        ui.painter().rect(rect, 2.0, fill, Stroke::new(1.0, if dragging_over || keyboard_focus { pal.accent } else { pal.button_border }), StrokeKind::Inside);
     }
     let mut painter = ui.painter().clone();
     if !enabled {

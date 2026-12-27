@@ -879,7 +879,7 @@ pub(crate) fn import_tc_profiles(source: &crate::ini::Ini, profiles: &mut crate:
             note(key, "Skipped synchronization profile with missing paths");
             continue;
         };
-        let (Some(compare), Some(display), Some(_), Some(0)) = (compare, display, sort, criteria) else {
+        let (Some(compare), Some(display), Some(_), Some(criteria @ -6..=6)) = (compare, display, sort, criteria) else {
             note(key, "Skipped synchronization profile with invalid flags or unsupported search criteria");
             continue;
         };
@@ -898,6 +898,8 @@ pub(crate) fn import_tc_profiles(source: &crate::ini::Ini, profiles: &mut crate:
         for (field, value) in [("Left", left), ("Right", right), ("Mask", mask)] {
             profiles.set(&destination, field, value);
         }
+        profiles.set(&destination, "FilterScope", criteria.unsigned_abs().saturating_sub(1));
+        profiles.set(&destination, "InvertFilter", u8::from(criteria < 0));
         for (field, bit) in [("Subdirectories", 1), ("ByContent", 2), ("IgnoreDate", 4), ("Asymmetric", 8)] {
             profiles.set(&destination, field, u8::from(compare & bit != 0));
         }
@@ -908,6 +910,25 @@ pub(crate) fn import_tc_profiles(source: &crate::ini::Ini, profiles: &mut crate:
         for suffix in ["L", "R", "Wcs"] {
             note(&format!("{name}_{suffix}"), "Used synchronization profile setting");
         }
+    }
+}
+
+#[test]
+fn imports_each_documented_sync_search_scope_and_inversion() {
+    let mut ini = crate::ini::Ini::default();
+    for mode in -6_i32..=6 {
+        for (key, value) in [("L", r"C:\left"), ("R", r"C:\right"), ("Wcs", ">Saved find")] {
+            ini.set("SyncOptions", &format!("Scope{mode}_{key}"), value);
+        }
+        ini.set("SyncOptions", &format!("Scope{mode}_Flags"), format!("3|63|-8|{mode}"));
+    }
+    let mut imported = crate::ini::Ini::default();
+    import_tc_profiles(&ini, &mut imported, |_, _| {});
+    for mode in -6_i64..=6 {
+        let profile = format!("SyncProfile:Scope{mode}");
+        assert_eq!(imported.get(&profile, "Mask"), Some(">Saved find"));
+        assert_eq!(imported.get_i64(&profile, "FilterScope"), Some(mode.unsigned_abs().saturating_sub(1) as i64));
+        assert_eq!(imported.get_bool(&profile, "InvertFilter", false), mode < 0);
     }
 }
 

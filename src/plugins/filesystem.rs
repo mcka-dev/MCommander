@@ -7,7 +7,7 @@ mod transfer;
 pub(crate) use sftp_profiles::import_connections;
 pub(crate) use session::{Execution, Prompt, Request, Runtime, Session};
 pub(crate) use session::{cancelled, in_connection};
-pub(crate) use transfer::Transfer;
+pub(crate) use transfer::{Transfer, TransferOptions};
 use super::{Kind, Plugin};
 use crate::ignore_list::IgnoreList;
 use crate::vfs::{FileEntry, Location, ShellTarget};

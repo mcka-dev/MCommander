@@ -64,7 +64,8 @@ pub struct ArchiveCache {
 }
 
 impl ArchiveCache {
-    pub(crate) fn set_packers(&mut self, packers: crate::plugins::packer::Packers) {
+    pub(crate) fn set_packers(&mut self, mut packers: crate::plugins::packer::Packers) {
+        packers.keep_name_encodings(&self.packers);
         if self.packers != packers {
             self.packers = packers;
             self.map.clear();
@@ -162,7 +163,7 @@ pub fn read_remote(conn: &crate::remote::Connection, path: &str, opts: ListOptio
     if path != "/" {
         out.push(FileEntry::parent_entry(None, crate::format::ATTR_DIRECTORY));
     }
-    out.extend(crate::remote::to_file_entries(list, opts.show_hidden));
+    out.extend(crate::remote::to_file_entries(list, conn.show_hidden(opts.show_hidden)));
     Ok((out, None))
 }
 

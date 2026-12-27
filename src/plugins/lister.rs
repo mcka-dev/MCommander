@@ -45,6 +45,7 @@ pub(crate) struct View {
     pub searched: bool,
     attempted: bool,
     manual: bool,
+    force_first: bool,
     active: Option<usize>,
     loaded_path: Option<PathBuf>,
     entries: Vec<Entry>,
@@ -120,6 +121,11 @@ impl View {
         self.loaded_path = None;
         self.attempted = false;
         self.manual = false;
+        self.force_first = false;
+    }
+
+    pub(crate) fn force_first(&mut self) {
+        self.force_first = true;
     }
 
     pub fn defer_document(&mut self) {
@@ -173,10 +179,10 @@ impl View {
         if self.host.is_some() && self.loaded_path.as_deref() != Some(doc.path) {
             self.next_document(Document { path: doc.path, size: doc.size, bytes: doc.bytes });
         }
-        if !self.attempted && auto && !self.manual {
+        if !self.attempted && (auto || self.force_first) && !self.manual {
             self.attempted = true;
             for index in 0..self.entries.len() {
-                if self.open(index, parent, bounds, &doc, false, quick).is_ok() {
+                if self.open(index, parent, bounds, &doc, self.force_first, quick).is_ok() {
                     break;
                 }
             }

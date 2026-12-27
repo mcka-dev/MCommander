@@ -46,7 +46,7 @@ impl Control {
 
 #[derive(Default)]
 pub(crate) struct Queue {
-    tasks: VecDeque<(u64, OpRequest, TransferBehavior)>,
+    tasks: VecDeque<(u64, Request)>,
     overwrite: OverwriteMode,
     pub(crate) last_ticket: u64,
     pub active: Option<u64>,
@@ -57,6 +57,11 @@ pub(crate) struct Queue {
     selected: usize,
 }
 
+pub(crate) enum Request {
+    File(OpRequest, TransferBehavior),
+    Wfx(Box<crate::plugins::filesystem::Transfer>),
+}
+
 impl Queue {
     pub(crate) fn enqueue(&mut self, requests: impl IntoIterator<Item = OpRequest>) {
         for request in requests {
@@ -65,24 +70,39 @@ impl Queue {
     }
 
     pub(crate) fn enqueue_with_behavior(&mut self, request: OpRequest, behavior: TransferBehavior) {
+        self.push(Request::File(request, behavior));
+    }
+
+    pub(crate) fn enqueue_wfx(&mut self, transfer: crate::plugins::filesystem::Transfer) {
+        self.push(Request::Wfx(Box::new(transfer)));
+    }
+
+    fn push(&mut self, request: Request) {
         self.last_ticket += 1;
-        self.tasks.push_back((self.last_ticket, request, behavior));
+        self.tasks.push_back((self.last_ticket, request));
     }
 
     pub(crate) fn tickets_after(&self, marker: u64) -> Vec<u64> {
         self.tasks.iter().map(|(ticket, ..)| *ticket).filter(|&ticket| ticket > marker).collect()
     }
 
-    pub fn next(&mut self) -> Option<(u64, OpRequest, TransferBehavior)> {
+    pub fn next(&mut self) -> Option<(u64, Request)> {
         if self.paused || self.active.is_some() {
             return None;
         }
-        let (ticket, request, mut behavior) = self.tasks.pop_front()?;
-        if behavior.overwrite == Some(OverwriteMode::KeepQueueChoice) {
-            behavior.overwrite = Some(self.overwrite);
+        let (ticket, mut request) = self.tasks.pop_front()?;
+        let overwrite = match &mut request {
+            Request::File(request, behavior) => {
+                if matches!(request.kind, OpKind::QueueDelay(_)) { behavior.overwrite = Some(OverwriteMode::KeepQueueChoice); }
+                &mut behavior.overwrite
+            }
+            Request::Wfx(transfer) => &mut transfer.options.overwrite,
+        };
+        if *overwrite == Some(OverwriteMode::KeepQueueChoice) {
+            *overwrite = Some(self.overwrite);
         }
         self.selected = self.selected.saturating_sub(1);
-        Some((ticket, request, behavior))
+        Some((ticket, request))
     }
 
     pub fn finished(&mut self, job: u64, overwrite: Option<OverwriteMode>) {
@@ -98,6 +118,7 @@ impl Queue {
         }
         let queue = &mut app.transfer_queue;
         let active = queue.active.and_then(|id| app.jobs.iter().find(|job| job.id == id));
+        let active_wfx = queue.active.and_then(|id| app.wfx_jobs.iter().find(|(job, _, _)| *job == id));
         let mut open = true;
         let mut add = None;
         let mut abort = false;
@@ -109,11 +130,21 @@ impl Queue {
                 let fraction = |done: u64, total: u64| if total == 0 { 0.0 } else { (done as f32 / total as f32).min(1.0) };
                 ui.add(egui::ProgressBar::new(fraction(progress.cur_done, progress.cur_total)));
                 ui.add(egui::ProgressBar::new(fraction(progress.bytes_done, progress.bytes_total)));
+            } else if active_wfx.is_some() {
+                ui.label("WFX transfer in progress");
             }
             egui::ScrollArea::vertical().max_height(240.0).show(ui, |ui| {
-                for (i, (_, request, behavior)) in queue.tasks.iter().enumerate() {
-                    let label = if behavior.additional_targets.is_empty() { description(request) }
-                        else { format!("Copy {} item(s) to {} selected folders", request.sources.len(), behavior.additional_targets.len() + 1) };
+                for (i, (_, request)) in queue.tasks.iter().enumerate() {
+                    let label = match request {
+                        Request::File(request, behavior) if behavior.additional_targets.is_empty() => description(request),
+                        Request::File(request, behavior) => format!("Copy {} item(s) to {} selected folders",
+                            request.sources.len(), behavior.additional_targets.len() + 1),
+                        Request::Wfx(transfer) if !transfer.options.additional_targets.is_empty() =>
+                            format!("Copy {} WFX item(s) to {} selected folders", transfer.entries.len(),
+                                transfer.options.additional_targets.len() + 1),
+                        Request::Wfx(transfer) => format!("{} {} WFX item(s) → {}",
+                            if transfer.moving { "Move" } else { "Copy" }, transfer.entries.len(), transfer.target.display()),
+                    };
                     if ui.selectable_label(i == queue.selected, label).clicked() {
                         queue.selected = i;
                     }
@@ -148,11 +179,12 @@ impl Queue {
                     removed = queue.tasks.remove(selected).map(|(ticket, ..)| ticket);
                     queue.selected = selected.min(queue.tasks.len().saturating_sub(1));
                 }
-                abort = ui.add_enabled(active.is_some(), egui::Button::new("Cancel active")).clicked();
+                abort = ui.add_enabled(active.is_some() || active_wfx.is_some(), egui::Button::new("Cancel active")).clicked();
             });
         });
         queue.visible = open;
         if abort && let Some(job) = active { job.cancel(); }
+        if abort && let Some((_, cancel, _)) = active_wfx { cancel.store(true, std::sync::atomic::Ordering::Relaxed); }
         if let Some(ticket) = removed { app.update_button_chain_ticket(ticket, None); }
         if let Some(cmd) = add {
             app.pending.push(cmd);
@@ -160,9 +192,12 @@ impl Queue {
     }
 }
 
-fn description(request: &OpRequest) -> String {
+pub(crate) fn description(request: &OpRequest) -> String {
     if let OpKind::WebDownload(download) = &request.kind {
         return format!("Download → {}", download.target.display());
+    }
+    if let OpKind::QueueDelay(milliseconds) = request.kind {
+        return format!("Wait {milliseconds} ms");
     }
     let moving = matches!(request.kind, OpKind::Move | OpKind::VerifiedTransfer { moving: true } | OpKind::FilteredTransfer { moving: true, .. });
     let target = match &request.dest {
@@ -188,7 +223,7 @@ mod tests {
         queue.tasks.swap(0, 1);
         queue.tasks.remove(2);
         queue.paused = false;
-        let (ticket, next, _) = queue.next().unwrap();
+        let (ticket, Request::File(next, _)) = queue.next().unwrap() else { panic!("expected file request") };
         assert_eq!(ticket, 2);
         assert_eq!(next.dest, request(r"D:\b").dest);
         queue.active = Some(12);
@@ -196,7 +231,8 @@ mod tests {
         queue.finished(13, None);
         assert!(queue.next().is_none());
         queue.finished(12, None);
-        assert_eq!(queue.next().unwrap().1.dest, request(r"C:\a").dest);
+        let (_, Request::File(next, _)) = queue.next().unwrap() else { panic!("expected file request") };
+        assert_eq!(next.dest, request(r"C:\a").dest);
         assert!(queue.next().is_none());
     }
 
@@ -207,15 +243,15 @@ mod tests {
         for mode in [OverwriteMode::Replace, OverwriteMode::KeepQueueChoice, OverwriteMode::Ask] {
             queue.enqueue_with_behavior(request.clone(), TransferBehavior { overwrite: Some(mode), ..Default::default() });
         }
-        let (_, _, behavior) = queue.next().unwrap();
+        let (_, Request::File(_, behavior)) = queue.next().unwrap() else { panic!("expected file request") };
         assert_eq!(behavior.overwrite, Some(OverwriteMode::Replace));
         queue.active = Some(1);
         queue.finished(1, Some(OverwriteMode::Replace));
-        let (_, _, behavior) = queue.next().unwrap();
+        let (_, Request::File(_, behavior)) = queue.next().unwrap() else { panic!("expected file request") };
         assert_eq!(behavior.overwrite, Some(OverwriteMode::Replace));
         queue.active = Some(2);
         queue.finished(2, Some(OverwriteMode::Replace));
-        let (_, _, behavior) = queue.next().unwrap();
+        let (_, Request::File(_, behavior)) = queue.next().unwrap() else { panic!("expected file request") };
         assert_eq!(behavior.overwrite, Some(OverwriteMode::Ask));
     }
 

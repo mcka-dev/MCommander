@@ -318,6 +318,7 @@ fn wfx_default_view_preview_attributes_edit_move_and_delete() -> io::Result<()> 
         moving: true,
         entries: vec![entry.clone()],
         ignore: Arc::default(),
+        options: Default::default(),
     };
     assert_eq!(transfer.background_mode(7), Some(false));
     assert_eq!(transfer.background_mode(2), None);
@@ -339,7 +340,8 @@ fn wfx_default_view_preview_attributes_edit_move_and_delete() -> io::Result<()> 
             target,
             moving: true,
             entries: vec![file],
-            ignore: Arc::default()
+            ignore: Arc::default(),
+            options: Default::default(),
         }
         .run(&session)
         .is_err()

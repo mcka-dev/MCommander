@@ -682,6 +682,33 @@ pub fn for_each_entry(
     Ok(())
 }
 
+pub(crate) fn stage_renamed_members(
+    index: &ArchiveIndex,
+    renames: &HashMap<String, String>,
+    staging: &Path,
+    cancel: &AtomicBool,
+) -> io::Result<Vec<AddItem>> {
+    let mut entries = Vec::with_capacity(renames.len());
+    let mut buffer = vec![0; 64 * 1024];
+    for_each_entry(index, &|name| renames.contains_key(name), &mut |item, reader| {
+        let name = &renames[&item.path];
+        let source = safe_join(staging, name)
+            .filter(|_| name.split('/').all(crate::vfs::valid_file_name))
+            .ok_or(io::ErrorKind::InvalidInput)?;
+        std::fs::create_dir_all(source.parent().ok_or(io::ErrorKind::InvalidInput)?)?;
+        let mut file = File::create_new(&source)?;
+        crate::ops::extraction::write_entry(reader, &mut file, &mut buffer, item.size,
+            |_, _| !cancel.load(Ordering::Relaxed))?;
+        if let Some(time) = item.modified { file.set_modified(time)?; }
+        entries.push(AddItem { source, name: name.clone() });
+        Ok(true)
+    }, cancel)?;
+    if entries.len() != renames.len() {
+        return Err(io::Error::other("The previous archive members could not all be saved under new names."));
+    }
+    Ok(entries)
+}
+
 /// Extracts one file of an archive to `target`.
 pub fn extract_one(index: &ArchiveIndex, inner: &str, target: &Path) -> io::Result<()> {
     let mut completed = None;

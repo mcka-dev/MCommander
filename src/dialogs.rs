@@ -60,6 +60,7 @@ fn archive_suffix<'a>(name: &'a str, packers: &crate::plugins::packer::Packers) 
 
 pub enum ConfirmAction {
     WfxTransfer(crate::plugins::filesystem::Transfer,bool),
+    RunDownloadList(Vec<crate::remote::download_list::PreparedJob>),
     WfxDelete { side: Side, module: Arc<PathBuf>, dir: String, entries: Vec<crate::vfs::FileEntry> },
     CloseTab(Side, u64),
     Delete(Vec<Source>, bool),
@@ -86,6 +87,9 @@ pub enum InputKind {
     TreeMkDir,
     SelectGroup { select: bool, folders: Option<bool> },
     CustomFilter(Side),
+    FtpAddToList(Vec<String>),
+    AdministerServer(Side),
+    CreateShortcuts(Vec<PathBuf>, Option<crate::ops::OverwriteMode>),
 }
 
 #[derive(Clone)]
@@ -129,7 +133,7 @@ impl Drop for DeleteCheck {
 }
 
 impl FileChange {
-    fn start(ctx: &Context, title: &'static str, category: u16,
+    pub(crate) fn start(ctx: &Context, title: &'static str, category: u16,
         work: impl FnOnce(&AtomicBool) -> (String, bool, bool) + Send + 'static) -> Dialog {
         let (tx, result) = mpsc::channel();
         let cancel = Arc::new(AtomicBool::new(false));
@@ -221,6 +225,7 @@ pub enum Dialog {
         cancel: Arc<AtomicBool>,
         result: Option<Receiver<std::io::Result<()>>>,
     },
+    ArchiveEncoding { archive: PathBuf, code_page: Option<u32> },
     Unpack { archives: Vec<PathBuf>, target: String, mask: String, paths: bool, overwrite: bool, separate: bool, code_page: Option<u32>, init: bool },
     Attributes(AttrState),
     RemotePermissions(Box<crate::remote_permissions::RemotePermissions>),
@@ -242,6 +247,7 @@ pub enum Dialog {
     Help { topic: usize, return_to: Option<Box<Dialog>> },
     /// Saved FTP/SFTP connections (Ctrl+F).
     Sites { sel: usize },
+    FtpTransferMode(Arc<crate::remote::Connection>),
     SiteEdit(Box<crate::remote_ui::SiteEdit>),
     /// Connect to a URL (Ctrl+N).
     QuickConnect { text: String, error: Option<String>, init: bool },
@@ -424,9 +430,10 @@ impl Dialog {
     pub(crate) fn accepts_command_chain(&self) -> bool {
         matches!(self,
             Self::Transfer { .. } | Self::Pack { .. } | Self::Unpack { .. } | Self::DeleteCheck(_)
-                | Self::Confirm { action: ConfirmAction::Delete(..) | ConfirmAction::DeleteIncludingIgnored(_), .. }
+                | Self::Confirm { action: ConfirmAction::Delete(..) | ConfirmAction::DeleteIncludingIgnored(_)
+                    | ConfirmAction::WfxTransfer(..) | ConfirmAction::WfxDelete { .. }, .. }
                 | Self::Input { kind: InputKind::MkDir | InputKind::MkDirOther | InputKind::FolderOptions(..)
-                    | InputKind::TreeRename | InputKind::TreeMkDir, .. }
+                    | InputKind::TreeRename | InputKind::TreeMkDir | InputKind::CreateShortcuts(..), .. }
         )
     }
 
@@ -1289,12 +1296,14 @@ pub fn draw(app: &mut App, ctx: &Context) {
         }
         Dialog::Confirm { title, text, action } => {
             let can_recycle = matches!(action, ConfirmAction::Delete(_, true));
-            let default = usize::from(matches!(action, ConfirmAction::ReplaceChecksum { .. } | ConfirmAction::DeleteIncludingIgnored(_)));
+            let default = usize::from(matches!(action, ConfirmAction::ReplaceChecksum { .. } | ConfirmAction::DeleteIncludingIgnored(_)
+                | ConfirmAction::RunDownloadList(_)));
             let title = if can_recycle && ctx.input(|i| i.modifiers.shift_only()) { "Permanently delete" } else { title.as_str() };
             let (r, esc) = modal_layout(ctx, "dlg-confirm", title, &pal, 420.0, |ui| {
                 scroll_above_actions(ui, &pal, "confirmation", |ui| {
                     ui.add(egui::Label::new(text.as_str()).wrap());
                     if let ConfirmAction::WfxTransfer(transfer,background)=action
+                        && transfer.options.background.is_none()
                         && let Some(module)=transfer.module()
                         && let Some(info)=app.wfx.info(&module)
                         && let Some(auto)=transfer.background_mode(info.background) {
@@ -1313,11 +1322,13 @@ pub fn draw(app: &mut App, ctx: &Context) {
                 (Some((0, permanent)), false) => {
                     accepted = true;
                     match action {
+                        ConfirmAction::RunDownloadList(requests) => app.enqueue_ftp_list(std::mem::take(requests)),
                         ConfirmAction::WfxTransfer(transfer,background) => {
                             let transfer = crate::plugins::filesystem::Transfer {
                                 source: transfer.source.clone(), target: transfer.target.clone(),
                                 entries: std::mem::take(&mut transfer.entries), moving: transfer.moving,
                                 ignore: transfer.ignore.clone(),
+                                options: std::mem::take(&mut transfer.options),
                             };
                             app.wfx_transfer(transfer,*background);
                         }
@@ -1361,6 +1372,9 @@ pub fn draw(app: &mut App, ctx: &Context) {
                 InputKind::SelectGroup { select: true, .. } => "Select",
                 InputKind::SelectGroup { select: false, .. } => "Unselect",
                 InputKind::CustomFilter(_) => "Custom file filter",
+                InputKind::FtpAddToList(_) => "Add to FTP download list",
+                InputKind::AdministerServer(_) => "Administrative network share",
+                InputKind::CreateShortcuts(..) => "Create shortcuts",
             };
             let first = *init;
             *init = false;
@@ -1722,6 +1736,23 @@ pub fn draw(app: &mut App, ctx: &Context) {
                 true
             }
         }
+        Dialog::ArchiveEncoding { archive, code_page } => {
+            let (action, escape) = modal(ctx, "archive-encoding", "ZIP file name encoding", &pal, 420.0, |ui| {
+                ui.label(archive.file_name().unwrap_or_default().to_string_lossy());
+                zip_code_page(ui, code_page);
+                buttons(ui, &["OK", "Cancel"], Some(0))
+            });
+            if !escape && action == Some(0) {
+                app.zips.packers.set_name_encoding(archive, *code_page);
+                app.zips.forget(archive);
+                for side in [Side::Left, Side::Right] {
+                    if matches!(&app.tab(side).loc, crate::vfs::Location::Archive { archive: current, .. } if current == archive) {
+                        app.go(side, crate::vfs::Location::Archive { archive: archive.clone(), inner: String::new() }, None);
+                    }
+                }
+            }
+            action.is_none() && !escape
+        }
         Dialog::Unpack { archives, target, mask, paths, overwrite, separate, code_page, init } => {
             let first = std::mem::take(init);
             let what = if archives.len() == 1 {
@@ -1737,14 +1768,7 @@ pub fn draw(app: &mut App, ctx: &Context) {
                 ui.label("Files to unpack");
                 ui.add(crate::text_edit::field(mask, f32::INFINITY).id(egui::Id::unique("dlg-unpack-mask")));
                 if archives.iter().any(|a| crate::archive::format_of(&a.to_string_lossy()).unwrap_or(crate::archive::Format::Zip) == crate::archive::Format::Zip) {
-                    const PAGES: &[(Option<u32>, &str)] = &[(None, "Automatic"), (Some(65001), "UTF-8"),
-                        (Some(866), "DOS Cyrillic (866)"), (Some(1251), "Windows Cyrillic (1251)"),
-                        (Some(437), "DOS (437)"), (Some(850), "DOS Western (850)"), (Some(1252), "Windows Western (1252)")];
-                    egui::ComboBox::from_label("Encoding of ZIP names")
-                        .selected_text(PAGES.iter().find(|(cp, _)| cp == code_page).map_or("Automatic", |pair| pair.1))
-                        .show_ui(ui, |ui| {
-                            for (cp, name) in PAGES { ui.selectable_value(code_page, *cp, *name); }
-                        });
+                    zip_code_page(ui, code_page);
                 }
                 ui.checkbox(paths, "Unpack path names if stored with files");
                 ui.checkbox(overwrite, "Overwrite existing files");
@@ -2291,6 +2315,20 @@ pub fn draw(app: &mut App, ctx: &Context) {
         }
         Dialog::BarEditor(ed) => crate::bar_ui::draw_editor(app, ctx, ed),
         Dialog::RunParams(run) => crate::bar_ui::draw_run_params(app, ctx, run),
+        Dialog::FtpTransferMode(connection) => {
+            use crate::remote::TransferMode;
+            let default = match connection.transfer_mode() {
+                TransferMode::Binary => 0, TransferMode::Ascii => 1, TransferMode::Auto => 2,
+            };
+            let (action, escape) = modal(ctx, "ftp-transfer-mode", "FTP transfer mode", &pal, 440.0, |ui| {
+                ui.label(&connection.name);
+                buttons(ui, &["Binary", "Text (ASCII)", "Automatic", "Cancel"], Some(default))
+            });
+            if !escape && let Some(mode) = action.and_then(|index| [TransferMode::Binary, TransferMode::Ascii, TransferMode::Auto].get(index)) {
+                connection.set_transfer_mode(*mode);
+            }
+            action.is_none() && !escape
+        }
         Dialog::Sites { .. }
         | Dialog::SiteEdit(_)
         | Dialog::QuickConnect { .. }
@@ -2306,6 +2344,17 @@ pub fn draw(app: &mut App, ctx: &Context) {
     } else if accepted && let Some(confirmation) = confirmation {
         app.finish_chain_confirmation(*confirmation, work.unwrap());
     }
+}
+
+fn zip_code_page(ui: &mut Ui, code_page: &mut Option<u32>) {
+    const PAGES: &[(Option<u32>, &str)] = &[(None, "Automatic"), (Some(65001), "UTF-8"),
+        (Some(866), "DOS Cyrillic (866)"), (Some(1251), "Windows Cyrillic (1251)"),
+        (Some(437), "DOS (437)"), (Some(850), "DOS Western (850)"), (Some(1252), "Windows Western (1252)")];
+    egui::ComboBox::from_label("Encoding of ZIP names")
+        .selected_text(PAGES.iter().find(|(cp, _)| cp == code_page).map_or("Automatic", |pair| pair.1))
+        .show_ui(ui, |ui| {
+            for (cp, name) in PAGES { ui.selectable_value(code_page, *cp, *name); }
+        });
 }
 
 fn checksum_dialog(ctx: &Context, pal: &Palette, state: &mut ChecksumDialog) -> bool {
@@ -2374,6 +2423,26 @@ pub(crate) fn planned_names(app: &App, side: Side, value: &str, opened: std::tim
 fn finish_input(app: &mut App, ctx: &Context, kind: InputKind, value: String, opened: std::time::SystemTime) {
     let side = app.active;
     match kind {
+        InputKind::CreateShortcuts(sources, overwrite) => app.create_parameterized_shortcuts(sources, &value, overwrite),
+        InputKind::AdministerServer(side) => {
+            let path = value.trim();
+            if !crate::vfs::unc_parts(path).is_some_and(|(server, share)| {
+                !server.is_empty() && share.trim_start_matches('\\').split('\\').next().is_some_and(|part|
+                    !part.is_empty() && crate::vfs::valid_file_name(part))
+            }) {
+                app.error("Enter a network share, for example \\\\server\\C$.");
+                return;
+            }
+            app.go(side, crate::vfs::Location::fs(path), None);
+        }
+        InputKind::FtpAddToList(urls) => {
+            let path = PathBuf::from(value.trim());
+            if path.as_os_str().is_empty() { return; }
+            match crate::remote::download_list::append(&path, &urls) {
+                Ok(()) => app.toast(format!("Saved {}", path.display())),
+                Err(error) => app.error(format!("{}: {error}", path.display())),
+            }
+        }
         InputKind::VolumeLabel { letter, serial } => {
             match crate::win::volume::set(letter, serial, value.trim()) {
                 Ok(()) => app.invalidate_drive_label(letter),
@@ -2427,6 +2496,10 @@ fn finish_input(app: &mut App, ctx: &Context, kind: InputKind, value: String, op
                     });
                 }
                 crate::vfs::Location::Archive { archive, inner } => {
+                    if let Err(error) = app.zips.packers.require_standard_names(&archive) {
+                        app.error(error.to_string());
+                        return;
+                    }
                     let profiles = app.cfg.external_packers.clone();
                     app.dialog = Some(FileChange::start(ctx, "Create archive folder", crate::operation_log::ARCHIVES, move |cancel| {
                         match create_archive_dirs(&archive, &inner, &names, &profiles, cancel) {
@@ -2737,6 +2810,8 @@ pub enum OptionsPage {
     History,
     FolderTabs,
     FileList,
+    Icons,
+    Ftp,
     Thumbnails,
     Archivers,
     Language,
@@ -2811,6 +2886,7 @@ fn options_ui(ui: &mut Ui, pal: &Palette, cfg: &mut Config, font_error: &mut Opt
         }),
         OptionsPage::FileList => scroll_above_actions(ui, pal, "options-panel-formats", |ui| {
             if ui.button("Back to general options").clicked() { *page = OptionsPage::General; }
+            if ui.button("File icons and panel layout").clicked() { *page = OptionsPage::Icons; }
             crate::panel_format::edit(ui, &mut cfg.panel_formats);
             ui.separator();
             ui.label("Directory sort order");
@@ -2818,6 +2894,34 @@ fn options_ui(ui: &mut Ui, pal: &Palette, cfg: &mut Config, font_error: &mut Opt
             ui.radio_value(&mut cfg.directory_sort, DirectorySort::Name, "Always by name");
             ui.radio_value(&mut cfg.directory_sort, DirectorySort::Panel, "Use the panel sort order");
             ui.radio_value(&mut cfg.directory_sort, DirectorySort::PanelWithExtension, "Use the panel sort order, including extensions");
+        }),
+        OptionsPage::Icons => scroll_above_actions(ui, pal, "options-file-icons", |ui| {
+            if ui.button("Back to general options").clicked() { *page = OptionsPage::General; }
+            ui.checkbox(&mut cfg.show_file_icons, "Show icons beside file names");
+            ui.checkbox(&mut cfg.show_overlay_icons, "Show link overlays");
+            ui.checkbox(&mut cfg.show_file_tooltips, "Show file name tooltips");
+            ui.separator();
+            ui.checkbox(&mut cfg.two_drive_bars, "A drive bar for each panel");
+            ui.checkbox(&mut cfg.flat_drive_bar, "Flat drive buttons");
+            ui.checkbox(&mut cfg.clickable_path, "Clickable folder names in the path");
+            ui.checkbox(&mut cfg.flat_interface, "Flat panel borders");
+            ui.checkbox(&mut cfg.show_long_names, "Show long file names");
+            ui.checkbox(&mut cfg.lowercase_short_names, "Show short names in lowercase");
+        }),
+        OptionsPage::Ftp => scroll_above_actions(ui, pal, "options-ftp", |ui| {
+            use crate::remote::TransferMode;
+            if ui.button("Back to general options").clicked() { *page = OptionsPage::General; }
+            let defaults = &mut cfg.ftp_defaults;
+            ui.checkbox(&mut defaults.passive, "Use passive mode for new connections");
+            ui.checkbox(&mut defaults.hidden, "Request hidden files on connection");
+            ui.label("Default transfer mode");
+            egui::ComboBox::from_id_salt("ftp-default-mode").selected_text(defaults.mode.label()).show_ui(ui, |ui| {
+                for mode in [TransferMode::Binary, TransferMode::Ascii, TransferMode::Auto] {
+                    ui.selectable_value(&mut defaults.mode, mode, mode.label());
+                }
+            });
+            let label = ui.label("Text file masks in automatic mode");
+            ui.add(crate::text_edit::field(&mut defaults.ascii_masks, f32::INFINITY)).labelled_by(label.id);
         }),
         OptionsPage::Thumbnails => scroll_above_actions(ui, pal, "options-thumbnails", |ui| {
             if ui.button("Back to general options").clicked() { *page = OptionsPage::General; }

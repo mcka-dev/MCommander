@@ -27,6 +27,7 @@ impl App {
     pub(crate) fn edit_archive_entry(&mut self, archive: PathBuf, inner: String, create: bool) {
 
         let result = (|| -> Result<Edit, String> {
+            self.zips.packers.require_standard_names(&archive).map_err(|error| error.to_string())?;
             let archive_stamp = Stamp::read(&archive).map_err(|e| e.to_string())?;
             let index = self.zips.packers.open(&archive,None).map_err(|e| e.to_string())?;
             if !index.format.writable() && !self.zips.packers.writable(&archive) {

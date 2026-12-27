@@ -6,6 +6,8 @@ pub(crate) mod drop_target;
 pub(crate) mod file_dialog;
 pub mod file_operation;
 pub(crate) mod ntfs_security;
+pub(crate) mod ntfs_editor;
+pub(crate) mod shares;
 pub mod instance;
 pub(crate) mod lister_menu;
 mod menu_site;
@@ -1404,6 +1406,7 @@ enum MenuSupplement<'a> {
     None,
     FileActions(&'a [&'a str]),
     Directory(Option<&'a IContextMenu>),
+    NewOnly,
 }
 
 thread_local! {
@@ -1608,6 +1611,12 @@ pub fn shell_directory_menu(hwnd: HWND, dir: &Path, client_pt: Option<(i32, i32)
         .map_err(|e| e.message())
 }
 
+pub(crate) fn shell_new_menu(hwnd: HWND, dir: &Path, client_pt: (i32, i32)) -> Result<MenuOutcome, String> {
+    let (new, _site) = folder_view_menu(hwnd, dir, true)?;
+    unsafe { track_shell_menu(hwnd, &new, Some(client_pt), shell_menu_flags(false), TPM_TOPALIGN, false, MenuSupplement::NewOnly) }
+        .map_err(|error| error.message())
+}
+
 /// Shows the Windows Recycle Bin menu above the Delete button.
 pub fn shell_recycle_bin_menu(hwnd: HWND, client_pt: (i32, i32), extended: bool) -> Result<(), String> {
     let cm = recycle_bin_menu(hwnd).map_err(|e| e.message())?;
@@ -1772,6 +1781,13 @@ unsafe fn track_shell_menu(
         if let MenuSupplement::FileActions(labels) = supplement {
             append_file_actions(*menu, labels)?;
         }
+        let visible = if matches!(supplement, MenuSupplement::NewOnly) {
+            use windows::Win32::UI::WindowsAndMessaging::{GetMenuItemCount, GetSubMenu};
+            (0..GetMenuItemCount(Some(*menu)))
+                .map(|index| (index, GetSubMenu(*menu, index)))
+                .find(|(_, submenu)| !submenu.is_invalid())
+                .ok_or_else(|| windows::core::Error::from_hresult(windows::Win32::Foundation::E_FAIL))?
+        } else { (-1, *menu) };
         let mut pt = POINT::default();
         match client_pt {
             Some((x, y)) => {
@@ -1786,8 +1802,11 @@ unsafe fn track_shell_menu(
             item: cm.clone(),
             new: new.map(|(menu, submenu)| (menu.clone(), submenu)),
         }));
+        if visible.0 >= 0 {
+            let _ = forward_menu_msg(WM_INITMENUPOPUP, WPARAM(visible.1.0 as usize), LPARAM(visible.0 as isize));
+        }
         let _ = SetForegroundWindow(hwnd);
-        let cmd = TrackPopupMenuEx(*menu, (TPM_RETURNCMD | TPM_RIGHTBUTTON | alignment).0, pt.x, pt.y, hwnd, None).0;
+        let cmd = TrackPopupMenuEx(visible.1, (TPM_RETURNCMD | TPM_RIGHTBUTTON | alignment).0, pt.x, pt.y, hwnd, None).0;
         ACTIVE_MENU.with(|m| *m.borrow_mut() = None);
         let outcome = if cmd >= FILE_ACTION as i32 {
             MenuOutcome::FileAction(cmd as usize - FILE_ACTION)

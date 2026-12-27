@@ -18,7 +18,7 @@ pub(crate) mod web_download;
 
 use std::io::{self, Read, Write};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
 
@@ -113,6 +113,10 @@ pub enum TransferMode {
 }
 
 impl TransferMode {
+    pub(crate) fn label(self) -> &'static str {
+        match self { Self::Binary => "Binary", Self::Ascii => "Text (ASCII)", Self::Auto => "Automatic" }
+    }
+
     pub fn from_code(value: &str) -> Self {
         match value.trim().to_ascii_uppercase().as_str() {
             "A" => Self::Ascii,
@@ -123,6 +127,46 @@ impl TransferMode {
 
     pub fn code(self) -> &'static str {
         match self { Self::Binary => "I", Self::Ascii => "A", Self::Auto => "X" }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct FtpDefaults {
+    pub passive: bool,
+    pub mode: TransferMode,
+    pub ascii_masks: String,
+    pub hidden: bool,
+}
+
+impl Default for FtpDefaults {
+    fn default() -> Self {
+        Self { passive: true, mode: TransferMode::Binary, ascii_masks: "*.txt *.htm*".into(), hidden: false }
+    }
+}
+
+impl FtpDefaults {
+    pub(crate) fn read(ini: &crate::ini::Ini) -> Self {
+        Self {
+            passive: ini.get_bool("FtpDefaults", "Passive", true),
+            mode: TransferMode::from_code(ini.get_or("FtpDefaults", "TransferMode", "I")),
+            ascii_masks: ini.get_or("FtpDefaults", "AsciiMasks", "*.txt *.htm*").into(),
+            hidden: ini.get_bool("FtpDefaults", "ShowHidden", false),
+        }
+    }
+
+    pub(crate) fn write(&self, ini: &mut crate::ini::Ini) {
+        ini.set("FtpDefaults", "Passive", u8::from(self.passive));
+        ini.set("FtpDefaults", "TransferMode", self.mode.code());
+        ini.set("FtpDefaults", "AsciiMasks", &self.ascii_masks);
+        ini.set("FtpDefaults", "ShowHidden", u8::from(self.hidden));
+    }
+
+    pub(crate) fn apply(&self, params: &mut ConnParams) {
+        if params.protocol.is_ftp() {
+            params.passive = self.passive;
+            params.transfer_mode = self.mode;
+            params.ascii_masks.clone_from(&self.ascii_masks);
+        }
     }
 }
 
@@ -200,7 +244,11 @@ pub struct ConnParams {
 
 impl ConnParams {
     pub fn ascii_transfer(&self, path: &str) -> bool {
-        self.protocol.is_ftp() && match self.transfer_mode {
+        self.ascii_for_mode(self.transfer_mode, path)
+    }
+
+    fn ascii_for_mode(&self, mode: TransferMode, path: &str) -> bool {
+        self.protocol.is_ftp() && match mode {
             TransferMode::Binary => false,
             TransferMode::Ascii => true,
             TransferMode::Auto => {
@@ -401,6 +449,7 @@ pub trait RemoteFs: Send {
     /// The directory the server put us in after login.
     fn home(&mut self) -> io::Result<String>;
     fn list(&mut self, dir: &str) -> io::Result<Vec<RemoteEntry>>;
+    fn ftp_show_hidden(&mut self, _enabled: bool) {}
     fn properties(&mut self, path: &str) -> io::Result<RemoteProperties>;
     fn permission_entries(&mut self, dir: &str) -> io::Result<Vec<RemoteEntry>> {
         self.list(dir)
@@ -522,6 +571,8 @@ pub struct Connection {
     pub name: String,
     trust: Mutex<Trust>,
     session: Mutex<Option<Box<dyn RemoteFs>>>,
+    transfer_mode: AtomicU8,
+    ftp_hidden: AtomicU8,
 }
 
 impl std::fmt::Debug for Connection {
@@ -546,17 +597,52 @@ impl std::hash::Hash for Connection {
 
 impl Connection {
     pub fn new(params: ConnParams, name: String, trust: Trust, session: Box<dyn RemoteFs>) -> Arc<Connection> {
+        let transfer_mode = AtomicU8::new(params.transfer_mode as u8);
         Arc::new(Connection {
             id: NEXT_CONN_ID.fetch_add(1, Ordering::Relaxed),
             params,
             name,
             trust: Mutex::new(trust),
             session: Mutex::new(Some(session)),
+            transfer_mode,
+            ftp_hidden: AtomicU8::new(0),
         })
     }
 
     pub fn url_prefix(&self) -> String {
         self.params.url_prefix()
+    }
+
+    pub(crate) fn transfer_mode(&self) -> TransferMode {
+        match self.transfer_mode.load(Ordering::Relaxed) {
+            code if code == TransferMode::Ascii as u8 => TransferMode::Ascii,
+            code if code == TransferMode::Auto as u8 => TransferMode::Auto,
+            _ => TransferMode::Binary,
+        }
+    }
+
+    pub(crate) fn set_transfer_mode(&self, mode: TransferMode) {
+        self.transfer_mode.store(mode as u8, Ordering::Relaxed);
+    }
+
+    pub(crate) fn ascii_transfer(&self, path: &str) -> bool {
+        self.params.ascii_for_mode(self.transfer_mode(), path)
+    }
+
+    pub(crate) fn set_ftp_hidden(&self, show: bool) {
+        self.ftp_hidden.store(if show { 2 } else { 1 }, Ordering::Relaxed);
+    }
+
+    pub(crate) fn show_hidden(&self, default: bool) -> bool {
+        match self.ftp_hidden.load(Ordering::Relaxed) {
+            1 => false,
+            2 => true,
+            _ => default,
+        }
+    }
+
+    fn apply_ftp_listing(&self, fs: &mut dyn RemoteFs) {
+        fs.ftp_show_hidden(self.show_hidden(false));
     }
 
     pub(crate) fn trust(&self) -> Trust {
@@ -570,10 +656,13 @@ impl Connection {
         if guard.is_none() {
             *guard = Some(connect(&self.params, &self.trust())?);
         }
-        match f(guard.as_mut().unwrap().as_mut()) {
+        let session = guard.as_mut().unwrap().as_mut();
+        self.apply_ftp_listing(session);
+        match f(session) {
             Err(e) if is_disconnect(&e) => {
                 *guard = None;
                 let mut fresh = connect(&self.params, &self.trust())?;
+                self.apply_ftp_listing(fresh.as_mut());
                 let r = f(fresh.as_mut());
                 *guard = Some(fresh);
                 r
@@ -588,7 +677,9 @@ impl Connection {
         if session.is_none() {
             *session = Some(connect(&self.params, &self.trust())?);
         }
-        let result = f(session.as_mut().unwrap().as_mut());
+        let fs = session.as_mut().unwrap().as_mut();
+        self.apply_ftp_listing(fs);
+        let result = f(fs);
         if result.as_ref().is_err_and(is_disconnect) {
             *session = None;
         }
@@ -607,11 +698,12 @@ impl Connection {
             cancel.check()?;
         }
         match result {
-            Ok(s) => Ok(s),
+            Ok(mut s) => { self.apply_ftp_listing(s.as_mut()); Ok(s) }
             Err(e) => {
                 let mut guard = self.session.lock().unwrap_or_else(|e| e.into_inner());
                 let session = guard.as_mut().ok_or_else(|| io::Error::from(e))?;
                 session.set_download_cancellation(cancel)?;
+                self.apply_ftp_listing(session.as_mut());
                 Ok(guard.take().unwrap())
             }
         }
@@ -659,7 +751,9 @@ impl JobSession {
         self.check_cancel()?;
         let result = connect_for_download(&self.conn.params, &self.conn.trust(), self.cancel.clone());
         self.check_cancel()?;
-        result.map_err(io::Error::from)
+        let mut session = result.map_err(io::Error::from)?;
+        self.conn.apply_ftp_listing(session.as_mut());
+        Ok(session)
     }
 
     pub fn call<T>(&mut self, mut f: impl FnMut(&mut dyn RemoteFs) -> io::Result<T>) -> io::Result<T> {

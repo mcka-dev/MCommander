@@ -10,6 +10,7 @@ build = "build.rs"
 publish = false
 
 [dependencies]
+windows-collections = "0.3"
 eframe = { version = "0.38", default-features = false, features = ["default_fonts", "glow", "accesskit", "clipboard", "system_fonts"] }
 raw-window-handle = "0.6"
 egui = "0.38"
@@ -49,6 +50,10 @@ fancy-regex = { version = "0.22", default-features = false, features = ["std", "
 [dependencies.windows]
 version = "0.62"
 features = [
+    "ApplicationModel_DataTransfer",
+    "Foundation_Collections",
+    "Storage",
+    "Storage_Streams",
     "Win32_Foundation",
     "Win32_Globalization",
     "Win32_Graphics_DirectWrite",
@@ -75,6 +80,7 @@ features = [
     "Win32_UI_WindowsAndMessaging",
     "Win32_UI_Controls",
     "Win32_NetworkManagement_WNet",
+    "Win32_NetworkManagement_NetManagement",
     "Win32_NetworkManagement_IpHelper",
     "Win32_NetworkManagement_Ndis",
     "Win32_Networking_WinHttp",
@@ -85,8 +91,10 @@ features = [
     "Win32_System_SystemInformation",
     "Win32_Security_Credentials",
     "Win32_Security_Authorization",
+    "Win32_Security_Authorization_UI",
     "Win32_Security_Authentication_Identity",
     "Win32_System_Registry",
+    "Win32_System_WinRT",
 ]
 
 [build-dependencies]

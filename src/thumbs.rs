@@ -3,7 +3,7 @@
 //! requested (= visible) items are produced first.
 
 use egui::{ColorImage, TextureHandle, TextureOptions};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, channel};
 use std::sync::{Arc, Condvar, Mutex};
@@ -107,6 +107,7 @@ struct Queue {
     closed: bool,
     disk: Option<DiskCache>,
     clear_disk: Option<DiskCache>,
+    reload: HashSet<PathBuf>,
 }
 
 enum Message {
@@ -137,15 +138,16 @@ impl ThumbCache {
                 let mut last_disk = None;
                 let mut writes = 0;
                 'worker: loop {
-                    let (request, disk, clear, plugins, ini) = {
+                    let (request, disk, clear, plugins, ini, reload) = {
                         let (lock, cv) = &*q;
                         let mut guard = lock.lock().unwrap();
                         loop {
                             if guard.closed { break 'worker; }
-                            if let Some(clear) = guard.clear_disk.take() { break (None, Some(clear), true, Arc::default(), Arc::default()); }
+                            if let Some(clear) = guard.clear_disk.take() { break (None, Some(clear), true, Arc::default(), Arc::default(), false); }
                             if let Some(p) = guard.stack.pop() {
+                                let reload = guard.reload.remove(&p.1.0);
                                 guard.loading = Some(p.clone());
-                                break (Some(p), guard.disk.clone(), false, guard.plugins.clone(), guard.ini.clone());
+                                break (Some(p), guard.disk.clone(), false, guard.plugins.clone(), guard.ini.clone(), reload);
                             }
                             guard = cv.wait(guard).unwrap();
                         }
@@ -162,7 +164,8 @@ impl ThumbCache {
                         writes = 0;
                     }
                     let stamp = disk.as_ref().filter(|_| plugins.is_empty()).zip(key.1);
-                    let img = stamp.and_then(|(cache, time)| cache.read(&key.0, time, key.2)).or_else(|| {
+                    if reload && let Some((cache, time)) = stamp { cache.remove(&key.0, time, key.2); }
+                    let img = stamp.filter(|_| !reload).and_then(|(cache, time)| cache.read(&key.0, time, key.2)).or_else(|| {
                         let img = crate::plugins::lister::thumbnail(&plugins, &ini, &key.0, key.2)
                             .or_else(|| crate::win::shell_thumbnail(&key.0, key.2))?;
                         if let Some((cache, time)) = stamp && cache.write(&key.0, time, key.2, &img).is_ok() {
@@ -253,7 +256,21 @@ impl ThumbCache {
         self.entries.clear();
         self.pending.clear();
         self.bytes = 0;
-        self.queue.0.lock().unwrap().stack.clear();
+        let mut queue = self.queue.0.lock().unwrap();
+        queue.stack.clear();
+        queue.reload.clear();
+    }
+
+    pub(crate) fn reload(&mut self, paths: &HashSet<PathBuf>) {
+        if paths.is_empty() { return; }
+        self.generation = self.generation.wrapping_add(1);
+        self.entries.retain(|(path, _, _), entry| {
+            if paths.contains(path) { self.bytes -= entry.bytes; false } else { true }
+        });
+        self.pending.clear();
+        let mut queue = self.queue.0.lock().unwrap();
+        queue.stack.clear();
+        queue.reload.extend(paths.iter().cloned());
     }
 
     /// The thumbnail for `path` with its pixel size, or `None` while loading.

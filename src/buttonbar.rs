@@ -345,6 +345,7 @@ fn quoted_switch_value(input: &str) -> Option<(String, &str)> {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct EditSwitches {
     pub names: Option<String>,
+    pub template: Option<Option<String>>,
     pub verb: Option<String>,
     pub launch: Option<u8>,
     pub create: bool,
@@ -361,7 +362,7 @@ impl EditSwitches {
             let (flag, tail) = rest.strip_prefix('/').unwrap_or(rest).split_at_checked(1)?;
             input = tail;
             let flag = flag.as_bytes()[0].to_ascii_uppercase();
-            let index = b"NCGLV".iter().position(|&known| known == flag)?;
+            let index = b"NCGLVT".iter().position(|&known| known == flag)?;
             if seen & (1 << index) != 0 { return None; }
             seen |= 1 << index;
             match flag {
@@ -376,6 +377,14 @@ impl EditSwitches {
                     input = &input[1..];
                 }
                 b'C' => options.create = true,
+                b'T' => {
+                    options.create = true;
+                    options.template = Some(if let Some(value) = input.strip_prefix('=') {
+                        let (value, rest) = quoted_switch_value(value)?;
+                        input = rest;
+                        Some(value)
+                    } else { None });
+                }
                 b'G' => options.go = true,
                 _ => return None,
             }
@@ -610,6 +619,12 @@ pub(crate) fn parameterized(input: &str) -> Option<Cmd> {
         && matches!(entry.cmd, Cmd::Copy | Cmd::Move)
     {
         return Some(Cmd::TransferOptions { moving: entry.cmd == Cmd::Move, switches: TransferSwitches::parse(raw)? });
+    }
+    if raw.starts_with('/') && commands::tc_command(name).is_some_and(|entry| entry.cmd == Cmd::CreateShortcuts) {
+        let options = TransferSwitches::parse(raw)?;
+        return (options.verify.is_none() && options.permissions.is_none() && options.relative.is_none()
+            && options.background.is_none() && !options.skip_unreadable && !options.overwrite_protected
+            && !options.all_target_folders).then_some(Cmd::ShortcutOptions(options));
     }
     if raw.starts_with('/') && let Some(entry) = commands::tc_command(name)
         && matches!(entry.cmd, Cmd::MkDir | Cmd::MkDirOther)

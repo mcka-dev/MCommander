@@ -48,6 +48,7 @@ pub enum OpKind {
     CreateDir(PathBuf),
     CreateDirs(Vec<PathBuf>),
     Rename(PathBuf, PathBuf),
+    CreateShortcuts,
     Copy,
     CopyWithPermissions { verify: bool, rules: Option<Box<TransferRules>> },
     /// Clipboard copies into the source directory get an unused sibling name.
@@ -56,6 +57,7 @@ pub enum OpKind {
     /// for viewing, uploading an edited file back).
     CopyReplace,
     WebDownload(crate::remote::web_download::Download),
+    QueueDelay(u32),
     Move,
     VerifiedTransfer { moving: bool },
     FilteredTransfer { moving: bool, verify: bool, rules: Box<TransferRules> },
@@ -168,6 +170,7 @@ pub struct Job {
     pub log_categories: u16,
     pub(crate) quiet_error: bool,
     chain_sources: Option<usize>,
+    pub(crate) ftp_connections: Vec<u64>,
     control: Option<Arc<crate::transfer_queue::Control>>,
     shared: Arc<Shared>,
 }
@@ -182,18 +185,27 @@ impl Job {
         control: Option<Arc<crate::transfer_queue::Control>>, copy_policy: CopyPolicy,
     ) -> Job {
         let log_categories = crate::operation_log::categories(&request);
+        let ftp_connections = request.sources.iter().filter_map(|source| match source {
+            Source::Remote { conn, .. } if conn.params.protocol.is_ftp() => Some(conn.id),
+            _ => None,
+        }).chain(request.dest.iter().chain(&copy_policy.transfer.additional_targets).filter_map(|dest| match dest {
+            Dest::Remote { conn, .. } if conn.params.protocol.is_ftp() => Some(conn.id),
+            _ => None,
+        })).collect();
         let chain_sources = matches!(&request.kind,
-            OpKind::Copy | OpKind::CopyWithPermissions { .. } | OpKind::Paste | OpKind::CopyReplace
+            OpKind::Copy | OpKind::CopyWithPermissions { .. } | OpKind::Paste | OpKind::CopyReplace | OpKind::CreateShortcuts
                 | OpKind::Move | OpKind::VerifiedTransfer { .. } | OpKind::FilteredTransfer { .. }
                 | OpKind::Delete { .. }
         ).then_some(request.sources.len());
         let title = match &request.kind {
             OpKind::CreateDir(_) | OpKind::CreateDirs(_) => "Creating folder",
             OpKind::Rename(..) => "Renaming",
+            OpKind::CreateShortcuts => "Creating shortcuts",
             OpKind::Copy | OpKind::CopyWithPermissions { .. } | OpKind::Paste | OpKind::CopyReplace | OpKind::VerifiedTransfer { moving: false }
                 | OpKind::FilteredTransfer { moving: false, .. } => "Copying",
             OpKind::Move | OpKind::VerifiedTransfer { moving: true } | OpKind::FilteredTransfer { moving: true, .. } => "Moving",
             OpKind::WebDownload(_) => "Downloading",
+            OpKind::QueueDelay(_) => "Waiting",
             OpKind::Delete { .. } => "Deleting",
             OpKind::Pack { .. } => "Packing",
             OpKind::Unpack { .. } => "Unpacking",
@@ -254,7 +266,7 @@ impl Job {
             .name(format!("job-{id}"))
             .spawn(move || worker.run(req))
             .expect("spawn job thread");
-        Job { id, background: control.is_some(), log_categories, quiet_error: false, chain_sources, control, shared }
+        Job { id, background: control.is_some(), log_categories, quiet_error: false, chain_sources, ftp_connections, control, shared }
     }
 
     pub(crate) fn completed_chain_step(&self, progress: &Progress) -> bool {
@@ -457,6 +469,7 @@ impl OverwriteMode {
 pub(crate) struct TransferBehavior {
     pub overwrite: Option<OverwriteMode>,
     pub skip_unreadable: bool,
+    pub resume_download: bool,
     pub overwrite_protected: bool,
     pub selected_target_folders: bool,
     pub additional_targets: Vec<Dest>,
@@ -620,8 +633,17 @@ impl Worker {
                     self.finish_comment(comment, to, true);
                 })
             }
+            OpKind::CreateShortcuts => self.create_shortcuts(req),
             OpKind::Copy | OpKind::Paste | OpKind::CopyReplace | OpKind::Move => self.run_transfer(req, req.kind == OpKind::Move),
             OpKind::WebDownload(download) => self.download_web(download),
+            OpKind::QueueDelay(milliseconds) => {
+                self.update(|progress| progress.counting = false);
+                let until = Instant::now() + std::time::Duration::from_millis(u64::from(*milliseconds));
+                while !self.cancelled() && Instant::now() < until {
+                    std::thread::sleep(until.saturating_duration_since(Instant::now()).min(std::time::Duration::from_millis(25)));
+                }
+                if self.cancelled() { Err(CANCELLED.into()) } else { Ok(()) }
+            }
             OpKind::VerifiedTransfer { moving } => self.run_transfer(req, *moving),
             OpKind::CopyWithPermissions { rules, .. } => self.run_secure_transfer(req, rules.as_deref()),
             OpKind::FilteredTransfer { moving, rules, .. } => self.run_filtered_transfer(req, *moving, rules),
@@ -634,6 +656,47 @@ impl Worker {
 
     fn create_dir(&self, path: &Path) -> R<()> {
         self.retry_denied(std::fs::create_dir_all(path), Action::CreateDir(path))
+    }
+
+    fn create_shortcuts(&mut self, request: &OpRequest) -> R<()> {
+        let Some(Dest::Dir(dir)) = &request.dest else { return Err("Choose a Windows shortcut destination.".into()); };
+        let stage = tempfile::Builder::new().prefix("mc-shortcuts-").tempdir_in(dir).map_err(|error| error.to_string())?;
+        self.update(|p| { p.counting = false; p.files_total = request.sources.len() as u64; });
+        for (index, source) in request.sources.iter().enumerate() {
+            if self.cancelled() { return Err(CANCELLED.into()); }
+            let Source::Fs(source) = source else { return Err("Select Windows files or folders for shortcuts.".into()); };
+            if !source.exists() { return Err(format!("The shortcut source is unavailable: {}", source.display())); }
+            let name = source.file_name().and_then(|name| name.to_str()).ok_or("Invalid shortcut source name.")?;
+            let mask = if request.mask.to_ascii_lowercase().ends_with(".lnk") {
+                let mask = &request.mask[..request.mask.len() - 4];
+                if mask == "*" { "*." } else { mask }
+            } else {
+                &request.mask
+            };
+            let renamed = format!("{}.lnk", apply_rename_mask(mask, name));
+            if !crate::vfs::valid_file_name(&renamed) { return Err(format!("Invalid shortcut name: {renamed}")); }
+            let mut final_path = dir.join(renamed);
+            let staged = stage.path().join(format!("{index}.lnk"));
+            crate::win::create_shortcut(source, &staged).map_err(|error| error.to_string())?;
+            let metadata = staged.metadata().map_err(|error| error.to_string())?;
+            let publication = match self.resolve(&final_path, metadata.len(), metadata.modified().ok()) {
+                Resolution::Write(stamp) => Publication::for_destination(stamp),
+                Resolution::Skip => { self.skip_file(0); continue; }
+                Resolution::RenameTo(path) if path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("lnk")) => {
+                    final_path = path;
+                    Publication::New
+                }
+                Resolution::Displace(previous) => Publication::KeepPrevious(previous),
+                Resolution::Cancel => return Err(CANCELLED.into()),
+                _ => return Err("A Windows shortcut must have the .lnk extension.".into()),
+            };
+            if self.cancelled() { return Err(CANCELLED.into()); }
+            publish_copy(&final_path, publication, |replace| if replace { std::fs::rename(&staged, &final_path) }
+                else { crate::safe_output::move_new(&staged, &final_path) })
+                .map_err(|error| format!("{}: {error}", final_path.display()))?;
+            self.update(|p| { p.files_done += 1; p.done_sources.push(name.to_owned()); });
+        }
+        Ok(())
     }
 
     fn download_web(&mut self, download: &crate::remote::web_download::Download) -> R<()> {
@@ -1979,6 +2042,7 @@ impl Worker {
     }
 
     fn require_writable(&self, archive_path: &Path) -> R<()> {
+        self.copy_policy.packers.require_standard_names(archive_path).map_err(|error| error.to_string())?;
         let format = if self.copy_policy.packers.handles(archive_path) {
             archive::Format::Wcx
         } else {
@@ -2111,10 +2175,7 @@ impl Worker {
             let members: std::collections::HashMap<_, _> = idx.items.iter().filter(|i| !i.is_dir).map(|i| (i.path.as_str(), i)).collect();
             let mut reserved: HashSet<_> = idx.items.iter().map(|i| i.path.to_lowercase())
                 .chain(add.iter().map(|item| item.name.to_lowercase())).collect();
-            let can_rename = idx.format == archive::Format::Zip && !settings.external && !self.copy_policy.packers.handles(archive_path);
-            if !can_rename && matches!(self.overwrite_mode, OverwriteMode::RenameTarget | OverwriteMode::RenameOlder) {
-                return Err("Renaming existing archive members during copy requires the built-in ZIP writer.".into());
-            }
+            let can_rename = settings.external || idx.format == archive::Format::Zip || self.copy_policy.packers.handles(archive_path);
             let mut keep = Vec::new();
             for item in add {
                 if let Some(old) = members.get(item.name.as_str()) {
@@ -2230,6 +2291,20 @@ impl Worker {
         let error = |e: std::io::Error| {
             if self.cancelled() || e.kind() == std::io::ErrorKind::Interrupted { CANCELLED.to_string() }
             else { format!("{}: {e}", settings.wcx_output.destination(path).display()) }
+        };
+        self.copy_policy.packers.require_standard_names(path).map_err(error)?;
+        let staged_members;
+        let mut pack_entries;
+        let add = if !renames.is_empty() && (settings.external || self.copy_policy.packers.handles(path)) {
+            let parent = path.parent().unwrap_or(Path::new("."));
+            staged_members = tempfile::Builder::new().prefix("mc-archive-retained-").tempdir_in(parent).map_err(error)?;
+            let original = self.open_archive(path, None)?;
+            pack_entries = archive::stage_renamed_members(&original, renames, staged_members.path(), self.sh.cancel.flag())
+                .map_err(error)?;
+            pack_entries.extend_from_slice(add);
+            &pack_entries
+        } else {
+            add
         };
         if settings.external {
             let format = archive::format_of(&path.to_string_lossy()).ok_or("Choose a supported external archive format.")?;
@@ -2694,7 +2769,7 @@ pub fn unique_name(target: &Path) -> PathBuf {
         .unwrap()
 }
 
-fn auto_rename_inner(name: &str, existing: &HashSet<String>) -> String {
+pub(crate) fn auto_rename_inner(name: &str, existing: &HashSet<String>) -> String {
     let (stem, ext) = match name.rfind('.') {
         Some(i) if i > 0 && !name[i..].contains('/') => (&name[..i], &name[i..]),
         _ => (name, ""),

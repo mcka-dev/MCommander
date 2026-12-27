@@ -67,6 +67,17 @@ impl Default for Set {
 }
 
 impl Set {
+    pub(crate) fn content_fields(&self) -> Vec<crate::plugins::content::Reference> {
+        let mut fields = Vec::new();
+        for column in &self.columns {
+            evaluate_fields(&column.expression, |field| {
+                if !field.builtin() && !fields.contains(&field) { fields.push(field); }
+                None
+            });
+        }
+        fields
+    }
+
     pub(crate) fn wfx([fields,headers,widths,options]:[String;4])->Option<Self>{
         let fields=fields.replace("\\n","\n");
         let titles=headers.replace("\\n","\n");

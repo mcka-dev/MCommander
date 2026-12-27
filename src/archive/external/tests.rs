@@ -229,6 +229,66 @@ fn external_packer_writes_and_updates_real_zip_7z_and_rar() -> io::Result<()> {
 }
 
 #[test]
+#[ignore = "requires the 7-Zip CLI"]
+fn external_packer_copy_keeps_renamed_members_for_o6_and_o9() -> io::Result<()> {
+    use crate::ops::{CopyPolicy, Dest, Job, OpKind, OpRequest, OverwriteMode, Source, TransferBehavior};
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    let exe = std::env::var_os("MCOMMANDER_TEST_7ZIP_EXE").ok_or(io::ErrorKind::NotFound)?;
+    let profiles = Profiles {
+        seven_zip: PathBuf::from(exe).to_string_lossy().into_owned(), prefer_external_zip: true,
+        ..Default::default()
+    };
+    let program = profiles.program(Format::Zip)?;
+    let work = tempfile::tempdir()?;
+    let file = work.path().join("данные.txt");
+    let archive = work.path().join("data.zip");
+    let write = |bytes: &[u8], time: SystemTime| -> io::Result<()> {
+        fs::write(&file, bytes)?;
+        File::options().write(true).open(&file)?.set_modified(time)
+    };
+    let old = UNIX_EPOCH + Duration::from_secs(1_600_000_000);
+    write(b"original", old)?;
+    update(&program, &archive, &[AddItem { source: file.clone(), name: "folder/данные.txt".into() }],
+        None, &PackSettings::default(), &AtomicBool::new(false))?;
+    for (mode, age, bytes, skip) in [
+        (OverwriteMode::RenameTarget, old + Duration::from_secs(60), b"second".as_slice(), false),
+        (OverwriteMode::RenameOlder, old, b"skip".as_slice(), true),
+        (OverwriteMode::RenameOlder, old + Duration::from_secs(120), b"third".as_slice(), false),
+    ] {
+        write(bytes, age)?;
+        let before = fs::read(&archive)?;
+        let job = Job::start_controlled(1, OpRequest {
+            kind: OpKind::Copy, sources: vec![Source::Fs(file.clone())],
+            dest: Some(Dest::Archive { archive: archive.clone(), inner: "folder".into() }), mask: "*.*".into(),
+        }, egui::Context::default(), None, None, CopyPolicy {
+            external_packers: profiles.clone(), transfer: TransferBehavior { overwrite: Some(mode), ..Default::default() }, ..Default::default()
+        });
+        let deadline = Instant::now() + Duration::from_secs(12);
+        loop {
+            let progress = job.progress();
+            if progress.finished {
+                assert!(progress.errors.is_empty() && !progress.cancelled, "{progress:?}");
+                assert_eq!(progress.transfer_skipped, skip);
+                break;
+            }
+            assert!(Instant::now() < deadline, "{progress:?}");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(fs::read(&file)?, bytes);
+        if skip { assert_eq!(fs::read(&archive)?, before); }
+    }
+    let index = ArchiveIndex::open(&archive)?;
+    for (name, data) in [("данные.txt", b"third".as_slice()), ("данные(1).txt", b"original"), ("данные(2).txt", b"second")] {
+        let path = work.path().join("extracted");
+        super::super::extract_one(&index, &format!("folder/{name}"), &path)?;
+        assert_eq!(fs::read(&path)?, data);
+        fs::remove_file(path)?;
+    }
+    Ok(())
+}
+
+#[test]
 #[ignore = "requires the WinRAR CLI"]
 fn external_packer_adds_files_to_an_open_rar_from_f5() -> io::Result<()> {
     use crate::ops::{CopyPolicy, Dest, Job, OpKind, OpRequest, Source};

@@ -132,9 +132,15 @@ pub fn draw(app: &mut App, ui: &mut Ui) {
         if app.cfg.show_drive_buttons {
             // The drive bar strip runs across the whole window, as in TC.
             ui.painter().rect_filled(Rect::from_min_size(full.min, vec2(full.width(), DRIVEBAR_H)), 0.0, pal.bar);
+            if !app.cfg.two_drive_bars {
+                drive_bar(app, ui, Rect::from_min_size(full.min, vec2(full.width(), DRIVEBAR_H)), app.active);
+            }
         }
         // Separator under the toolbar, like the Windows toolbar edge.
         ui.painter().hline(window.x_range(), window.top(), Stroke::new(1.0, pal.border.gamma_multiply(0.5)));
+        let full = if app.cfg.show_drive_buttons && !app.cfg.two_drive_bars {
+            Rect::from_min_max(full.min + vec2(0.0, DRIVEBAR_H), full.max)
+        } else { full };
         let thickness = if app.cfg.show_middle_bar { MIDBAR_W } else { 6.0 };
         let (left, mid, right) = if app.cfg.stacked_panels {
             let avail = (full.height() - thickness).max(0.0);
@@ -459,7 +465,7 @@ fn middle_bar(app: &mut App, ui: &mut Ui, rect: Rect, full: Rect) {
     if stacked {
         crate::bar_ui::draw_middle_horizontal(app, ui, rect);
     } else {
-        let top = rect.top() + if app.cfg.show_drive_buttons { DRIVEBAR_H } else { 0.0 } + 4.0;
+        let top = rect.top() + if app.cfg.show_drive_buttons && app.cfg.two_drive_bars { DRIVEBAR_H } else { 0.0 } + 4.0;
         crate::bar_ui::draw_vertical(app, ui, rect, top);
     }
 }
@@ -469,7 +475,7 @@ fn middle_bar(app: &mut App, ui: &mut Ui, rect: Rect, full: Rect) {
 fn draw_half(app: &mut App, ui: &mut Ui, rect: Rect, side: Side) {
     app.panel_rects[side.index()] = rect;
     let mut y = rect.top();
-    if app.cfg.show_drive_buttons {
+    if app.cfg.show_drive_buttons && app.cfg.two_drive_bars {
         drive_bar(app, ui, Rect::from_min_size(pos2(rect.left(), y), vec2(rect.width(), DRIVEBAR_H)), side);
         y += DRIVEBAR_H;
     }
@@ -565,6 +571,9 @@ fn drive_bar(app: &mut App, ui: &mut Ui, rect: Rect, side: Side) {
             ui.painter().rect_filled(r, 2.0, pal.pressed);
         } else if resp.hovered() {
             ui.painter().rect_filled(r, 2.0, pal.hover);
+        }
+        if !app.cfg.flat_drive_bar {
+            ui.painter().rect_stroke(r, 2.0, Stroke::new(1.0, pal.button_border), egui::StrokeKind::Inside);
         }
         let icon_r = Rect::from_min_size(pos2(r.left() + 3.0, r.center().y - DRIVE_ICON_SIZE * 0.5), vec2(DRIVE_ICON_SIZE, DRIVE_ICON_SIZE));
         paint_drive_icon(&mut app.icons, ui.painter(), d.letter, icon_r, pal.text);
@@ -835,6 +844,10 @@ fn path_header(app: &mut App, ui: &mut Ui, rect: Rect, side: Side) {
     let preview_focus=app.quick_view && crate::quick_preview::WindowState::focused(ui.ctx());
     let active = (app.active == side) != preview_focus;
     ui.painter().rect_filled(rect, 0.0, if active { pal.header_active } else { pal.header_inactive });
+    if !app.cfg.flat_interface {
+        ui.painter().hline(rect.x_range(), rect.top(), Stroke::new(1.0, pal.button_border));
+        ui.painter().hline(rect.x_range(), rect.bottom(), Stroke::new(1.0, pal.border));
+    }
     let tab = app.tab(side);
     let mut suffix = match &tab.filter {
         FileFilter::Programs => "*.exe *.com *.bat *.cmd ...".to_string(),
@@ -902,7 +915,7 @@ fn path_text(app: &mut App, ui: &mut Ui, rect: Rect, text_rect: Rect, side: Side
     let fnt = font(app);
     let resp = ui.interact(text_rect, egui::Id::unique(("hdrpath", side.index())), Sense::click());
     let disp = app.tab(side).loc.display();
-    let mut parts = path_parts(&disp, app.tab(side).loc.fs_path().is_some());
+    let mut parts = path_parts(&disp, app.cfg.clickable_path && app.tab(side).loc.fs_path().is_some());
     parts.push((suffix, None));
     let width = |s: &str| ui.painter().layout_no_wrap(s.to_string(), fnt.clone(), pal.header_text).size().x;
     let comparison = app.tab(side).comparison_active();
@@ -1334,6 +1347,7 @@ fn draw_icon(app: &mut App, ui: &Ui, r: Rect, e: &FileEntry, full: Option<std::p
         paint_icons::paint(ui.painter(), r, Icon::ParentDir, app.pal.text);
         return;
     }
+    if !app.cfg.show_file_icons { return; }
     let plugin_icon = match loc {
         Location::Wfx { module, dir, .. } => app.wfx.icon(module, dir, e, ui.ctx()),
         Location::Network(None) => e.navigation().and_then(|target| match target {
@@ -1360,7 +1374,8 @@ fn draw_icon(app: &mut App, ui: &Ui, r: Rect, e: &FileEntry, full: Option<std::p
         }
         None => paint_icons::paint(ui.painter(), r, if e.is_dir { Icon::Folder } else { Icon::File }, app.pal.text),
     }
-    if e.wsl_link.is_some() || (matches!(loc, Location::Wfx { .. }) && e.is_link() && plugin_icon.is_none()) {
+    if app.cfg.show_overlay_icons && (e.wsl_link.is_some()
+        || matches!(loc, Location::Wfx { .. }) && e.is_link() && plugin_icon.is_none()) {
         paint_icons::paint(ui.painter(), r, Icon::LinkBadge, app.pal.text);
     }
 }
@@ -1744,10 +1759,23 @@ fn file_list(app: &mut App, ui: &mut Ui, body: Rect, side: Side) {
         Rect::from_min_size(origin, cell)
     };
     let cursor = app.tab(side).cursor;
+    let short_names = !app.cfg.show_long_names && loc.fs_path().is_some() && !app.is_slow(&loc);
     app.cursor_rects[side.index()] = None;
     let mut active_name = None;
     for i in top..(top + visible_count).min(n) {
-        let e = app.tab(side).entries[i].clone();
+        let mut e = app.tab(side).entries[i].clone();
+        if short_names && !e.is_parent && e.display.is_none() && let Some(path) = loc.child_path(&e) {
+            if app.short_names.len() >= 8192 { app.short_names.clear(); }
+            let short = app.short_names.entry(path).or_insert_with_key(|path| {
+                let short = crate::params::short_path(&path.to_string_lossy());
+                let name = std::path::Path::new(&short).file_name()?.to_str()?;
+                let (stem, extension) = format::split_ext(name, e.is_dir);
+                (name.is_ascii() && stem.len() <= 8 && extension.len() <= 3 && !name.contains(' ')).then(|| name.to_owned())
+            });
+            if let Some(short) = short.as_ref() {
+                e.display = Some(if app.cfg.lowercase_short_names { short.to_ascii_lowercase() } else { short.clone() });
+            }
+        }
         let is_current = i == cursor && active_panel;
         if view == ViewMode::Thumbs {
             let r = thumb_cell_rect(i - top);
@@ -1813,12 +1841,13 @@ fn file_list(app: &mut App, ui: &mut Ui, body: Rect, side: Side) {
         } else {
             name_painter.layout_no_wrap(name, fnt.clone(), color)
         };
-        if let Some(original) = e.shell.as_ref().and_then(|s| s.original_path.as_ref()) {
+        if app.cfg.show_file_tooltips && let Some(original) = e.shell.as_ref().and_then(|s| s.original_path.as_ref()) {
             ui.interact(name_rect, resp.id.with(("original-path", i)), Sense::hover()).on_hover_ui(|ui| {
                 ui.add(egui::Label::new(original.display().to_string()).wrap());
             });
-        } else if galley.elided {
-            ui.interact(name_rect, resp.id.with(("brief-name", i)), Sense::hover()).on_hover_ui(|ui| {
+        } else if app.cfg.show_file_tooltips && name_rect.is_positive()
+            && (galley.elided || galley.size().x > name_rect.width()) {
+            ui.interact(name_rect, resp.id.with(("file-name", i)), Sense::hover()).on_hover_ui(|ui| {
                 if let Some(path)=loc.child_path(&e) && loc.fs_path().is_some() {
                     let id=ui.scope_id().with("wdx-hint");
                     let frame=ui.ctx().cumulative_frame_nr();
@@ -1826,7 +1855,7 @@ fn file_list(app: &mut App, ui: &mut Ui, body: Rect, side: Side) {
                     if previous.is_none_or(|last|last+1<frame){app.content_cache.state(4,&path);}
                     ui.data_mut(|data|data.insert_temp(id,frame));
                 }
-                ui.add(egui::Label::new(galley.text()).wrap());
+                ui.add(egui::Label::new(entry_name(&e, app.cfg.dir_brackets)).wrap());
             });
         }
         if is_current {
@@ -2205,7 +2234,7 @@ fn draw_thumb_cell(app: &mut App, ui: &Ui, painter: &egui::Painter, r: Rect, e: 
             let scale = (image_box.width() / size.x).min(image_box.height() / size.y).min(1.0);
             let dst = Rect::from_center_size(image_box.center(), size * scale);
             painter.image(tex, dst, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
-            if e.wsl_link.is_some() {
+            if app.cfg.show_overlay_icons && e.wsl_link.is_some() {
                 let side = dst.width().min(dst.height()).min(32.0);
                 let icon = Rect::from_min_size(dst.left_bottom() - vec2(0.0, side), vec2(side, side));
                 paint_icons::paint(painter, icon, Icon::LinkBadge, pal.text);
@@ -3879,6 +3908,47 @@ mod tests {
     }
 
     #[test]
+    fn wdx_commands_load_selected_and_all_on_demand_values() {
+        let files = tempfile::tempdir().unwrap();
+        let modules = tempfile::tempdir().unwrap();
+        let plugin = modules.path().join("fixture.wdx64");
+        std::fs::copy(crate::plugins::tests::build_fixture(modules.path()), &plugin).unwrap();
+        for name in ["first-demand.txt", "second-demand.txt"] { std::fs::write(files.path().join(name), b"").unwrap(); }
+        let (mut app, ctx) = test_app(files.path(), ViewMode::Full);
+        let ini = crate::ini::Ini::parse(&format!(
+            "[ColumnSet0]\nName=Content\nField0={}\nTitle0=Label\nWidth0=150\nExpression0=[=fixture.Label]\n[Plugin0]\nPath={}\n",
+            SortColumn::Created.index(), plugin.display(),
+        ));
+        app.cfg.plugins = crate::plugins::read(&ini);
+        app.cfg.column_sets = crate::custom_columns::read(&ini);
+        app.atab_mut().view = ViewMode::Custom(0);
+        fn count(frame: &egui::FullOutput, text: &str) -> usize {
+            frame.shapes.iter().filter(|shape| matches!(&shape.shape, egui::Shape::Text(value) if value.galley.text() == text)).count()
+        }
+        let wait = |app: &mut App, placeholders, computed| {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(8);
+            loop {
+                let frame = render_frame(app, &ctx, egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1400.0, 620.0))),
+                    ..Default::default()
+                });
+                if count(&frame, "Load this value") == placeholders && count(&frame, "Calculated value") == computed { break; }
+                assert!(std::time::Instant::now() < deadline);
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+        };
+        wait(&mut app, 2, 0);
+        let first = app.atab().index_of("first-demand.txt").unwrap();
+        app.atab_mut().entries[first].selected = true;
+        app.run_command_line("cm_LoadSelOnDemandFields", false);
+        wait(&mut app, 1, 1);
+        app.run_command_line("5512", false);
+        wait(&mut app, 0, 2);
+        app.run_command_line("cm_ContentStopLoadFields", false);
+        wait(&mut app, 0, 2);
+    }
+
+    #[test]
     fn custom_column_renders_wdx_values_from_a_background_reader() {
         let files = tempfile::tempdir().unwrap();
         let modules = tempfile::tempdir().unwrap();
@@ -3994,6 +4064,64 @@ mod tests {
         assert_eq!(selected, ["two words.txt"]);
         run(&mut app, r#"cd "folder not present",cm_SelectAll"#);
         assert!(app.tab(Side::Left).entries.iter().all(|entry| !entry.selected));
+    }
+
+    #[test]
+    fn a_queued_wfx_copy_waits_for_confirmation_and_for_plugin_completion() {
+        let files = tempfile::tempdir().unwrap();
+        let plugin = tempfile::tempdir().unwrap();
+        let module = plugin.path().join("chains.wfx64");
+        std::fs::copy(crate::plugins::tests::build_fixture(plugin.path()), &module).unwrap();
+        let (mut app, ctx) = test_app(files.path(), ViewMode::Brief);
+        app.cfg.plugins = vec![crate::plugins::Plugin::new(module.clone(), crate::plugins::Kind::FileSystem, true)];
+        app.go(Side::Right, Location::Wfx { module: std::sync::Arc::new(module), title: std::sync::Arc::from("Chains"),
+            dir: "\\".into() }, None);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(8);
+        while app.tab(Side::Right).index_of("данные.txt").is_none() {
+            draw_frame(&mut app, &ctx, vec![]);
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        app.active = Side::Right;
+        std::fs::write(files.path().join("данные.txt"), b"keep original").unwrap();
+        let command = format!(r#"SELECTFILES данные.txt,cm_Copy /O6B2,cd "{}",cm_MkDir /N="finished"G"#, files.path().display());
+        app.run_command_line(&command, false);
+        assert!(matches!(app.dialog, Some(crate::dialogs::Dialog::ChainStep { .. })));
+        draw_frame(&mut app, &ctx, vec![]);
+        draw_frame(&mut app, &ctx, dialog_key(Key::Escape));
+        assert_eq!(std::fs::read(files.path().join("данные.txt")).unwrap(), b"keep original");
+        assert!(!files.path().join("finished").exists());
+        app.run_command_line(&command, false);
+        draw_frame(&mut app, &ctx, vec![]);
+        draw_frame(&mut app, &ctx, vec![]);
+        draw_frame(&mut app, &ctx, dialog_key(Key::Enter));
+        assert!(finish_command_transfers(&mut app, &ctx).is_empty());
+        assert_eq!(std::fs::read(files.path().join("данные.txt")).unwrap(), b"fixture");
+        assert_eq!(std::fs::read(files.path().join("данные(1).txt")).unwrap(), b"keep original");
+        assert!(files.path().join("finished").is_dir());
+    }
+
+    #[test]
+    fn editor_templates_and_shortcut_chains_keep_existing_files() {
+        let files = tempfile::tempdir().unwrap();
+        let templates = tempfile::tempdir().unwrap();
+        std::fs::write(templates.path().join("first.txt"), "из шаблона").unwrap();
+        std::fs::write(files.path().join("existing.txt"), b"keep").unwrap();
+        let (mut app, ctx) = test_app(files.path(), ViewMode::Brief);
+        let template_op = format!(r#"cm_Edit /T="{}"N="новый.txt|existing.txt|empty.cfg"L0G"#, templates.path().display());
+        app.run_command_line(&template_op, false);
+        assert_eq!(std::fs::read_to_string(files.path().join("новый.txt")).unwrap(), "из шаблона");
+        assert_eq!(std::fs::read(files.path().join("existing.txt")).unwrap(), b"keep");
+        assert_eq!(std::fs::read(files.path().join("empty.cfg")).unwrap(), b"");
+        let shortcut = files.path().join("selected.lnk");
+        let command = format!(r#"SELECTFILES existing.txt,cm_CreateShortcut /T="{}"O6G,cm_MkDir /N="finished"G"#, shortcut.display());
+        std::fs::write(&shortcut, b"preserve").unwrap();
+        app.run_command_line(&command, false);
+        assert!(finish_command_transfers(&mut app, &ctx).is_empty());
+        assert!(files.path().join("finished").is_dir());
+        assert_eq!(std::fs::read(files.path().join("selected(1).lnk")).unwrap(), b"preserve");
+        let target = crate::win::shortcut_path(&shortcut).unwrap();
+        assert_eq!(target.canonicalize().unwrap(), files.path().join("existing.txt").canonicalize().unwrap());
     }
 
     #[test]
@@ -10977,6 +11105,32 @@ mod tests {
         assert!(painted_text(&frame, narrow).any(|(text, clip)| {
             text.galley.text() == file && !text.galley.elided && text.pos.x + text.galley.size().x <= clip.right() + 1.0
         }), "The tooltip should display the full file name");
+    }
+
+    #[test]
+    fn full_view_shows_the_file_name_tooltip_only_when_enabled() {
+        let dir = tempfile::tempdir().unwrap();
+        let stem = "Зарубежные хиты и дополнительные материалы концерта 2024";
+        let filename = format!("{stem}.flac");
+        std::fs::write(dir.path().join(&filename), b"audio").unwrap();
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(520.0, 500.0));
+        for enabled in [false, true] {
+            let (mut app, ctx) = test_app(dir.path(), ViewMode::Full);
+            app.cfg.show_file_tooltips = enabled;
+            app.cfg.panel_formats.separate_extension = true;
+            let mut draw = |events, time| render_frame(&mut app, &ctx, egui::RawInput {
+                screen_rect: Some(screen), events, time: Some(time), ..Default::default()
+            });
+            let frame = draw(Vec::new(), 0.0);
+            let (text, clip) = painted_text(&frame, screen)
+                .find(|(text, _)| text.galley.text() == stem).unwrap();
+            assert!(text.pos.x + text.galley.size().x > clip.right());
+            draw(vec![egui::Event::PointerMoved(clip.center())], 1.0);
+            draw(Vec::new(), 2.0);
+            let frame = draw(Vec::new(), 3.0);
+            let tooltip = painted_text(&frame, screen).any(|(text, _)| text.galley.text() == filename);
+            assert_eq!(tooltip, enabled);
+        }
     }
 
     fn shown(parts: &[(String, Option<String>)]) -> String {

@@ -504,7 +504,7 @@ fn full_name(dir: &str, name: &str) -> String {
     if Path::new(name).is_absolute() || name.contains("://") { name.into() } else { format!("{dir}{name}") }
 }
 
-fn short_path(path: &str) -> String {
+pub(crate) fn short_path(path: &str) -> String {
     use windows::Win32::Storage::FileSystem::GetShortPathNameW;
     let wide = crate::win::wide(path);
     let ptr = windows_core::PCWSTR(wide.as_ptr());

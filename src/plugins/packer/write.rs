@@ -205,6 +205,12 @@ impl Packers {
             stage.path()
         };
         let output = output_dir.join(path.file_name().ok_or(io::ErrorKind::InvalidInput)?);
+        // Packers that normalize aliases must see the existing archive at the name they update.
+        let output = if stamp.is_some() && format == WcxOutput::Archive {
+            volume::alias(&output).unwrap_or(output)
+        } else {
+            output
+        };
         let credential =
             super::super::credentials::stage_archive(&plugin.path, &self.ini, &output, path)?;
         if volumes {
