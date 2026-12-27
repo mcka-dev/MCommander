@@ -152,6 +152,27 @@ impl Menu {
 
     pub(crate) fn standard() -> Self { Self::new(defaults()) }
 
+    pub(crate) fn numbered_command(&self, number: usize) -> Option<Cmd> {
+        fn find(entries: &[Entry], row: &mut usize) -> Option<Cmd> {
+            for entry in entries {
+                *row = row.checked_sub(1)?;
+                if *row == 0 {
+                    return match entry {
+                        Entry::Run(_, button, _) if !button.cmd.trim().is_empty() => Some(run(button)),
+                        _ => None,
+                    };
+                }
+                if let Entry::Folder(_, children) = entry {
+                    if let Some(command) = find(children, row) { return Some(command); }
+                    *row = row.checked_sub(1)?;
+                }
+            }
+            None
+        }
+        let mut row = number;
+        find(&self.entries, &mut row)
+    }
+
     pub(crate) fn binding(&self, key: egui::Key, modifiers: egui::Modifiers) -> Option<Cmd> {
         let key = ShortcutKey::from_event(key, modifiers);
         let (_, route) = self.shortcuts.iter().find(|(assigned, _)| *assigned == key)?;

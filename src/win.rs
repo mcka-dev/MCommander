@@ -495,6 +495,12 @@ pub fn show_properties(hwnd: Option<HWND>, path: &Path) {
     }
 }
 
+pub(crate) fn show_property_page(hwnd: Option<HWND>, path: &Path, page: &str) -> bool {
+    let path = wide_path(path);
+    let page = wide(page);
+    unsafe { SHObjectProperties(hwnd, SHOP_FILEPATH, pcwstr(&path), pcwstr(&page)).as_bool() }
+}
+
 pub fn shield_icon() -> Option<IconImage> {
     use windows::Win32::UI::Shell::{SHGetStockIconInfo, SHSTOCKICONINFO, SHGSI_ICON, SHGSI_SMALLICON, SIID_SHIELD};
     let mut info = SHSTOCKICONINFO { cbSize: size_of::<SHSTOCKICONINFO>() as u32, ..Default::default() };

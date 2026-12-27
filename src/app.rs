@@ -21,7 +21,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 /// The main keyboard target when no dialog, popup or inline editor owns input.
 /// The active side and any draft command survive a focus change.
@@ -213,10 +213,16 @@ pub enum BgMsg {
     FilteredSelection {
         tab_id: u64,
         loaded_at: Instant,
+        generation: u64,
         request: Arc<AtomicBool>,
         rows: std::collections::HashSet<(String, Option<PathBuf>)>,
         select: bool,
         failures: usize,
+    },
+    DirectoryComparison {
+        tabs: [(u64, u64); 2],
+        request: Arc<AtomicBool>,
+        roots: Option<[std::collections::HashSet<String>; 2]>,
     },
 }
 
@@ -246,6 +252,7 @@ pub enum Step {
 pub enum JobAfter {
     Download(crate::remote_ui::After),
     Focus(Side, PathBuf),
+    OpenCreatedFolder { side: Side, tab: u64, directory: Location, path: PathBuf },
     TreeCreated(PathBuf, PathBuf),
     TreeRenamed(PathBuf, PathBuf),
 }
@@ -277,6 +284,7 @@ pub struct App {
     pub(crate) transfer_queue: crate::transfer_queue::Queue,
     pub(crate) ignored: Arc<crate::ignore_list::IgnoreList>,
     next_job: u64,
+    visibility_before_override: HashMap<crate::commands::Visibility, bool>,
     pub viewers: Vec<crate::viewer::ViewerWindow>,
     pub(crate) rename_undo: Option<crate::rename::UndoBatch>,
     next_viewer: u64,
@@ -401,6 +409,49 @@ pub struct Options {
     pub steps: VecDeque<Step>,
 }
 
+fn directory_entry_differs(entry: &vfs::FileEntry, (modified, size): (Option<SystemTime>, u64), mode: u8) -> bool {
+    match mode {
+        1 => false,
+        2 => entry.size != size,
+        _ => match crate::sync::compare_dates(entry.modified, modified) {
+            std::cmp::Ordering::Greater => true,
+            std::cmp::Ordering::Equal => entry.size != size,
+            std::cmp::Ordering::Less => false,
+        },
+    }
+}
+
+fn compare_tree_roots(
+    paths: [&Path; 2], opts: ListOptions, mode: u8, cancel: &AtomicBool,
+) -> Option<[std::collections::HashSet<String>; 2]> {
+    let read = |root| {
+        let (entries, incomplete) = vfs::list_comparison_tree(root, opts, cancel);
+        if incomplete { return None; }
+        let mut by_path = HashMap::with_capacity(entries.len());
+        for entry in entries {
+            let key = entry.name_shown().to_lowercase();
+            if by_path.insert(key, entry).is_some() { return None; }
+        }
+        Some(by_path)
+    };
+    let left = read(paths[0])?;
+    let right = read(paths[1])?;
+    let mut roots = std::array::from_fn(|_| std::collections::HashSet::new());
+    for (index, (list, other)) in [(&left, &right), (&right, &left)].into_iter().enumerate() {
+        for (path, entry) in list {
+            if cancel.load(Ordering::Relaxed) { return None; }
+            if other.get(path).is_none_or(|peer| entry.is_dir != peer.is_dir
+                || !entry.is_dir && directory_entry_differs(entry, (peer.modified, peer.size), mode))
+            {
+                if let Some(first) = path.split('\\').next() {
+                    roots[index].insert(first.to_owned());
+                }
+            }
+        }
+    }
+    Some(roots)
+}
+
 impl App {
     pub fn new(cc: &eframe::CreationContext<'_>, mut cfg: Config, opts: Options) -> App {
         let ctx = cc.egui_ctx.clone();
@@ -479,6 +530,7 @@ impl App {
             transfer_queue: Default::default(),
             ignored,
             next_job: 1,
+            visibility_before_override: HashMap::new(),
             viewers: Vec::new(),
             rename_undo: None,
             next_viewer: 1,
@@ -648,7 +700,7 @@ impl App {
                     let mut display = self.cfg.lister;
                     let mut code_page = self.cfg.lister_code_page;
                     let fullscreen = display.apply_arguments(options, &mut code_page)?;
-                    self.open_viewer(path);
+                    self.open_viewer_with_mode(path, options.bytes().any(|byte| byte.eq_ignore_ascii_case(&b'N')));
                     if let Some(viewer) = self.viewers.last_mut() {
                         viewer.set_preferences(display, code_page);
                         if fullscreen { ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(true)); }
@@ -802,6 +854,7 @@ impl App {
         let tab = &mut self.panels[side.index()].tabs[index];
         let new_tab = matches!(target, ListingTarget::NewTab { .. });
         let branch = tab.branch && loc == tab.loc && !new_tab;
+        let selected = branch.then(|| tab.branch_selection.clone()).flatten();
         tab.cancel_listing();
         tab.loading = Some(loc.clone());
         tab.listing_generation = tab.listing_generation.wrapping_add(1);
@@ -813,7 +866,11 @@ impl App {
         let ctx = self.ctx_clone();
         std::thread::spawn(move || {
             if let Some(cancel) = cancel.as_deref() && let Some(path) = loc.fs_path() {
-                let (entries, incomplete) = vfs::list_branch(path, opts, 200_000, &cancel);
+                let (entries, incomplete) = if let Some(selected) = selected {
+                    vfs::list_selected_branch(path, &selected, opts, 200_000, cancel)
+                } else {
+                    vfs::list_branch(path, opts, 200_000, cancel)
+                };
                 if !cancel.load(std::sync::atomic::Ordering::Relaxed) {
                     let _ = tx.send(BgMsg::BranchListed { tab_id, generation, loc, opts, entries, incomplete });
                     ctx.request_repaint();
@@ -1757,6 +1814,47 @@ impl App {
         self.job_after.insert(id, after);
     }
 
+    pub(crate) fn create_folders_with_options(
+        &mut self, side: Side, names: &str, switches: crate::buttonbar::FolderSwitches,
+        opened: std::time::SystemTime,
+    ) {
+        let tab = self.tab(side);
+        let Some(current) = tab.loc.fs_path() else {
+            self.error("Folder creation parameters require a Windows folder.");
+            return;
+        };
+        let base = switches.base.as_ref().map_or_else(|| current.to_owned(), |(name, _)| vfs::resolve_input_path(current, name));
+        if switches.base.as_ref().is_some_and(|(_, required)| *required) && !base.is_dir() {
+            if !switches.quiet { self.error(format!("The base folder does not exist: {}", base.display())); }
+            return;
+        }
+        let cursor = tab.cursor_entry().filter(|entry| !entry.is_parent);
+        let context = cursor.and_then(|entry| tab.loc.child_path(entry)).unwrap_or_else(|| base.clone());
+        let names = match crate::create_names::expand(names, &context, cursor, opened, |name|
+            !base.join(name).symlink_metadata().is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound))
+        {
+            Ok(names) => names,
+            Err(error) => { self.error(error); return; }
+        };
+        let relative = |name: &str| Path::new(name).components().all(|component|
+            matches!(component, std::path::Component::Normal(part)
+                if part.to_str().is_some_and(vfs::valid_file_name)));
+        if !names.iter().all(|name| !name.is_empty() && relative(name)) {
+            self.error("Enter relative folder names within the base folder.");
+            return;
+        }
+        let paths: Vec<_> = names.iter().map(|name| base.join(name)).collect();
+        let path = paths.last().unwrap().clone();
+        let after = match switches.launch.unwrap_or(1) {
+            1 => Some(JobAfter::Focus(side, path)),
+            2 => Some(JobAfter::OpenCreatedFolder { side, tab: tab.id, directory: tab.loc.clone(), path }),
+            _ => None,
+        };
+        let id = self.start_job(OpRequest { kind: OpKind::CreateDirs(paths), sources: Vec::new(), dest: None, mask: String::new() });
+        if let Some(after) = after { self.job_after.insert(id, after); }
+        if switches.quiet && let Some(job) = self.jobs.iter_mut().find(|job| job.id == id) { job.quiet_error = true; }
+    }
+
     pub fn rename_local(&mut self, side: Side, from: PathBuf, to: PathBuf, tree: bool) {
         let after = if tree { JobAfter::TreeRenamed(from.clone(), to.clone()) } else { JobAfter::Focus(side, to.clone()) };
         let id = self.start_job(OpRequest { kind: OpKind::Rename(from, to), sources: vec![], dest: None, mask: String::new() });
@@ -1781,6 +1879,7 @@ impl App {
         let mut play_sound = false;
         for (i, p) in finished.into_iter().rev() {
             let job = self.jobs.remove(i);
+            self.finish_button_chain_job(job.id, job.completed_chain_step(&p));
             self.transfer_queue.finished(job.id);
             play_sound |= operation_sound_due(
                 job.log_categories,
@@ -1801,6 +1900,13 @@ impl App {
                     JobAfter::Download(action) => self.run_after(action),
                     JobAfter::TreeCreated(parent, path) => self.tree_created(&parent, &path),
                     JobAfter::TreeRenamed(from, to) => self.tree_renamed(&from, &to),
+                    JobAfter::OpenCreatedFolder { side, tab, directory, path } => {
+                        if self.tab(side).id == tab && self.tab(side).loc == directory && self.tab(side).loading.is_none() {
+                            self.go(side, Location::fs(path), None);
+                        } else {
+                            self.refresh(side);
+                        }
+                    }
                     JobAfter::Focus(side, path) => {
                         self.refresh_all();
                         if let Some(dir) = self.tab(side).loc.fs_path()
@@ -1820,7 +1926,7 @@ impl App {
             }
             self.refresh_all();
             self.reload_trees();
-            if !p.errors.is_empty() {
+            if !p.errors.is_empty() && !job.quiet_error {
                 let mut text = p.errors.iter().take(20).cloned().collect::<Vec<_>>().join("\n");
                 if p.errors.len() > 20 {
                     text.push_str(&format!("\n... and {} more", p.errors.len() - 20));
@@ -1828,7 +1934,7 @@ impl App {
                 self.dialog = Some(Dialog::Message { title: format!("{} - errors", p.title), text, error: true });
             } else if p.cancelled {
                 self.toast("Operation cancelled");
-            } else if job.background {
+            } else if job.background && p.errors.is_empty() {
                 self.toast(format!("{} finished", p.title));
             }
         }
@@ -2012,7 +2118,7 @@ impl App {
                 BgMsg::FtpListPrepared(result) => match result {
                     Ok(requests) => {
                         let count = requests.len();
-                        self.transfer_queue.tasks.extend(requests);
+                        self.transfer_queue.enqueue(requests);
                         self.transfer_queue.visible = true;
                         self.toast(format!("Queued {count} downloads"));
                     }
@@ -2158,7 +2264,7 @@ impl App {
                     Ok(file) => self.show_viewer_file(path, file, None),
                     Err(error) => self.error(format!("{}: {error}", path.display())),
                 },
-                BgMsg::FilteredSelection { tab_id, loaded_at, request, rows, select, failures } => {
+                BgMsg::FilteredSelection { tab_id, loaded_at, generation, request, rows, select, failures } => {
                     if !Arc::ptr_eq(&request, &self.selection_cancel) || request.load(std::sync::atomic::Ordering::Relaxed) {
                         continue;
                     }
@@ -2166,7 +2272,8 @@ impl App {
                     if failures != 0 {
                         self.error(format!("Selection was not changed. Could not read {failures} item(s)."));
                     } else if let Some(tab) = self.panels.iter_mut().flat_map(|panel| &mut panel.tabs)
-                        .find(|tab| tab.id == tab_id && tab.loaded_at == loaded_at)
+                        .find(|tab| tab.id == tab_id && tab.loaded_at == loaded_at && tab.listing_generation == generation
+                            && tab.loading.is_none())
                     {
                         let mut count = 0;
                         for entry in &mut tab.entries {
@@ -2179,6 +2286,30 @@ impl App {
                         self.toast(format!("{} {count} item(s)",
                             if select { "Selected" } else { "Unselected" }));
                     }
+                }
+                BgMsg::DirectoryComparison { tabs, request, roots } => {
+                    if !Arc::ptr_eq(&request, &self.selection_cancel) || request.load(Ordering::Relaxed) {
+                        continue;
+                    }
+                    self.selection_result = Some(false);
+                    let sides = [Side::Left, Side::Right];
+                    if tabs != sides.map(|side| (self.tab(side).id, self.tab(side).listing_generation)) {
+                        continue;
+                    }
+                    let Some(roots) = roots else {
+                        self.error("Directory comparison was incomplete. Selection was preserved.");
+                        continue;
+                    };
+                    self.clear_directory_comparison();
+                    let mut counts = [0; 2];
+                    for (side, roots) in sides.into_iter().zip(roots) {
+                        for entry in self.tab_mut(side).entries.iter_mut().filter(|entry| !entry.is_parent) {
+                            entry.selected = roots.contains(&entry.name.to_lowercase());
+                            counts[side.index()] += usize::from(entry.selected);
+                        }
+                    }
+                    self.selection_result = Some(counts[self.active.index()] != 0);
+                    self.toast(format!("Compare: {} item(s) left, {} right", counts[0], counts[1]));
                 }
             }
         }
@@ -2221,9 +2352,10 @@ impl App {
             t.poll(ctx);
         }
         self.poll_jobs();
-        if self.dialog.is_none() && let Some(request) = self.transfer_queue.next() {
+        if self.dialog.is_none() && let Some((ticket, request)) = self.transfer_queue.next() {
             let id = self.start_job_with_control(request, Some(self.transfer_queue.control.clone()));
             self.transfer_queue.active = Some(id);
+            self.update_button_chain_ticket(ticket, Some(id));
         }
         if let Some(t) = &self.toast {
             if t.at.elapsed() > Duration::from_secs(4) {
@@ -3774,7 +3906,14 @@ impl App {
             cfg.window = Some([r.min.x, r.min.y, r.width(), r.height()]);
         }
         cfg.maximized = self.maximized;
-        if let Err(e) = cfg.save_settings(manual) {
+        let session: Vec<_> = self.visibility_before_override.iter().map(|(&item, &persistent)| {
+            (item, std::mem::replace(item.setting(cfg), persistent))
+        }).collect();
+        let result = cfg.save_settings(manual);
+        for (item, value) in session {
+            *item.setting(cfg) = value;
+        }
+        if let Err(e) = result {
             self.toast = Some(Toast { text: format!("Could not save settings: {e}"), at: Instant::now(), error: true });
         }
     }
@@ -3916,6 +4055,7 @@ impl App {
                     let tab = self.atab_mut();
                     tab.cancel_listing();
                     tab.branch = false;
+                    tab.branch_selection = None;
                 }
                 self.drives = win::drives();
                 self.drive_requested.clear();
@@ -3954,6 +4094,14 @@ impl App {
                     self.go(target, loc, None);
                 }
             }
+            TransferDirectory(target) => {
+                let tab = self.tab(side);
+                let location = tab.cursor_entry().and_then(|entry| {
+                    if entry.is_parent { tab.loc.parent().map(|(loc, _)| loc) }
+                    else { tab.loc.entry_dir(entry) }
+                }).unwrap_or_else(|| tab.loc.clone());
+                self.go(target, location, None);
+            }
             TargetEqualsSource => {
                 let loc = self.atab().loc.clone();
                 self.go(other, loc, None);
@@ -3970,6 +4118,25 @@ impl App {
             }
             HistoryBack => self.history_step(side, -1),
             HistoryForward => self.history_step(side, 1),
+            HistoryLocal(forward) => {
+                let tab = self.tab(side);
+                let index = if forward {
+                    (tab.hist_pos + 1..tab.history.len()).find(|&index| tab.history[index].fs_path().is_some())
+                } else {
+                    (0..tab.hist_pos).rev().find(|&index| tab.history[index].fs_path().is_some())
+                };
+                if let Some(index) = index {
+                    self.history_step(side, index as isize - self.tab(side).hist_pos as isize);
+                }
+            }
+            StepDrive(forward) => {
+                let current = self.tab(side).loc.drive_letter().map(|letter| letter.to_ascii_uppercase());
+                let candidate = self.drives.iter().map(|drive| drive.letter.to_ascii_uppercase())
+                    .filter(|&letter| current.is_none_or(|current| if forward { letter > current } else { letter < current }));
+                if let Some(letter) = if forward { candidate.min() } else { candidate.max() } {
+                    self.exec(ctx, GotoDrive(side, letter));
+                }
+            }
             HistoryMenu | HistoryMenuAll => self.open_history_menu(side, cmd == HistoryMenuAll),
             PlacesMenu(s) => self.open_places_menu(s),
             OpenPlace(s, place) => {
@@ -3988,6 +4155,63 @@ impl App {
                 }
             }
             DriveMenu(s) => self.open_drive_menu(s),
+            DriveByIndex(index) => {
+                if index == 0 {
+                    self.open_drive_menu(side);
+                } else if let Some(action) = self.drive_by_index(side, index) {
+                    self.exec(ctx, action);
+                } else {
+                    self.error("There is no drive at the requested position.");
+                }
+            }
+            DriveContextMenu => {
+                if let Some(letter) = self.atab().loc.drive_letter() {
+                    let at = self.list_rects[side.index()].left_top();
+                    self.open_folder_context_menu(side, Path::new(&format!("{letter}:\\")), at, false);
+                }
+            }
+            InternalContextMenu { cursor_only } => {
+                let tab = self.atab();
+                let indices = if cursor_only { vec![tab.cursor] } else { tab.targets() };
+                let paths: Option<Vec<_>> = indices.iter().map(|&index| {
+                    let entry = tab.entries.get(index).filter(|entry| !entry.is_dir && !entry.is_parent)?;
+                    tab.loc.child_path(entry)
+                }).collect();
+                let Some(paths) = paths else { return };
+                let items: Vec<_> = crate::associations::menu(&self.cfg.associations, &paths, self.cfg.association_extra_actions)
+                    .into_iter().map(|verb| PopupItem::new(&verb.title, "", RunFileAction {
+                        command: verb.command.clone(), paths: paths.clone(),
+                    })).collect();
+                if items.is_empty() {
+                    self.toast("No internal file actions are available.");
+                } else {
+                    self.open_popup(items);
+                }
+            }
+            DirectorySortByName(enabled) => {
+                use crate::vfs::DirectorySort;
+                let by_name = enabled.unwrap_or(self.cfg.directory_sort != DirectorySort::Name);
+                if by_name || self.cfg.directory_sort == DirectorySort::Name {
+                    self.cfg.directory_sort = if by_name { DirectorySort::Name } else { DirectorySort::Panel };
+                    for tab in self.panels.iter_mut().flat_map(|panel| &mut panel.tabs) {
+                        tab.directory_sort = self.cfg.directory_sort;
+                        tab.resort();
+                    }
+                }
+            }
+            ThumbnailZoom { increase, percent } => {
+                let edge = |size| {
+                    let edge = match percent {
+                        Some(percent) => (crate::thumbs::DEFAULT_EDGE * usize::from(percent) + 50) / 100,
+                        None if increase => size + 16,
+                        None => size - 16,
+                    };
+                    edge.clamp(48, 384)
+                };
+                let settings = &mut self.cfg.thumbnails;
+                settings.width = edge(settings.width);
+                settings.height = edge(settings.height);
+            }
             GotoDrive(s, letter) => self.goto_drive(s, letter),
             GotoSourceDrive(letter) => self.goto_drive(side, letter),
             OpenSourcePlace(place) => self.exec(ctx, OpenPlace(side, place)),
@@ -4043,6 +4267,16 @@ impl App {
             Comments(panel) => {
                 let tab = self.tab_mut(panel.side(side));
                 tab.view = ViewMode::Comments;
+                tab.follow_cursor = true;
+            }
+            SetPanelView { panel, view, enabled } => {
+                let tab = self.tab_mut(panel.side(side));
+                let active = tab.view == view;
+                if enabled.unwrap_or(!active) {
+                    tab.view = view;
+                } else if active {
+                    tab.view = ViewMode::Full;
+                }
                 tab.follow_cursor = true;
             }
             PanelTree(panel) => {
@@ -4147,12 +4381,30 @@ impl App {
                 self.atab_mut().filter = FileFilter::Programs;
                 self.refresh(side);
             }
-            ShowCustom => {
-                let current = match &self.atab().filter {
+            ShowCustom | ShowCustomIn(_) => {
+                let target = match cmd { ShowCustomIn(panel) => panel.side(side), _ => side };
+                let tab = self.tab(target);
+                let current = match tab.last_custom_filter.as_ref().unwrap_or(&tab.filter) {
                     FileFilter::Custom(m) => m.clone(),
                     _ => "*.*".into(),
                 };
-                self.dialog = Some(Dialog::input(InputKind::CustomFilter, "Show only files matching:", current, self.cfg.select_history.clone()));
+                self.dialog = Some(Dialog::input(InputKind::CustomFilter(target), "Show only files matching:", current, self.cfg.select_history.clone()));
+            }
+            LastCustomFilter(panel) | StoreFilter { panel, .. } => {
+                let target = panel.side(side);
+                let tab = self.tab_mut(target);
+                let filter = match cmd {
+                    LastCustomFilter(_) => tab.last_custom_filter.clone(),
+                    StoreFilter { restore: true, .. } => tab.stored_filter.clone(),
+                    _ => {
+                        tab.stored_filter = Some(tab.filter.clone());
+                        None
+                    }
+                };
+                if let Some(filter) = filter {
+                    tab.filter = filter;
+                    self.refresh(target);
+                }
             }
             ToggleIgnoreList | SetIgnoreList(_) => {
                 self.cfg.ignore_enabled = match cmd { SetIgnoreList(enabled) => enabled, _ => !self.cfg.ignore_enabled };
@@ -4171,30 +4423,50 @@ impl App {
                 self.refresh_visibility();
                 self.toast(if self.cfg.show_hidden { "Showing hidden and system files" } else { "Hiding hidden and system files" });
             }
-            ToggleVisibility(item) | SetVisibility(item, _) => {
+            ToggleVisibility(item) | SetVisibility(item, _) | SetSessionVisibility(item, _) => {
                 use crate::commands::Visibility;
-                let setting = match item {
-                    Visibility::Hidden => &mut self.cfg.show_hidden,
-                    Visibility::System => &mut self.cfg.show_system,
-                    Visibility::DriveButtons => &mut self.cfg.show_drive_buttons,
-                    Visibility::Status => &mut self.cfg.show_status,
-                    Visibility::CommandLine => &mut self.cfg.show_cmdline,
-                    Visibility::FunctionKeys => &mut self.cfg.show_fkeys,
-                };
+                let setting = item.setting(&mut self.cfg);
+                let previous = *setting;
                 let next = match cmd {
                     SetVisibility(_, value) => value,
-                    _ => !*setting,
+                    SetSessionVisibility(_, value) => value.unwrap_or(!previous),
+                    _ => !previous,
                 };
-                if *setting == next { return; }
+                if matches!(cmd, SetSessionVisibility(..)) {
+                    self.visibility_before_override.entry(item).or_insert(previous);
+                } else {
+                    self.visibility_before_override.remove(&item);
+                }
                 *setting = next;
-                if matches!(item, Visibility::Hidden | Visibility::System) {
+                if previous != next && matches!(item, Visibility::Hidden | Visibility::System) {
                     self.refresh_visibility();
                 }
             }
-            SetQuickView { separate, enabled } => {
-                let current = if separate { self.separate_preview.is_some() } else { self.quick_view };
-                if current != enabled {
-                    self.exec(ctx, if separate { QuickViewSeparate } else { QuickView });
+            SetQuickView { separate, enabled, builtin } => {
+                let current = if separate { self.separate_preview.as_ref().map(|view| view.builtin_only) }
+                    else { self.quick_view.then_some(self.quick_view_builtin) };
+                let toggle = if separate { QuickViewSeparate } else { QuickView };
+                if !enabled && current.is_some() {
+                    self.exec(ctx, toggle);
+                } else if enabled && current != Some(builtin) {
+                    if builtin {
+                        self.exec(ctx, QuickViewBuiltin { separate });
+                    } else {
+                        if current.is_some() { self.exec(ctx, toggle.clone()); }
+                        self.exec(ctx, toggle);
+                    }
+                }
+            }
+            QuickViewAt { panel, builtin, enabled } => {
+                let preview_on_panel = self.quick_view && side == panel.other();
+                if enabled == Some(false) || enabled.is_none() && preview_on_panel && builtin == self.quick_view_builtin {
+                    if preview_on_panel { self.exec(ctx, QuickView); }
+                } else {
+                    self.active = panel.other();
+                    self.focus = MainFocus::Panel;
+                    self.quick_view = true;
+                    self.quick_view_builtin = builtin;
+                    self.panel_preview.reset();
                 }
             }
             EditPath(panel) => {
@@ -4215,6 +4487,12 @@ impl App {
                     self.panel_preview.reset();
                     if self.separate_preview.is_none() { self.preview = None; }
                 }
+            }
+            UpdateQuickView => {
+                self.preview = None;
+                self.panel_preview.reset();
+                if let Some(preview) = &self.separate_preview { preview.reload(); }
+                ctx.request_repaint();
             }
             QuickViewBuiltin { separate: false } => {
                 if self.quick_view && self.quick_view_builtin {
@@ -4249,17 +4527,31 @@ impl App {
             QuickSearchNoFilter => self.open_quick(Some(false), Some(String::new())),
             ShowQuickSearch => self.open_quick(None, None),
             QuickFilterToggle => self.quick_edit(QuickEdit::ToggleFilter),
-            BranchView => {
+            BranchView | SetBranchView { .. } => {
                 if self.atab().loc.fs_path().is_some() {
                     let tab = self.atab_mut();
                     let was_branch = tab.branch;
-                    let destination = if was_branch {
+                    let (selected_only, enabled) = match cmd {
+                        SetBranchView { selected_only, enabled } => (selected_only, enabled),
+                        _ => (false, None),
+                    };
+                    let same = was_branch && tab.branch_selection.is_some() == selected_only;
+                    let next_branch = enabled.unwrap_or(!same);
+                    if next_branch == was_branch && (same || !was_branch) { return; }
+                    let selected = if next_branch && selected_only {
+                        let rows: Vec<_> = tab.entries.iter().filter(|entry| entry.selected && !entry.is_parent)
+                            .filter(|_| !was_branch).cloned().collect();
+                        if rows.is_empty() { self.toast("Select files or folders before opening the selected branch."); return; }
+                        Some(Arc::new(rows))
+                    } else { None };
+                    let destination = if was_branch && !next_branch {
                         tab.cursor_entry().and_then(|e| e.full_path.as_ref()).and_then(|p| {
                             Some((p.parent()?.to_owned(), p.file_name()?.to_string_lossy().into_owned()))
                         })
                     } else { None };
                     tab.cancel_listing();
-                    tab.branch = !was_branch;
+                    tab.branch = next_branch;
+                    tab.branch_selection = selected;
                     tab.branch_incomplete = false;
                     if let Some((parent, name)) = destination {
                         self.go(side, Location::fs(parent), Some(&name));
@@ -4325,11 +4617,12 @@ impl App {
                     self.calc_dir_sizes(side, vec![c]);
                 }
             }
-            SelectGroup | UnselectGroup | UnselectGroupConfigured | SelectGroupByType { .. } => {
+            SelectGroup | UnselectGroup | UnselectGroupConfigured | SelectGroupByType { .. } | SelectGroupWithCurrentExtension(_) => {
                 let configured = (!self.cfg.num_plus_selects_dirs).then_some(false);
                 let (select, folders) = match cmd {
-                    SelectGroup => (true, configured),
+                    SelectGroup | SelectGroupWithCurrentExtension(true) => (true, configured),
                     UnselectGroupConfigured => (false, configured),
+                    SelectGroupWithCurrentExtension(false) => (false, configured),
                     SelectGroupByType { select, folders } => (select, folders),
                     _ => (false, None),
                 };
@@ -4341,7 +4634,15 @@ impl App {
                     (false, Some(false)) => "Unselect files matching:",
                     (false, Some(true)) => "Unselect folders matching:",
                 };
-                let default = self.cfg.select_history.first().cloned().unwrap_or_else(|| "*.*".into());
+                let default = if matches!(cmd, SelectGroupWithCurrentExtension(_)) {
+                    self.atab().cursor_entry().filter(|entry| !entry.is_dir)
+                        .map(|entry| {
+                            let extension = entry.ext();
+                            if extension.is_empty() { "*.".into() }
+                            else if extension.contains(char::is_whitespace) { format!("\"*.{extension}\"") }
+                            else { format!("*.{extension}") }
+                        })
+                } else { self.cfg.select_history.first().cloned() }.unwrap_or_else(|| "*.*".into());
                 self.dialog = Some(Dialog::input(
                     InputKind::SelectGroup { select, folders },
                     prompt,
@@ -4377,6 +4678,18 @@ impl App {
                 self.atab_mut().invert(dirs);
             }
             SelectSameExt => self.atab_mut().select_same_ext(true),
+            MarkCurrentDirectory(selected) => {
+                let tab = self.tab_mut(side);
+                let dir = |entry: &vfs::FileEntry| tab.loc.child_path(entry)
+                    .and_then(|path| path.parent().map(Path::to_path_buf));
+                if let Some(folder) = tab.cursor_entry().filter(|entry| !entry.is_parent).and_then(dir) {
+                    for entry in tab.entries.iter_mut().filter(|entry| !entry.is_parent) {
+                        if dir(entry).as_ref() == Some(&folder) {
+                            entry.selected = selected;
+                        }
+                    }
+                }
+            }
             UnselectSameExt => self.atab_mut().select_same_ext(false),
             SaveSelection => self.atab_mut().save_selection(),
             RestoreSelection => self.atab_mut().restore_selection(),
@@ -4391,8 +4704,10 @@ impl App {
                     self.toast("Copied selection to the clipboard.");
                 }
             }
-            CompareDirs => self.compare_dirs(false),
-            MarkNewerHideSame => self.compare_dirs(true),
+            CompareDirs => self.compare_dirs(false, 0),
+            CompareDirectoryOptions { recursive: false, mode } => self.compare_dirs(false, mode),
+            CompareDirectoryOptions { recursive: true, mode } => self.compare_directory_trees(mode),
+            MarkNewerHideSame => self.compare_dirs(true, 0),
             SyncDirs => match (self.tab(Side::Left).loc.fs_path(), self.tab(Side::Right).loc.fs_path()) {
                 (Some(l), Some(r)) => {
                     let mut sync = crate::sync::SyncTool::new(l, r);
@@ -4433,6 +4748,7 @@ impl App {
             ViewInternal(selected) => if selected { self.view_selected(true); } else { self.view_current(true); },
             ViewLister(selected) => if selected { self.view_selected(false); } else { self.view_current(false); },
             ViewExternal => self.view_external(),
+            ViewOptions { mode, options, path } => self.view_with_options(ctx, *mode, &options, &path),
             View if self.cfg.view_external_by_default => {
                 if self.atab().cursor_entry().is_some_and(|entry| entry.is_dir) {
                     self.view_current(false);
@@ -4459,10 +4775,24 @@ impl App {
                     self.edit_source(source);
                 }
             }
-            EditNew => {
-                if self.atab().loc.fs_path().is_some() || matches!(self.atab().loc, Location::Remote { .. } | Location::Archive { .. }) {
+            EditNew | CreateNewFile => {
+                let launch = cmd == EditNew;
+                if self.atab().loc.fs_path().is_some() || launch && matches!(self.atab().loc, Location::Remote { .. } | Location::Archive { .. }) {
                     let def = self.atab().cursor_entry().filter(|e| !e.is_dir).map(|e| e.name.clone()).unwrap_or_else(|| "new.txt".into());
-                    self.dialog = Some(Dialog::input(InputKind::NewFile, "Edit file (created if it does not exist):", def, Vec::new()));
+                    let prompt = if launch { "Edit file (created if it does not exist):" } else { "Create a new file:" };
+                    self.dialog = Some(Dialog::input(InputKind::NewFile { launch }, prompt, def, Vec::new()));
+                } else if !launch {
+                    self.error("Creating a file without an editor requires a file system directory.");
+                }
+            }
+            EditOptions(switches) => {
+                let name = switches.names.clone().or_else(|| {
+                    self.atab().cursor_entry().filter(|entry| !entry.is_dir).map(|entry| entry.name.clone())
+                });
+                if switches.create && !switches.go {
+                    self.dialog = Some(Dialog::input(InputKind::EditOptions(switches), "File names:", name.unwrap_or_else(|| "new.txt".into()), Vec::new()));
+                } else if let Some(name) = name {
+                    self.edit_with_options(&name, &switches, SystemTime::now());
                 }
             }
             Copy | Move | CopySame => self.transfer_dialog(cmd == Move, cmd == CopySame),
@@ -4568,6 +4898,16 @@ impl App {
                 self.start_inline_rename(single.map_or(tab.cursor, |(index, _)| index));
             }
             RenameAtCursor => self.start_inline_rename(self.atab().cursor),
+            FolderOptions { other, switches } => {
+                let target = if other { side.other() } else { side };
+                let names = switches.names.clone();
+                if switches.go {
+                    self.create_folders_with_options(target, &names, switches, std::time::SystemTime::now());
+                } else {
+                    self.dialog = Some(Dialog::input(InputKind::FolderOptions(target, switches),
+                        "Enter folder names:", names, Vec::new()));
+                }
+            }
             MkDir | MkDirOther => {
                 let target = if cmd == MkDirOther { side.other() } else { side };
                 let tab = self.tab(target);
@@ -4639,6 +4979,19 @@ impl App {
                 };
                 if let Some(p) = path {
                     win::show_properties(self.hwnd, &p);
+                }
+            }
+            DirectorySharingProperties | FileSecurityProperties => {
+                let tab = self.atab();
+                let sharing = cmd == DirectorySharingProperties;
+                let path = match tab.cursor_entry() {
+                    Some(entry) if !entry.is_parent && (!sharing || entry.is_dir) => tab.loc.child_path(entry),
+                    _ => tab.loc.fs_path().map(Path::to_path_buf),
+                };
+                if let Some(path) = path {
+                    if !win::show_property_page(self.hwnd, &path, if sharing { "Sharing" } else { "Security" }) {
+                        win::show_properties(self.hwnd, &path);
+                    }
                 }
             }
             Attributes => {
@@ -4985,6 +5338,40 @@ impl App {
                 let path = tab.cursor_entry().and_then(|entry| tab.loc.child_path(entry));
                 self.dialog = Some(Dialog::Plugins(crate::plugins::Editor::new(self.cfg.plugins.clone(), path.as_deref())));
             }
+            ColumnSetAt(panel, index) => {
+                let target = panel.side(side);
+                if index == 0 {
+                    self.tab_mut(target).view = ViewMode::Full;
+                    self.tab_mut(target).follow_cursor = true;
+                } else if index <= self.cfg.column_sets.len() {
+                    let tab = self.tab_mut(target);
+                    tab.view = ViewMode::Custom(index - 1);
+                    tab.follow_cursor = true;
+                } else {
+                    self.error("There is no custom column set with that number.");
+                }
+            }
+            CustomViewMenu(panel) => {
+                let target = panel.side(side);
+                let anchor = self.list_rects[target.index()].left_top();
+                self.open_view_mode_menu(target, anchor);
+            }
+            SetAllTabsLock { locked, resets } => {
+                for panel in [Side::Left, Side::Right] {
+                    let ids: Vec<_> = self.panels[panel.index()].tabs.iter().map(|tab| tab.id).collect();
+                    for id in ids {
+                        self.tab_action(panel, id, crate::commands::TabAction::SetLock { locked, allow_navigation: resets });
+                    }
+                }
+            }
+            StartMenuItem(index) => {
+                self.reload_start_menu();
+                if let Some(action) = self.start_menu.numbered_command(index) {
+                    self.exec(ctx, action);
+                } else {
+                    self.toast("There is no command at that Start menu number.");
+                }
+            }
             ColumnSet(index) => {
                 if index < self.cfg.column_sets.len() {
                     self.atab_mut().view = ViewMode::Custom(index);
@@ -5076,7 +5463,22 @@ impl App {
                 self.save_settings(true);
                 self.toast(format!("Settings saved to {}", self.cfg.file.display()));
             }
+            SaveWindowPosition => self.save_config(),
+            SaveDirectoryHistory => {
+                self.cfg.directory_history = self.snapshot_directory_history(&self.cfg.history_settings);
+                self.save_config();
+            }
+            EditSettingsFiles => {
+                if !self.cfg.file.is_file() { self.save_config(); }
+                let files = [Some(self.cfg.file.clone()), self.cfg.site_file.clone()];
+                for path in files.into_iter().flatten().filter(|path| path.is_file()) {
+                    self.launch_file_program(&path, false);
+                    if self.dialog.is_some() { break; }
+                }
+            }
             About => self.dialog = Some(Dialog::About),
+            CommandBrowser => self.dialog = Some(Dialog::CommandBrowser { filter: String::new(), focus: 2 }),
+            VisitCompatibilityHomepage => ctx.open_url(egui::OpenUrl::new_tab("https://www.ghisler.com/")),
             SystemInformation => self.dialog = Some(Dialog::SystemInformation(Box::new(crate::system_info::State::start(ctx)))),
             CheckForUpdates => self.open_update_check(ctx),
             KeyboardHelp => self.dialog = Some(Dialog::Keyboard),
@@ -5101,7 +5503,12 @@ impl App {
             LoadTabs { name, side, append } => {
                 let first = side.unwrap_or(self.active);
                 let base = self.atab().loc.host_dir().unwrap_or_else(|| PathBuf::from("."));
-                let path = vfs::resolve_input_path(&base, &name);
+                let path = if name.is_empty() {
+                    let Some(path) = self.pick_profile_file(base.join("tabs.tab"), false) else { return };
+                    path
+                } else {
+                    vfs::resolve_input_path(&base, &name)
+                };
                 self.load_tab_file(&path, first, append, side.is_none(), true);
             }
             SaveTabs { name, side, both } => {
@@ -5109,10 +5516,12 @@ impl App {
                 let base = self.atab().loc.host_dir().unwrap_or_else(|| PathBuf::from("."));
                 self.save_tab_file(&vfs::resolve_input_path(&base, &name), first, both);
             }
-            SaveSelectionDialog { ansi } => {
+            SaveSelectionDialog { ansi } | SaveDetailsDialog { ansi, .. } => {
                 let base = self.atab().loc.host_dir().unwrap_or_default();
-                if let Some(path) = self.pick_profile_file(base.join("selection.txt"), true) {
-                    self.exec(ctx, SaveFileSelection { name: path.to_string_lossy().into(), details: false, ansi, headers: false });
+                let details = matches!(cmd, SaveDetailsDialog { .. });
+                let headers = matches!(cmd, SaveDetailsDialog { headers: true, .. });
+                if let Some(path) = self.pick_profile_file(base.join(if details { "details.txt" } else { "selection.txt" }), true) {
+                    self.exec(ctx, SaveFileSelection { name: path.to_string_lossy().into(), details, ansi, headers });
                 }
             }
             LoadSelectionDialog => {
@@ -5162,42 +5571,7 @@ impl App {
                 self.select_by_filter(&spec, true, include_dirs);
             }
             SelectBySpecOnPanels { spec, flags } => {
-                let selected = !flags.contains('U');
-                let folders_only = flags.contains('D');
-                let include_folders = folders_only || self.cfg.num_plus_selects_dirs
-                    || flags.contains('S') && ctx.input(|input| input.modifiers.shift);
-                let targets = match flags.chars().find(|flag| matches!(flag, 'L' | 'R' | 'T' | 'B')) {
-                    Some('L') => vec![Side::Left],
-                    Some('R') => vec![Side::Right],
-                    Some('T') => vec![side.other()],
-                    Some('B') => vec![Side::Left, Side::Right],
-                    _ => vec![side],
-                };
-                let filter = match crate::search::EntryFilter::parse(&spec, &self.cfg.search_presets, &self.cfg.plugins) {
-                    Ok(filter) => filter,
-                    Err(error) => { self.error(error); return; }
-                };
-                if filter.reads_contents() && targets.len() > 1 {
-                    self.error("Content selection applies to one panel at a time.");
-                    return;
-                }
-                for target in targets {
-                    if filter.reads_contents() && (!folders_only || filter.requires_path()) {
-                        self.active = target;
-                        self.select_matching_entries(filter, selected, include_folders, folders_only);
-                        self.active = side;
-                        break;
-                    } else {
-                        let cancel = AtomicBool::new(false);
-                        for item in &mut self.tab_mut(target).entries {
-                            if (include_folders || !item.is_dir) && (!folders_only || item.is_dir)
-                                && filter.matches(item, None, &cancel, None).unwrap_or(false)
-                            {
-                                item.selected = selected;
-                            }
-                        }
-                    }
-                }
+                self.select_on_panels(ctx, &spec, &flags);
             }
             OpenNamedColumnSet { name, panels } => {
                 let Some(index) = self.cfg.column_sets.iter().position(|set| set.name == name) else {
@@ -5289,8 +5663,8 @@ impl App {
                 self.cfg.file_colors_enabled = match cmd { SetFileColors(enabled) => enabled, _ => !self.cfg.file_colors_enabled };
                 self.save_config();
             }
-            ToggleStackedPanels => {
-                self.cfg.stacked_panels = !self.cfg.stacked_panels;
+            ToggleStackedPanels | SetStackedPanels(_) => {
+                self.cfg.stacked_panels = if let SetStackedPanels(enabled) = cmd { enabled } else { !self.cfg.stacked_panels };
                 self.save_config();
             }
             SetPanelSplit(percent) => {
@@ -5352,6 +5726,50 @@ impl App {
         }
     }
 
+    pub(crate) fn select_on_panels(&mut self, ctx: &egui::Context, spec: &str, flags: &str) -> bool {
+        let selected = !flags.contains('U');
+        let folders_only = flags.contains('D');
+        let include_folders = folders_only || self.cfg.num_plus_selects_dirs
+            || flags.contains('S') && ctx.input(|input| input.modifiers.shift);
+        let side = self.active;
+        let targets = match flags.chars().find(|flag| matches!(flag, 'L' | 'R' | 'T' | 'B')) {
+            Some('L') => &[Side::Left][..],
+            Some('R') => &[Side::Right],
+            Some('T') => &[side.other()],
+            Some('B') => &[Side::Left, Side::Right],
+            _ => &[side],
+        };
+        let filter = match crate::search::EntryFilter::parse(spec, &self.cfg.search_presets, &self.cfg.plugins) {
+            Ok(filter) => filter,
+            Err(error) => { self.error(error); return false; }
+        };
+        let reads_contents = filter.reads_contents() && (!folders_only || filter.requires_path());
+        if reads_contents {
+            let [target] = targets else {
+                self.error("Content selection applies to one panel at a time.");
+                return false;
+            };
+            self.active = *target;
+            let accepted = self.select_matching_entries(filter, selected, include_folders, folders_only);
+            self.active = side;
+            return accepted;
+        }
+        self.selection_cancel.store(true, Ordering::Relaxed);
+        let cancel = AtomicBool::new(false);
+        let mut matched = false;
+        for &target in targets {
+            for item in &mut self.tab_mut(target).entries {
+                if !item.is_parent && (include_folders || !item.is_dir) && (!folders_only || item.is_dir)
+                    && filter.matches(item, None, &cancel, None).unwrap_or(false)
+                {
+                    item.selected = selected;
+                    matched = true;
+                }
+            }
+        }
+        !selected || matched
+    }
+
     pub(crate) fn select_by_filter(&mut self, spec: &str, select: bool, include_dirs: bool) -> bool {
         self.select_group_by_filter(spec, select, (!include_dirs).then_some(false))
     }
@@ -5384,7 +5802,7 @@ impl App {
             let mut changed = 0;
             let mut matched = false;
             for entry in &mut self.atab_mut().entries {
-                if (include_dirs || !entry.is_dir) && (!folders_only || entry.is_dir)
+                if !entry.is_parent && (include_dirs || !entry.is_dir) && (!folders_only || entry.is_dir)
                     && filter.matches(entry, None, &cancel, None).unwrap_or(false)
                 {
                     matched = true;
@@ -5404,6 +5822,7 @@ impl App {
         let loc = tab.loc.clone();
         let tab_id = tab.id;
         let loaded_at = tab.loaded_at;
+        let generation = tab.listing_generation;
         let candidates: Vec<_> = tab.entries.iter().filter(|e| !e.is_parent
             && (!folders_only || e.is_dir) && (!e.is_dir || include_dirs && filter.requires_path())).cloned().collect();
         self.selection_cancel = cancel.clone();
@@ -5423,7 +5842,7 @@ impl App {
                     Err(_) => failures += 1,
                 }
             }
-            let _ = tx.send(BgMsg::FilteredSelection { tab_id, loaded_at, request: cancel, rows, select, failures });
+            let _ = tx.send(BgMsg::FilteredSelection { tab_id, loaded_at, generation, request: cancel, rows, select, failures });
             ctx.request_repaint();
         });
         true
@@ -5602,7 +6021,7 @@ impl App {
                 };
                 let request = OpRequest { kind, sources, dest: Some(dest), mask };
                 if extra.enqueue {
-                    self.transfer_queue.tasks.push_back(request);
+                    self.transfer_queue.enqueue([request]);
                     self.transfer_queue.visible = true;
                     self.ctx_clone().request_repaint();
                 } else {
@@ -5968,7 +6387,7 @@ impl App {
         }
     }
 
-    fn compare_dirs(&mut self, hide_same: bool) {
+    fn compare_dirs(&mut self, hide_same: bool, mode: u8) {
         self.clear_directory_comparison();
         if hide_same && self.panels.iter().any(|panel| {
             let tab = panel.tab();
@@ -5979,9 +6398,10 @@ impl App {
             return;
         }
         // Remote and archive filenames may differ only in case.
-        let case_sensitive = hide_same && self.panels.iter().any(|panel| {
+        let case_sensitive = self.panels.iter().any(|panel| {
             let loc = &panel.tab().loc;
-            !matches!(loc, Location::Fs(_)) && !matches!(loc, Location::FsAlias { .. } if loc.drive_letter().is_some())
+            matches!(loc, Location::Remote { .. } | Location::Archive { .. } | Location::Wfx { .. })
+                || matches!(loc, Location::FsAlias { .. } if loc.drive_letter().is_none())
         });
         let name_key = |name: &str| if case_sensitive { name.to_owned() } else { name.to_lowercase() };
         let map = |tab: &Tab| {
@@ -6002,7 +6422,8 @@ impl App {
                         if hide_same && entry.modified.is_some() && modified.is_some() && date_order.is_eq() && entry.size == size {
                             hidden.insert(entry.name.clone());
                         }
-                        date_order.is_gt()
+                        if hide_same { date_order.is_gt() }
+                        else { directory_entry_differs(entry, (modified, size), mode) }
                     }
                 };
                 counts[side.index()] += usize::from(entry.selected);
@@ -6011,7 +6432,31 @@ impl App {
                 tab.set_comparison(Some(hidden));
             }
         }
-        self.toast(format!("Compare: {} newer/unique file(s) left, {} right", counts[0], counts[1]));
+        self.toast(format!("Compare: {} file(s) left, {} right", counts[0], counts[1]));
+    }
+
+    fn compare_directory_trees(&mut self, mode: u8) {
+        let sides = [Side::Left, Side::Right];
+        let [Some(left), Some(right)] = sides.map(|side| {
+            let tab = self.tab(side);
+            (tab.loading.is_none() && !tab.branch).then(|| tab.loc.fs_path().map(Path::to_path_buf)).flatten()
+        }) else {
+            self.error("Open two file system directories for recursive comparison.");
+            return;
+        };
+        let tabs = sides.map(|side| (self.tab(side).id, self.tab(side).listing_generation));
+        self.selection_cancel.store(true, Ordering::Relaxed);
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.selection_cancel = cancel.clone();
+        self.selection_result = None;
+        let tx = self.bg_tx.clone();
+        let ctx = self.ctx_clone();
+        let opts = self.list_opts();
+        std::thread::spawn(move || {
+            let roots = compare_tree_roots([&left, &right], opts, mode, &cancel);
+            let _ = tx.send(BgMsg::DirectoryComparison { tabs, request: cancel, roots });
+            ctx.request_repaint();
+        });
     }
 
     fn compare_content(&mut self) {
@@ -6063,6 +6508,53 @@ impl App {
         }
     }
 
+    pub(crate) fn edit_with_options(&mut self, names: &str, switches: &crate::buttonbar::EditSwitches, opened: SystemTime) {
+        let side = self.active;
+        let Some(dir) = self.atab().loc.fs_path().map(Path::to_path_buf) else {
+            self.error("Edit parameters require a file system directory.");
+            return;
+        };
+        let names = match crate::dialogs::planned_names(self, side, names, opened) {
+            Ok(names) => names,
+            Err(error) => { self.error(error); return; }
+        };
+        if switches.create && names.iter().any(|name| !vfs::valid_file_name(name)) {
+            self.error("Enter file names within the active folder.");
+            return;
+        }
+        let paths: Vec<_> = names.iter().map(|name| vfs::resolve_input_path(&dir, name)).collect();
+        if switches.create {
+            for path in &paths {
+                if let Err(error) = std::fs::File::create_new(path)
+                    && !(error.kind() == std::io::ErrorKind::AlreadyExists && path.is_file())
+                {
+                    self.refresh(side);
+                    self.error(format!("{}: {error}", path.display()));
+                    return;
+                }
+            }
+            self.refresh(side);
+        }
+        if let [path] = paths.as_slice() {
+            if !path.is_file() {
+                self.error(format!("File not found: {}", path.display()));
+                return;
+            }
+            match switches.launch.unwrap_or(1) {
+                0 => {}
+                1 => self.launch_file_program(path, false),
+                mode => {
+                    let verb = switches.verb.as_deref().filter(|verb| !verb.is_empty()).unwrap_or("open");
+                    let operated = mode == 2 && verb.eq_ignore_ascii_case("open")
+                        && self.open_associated(&path.file_name().unwrap_or_default().to_string_lossy(), path);
+                    if !operated && let Err(error) = win::shell_execute(verb, &path.to_string_lossy(), "", path.parent()) {
+                        self.error(error);
+                    }
+                }
+            }
+        }
+    }
+
     fn view_selected(&mut self, builtin_only: bool) {
         let tab = self.atab();
         let files: Vec<_> = tab.entries.iter().enumerate().filter(|(_, entry)| entry.selected && !entry.is_dir && !entry.is_parent)
@@ -6107,6 +6599,42 @@ impl App {
         if tab.cursor_entry().is_none_or(|entry| entry.is_dir) { return; }
         if let Some(source) = self.source_at(side, tab.cursor) {
             self.view_external_source(source);
+        }
+    }
+
+    fn view_with_options(&mut self, ctx: &egui::Context, mode: Cmd, options: &str, path: &str) {
+        let mut display = self.cfg.lister;
+        let mut code_page = self.cfg.lister_code_page;
+        let fullscreen = match display.apply_arguments(options, &mut code_page) {
+            Ok(fullscreen) => fullscreen,
+            Err(error) => { self.error(error); return; }
+        };
+        let builtin = matches!(mode, Cmd::ViewInternal(_)) || options.bytes().any(|byte| byte.eq_ignore_ascii_case(&b'N'));
+        if builtin { display.show_images = false; }
+        let previous_count = self.viewers.len();
+        if path.is_empty() {
+            if matches!(mode, Cmd::ViewInternal(true) | Cmd::ViewLister(true)) {
+                self.view_selected(builtin);
+            } else {
+                let tab = self.atab();
+                if tab.loc.fs_path().is_none() {
+                    self.error("Lister parameters require a file system path or a selected file list.");
+                    return;
+                }
+                self.view_current(builtin);
+            }
+        } else {
+            let base = self.atab().loc.host_dir().unwrap_or_else(|| PathBuf::from("."));
+            let path = vfs::resolve_input_path(&base, path);
+            if mode == Cmd::ViewExternal {
+                self.launch_file_program(&path, true);
+                return;
+            }
+            self.open_viewer_with_mode(path, builtin);
+        }
+        if self.viewers.len() > previous_count && let Some(viewer) = self.viewers.last_mut() {
+            viewer.set_preferences(display, code_page);
+            if fullscreen { ctx.send_viewport_cmd_to(viewer.viewport_id(), egui::ViewportCommand::Fullscreen(true)); }
         }
     }
 
@@ -6685,8 +7213,7 @@ impl App {
         })
     }
 
-    fn open_drive_menu(&mut self, side: Side) {
-        self.focus = MainFocus::Panel;
+    fn drive_menu_items(&self, side: Side) -> Vec<PopupItem> {
         let mut items: Vec<PopupItem> = self
             .drives
             .iter()
@@ -6700,6 +7227,25 @@ impl App {
                 Cmd::GotoRemoteDrive(side, drive.conn.id),
             )
         }));
+        items
+    }
+
+    fn drive_by_index(&self, side: Side, index: i32) -> Option<Cmd> {
+        let all_items = index.unsigned_abs() > 100;
+        if matches!(index, -100 | -1 | 0 | 100) { return None; }
+        let offset = index.unsigned_abs() as usize - if all_items { 101 } else { 1 };
+        let len = if all_items { 1 + self.drives.len() + self.remote_drives.len() } else { self.drives.len() };
+        let position = if index < 0 { len.checked_sub(offset + 1)? } else { offset };
+        if all_items {
+            self.drive_menu_items(side).into_iter().nth(position)?.cmd
+        } else {
+            self.drives.get(position).map(|drive| Cmd::GotoDrive(side, drive.letter))
+        }
+    }
+
+    fn open_drive_menu(&mut self, side: Side) {
+        self.focus = MainFocus::Panel;
+        let items = self.drive_menu_items(side);
         let loc = &self.tab(side).loc;
         let current = if let Some((conn, _)) = loc.remote() {
             Some(Cmd::GotoRemoteDrive(side, conn.id))

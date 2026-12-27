@@ -83,6 +83,10 @@ pub(crate) struct WindowState {
 }
 
 impl SeparateWindow {
+    pub(crate) fn reload(&self) {
+        self.view.lock().unwrap().reset();
+    }
+
     pub(crate) fn show(&self, ctx: &egui::Context, name: &str, preview: Option<&mut QuickPreview>,
         plugins: &[crate::plugins::Plugin], config: &Path) -> bool {
         let id = egui::ViewportId::from_hash_of("separate-quick-view");

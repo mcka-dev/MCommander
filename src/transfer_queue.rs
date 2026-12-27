@@ -46,7 +46,8 @@ impl Control {
 
 #[derive(Default)]
 pub(crate) struct Queue {
-    pub tasks: VecDeque<OpRequest>,
+    tasks: VecDeque<(u64, OpRequest)>,
+    pub(crate) last_ticket: u64,
     pub active: Option<u64>,
     pub control: Arc<Control>,
     pub visible: bool,
@@ -56,7 +57,18 @@ pub(crate) struct Queue {
 }
 
 impl Queue {
-    pub fn next(&mut self) -> Option<OpRequest> {
+    pub(crate) fn enqueue(&mut self, requests: impl IntoIterator<Item = OpRequest>) {
+        for request in requests {
+            self.last_ticket += 1;
+            self.tasks.push_back((self.last_ticket, request));
+        }
+    }
+
+    pub(crate) fn tickets_after(&self, marker: u64) -> Vec<u64> {
+        self.tasks.iter().map(|(ticket, _)| *ticket).filter(|&ticket| ticket > marker).collect()
+    }
+
+    pub fn next(&mut self) -> Option<(u64, OpRequest)> {
         if self.paused || self.active.is_some() {
             return None;
         }
@@ -80,6 +92,7 @@ impl Queue {
         let mut open = true;
         let mut add = None;
         let mut abort = false;
+        let mut removed = None;
         egui::Window::new("Background transfer manager").open(&mut open).default_width(510.0).show(ctx, |ui| {
             if let Some(job) = active {
                 let progress = job.progress();
@@ -89,7 +102,7 @@ impl Queue {
                 ui.add(egui::ProgressBar::new(fraction(progress.bytes_done, progress.bytes_total)));
             }
             egui::ScrollArea::vertical().max_height(240.0).show(ui, |ui| {
-                for (i, request) in queue.tasks.iter().enumerate() {
+                for (i, (_, request)) in queue.tasks.iter().enumerate() {
                     if ui.selectable_label(i == queue.selected, description(request)).clicked() {
                         queue.selected = i;
                     }
@@ -121,7 +134,7 @@ impl Queue {
                     queue.selected += 1;
                 }
                 if ui.add_enabled(exists, egui::Button::new("Remove")).clicked() {
-                    queue.tasks.remove(selected);
+                    removed = queue.tasks.remove(selected).map(|(ticket, _)| ticket);
                     queue.selected = selected.min(queue.tasks.len().saturating_sub(1));
                 }
                 abort = ui.add_enabled(active.is_some(), egui::Button::new("Cancel active")).clicked();
@@ -129,6 +142,7 @@ impl Queue {
         });
         queue.visible = open;
         if abort && let Some(job) = active { job.cancel(); }
+        if let Some(ticket) = removed { app.update_button_chain_ticket(ticket, None); }
         if let Some(cmd) = add {
             app.pending.push(cmd);
         }
@@ -157,19 +171,21 @@ mod tests {
     fn queue_starts_one_job_at_a_time_and_keeps_captured_targets() {
         let request = |path: &str| OpRequest { kind: OpKind::Copy, sources: vec![], dest: Some(Dest::Dir(path.into())), mask: "*.*".into() };
         let mut queue = Queue::default();
-        queue.tasks.extend([request(r"C:\a"), request(r"D:\b"), request(r"E:\c")]);
+        queue.enqueue([request(r"C:\a"), request(r"D:\b"), request(r"E:\c")]);
         queue.paused = true;
         assert!(queue.next().is_none());
         queue.tasks.swap(0, 1);
         queue.tasks.remove(2);
         queue.paused = false;
-        assert_eq!(queue.next().unwrap().dest, request(r"D:\b").dest);
+        let (ticket, next) = queue.next().unwrap();
+        assert_eq!(ticket, 2);
+        assert_eq!(next.dest, request(r"D:\b").dest);
         queue.active = Some(12);
         assert!(queue.next().is_none());
         queue.finished(13);
         assert!(queue.next().is_none());
         queue.finished(12);
-        assert_eq!(queue.next().unwrap().dest, request(r"C:\a").dest);
+        assert_eq!(queue.next().unwrap().1.dest, request(r"C:\a").dest);
         assert!(queue.next().is_none());
     }
 

@@ -39,13 +39,15 @@ pub(crate) struct CommandChain {
     dropped: Vec<PathBuf>,
     alias: Option<String>,
     wait: Option<ChainWait>,
+    following: Option<Box<CommandChain>>,
 }
 
 enum ChainWait {
     Timer { until: Instant, side: Side, tab: u64 },
-    Listing { side: Side, tab: u64, generation: u64 },
+    Listing { side: Side, active: Side, tab: u64, generation: u64 },
     Connection { side: Side },
     Selection { token: Arc<AtomicBool>, side: Side, tab: u64, loaded_at: Instant, generation: u64 },
+    Jobs { pending: Vec<u64>, tickets: Vec<u64>, side: Side, tabs: [(u64, crate::vfs::Location); 2], failed: bool },
 }
 
 impl App {
@@ -155,14 +157,14 @@ impl App {
     }
 
     pub(crate) fn run_button_with_alias(&mut self, ctx: &egui::Context, b: BarButton, dropped: Vec<PathBuf>, alias: Option<&str>) {
-        self.dispatch_button(ctx, b, dropped, alias, false);
+        self.dispatch_button(ctx, b, dropped, alias, false, None);
     }
 
     pub(crate) fn run_button_as_admin(&mut self, ctx: &egui::Context, button: BarButton) {
-        self.dispatch_button(ctx, button, Vec::new(), None, true);
+        self.dispatch_button(ctx, button, Vec::new(), None, true, None);
     }
 
-    fn dispatch_button(&mut self, ctx: &egui::Context, b: BarButton, dropped: Vec<PathBuf>, alias: Option<&str>, force_admin: bool) {
+    fn dispatch_button(&mut self, ctx: &egui::Context, b: BarButton, dropped: Vec<PathBuf>, alias: Option<&str>, force_admin: bool, following: Option<Box<CommandChain>>) {
         let action = b.action();
         if force_admin && !matches!(action, Action::Program { .. }) {
             return;
@@ -171,7 +173,7 @@ impl App {
             Action::Nothing => {}
             Action::SubBar(path) => self.open_sub_bar(&path),
             Action::Internal(steps) => {
-                let unknown: Vec<&str> = steps.iter().filter_map(|s| if let Step::Unknown(n) = s { Some(n.as_str()) } else { None }).collect();
+                let unknown: Vec<&str> = steps.iter().filter_map(Step::error_label).collect();
                 if !unknown.is_empty() {
                     self.error(format!("{} is not available in MCommander (yet).", unknown.join(", ")));
                     return;
@@ -179,7 +181,8 @@ impl App {
                 let has_cd = steps.iter().any(|step| matches!(step, Step::Cd(_)));
                 self.advance_button_chain(ctx, CommandChain { steps: steps.into(), params: b.params,
                     other_path: if has_cd { crate::vfs::expand_env(b.path.trim()) } else { String::new() },
-                    dropped, alias: alias.map(str::to_owned), wait: None });
+                    dropped, alias: alias.map(str::to_owned), wait: None, following });
+                return;
             }
             Action::Program { mut program, mut args, admin } => {
                 let show = match b.iconic {
@@ -218,10 +221,18 @@ impl App {
                 }
             }
         }
+        if let Some(following) = following {
+            self.advance_button_chain(ctx, *following);
+        }
     }
 
     fn advance_button_chain(&mut self, ctx: &egui::Context, mut chain: CommandChain) {
-        if self.dialog.is_some() { return; }
+        if self.dialog.is_some() {
+            if chain.wait.is_some() {
+                self.button_chains.push(chain);
+            }
+            return;
+        }
         if let Some(wait) = &chain.wait {
             let pending = match *wait {
                 ChainWait::Timer { until, side, tab } => {
@@ -229,9 +240,9 @@ impl App {
                     ctx.request_repaint_after(until.saturating_duration_since(Instant::now()));
                     Instant::now() < until
                 }
-                ChainWait::Listing { side, tab, generation } => {
+                ChainWait::Listing { side, active, tab, generation } => {
                     let current = self.tab(side);
-                    if self.active != side || current.id != tab || current.listing_generation != generation || current.error.is_some() {
+                    if self.active != active || current.id != tab || current.listing_generation != generation || current.error.is_some() {
                         return;
                     }
                     current.loading.is_some()
@@ -250,6 +261,20 @@ impl App {
                     }
                     self.selection_result.is_none()
                 }
+                ChainWait::Jobs { ref pending, ref tickets, side, ref tabs, failed } => {
+                    if failed {
+                        self.toast("Command sequence stopped because a file operation did not complete.");
+                        return;
+                    }
+                    if self.active != side || [Side::Left, Side::Right].into_iter().zip(tabs).any(|(side, (id, loc))| {
+                        let tab = self.tab(side);
+                        tab.id != *id || tab.loc != *loc || tab.loading.as_ref().is_some_and(|target| target != loc)
+                    }) {
+                        return;
+                    }
+                    !pending.is_empty() || !tickets.is_empty()
+                        || [Side::Left, Side::Right].iter().any(|&side| self.tab(side).loading.is_some())
+                }
             };
             if pending {
                 self.button_chains.push(chain);
@@ -262,9 +287,14 @@ impl App {
             let generation = self.tab(side).listing_generation;
             let tab_id = self.tab(side).id;
             let connecting = self.connecting;
+            let last_job = self.jobs.last().map_or(0, |job| job.id);
+            let queued = self.transfer_queue.last_ticket;
             let selection = Arc::clone(&self.selection_cancel);
+            let requires_job = matches!(&step,
+                Step::Cmd(Cmd::FolderOptions { switches, .. }) if switches.go
+            ) || matches!(&step, Step::Cmd(Cmd::TransferOptions { switches, .. }) if switches.go);
             match step {
-                Step::Wait(ms) if !chain.steps.is_empty() || !chain.other_path.is_empty() => {
+                Step::Wait(ms) if chain.has_continuation() => {
                     let delay = Duration::from_millis(ms);
                     chain.wait = Some(ChainWait::Timer { until: Instant::now() + delay, side, tab: tab_id });
                     ctx.request_repaint_after(delay);
@@ -274,7 +304,15 @@ impl App {
                 Step::Wait(_) => {}
                 Step::Cmd(Cmd::UserCommand { name, params }) => {
                     let params = if params.is_empty() { &chain.params } else { &params };
-                    self.run_user_command_with_alias(ctx, &name, params, chain.dropped.clone(), chain.alias.as_deref());
+                    let button = match self.load_user_command(&name, params) {
+                        Ok(button) => button,
+                        Err(error) => { self.error(error); return; }
+                    };
+                    let dropped = chain.dropped.clone();
+                    let alias = chain.alias.clone();
+                    let following = chain.has_continuation().then(|| Box::new(chain));
+                    self.dispatch_button(ctx, button, dropped, alias.as_deref(), false, following);
+                    return;
                 }
                 Step::Cmd(Cmd::ZipFromList(spec)) => {
                     let parameters = [spec.trim(), chain.params.trim()].join(" ");
@@ -289,6 +327,9 @@ impl App {
                         return;
                     }
                 }
+                Step::Cmd(Cmd::SelectBySpecOnPanels { spec, flags }) => {
+                    if !self.select_on_panels(ctx, &spec, &flags) { return; }
+                }
                 Step::Cmd(cmd) => self.exec(ctx, cmd),
                 Step::Cd(path) => {
                     if !self.goto_typed_path(self.active, &path) { return; }
@@ -296,10 +337,21 @@ impl App {
                 Step::Unknown(_) => return,
             }
             if self.dialog.is_some() { return; }
-            if chain.steps.is_empty() && chain.other_path.is_empty() { continue; }
+            if !chain.has_continuation() { continue; }
             let active = self.active;
             let tab = self.tab(active);
-            if !Arc::ptr_eq(&selection, &self.selection_cancel) && self.selection_result.is_none() {
+            let jobs: Vec<_> = self.jobs.iter().filter(|job| job.id > last_job).map(|job| job.id).collect();
+            let tickets = self.transfer_queue.tickets_after(queued);
+            if requires_job && jobs.is_empty() && tickets.is_empty() { return; }
+            if !jobs.is_empty() || !tickets.is_empty() {
+                chain.wait = Some(ChainWait::Jobs {
+                    pending: jobs, tickets, side: active, failed: false,
+                    tabs: [Side::Left, Side::Right].map(|side| {
+                        let tab = self.tab(side);
+                        (tab.id, tab.loc.clone())
+                    }),
+                });
+            } else if !Arc::ptr_eq(&selection, &self.selection_cancel) && self.selection_result.is_none() {
                 chain.wait = Some(ChainWait::Selection {
                     token: self.selection_cancel.clone(), side: active, tab: tab.id,
                     loaded_at: tab.loaded_at, generation: tab.listing_generation,
@@ -307,7 +359,7 @@ impl App {
             } else if self.connecting.is_some() && self.connecting != connecting {
                 chain.wait = Some(ChainWait::Connection { side: active });
             } else if tab.loading.is_some() && (tab.id != tab_id || tab.listing_generation != generation) {
-                chain.wait = Some(ChainWait::Listing { side: active, tab: tab.id, generation: tab.listing_generation });
+                chain.wait = Some(ChainWait::Listing { side: active, active, tab: tab.id, generation: tab.listing_generation });
             }
             if chain.wait.is_some() {
                 self.button_chains.push(chain);
@@ -316,14 +368,50 @@ impl App {
         }
         if !chain.other_path.is_empty() {
             let side = self.active;
-            self.goto_typed_path(side.other(), &chain.other_path);
+            let accepted = self.goto_typed_path(side.other(), &chain.other_path);
             self.active = side;
+            if !accepted { return; }
+            let other = self.tab(side.other());
+            if other.loading.is_some() && chain.following.is_some() {
+                chain.other_path.clear();
+                chain.wait = Some(ChainWait::Listing {
+                    side: side.other(), active: side, tab: other.id, generation: other.listing_generation,
+                });
+                self.button_chains.push(chain);
+                return;
+            }
+        }
+        if let Some(following) = chain.following {
+            self.advance_button_chain(ctx, *following);
         }
     }
 
     pub(crate) fn poll_button_chains(&mut self, ctx: &egui::Context) {
         for chain in std::mem::take(&mut self.button_chains) {
             self.advance_button_chain(ctx, chain);
+        }
+    }
+
+    pub(crate) fn finish_button_chain_job(&mut self, id: u64, completed: bool) {
+        for chain in &mut self.button_chains {
+            if let Some(ChainWait::Jobs { pending, failed, .. }) = &mut chain.wait
+                && let Some(index) = pending.iter().position(|&job| job == id)
+            {
+                pending.swap_remove(index);
+                *failed |= !completed;
+            }
+        }
+    }
+
+    pub(crate) fn update_button_chain_ticket(&mut self, ticket: u64, job: Option<u64>) {
+        for chain in &mut self.button_chains {
+            if let Some(ChainWait::Jobs { pending, tickets, failed, .. }) = &mut chain.wait
+                && let Some(index) = tickets.iter().position(|&id| id == ticket)
+            {
+                tickets.swap_remove(index);
+                if let Some(job) = job { pending.push(job); }
+                else { *failed = true; }
+            }
         }
     }
 
@@ -533,6 +621,41 @@ impl App {
         self.bar_anchor = Some(at);
         self.open_popup_at(self.bar_menu_items(kind, index, paste), at);
     }
+}
+
+impl CommandChain {
+    fn has_continuation(&self) -> bool {
+        !self.steps.is_empty() || !self.other_path.is_empty() || self.following.is_some()
+    }
+}
+
+pub(crate) fn command_picker(
+    ui: &mut Ui, pal: &crate::theme::Palette, salt: &'static str, filter: &mut String, focus: &mut u8, height: f32,
+) -> Option<&'static str> {
+    let id = ui.make_persistent_id(salt);
+    if *focus > 0 && !ui.is_sizing_pass() {
+        *focus -= 1;
+        ui.memory_mut(|memory| memory.request_focus(id));
+    }
+    let search = crate::text_edit::field(filter, ui.available_width()).id(id).hint_text("Find by command name or description");
+    let response = ui.add(search);
+    let query = filter.to_ascii_lowercase();
+    let mut matches = crate::commands::tc_commands().iter().filter(|entry| query.is_empty()
+        || entry.name.to_ascii_lowercase().contains(&query) || entry.help.to_ascii_lowercase().contains(&query));
+    let first = matches.next();
+    let mut picked = if response.lost_focus() && crate::dialogs::default_enter(ui) { first.map(|entry| entry.name) } else { None };
+    crate::dialogs::scroll_panel(ui, pal, salt, height, |ui| {
+        egui::Grid::new(id.with("commands")).num_columns(2).spacing([16.0, 2.0]).striped(true).show(ui, |ui| {
+            for entry in first.into_iter().chain(matches) {
+                if ui.selectable_label(false, entry.name).clicked() {
+                    picked = Some(entry.name);
+                }
+                ui.label(RichText::new(entry.help).weak());
+                ui.end_row();
+            }
+        });
+    });
+    picked
 }
 
 fn quote(s: &str) -> String {
@@ -865,34 +988,7 @@ fn button_fields(app: &mut App, ui: &mut Ui, ed: &mut BarEditor, s: usize) {
     });
     if let Some(filter) = ed.choose.as_mut() {
         ui.add_space(4.0);
-        let id = egui::Id::unique("bar-cmd-filter");
-        if ed.focus_choose > 0 {
-            ed.focus_choose -= 1;
-            ui.memory_mut(|m| m.request_focus(id));
-        }
-        let entered = ui
-            .horizontal(|ui| {
-                ui.label("Find command:");
-                let r = ui.add(crate::text_edit::field(filter, 300.0).id(id).hint_text("Name or description; Enter takes the first"));
-                r.lost_focus() && crate::dialogs::default_enter(ui)
-            })
-            .inner;
-        let f = filter.to_lowercase();
-        let matches: Vec<&crate::commands::TcCommand> =
-            crate::commands::tc_commands().iter().filter(|c| f.is_empty() || c.name.to_lowercase().contains(&f) || c.help.to_lowercase().contains(&f)).collect();
-        let mut picked = if entered { matches.first().map(|c| c.name) } else { None };
-        crate::dialogs::scroll_panel(ui, &pal, "bar-cmds", 180.0, |ui| {
-            egui::Grid::new("bar-cmd-grid").num_columns(2).spacing([16.0, 2.0]).show(ui, |ui| {
-                for c in &matches {
-                    if ui.selectable_label(false, c.name).clicked() {
-                        picked = Some(c.name);
-                    }
-                    ui.label(RichText::new(c.help).weak());
-                    ui.end_row();
-                }
-            });
-        });
-        if let Some(name) = picked {
+        if let Some(name) = command_picker(ui, &pal, "bar-command-picker", filter, &mut ed.focus_choose, 180.0) {
             let b = &mut ed.bar.buttons[s];
             b.cmd = name.to_string();
             // Use MCommander's picture for the new command.

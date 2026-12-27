@@ -98,8 +98,9 @@ impl Preferences {
         while let Some(token) = tail.chars().next() {
             tail = &tail[token.len_utf8()..];
             match token {
-                'A' => *code_page = Some(unsafe { windows::Win32::Globalization::GetACP() }),
-                'S' => *code_page = Some(unsafe { windows::Win32::Globalization::GetOEMCP() }),
+                'A' => { self.font = TextFont::Ansi; *code_page = self.font.code_page(); }
+                'S' => { self.font = TextFont::Oem; *code_page = self.font.code_page(); }
+                'V' => self.font = TextFont::Variable,
                 'F' => fullscreen = true,
                 'N' => { self.startup = None; self.show_images = false; }
                 'T' => {
@@ -108,8 +109,9 @@ impl Preferences {
                         Some(b'2') => Mode::Binary,
                         Some(b'3') => Mode::Hex,
                         Some(b'4') => Mode::Image,
+                        Some(b'6') => { *code_page = Some(1200); Mode::Text }
                         Some(b'7') => { *code_page = Some(65001); Mode::Text }
-                        _ => return Err("Supported Lister modes are T1, T2, T3, T4 and T7.".into()),
+                        _ => return Err("Supported Lister modes are T1, T2, T3, T4, T6 and T7.".into()),
                     });
                     tail = &tail[1..];
                 }
@@ -741,6 +743,12 @@ impl ViewerWindow {
     #[cfg(test)]
     pub(crate) fn active_plugin(&self) -> Option<usize> {
         self.state.lock().unwrap().wlx.active()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn display_state(&self) -> (PathBuf, Mode, TextFont, Option<u32>) {
+        let viewer = self.state.lock().unwrap();
+        (viewer.path.clone(), viewer.mode, viewer.preferences.font, viewer.code_page)
     }
 
     pub fn take_open_error(&self) -> Option<(PathBuf, io::Error)> {

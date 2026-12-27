@@ -164,6 +164,8 @@ pub struct Job {
     pub id: u64,
     pub background: bool,
     pub log_categories: u16,
+    pub(crate) quiet_error: bool,
+    chain_sources: Option<usize>,
     control: Option<Arc<crate::transfer_queue::Control>>,
     shared: Arc<Shared>,
 }
@@ -178,6 +180,11 @@ impl Job {
         control: Option<Arc<crate::transfer_queue::Control>>, copy_policy: CopyPolicy,
     ) -> Job {
         let log_categories = crate::operation_log::categories(&request);
+        let chain_sources = matches!(&request.kind,
+            OpKind::Copy | OpKind::CopyWithPermissions { .. } | OpKind::Paste | OpKind::CopyReplace
+                | OpKind::Move | OpKind::VerifiedTransfer { .. } | OpKind::FilteredTransfer { .. }
+                | OpKind::Delete { .. }
+        ).then_some(request.sources.len());
         let title = match &request.kind {
             OpKind::CreateDir(_) | OpKind::CreateDirs(_) => "Creating folder",
             OpKind::Rename(..) => "Renaming",
@@ -243,7 +250,12 @@ impl Job {
             .name(format!("job-{id}"))
             .spawn(move || worker.run(req))
             .expect("spawn job thread");
-        Job { id, background: control.is_some(), log_categories, control, shared }
+        Job { id, background: control.is_some(), log_categories, quiet_error: false, chain_sources, control, shared }
+    }
+
+    pub(crate) fn completed_chain_step(&self, progress: &Progress) -> bool {
+        !progress.cancelled && progress.errors.is_empty()
+            && self.chain_sources.is_none_or(|count| count > 0 && progress.done_sources.len() >= count)
     }
 
     pub fn progress(&self) -> Progress {

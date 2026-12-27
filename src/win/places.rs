@@ -32,6 +32,8 @@ pub const PROFILE: Place = Place::Folder(FOLDERID_Profile);
 pub const DESKTOP: Place = Place::Folder(FOLDERID_Desktop);
 pub const THIS_PC: Place = Place::Shell("::{20D04FE0-3AEA-1069-A2D8-08002B30309D}");
 pub const CONTROL_PANEL: Place = Place::Shell("::{26EE0668-A00A-44D7-9371-BEB064C98683}");
+pub const FONTS: Place = Place::Shell("shell:Fonts");
+pub const PRINTERS: Place = Place::Shell("shell:PrintersFolder");
 
 const GALLERY: &str = "::{E88865EA-0E1C-4E20-9AA6-EDCD0212C87C}";
 pub const LINUX: &str = "::{B2B4A4D1-2754-4140-A2EB-9A76D9D7CDC6}";

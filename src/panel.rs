@@ -327,6 +327,8 @@ pub struct Tab {
     pub(crate) comments: Option<crate::comments::View>,
     pub(crate) mode: crate::view_modes::TabMode,
     pub filter: FileFilter,
+    pub(crate) last_custom_filter: Option<FileFilter>,
+    pub(crate) stored_filter: Option<FileFilter>,
     /// Quick search filter (Ctrl+S): only matching names are shown.
     pub search_text: String,
     pub only_selected: bool,
@@ -335,6 +337,7 @@ pub struct Tab {
     search_hidden: Vec<(usize, FileEntry)>,
     comparison_hidden: Option<HashSet<String>>,
     pub branch: bool,
+    pub(crate) branch_selection: Option<Arc<Vec<FileEntry>>>,
     pub branch_incomplete: bool,
     pub listing_cancel: Option<Arc<std::sync::atomic::AtomicBool>>,
     pub(crate) ignored: Arc<crate::ignore_list::IgnoreList>,
@@ -380,12 +383,15 @@ impl Tab {
             comments: None,
             mode: Default::default(),
             filter: FileFilter::All,
+            last_custom_filter: None,
+            stored_filter: None,
             search_text: String::new(),
             only_selected: false,
             search_match: QuickMatch::default(),
             search_hidden: Vec::new(),
             comparison_hidden: None,
             branch: false,
+            branch_selection: None,
             branch_incomplete: false,
             listing_cancel: None,
             ignored: Arc::default(),
@@ -419,10 +425,13 @@ impl Tab {
         copy.cursor = self.cursor;
         copy.top = self.top;
         copy.filter = self.filter.clone();
+        copy.last_custom_filter.clone_from(&self.last_custom_filter);
+        copy.stored_filter.clone_from(&self.stored_filter);
         copy.search_text = self.search_text.clone();
         copy.search_match = self.search_match;
         copy.partition_search();
         copy.branch = self.branch;
+        copy.branch_selection.clone_from(&self.branch_selection);
         copy.branch_incomplete = self.branch_incomplete;
         copy.ignored = self.ignored.clone();
         copy.zip = self.zip.clone();
@@ -632,6 +641,7 @@ impl Tab {
             Ok((entries, zip)) => {
                 if loc != self.loc {
                     self.branch = false;
+                    self.branch_selection = None;
                     self.branch_incomplete = false;
                     self.only_selected = false;
                 }
@@ -677,6 +687,7 @@ impl Tab {
     pub fn cancel_listing(&mut self) -> bool {
         let Some(cancel) = self.listing_cancel.take() else { return false; };
         cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+        self.listing_generation = self.listing_generation.wrapping_add(1);
         self.loading = None;
         true
     }

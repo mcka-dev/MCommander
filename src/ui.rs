@@ -476,12 +476,14 @@ fn draw_half(app: &mut App, ui: &mut Ui, rect: Rect, side: Side) {
     info_line(app, ui, Rect::from_min_size(pos2(rect.left(), y), vec2(rect.width(), INFO_H)), side);
     y += INFO_H;
     let status_h = if app.cfg.show_status { STATUS_H } else { 0.0 };
-    if app.cfg.folder_tabs.show_single || app.panels[side.index()].tabs.len() > 1 || app.tab(side).locked_name.is_some() {
+    if app.cfg.show_folder_tabs && (app.cfg.folder_tabs.show_single || app.panels[side.index()].tabs.len() > 1 || app.tab(side).locked_name.is_some()) {
         let rows = ((rect.bottom() - y - HEADER_H - status_h - 48.0) / TABS_H).floor() as usize;
         y += tab_bar(app, ui, Rect::from_min_size(pos2(rect.left(), y), vec2(rect.width(), TABS_H)), side, rows.max(1));
     }
-    path_header(app, ui, Rect::from_min_size(pos2(rect.left() + 2.0, y), vec2(rect.width() - 4.0, HEADER_H)), side);
-    y += HEADER_H + 1.0;
+    if app.cfg.show_path || app.path_edit.as_ref().is_some_and(|edit| edit.side == side) {
+        path_header(app, ui, Rect::from_min_size(pos2(rect.left() + 2.0, y), vec2(rect.width() - 4.0, HEADER_H)), side);
+        y += HEADER_H + 1.0;
+    }
     let mut body = Rect::from_min_max(pos2(rect.left() + 2.0, y), pos2(rect.right() - 2.0, rect.bottom() - status_h - 2.0));
     if app.cfg.separate_tree == 2 {
         // Two separate trees: each panel's tree left of its file list.
@@ -629,43 +631,46 @@ fn info_line(app: &mut App, ui: &mut Ui, rect: Rect, side: Side) {
     let loc = app.tab(side).loc.clone();
     let letter = loc.drive_letter();
     // Drive combo.
-    let combo = Rect::from_min_size(pos2(rect.left() + 2.0, rect.top() + 2.0), vec2(52.0, rect.height() - 4.0));
-    let resp = ui.interact(combo, egui::Id::unique(("drivecombo", side.index())), Sense::click());
-    ui.painter().rect(combo, 2.0, if resp.hovered() { pal.hover } else { pal.input_bg }, Stroke::new(1.0, pal.border), StrokeKind::Inside);
-    if let Some(l) = letter {
-        let icon_r = Rect::from_min_size(pos2(combo.left() + 3.0, combo.center().y - 8.0), vec2(16.0, 16.0));
-        if let Some(tex) = app.icons.for_drive(l) {
-            ui.painter().image(tex, icon_r, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
-        }
-        ui.painter().text(pos2(icon_r.right() + 4.0, combo.center().y), Align2::LEFT_CENTER, l.to_ascii_lowercase(), font(app), pal.text);
-        app.request_drive_info(l);
-    }
-    dropdown_chevron(ui, pos2(combo.right() - 9.0, combo.center().y), pal.text_dim);
-    if resp.clicked() {
-        app.pending.push(Cmd::DriveMenu(side));
-    }
-    if let Some(letter) = letter {
-        app.pending.extend(drive_context_menu(ui, &resp, side, letter));
-    }
-    if drop_hover(app, ui, combo) && writable_drop_location(&loc) {
-        app.drop_target = Some(DropTarget::Folder(loc.clone()));
-    }
-    // Volume label and free space.
+    let combo = Rect::from_min_size(pos2(rect.left() + 2.0, rect.top() + 2.0),
+        vec2(if app.cfg.show_drive_combo { 52.0 } else { 0.0 }, rect.height() - 4.0));
+    if let Some(letter) = letter { app.request_drive_info(letter); }
     let network = loc.is_windows_network();
-    if matches!(loc, Location::Shell { .. }) {
-        let icon_r = Rect::from_min_size(pos2(combo.left() + 3.0, combo.center().y - 8.0), vec2(16.0, 16.0));
-        paint_icons::paint(ui.painter(), icon_r, Icon::Folder, pal.text);
-    }
-    if loc.remote().is_some() || network {
-        let icon_r = Rect::from_min_size(pos2(combo.left() + 3.0, combo.center().y - 8.0), vec2(16.0, 16.0));
-        paint_icons::paint(ui.painter(), icon_r, Icon::Network, pal.text);
-        if network {
-            ui.painter().text(pos2(icon_r.right() + 4.0, combo.center().y), Align2::LEFT_CENTER, "\\", font(app), pal.text);
-        } else if let Some((conn, _)) = loc.remote()
-            && let Some(drive) = app.remote_drives.iter().find(|drive| drive.conn.id == conn.id)
-        {
-            let label_rect = Rect::from_min_max(pos2(icon_r.right() + 4.0, combo.top()), pos2(combo.right() - 15.0, combo.bottom()));
-            ui.painter().with_clip_rect(label_rect).text(label_rect.left_center(), Align2::LEFT_CENTER, drive.number, font(app), pal.text);
+    if app.cfg.show_drive_combo {
+        let resp = ui.interact(combo, egui::Id::unique(("drivecombo", side.index())), Sense::click());
+        ui.painter().rect(combo, 2.0, if resp.hovered() { pal.hover } else { pal.input_bg }, Stroke::new(1.0, pal.border), StrokeKind::Inside);
+        if let Some(l) = letter {
+            let icon_r = Rect::from_min_size(pos2(combo.left() + 3.0, combo.center().y - 8.0), vec2(16.0, 16.0));
+            if let Some(tex) = app.icons.for_drive(l) {
+                ui.painter().image(tex, icon_r, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
+            }
+            ui.painter().text(pos2(icon_r.right() + 4.0, combo.center().y), Align2::LEFT_CENTER, l.to_ascii_lowercase(), font(app), pal.text);
+        }
+        dropdown_chevron(ui, pos2(combo.right() - 9.0, combo.center().y), pal.text_dim);
+        if resp.clicked() {
+            app.pending.push(Cmd::DriveMenu(side));
+        }
+        if let Some(letter) = letter {
+            app.pending.extend(drive_context_menu(ui, &resp, side, letter));
+        }
+        if drop_hover(app, ui, combo) && writable_drop_location(&loc) {
+            app.drop_target = Some(DropTarget::Folder(loc.clone()));
+        }
+        // Volume label and free space.
+        if matches!(loc, Location::Shell { .. }) {
+            let icon_r = Rect::from_min_size(pos2(combo.left() + 3.0, combo.center().y - 8.0), vec2(16.0, 16.0));
+            paint_icons::paint(ui.painter(), icon_r, Icon::Folder, pal.text);
+        }
+        if loc.remote().is_some() || network {
+            let icon_r = Rect::from_min_size(pos2(combo.left() + 3.0, combo.center().y - 8.0), vec2(16.0, 16.0));
+            paint_icons::paint(ui.painter(), icon_r, Icon::Network, pal.text);
+            if network {
+                ui.painter().text(pos2(icon_r.right() + 4.0, combo.center().y), Align2::LEFT_CENTER, "\\", font(app), pal.text);
+            } else if let Some((conn, _)) = loc.remote()
+                && let Some(drive) = app.remote_drives.iter().find(|drive| drive.conn.id == conn.id)
+            {
+                let label_rect = Rect::from_min_max(pos2(icon_r.right() + 4.0, combo.top()), pos2(combo.right() - 15.0, combo.bottom()));
+                ui.painter().with_clip_rect(label_rect).text(label_rect.left_center(), Align2::LEFT_CENTER, drive.number, font(app), pal.text);
+            }
         }
     }
     let text = match (&loc, letter) {
@@ -860,14 +865,16 @@ fn path_header(app: &mut App, ui: &mut Ui, rect: Rect, side: Side) {
     } else if !places_open && tri_resp.on_hover_text("Explorer locations").clicked() {
         app.pending.push(Cmd::PlacesMenu(side));
     }
-    let text_rect = Rect::from_min_max(pos2(tri.right(), rect.top()), pos2(rect.right() - 40.0, rect.bottom()));
+    let text_rect = Rect::from_min_max(pos2(tri.right(), rect.top()),
+        pos2(rect.right() - if app.cfg.show_path_buttons { 40.0 } else { 2.0 }, rect.bottom()));
     if app.path_edit.as_ref().is_some_and(|e| e.side == side) {
         path_edit_field(app, ui, text_rect, side);
     } else {
         path_text(app, ui, rect, text_rect, side, suffix);
     }
     // Right: hotlist (*) and history (down arrow).
-    for (i, (label, cmd, tip)) in [("*", Cmd::Hotlist, "Directory hotlist (Ctrl+D)"), ("\u{25BC}", Cmd::HistoryMenu, "History (Alt+Down)")].into_iter().enumerate() {
+    let show_path_buttons = app.cfg.show_path_buttons;
+    for (i, (label, cmd, tip)) in [("*", Cmd::Hotlist, "Directory hotlist (Ctrl+D)"), ("\u{25BC}", Cmd::HistoryMenu, "History (Alt+Down)")].into_iter().enumerate().filter(|_| show_path_buttons) {
         let r = Rect::from_min_size(pos2(rect.right() - 38.0 + i as f32 * 19.0, rect.top()), vec2(18.0, rect.height()));
         let b = ui.interact(r, egui::Id::unique(("hdrbtn", side.index(), i)), Sense::click());
         if b.hovered() {
@@ -1418,7 +1425,7 @@ fn mouse_rename(app: &mut App, ui: &Ui, resp: &egui::Response, side: Side, name:
 
 fn file_list(app: &mut App, ui: &mut Ui, body: Rect, side: Side) {
     app.poll_field_sort(side);
-    let header = Rect::from_min_size(body.min, vec2(body.width(), COLHDR_H));
+    let header = Rect::from_min_size(body.min, vec2(body.width(), if app.cfg.show_column_headers { COLHDR_H } else { 0.0 }));
     let rect = Rect::from_min_max(header.left_bottom(), body.max);
     app.list_rects[side.index()] = rect;
     let pal = app.pal.clone();
@@ -1485,7 +1492,9 @@ fn file_list(app: &mut App, ui: &mut Ui, body: Rect, side: Side) {
         let max_offset = if custom_scroll { (width.ceil() - list_rect.width().ceil()).max(0.0) as usize } else { 0 };
         let offset = ui.data_mut(|data| data.get_temp::<usize>(custom_scroll_id)).unwrap_or(0).min(max_offset);
         let sort = app.tab(side).sort;
-        if let Some((column, menu, point)) = set.header(ui, &pal, header.with_max_x(list_rect.right()), header.left() - offset as f32, name_width, side, &fnt, sort,app.tab(side).plugin_sort.as_ref().map(|s|(s.column,s.descending))) {
+        if app.cfg.show_column_headers
+            && let Some((column, menu, point)) = set.header(ui, &pal, header.with_max_x(list_rect.right()), header.left() - offset as f32, name_width, side, &fnt, sort,app.tab(side).plugin_sort.as_ref().map(|s|(s.column,s.descending)))
+        {
             if menu {
                 app.open_view_mode_menu(side, point);
             } else if let Some(field)=set.reference(column) {
@@ -1498,7 +1507,7 @@ fn file_list(app: &mut App, ui: &mut Ui, body: Rect, side: Side) {
         }
         (name_width, width, offset)
     } else {
-        column_header(app, ui, header, side, list_rect.width());
+        if app.cfg.show_column_headers { column_header(app, ui, header, side, list_rect.width()); }
         (0.0, 0.0, 0)
     };
     let max_top = match view {
@@ -3985,6 +3994,255 @@ mod tests {
         assert_eq!(selected, ["two words.txt"]);
         run(&mut app, r#"cd "folder not present",cm_SelectAll"#);
         assert!(app.tab(Side::Left).entries.iter().all(|entry| !entry.selected));
+    }
+
+    #[test]
+    fn parameterized_copy_chain_waits_for_foreground_and_queued_copies() {
+        use std::time::{Duration, Instant};
+        for background in ["B0", "B2"] {
+            let work = tempfile::tempdir().unwrap();
+            let source = work.path().join("source");
+            let destination = work.path().join("destination");
+            std::fs::create_dir(&source).unwrap();
+            std::fs::create_dir(&destination).unwrap();
+            let name = "данные.txt";
+            std::fs::write(source.join(name), b"original").unwrap();
+            let (mut app, ctx) = test_app(&source, ViewMode::Full);
+            app.go(Side::Left, Location::fs(&destination), None);
+            assert_eq!(app.active, Side::Right);
+            let command = format!(r#"SELECTFILES *.txt,cm_Copy /{background}G,907 /N="commas, kept"GL0"#);
+            app.run_command_line(&command, false);
+            assert_eq!(app.button_chains.len(), 1);
+            assert!(!source.join("commas, kept").exists());
+            let deadline = Instant::now() + Duration::from_secs(8);
+            while !app.jobs.is_empty() || !app.button_chains.is_empty() {
+                draw_frame(&mut app, &ctx, vec![]);
+                if let Some(crate::dialogs::Dialog::Message { text, .. }) = &app.dialog { panic!("{text}"); }
+                assert!(Instant::now() < deadline);
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            assert_eq!(std::fs::read(destination.join(name)).unwrap(), b"original");
+            assert!(source.join("commas, kept").is_dir());
+        }
+    }
+
+    #[test]
+    fn parameterized_chain_does_not_continue_after_copy_skip_or_cancellation() {
+        use std::time::{Duration, Instant};
+        for decision in [crate::ops::Decision::Skip, crate::ops::Decision::Cancel] {
+            let work = tempfile::tempdir().unwrap();
+            let source = work.path().join("source");
+            let destination = work.path().join("destination");
+            std::fs::create_dir(&source).unwrap();
+            std::fs::create_dir(&destination).unwrap();
+            std::fs::write(source.join("file.txt"), b"new").unwrap();
+            std::fs::write(destination.join("file.txt"), b"existing").unwrap();
+            let (mut app, ctx) = test_app(&source, ViewMode::Full);
+            app.go(Side::Left, Location::fs(&destination), None);
+            app.run_command_line(r#"SELECTFILES file.txt,cm_Copy /G,cm_MkDir /N="must not run"G"#, false);
+            assert_eq!(app.button_chains.len(), 1);
+            let deadline = Instant::now() + Duration::from_secs(8);
+            let mut answered = false;
+            while !app.jobs.is_empty() || !app.button_chains.is_empty() {
+                for job in &app.jobs {
+                    if !answered && job.progress().conflict.is_some() {
+                        assert!(!source.join("must not run").exists());
+                        job.decide(decision.clone());
+                        answered = true;
+                    }
+                }
+                draw_frame(&mut app, &ctx, vec![]);
+                assert!(Instant::now() < deadline);
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            assert!(answered);
+            assert_eq!(std::fs::read(source.join("file.txt")).unwrap(), b"new");
+            assert_eq!(std::fs::read(destination.join("file.txt")).unwrap(), b"existing");
+            assert!(!source.join("must not run").exists());
+        }
+    }
+
+    #[test]
+    fn parameterized_nested_commands_wait_and_an_empty_flagged_selection_stops_the_chain() {
+        use std::time::{Duration, Instant};
+        let work = tempfile::tempdir().unwrap();
+        let root = work.path();
+        std::fs::write(root.join("file.txt"), b"keep").unwrap();
+        let (mut app, ctx) = test_app(root, ViewMode::Full);
+        std::fs::write(app.user_command_file(),
+            "[em_inner]\ncmd=-12 20,cm_MkDir /N=\"from child\"GL0\n[em_outer]\ncmd=em_inner\n").unwrap();
+        app.run_command_line(r#"em_outer,cm_MkDir /N="from caller"s="from child"GL0"#, false);
+        assert_eq!(app.button_chains.len(), 1);
+        assert!(!root.join("from child").exists());
+        let deadline = Instant::now() + Duration::from_secs(8);
+        while !app.jobs.is_empty() || !app.button_chains.is_empty() {
+            draw_frame(&mut app, &ctx, vec![]);
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(root.join("from child").join("from caller").is_dir());
+        app.run_command_line(r#"SELECTFILESBR missing.*,cm_SelectAll"#, false);
+        assert!(matches!(app.dialog.take(), Some(crate::dialogs::Dialog::Message { error: true, .. })));
+        app.run_command_line(r#"SELECTFILESDT missing.*,cm_MkDir /N="must not run"G"#, false);
+        assert!(!root.join("must not run").exists());
+        assert!(app.jobs.is_empty());
+        assert!(app.atab().entries.iter().all(|entry| !entry.selected));
+        assert_eq!(std::fs::read(root.join("file.txt")).unwrap(), b"keep");
+    }
+
+    #[test]
+    fn parameterized_folder_command_uses_the_base_and_blocks_escaping_names() {
+        use std::time::{Duration, Instant};
+        let work = tempfile::tempdir().unwrap();
+        let root = work.path();
+        let (mut app, ctx) = test_app(root, ViewMode::Full);
+        app.run_command_line(r#"cm_MkDir /N=<"Два слова"|"comma, kept">S="base folder"GL2"#, false);
+        let deadline = Instant::now() + Duration::from_secs(8);
+        while !app.jobs.is_empty() || app.atab().loading.is_some() {
+            draw_frame(&mut app, &ctx, vec![]);
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let base = root.join("base folder");
+        assert!(base.join("Два слова").is_dir());
+        assert_eq!(app.atab().loc, Location::fs(base.join("comma, kept")));
+        app.run_command_line(r#"907 /N="not created" s="missing base" GW"#, false);
+        assert!(app.jobs.is_empty() && app.dialog.is_none());
+        app.run_command_line(r#"907 /N="valid|..\escape" GL0"#, false);
+        assert!(matches!(app.dialog, Some(crate::dialogs::Dialog::Message { error: true, .. })));
+        assert!(!base.join("escape").exists());
+        assert!(!base.join("comma, kept").join("valid").exists());
+    }
+
+    #[test]
+    fn parameterized_directory_compare_marks_the_expected_rows_on_both_panels() {
+        use std::time::{Duration, Instant};
+        let work = tempfile::tempdir().unwrap();
+        let left = work.path().join("left");
+        let right = work.path().join("right");
+        for dir in [&left, &right] {
+            std::fs::create_dir_all(dir.join("sub")).unwrap();
+            std::fs::write(dir.join("same.txt"), b"same").unwrap();
+        }
+        std::fs::write(left.join("different.txt"), b"left size").unwrap();
+        std::fs::write(right.join("different.txt"), b"right").unwrap();
+        std::fs::write(right.join("sub").join("уникальный.txt"), b"unique").unwrap();
+        let (mut app, ctx) = test_app(&right, ViewMode::Full);
+        app.go(Side::Left, Location::fs(&left), None);
+        let selected = |app: &App, side| app.tab(side).entries.iter().filter(|row| row.selected)
+            .map(|row| row.name.clone()).collect::<Vec<_>>();
+        app.run_command_line("533 2", false);
+        assert_eq!(selected(&app, Side::Left), ["different.txt"]);
+        assert_eq!(selected(&app, Side::Right), ["different.txt"]);
+        app.run_command_line("cm_CompareDirs 1", false);
+        assert!(selected(&app, Side::Left).is_empty() && selected(&app, Side::Right).is_empty());
+        app.run_command_line(r#"536 1,cm_MkDir /N="compared"GL0"#, false);
+        assert_eq!(app.button_chains.len(), 1);
+        let deadline = Instant::now() + Duration::from_secs(8);
+        while !app.button_chains.is_empty() || !app.jobs.is_empty() {
+            draw_frame(&mut app, &ctx, vec![]);
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(right.join("compared").is_dir());
+        assert!(selected(&app, Side::Left).is_empty());
+        assert_eq!(selected(&app, Side::Right), ["sub"]);
+    }
+
+    #[test]
+    fn parameterized_display_overrides_affect_layout_and_keep_saved_values() {
+        let work = tempfile::tempdir().unwrap();
+        let (mut app, ctx) = test_app(work.path(), ViewMode::Full);
+        draw_frame(&mut app, &ctx, vec![]);
+        let before = app.list_rects[Side::Left.index()].top();
+        app.run_command_line("cm_VisTabHeader 6,2907 6,cm_VisDriveCombo 2", false);
+        draw_frame(&mut app, &ctx, vec![]);
+        assert!(app.list_rects[Side::Left.index()].top() < before);
+        assert!(!app.cfg.show_drive_combo && !app.cfg.show_column_headers && !app.cfg.show_path);
+        app.save_config();
+        let saved = crate::config::Config::load(app.cfg.file.clone());
+        assert!(!saved.show_drive_combo && saved.show_column_headers && saved.show_path);
+        assert!(!app.cfg.show_column_headers && !app.cfg.show_path);
+        app.run_command_line("cm_VisCurDir 2,cm_VisTabHeader 1", false);
+        app.save_config();
+        let saved = crate::config::Config::load(app.cfg.file.clone());
+        assert!(!saved.show_path && saved.show_column_headers);
+        app.run_command_line("cm_ZoomOut 150,2012 1", false);
+        assert_eq!((app.cfg.thumbnails.width, app.cfg.thumbnails.height), (192, 192));
+        assert!(app.panels.iter().flat_map(|panel| &panel.tabs)
+            .all(|tab| tab.directory_sort == crate::vfs::DirectorySort::Name));
+    }
+
+    #[test]
+    fn parameterized_editor_creates_unicode_files_without_replacing_existing_ones() {
+        let work = tempfile::tempdir().unwrap();
+        let root = work.path();
+        let existing = root.join("existing.txt");
+        std::fs::write(&existing, b"preserve").unwrap();
+        let (mut app, _ctx) = test_app(root, ViewMode::Full);
+        app.cfg.editor = "this editor must not run.exe".into();
+        app.run_command_line(r#"904 /CN=<"existing.txt" "новый, файл.txt">GL0"#, false);
+        assert_eq!(std::fs::read(root.join("новый, файл.txt")).unwrap(), b"");
+        assert_eq!(std::fs::read(&existing).unwrap(), b"preserve");
+        assert!(app.dialog.is_none());
+        app.run_command_line(r#"cm_Edit /CN="should-not-exist.txt|NUL.txt"GL0,cm_SelectAll"#, false);
+        assert!(!root.join("should-not-exist.txt").exists());
+        assert!(app.atab().entries.iter().all(|row| !row.selected));
+        assert!(matches!(app.dialog, Some(crate::dialogs::Dialog::Message { error: true, .. })));
+    }
+
+    #[test]
+    fn parameterized_lister_and_panel_view_commands_use_the_requested_mode() {
+        let work = tempfile::tempdir().unwrap();
+        let root = work.path();
+        let file = root.join("данные, отчет.txt");
+        std::fs::write(&file, b"example").unwrap();
+        let (mut app, _ctx) = test_app(root, ViewMode::Full);
+        app.run_command_line(r#"1006 /T1VC1251 "данные, отчет.txt""#, false);
+        assert_eq!(app.viewers.last().unwrap().display_state(), (file, crate::viewer::Mode::Text,
+            crate::viewer::TextFont::Variable, Some(1251)));
+        app.run_command_line("cm_LeftThumbs 1,cm_RightComments 1", false);
+        assert_eq!(app.tab(Side::Left).view, ViewMode::Thumbs);
+        assert_eq!(app.tab(Side::Right).view, ViewMode::Comments);
+        app.run_command_line("cm_LeftThumbs 2,cm_RightComments 2,cm_SrcQuickInternalOnly 1", false);
+        assert_eq!(app.tab(Side::Left).view, ViewMode::Full);
+        assert_eq!(app.tab(Side::Right).view, ViewMode::Full);
+        assert!(app.quick_view && app.quick_view_builtin);
+        app.run_command_line("cm_SrcQuickInternalOnly 2", false);
+        assert!(!app.quick_view);
+    }
+
+    #[test]
+    fn selected_branch_and_filter_commands_target_the_intended_panel() {
+        use std::time::{Duration, Instant};
+        let work = tempfile::tempdir().unwrap();
+        let root = work.path();
+        for name in ["chosen", "other"] { std::fs::create_dir(root.join(name)).unwrap(); }
+        std::fs::write(root.join("chosen").join("branch.txt"), b"branch").unwrap();
+        std::fs::write(root.join("other").join("exclude.txt"), b"exclude").unwrap();
+        std::fs::write(root.join("selected.bin"), b"file").unwrap();
+        std::fs::write(root.join("exclude.bin"), b"exclude").unwrap();
+        let (mut app, ctx) = test_app(root, ViewMode::Full);
+        app.run_command_line("cm_LeftUserSpec 8,cm_LeftDirBranchSel 1", false);
+        assert_eq!(app.tab(Side::Left).stored_filter, Some(crate::panel::FileFilter::All));
+        assert!(!app.tab(Side::Left).branch);
+        for entry in &mut app.tab_mut(Side::Left).entries {
+            entry.selected = matches!(entry.name.as_str(), "chosen" | "selected.bin");
+        }
+        app.run_command_line("2047 1", false);
+        assert_eq!(app.active, Side::Right);
+        let deadline = Instant::now() + Duration::from_secs(8);
+        while app.tab(Side::Left).loading.is_some() {
+            draw_frame(&mut app, &ctx, vec![]);
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let mut names: Vec<_> = app.tab(Side::Left).entries.iter().filter(|row| !row.is_parent).map(|row| row.name.as_str()).collect();
+        names.sort_unstable();
+        assert_eq!(names, ["branch.txt", "selected.bin"]);
+        assert!(!app.tab(Side::Right).branch);
+        app.run_command_line("cm_LeftDirBranchSel 2", false);
+        assert!(!app.tab(Side::Left).branch);
     }
 
     #[test]

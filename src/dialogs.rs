@@ -71,19 +71,21 @@ pub enum ConfirmAction {
     ReplaceChecksum { dir: PathBuf, files: Vec<PathBuf>, options: crate::checksum::CreateOptions, algorithm: Algorithm },
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum InputKind {
     RenameTab(Side, u64),
     VolumeLabel { letter: char, serial: u32 },
     MkDir,
     MkDirOther,
-    NewFile,
+    FolderOptions(Side, crate::buttonbar::FolderSwitches),
+    NewFile { launch: bool },
+    EditOptions(crate::buttonbar::EditSwitches),
     /// Rename the folder `App::tree_target` (from a separate tree).
     TreeRename,
     /// New folder inside `App::tree_target`.
     TreeMkDir,
     SelectGroup { select: bool, folders: Option<bool> },
-    CustomFilter,
+    CustomFilter(Side),
 }
 
 #[derive(Clone)]
@@ -174,6 +176,7 @@ pub(crate) struct TransferOptions {
 }
 
 pub enum Dialog {
+    CommandBrowser { filter: String, focus: u8 },
     WfxRequest { request: crate::plugins::filesystem::Request, first: bool, resume: Option<Box<Dialog>> },
     WfxBusy(Arc<AtomicBool>),
     WfxAttributes {side:Side,module:Arc<PathBuf>,dir:String,entries:Vec<crate::vfs::FileEntry>, state:AttrState},
@@ -1323,21 +1326,24 @@ pub fn draw(app: &mut App, ctx: &Context) {
         }
         Dialog::Input { kind, prompt, text, history, init, opened } => {
             let title = match kind {
-                InputKind::MkDir | InputKind::MkDirOther | InputKind::TreeMkDir => "New folder",
-                InputKind::NewFile => "Edit new file",
+                InputKind::MkDir | InputKind::MkDirOther | InputKind::FolderOptions(..) | InputKind::TreeMkDir => "New folder",
+                InputKind::NewFile { launch: true } | InputKind::EditOptions(_) => "Edit new file",
+                InputKind::NewFile { launch: false } => "Create new file",
                 InputKind::TreeRename => "Rename folder",
                 InputKind::RenameTab(..) => "Rename/Lock tab",
                 InputKind::VolumeLabel { .. } => "Volume label",
                 InputKind::SelectGroup { select: true, .. } => "Select",
                 InputKind::SelectGroup { select: false, .. } => "Unselect",
-                InputKind::CustomFilter => "Custom file filter",
+                InputKind::CustomFilter(_) => "Custom file filter",
             };
             let first = *init;
             *init = false;
             let (r, esc) = modal(ctx, "dlg-input", title, &pal, 420.0, |ui| {
                 ui.label(prompt.as_str());
                 text_field(ui, text, "dlg-input-text", first);
-                if matches!(kind, InputKind::MkDir | InputKind::MkDirOther | InputKind::NewFile) {
+                if matches!(kind, InputKind::MkDir | InputKind::MkDirOther | InputKind::FolderOptions(..)
+                    | InputKind::NewFile { .. } | InputKind::EditOptions(_))
+                {
                     egui::ComboBox::from_id_salt("new-item-placeholder").selected_text("Insert placeholder").show_ui(ui, |ui| {
                         for (label, placeholder) in [
                             ("Current name", "[N]"), ("Date", "[Y]-[M]-[D]"),
@@ -1369,7 +1375,7 @@ pub fn draw(app: &mut App, ctx: &Context) {
             });
             match (r, esc) {
                 (Some(0), _) => {
-                    let (kind, value) = (*kind, text.clone());
+                    let (kind, value) = (kind.clone(), text.clone());
                     finish_input(app, ctx, kind, value, *opened);
                     false
                 }
@@ -2185,6 +2191,18 @@ pub fn draw(app: &mut App, ctx: &Context) {
             });
             !(r || esc)
         }
+        Dialog::CommandBrowser { filter, focus } => {
+            let (action, escape) = modal_layout(ctx, "command-browser", "Internal commands", &pal, 660.0, |ui| {
+                let pick = crate::bar_ui::command_picker(ui, &pal, "browser-command-picker", filter, focus, 300.0);
+                let close = buttons(ui, &["Close"], None).is_some();
+                (pick, close)
+            });
+            if let Some(name) = action.0 {
+                app.cmdline = name.into();
+                app.focus_command_line(ctx);
+            }
+            !escape && !action.1 && action.0.is_none()
+        }
         Dialog::Help { topic, return_to } => {
             let (close, escape) = modal_layout(ctx, "help-index", "MCommander Help", &pal, 630.0, |ui| {
                 ui.columns(2, |columns| {
@@ -2286,7 +2304,7 @@ fn checksum_dialog(ctx: &Context, pal: &Palette, state: &mut ChecksumDialog) -> 
     !(close || esc)
 }
 
-fn planned_names(app: &App, side: Side, value: &str, opened: std::time::SystemTime) -> Result<Vec<String>, String> {
+pub(crate) fn planned_names(app: &App, side: Side, value: &str, opened: std::time::SystemTime) -> Result<Vec<String>, String> {
     let tab = app.tab(side);
     let base = tab.loc.fs_path().unwrap_or(std::path::Path::new("."));
     let entry = tab.cursor_entry().filter(|e| !e.is_parent);
@@ -2311,6 +2329,7 @@ fn finish_input(app: &mut App, ctx: &Context, kind: InputKind, value: String, op
                 tab.locked_name = Some(value.trim().replace(['\r', '\n'], " "));
             }
         }
+        InputKind::FolderOptions(side, switches) => app.create_folders_with_options(side, &value, switches, opened),
         InputKind::MkDir | InputKind::MkDirOther => {
             if value.trim().is_empty() {
                 return;
@@ -2390,7 +2409,7 @@ fn finish_input(app: &mut App, ctx: &Context, kind: InputKind, value: String, op
             let target = crate::vfs::resolve_input_path(&dir, name);
             app.create_folder(side, target, Some(dir));
         }
-        InputKind::NewFile => {
+        InputKind::NewFile { launch } => {
             let names = match planned_names(app, side, &value, opened) {
                 Ok(names) => names,
                 Err(e) => { app.error(e); return; }
@@ -2430,18 +2449,24 @@ fn finish_input(app: &mut App, ctx: &Context, kind: InputKind, value: String, op
                 last = Some(path);
             }
             app.refresh(side);
-            if let Some(path) = last.filter(|_| !multi) {
+            if let Some(path) = last.filter(|_| launch && !multi) {
                 app.launch_file_program(&path, false);
             }
+        }
+        InputKind::EditOptions(switches) => {
+            app.edit_with_options(&value, &switches, opened);
         }
         InputKind::SelectGroup { select, folders } => {
             Config::push_history(&mut app.cfg.select_history, &value);
             app.select_group_by_filter(&value, select, folders);
         }
-        InputKind::CustomFilter => {
+        InputKind::CustomFilter(target) => {
             Config::push_history(&mut app.cfg.select_history, &value);
-            app.atab_mut().filter = FileFilter::from_mask(&value);
-            app.refresh(side);
+            let filter = FileFilter::from_mask(&value);
+            let tab = app.tab_mut(target);
+            tab.last_custom_filter = Some(filter.clone());
+            tab.filter = filter;
+            app.refresh(target);
         }
     }
 }
@@ -2651,20 +2676,29 @@ fn hotlist_editor(
 pub enum OptionsPage {
     #[default]
     General,
+    GeneralAt(GeneralSection),
     Lister,
     History,
     FolderTabs,
     FileList,
     Thumbnails,
     Archivers,
+    Language,
     MainMenu,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GeneralSection {
+    Display, Font, Layout, Operation, QuickSearch, Confirmation, Editor, Copy, Refresh, Colors, Ignore, Log, Associations,
 }
 
 fn options_ui(ui: &mut Ui, pal: &Palette, cfg: &mut Config, font_error: &mut Option<String>, page: &mut OptionsPage) -> Option<usize> {
     let mut history_action = None;
     match page {
-        OptionsPage::General => scroll_above_actions(ui, pal, "options-fields", |ui| {
-            options_fields(ui, cfg, font_error, page);
+        OptionsPage::General | OptionsPage::GeneralAt(_) => scroll_above_actions(ui, pal, "options-fields", |ui| {
+            let focus = match *page { OptionsPage::GeneralAt(section) => Some(section), _ => None };
+            if focus.is_some() && !ui.is_sizing_pass() { *page = OptionsPage::General; }
+            options_fields(ui, cfg, font_error, page, focus);
             ui.add_space(4.0);
             ui.horizontal(|ui| {
                 if ui.small_button("Lister display").clicked() { *page = OptionsPage::Lister; }
@@ -2674,6 +2708,29 @@ fn options_ui(ui: &mut Ui, pal: &Palette, cfg: &mut Config, font_error: &mut Opt
                 if ui.small_button("Thumbnails").clicked() { *page = OptionsPage::Thumbnails; }
                 ui.add(egui::Label::new(RichText::new(format!("Settings file: {}", cfg.file.display())).weak().small()).truncate());
             });
+        }),
+        OptionsPage::Language => scroll_above_actions(ui, pal, "options-language", |ui| {
+            if ui.button("Back to general options").clicked() { *page = OptionsPage::General; }
+            let current = cfg.language.file.as_deref().and_then(std::path::Path::file_name)
+                .map_or_else(|| "English".into(), |name| name.to_string_lossy());
+            ui.label(format!("Menu language  ·  {current}"));
+            ui.horizontal(|ui| {
+                if ui.button("Choose language file...").clicked() {
+                    match crate::win::file_dialog::pick(cfg.language.file.as_deref().unwrap_or(&cfg.file), false) {
+                        Ok(Some(path)) => match crate::language::Language::read(&path) {
+                            Ok(language) => { cfg.language = language; *font_error = None; }
+                            Err(error) => *font_error = Some(error.to_string()),
+                        },
+                        Ok(None) => {}
+                        Err(error) => *font_error = Some(error.message()),
+                    }
+                }
+                if ui.add_enabled(cfg.language.file.is_some(), egui::Button::new("Use English")).clicked() {
+                    cfg.language = Default::default();
+                    *font_error = None;
+                }
+            });
+            if let Some(error) = font_error.as_deref() { ui.colored_label(pal.error, error); }
         }),
         OptionsPage::Archivers => scroll_above_actions(ui, pal, "options-archivers", |ui| {
             if ui.button("Back to general options").clicked() { *page = OptionsPage::General; }
@@ -2882,9 +2939,13 @@ fn options_ui(ui: &mut Ui, pal: &Palette, cfg: &mut Config, font_error: &mut Opt
     history_action.or_else(|| buttons(ui, &["OK", "Cancel"], Some(0)))
 }
 
-fn options_fields(ui: &mut Ui, cfg: &mut Config, font_error: &mut Option<String>, page: &mut OptionsPage) {
+fn options_fields(ui: &mut Ui, cfg: &mut Config, font_error: &mut Option<String>, page: &mut OptionsPage, focus: Option<GeneralSection>) {
+    use GeneralSection::*;
+    let jump = |section, response: egui::Response| {
+        if focus == Some(section) { response.scroll_to_me(Some(egui::Align::TOP)); }
+    };
     egui::Grid::new("opts").num_columns(2).spacing([20.0, 6.0]).show(ui, |ui| {
-        ui.label(RichText::new("Display").strong());
+        jump(Display, ui.label(RichText::new("Display").strong()));
         ui.end_row();
         ui.label("Theme");
         ui.horizontal(|ui| {
@@ -2893,7 +2954,7 @@ fn options_fields(ui: &mut Ui, cfg: &mut Config, font_error: &mut Option<String>
             ui.radio_value(&mut cfg.theme, ThemeMode::System, "Follow Windows");
         });
         ui.end_row();
-        ui.label("Font size");
+        jump(Font, ui.label("Font size"));
         ui.add(egui::Slider::new(&mut cfg.font_size, 10.0..=18.0).step_by(0.5));
         ui.end_row();
         ui.label("Font family");
@@ -2930,7 +2991,7 @@ fn options_fields(ui: &mut Ui, cfg: &mut Config, font_error: &mut Option<String>
             ui.checkbox(&mut cfg.dir_brackets, "Show square brackets around directories");
         });
         ui.end_row();
-        ui.label("Window parts");
+        jump(Layout, ui.label("Window parts"));
         ui.vertical(|ui| {
             ui.checkbox(&mut cfg.show_toolbar, "Button bar");
             ui.checkbox(&mut cfg.show_drive_buttons, "Drive buttons");
@@ -2950,9 +3011,9 @@ fn options_fields(ui: &mut Ui, cfg: &mut Config, font_error: &mut Option<String>
             ui.checkbox(&mut cfg.tree_follows_cursor, "Open the folder under the tree cursor in the panel");
         });
         ui.end_row();
-        ui.label(RichText::new("Operation").strong());
+        jump(Operation, ui.label(RichText::new("Operation").strong()));
         ui.end_row();
-        ui.label("Quick search");
+        jump(QuickSearch, ui.label("Quick search"));
         ui.vertical(|ui| {
             egui::ComboBox::from_id_salt("qs").selected_text(cfg.quick_search.label()).show_ui(ui, |ui| {
                 for m in QuickSearchMode::ALL {
@@ -2977,14 +3038,14 @@ fn options_fields(ui: &mut Ui, cfg: &mut Config, font_error: &mut Option<String>
             ui.checkbox(&mut cfg.num_plus_selects_dirs, "Num + / Num * include directories");
         });
         ui.end_row();
-        ui.label("Delete");
+        jump(Confirmation, ui.label("Delete"));
         ui.vertical(|ui| {
             ui.checkbox(&mut cfg.use_recycle_bin, "Delete to recycle bin (Shift+Del deletes permanently)");
             ui.checkbox(&mut cfg.confirm_delete, "Confirm before deleting");
             ui.checkbox(&mut cfg.verify_copy, "Verify after copying");
         });
         ui.end_row();
-        ui.label(RichText::new("Programs").strong());
+        jump(Editor, ui.label(RichText::new("Programs").strong()));
         if ui.link("Archive tools").clicked() { *page = OptionsPage::Archivers; }
         ui.end_row();
         let label = ui.label("Viewer (F3)").on_hover_text("Alt+F3 uses the other viewer.");
@@ -3002,9 +3063,11 @@ fn options_fields(ui: &mut Ui, cfg: &mut Config, font_error: &mut Option<String>
         ui.add(crate::text_edit::field(&mut cfg.terminal, 320.0));
         ui.end_row();
         ui.label("Additional options");
-        egui::CollapsingHeader::new("File rules, refresh and logging").show(ui, |ui| {
+        egui::CollapsingHeader::new("File rules, refresh and logging")
+            .open(focus.filter(|section| matches!(section, Copy | Refresh | Associations | Colors | Ignore | Log)).map(|_| true))
+            .show(ui, |ui| {
             ui.checkbox(&mut cfg.check_for_updates, "Check GitHub for stable updates once a day");
-            egui::CollapsingHeader::new("Mouse, transfer and sound").show(ui, |ui| {
+            let copy = egui::CollapsingHeader::new("Mouse, transfer and sound").open((focus == Some(Copy)).then_some(true)).show(ui, |ui| {
                 ui.checkbox(&mut cfg.single_click_open, "Open files and folders with a single click");
                 ui.checkbox(&mut cfg.confirm_drag_transfer, "Confirm drag-and-drop transfers");
                 ui.checkbox(&mut cfg.confirm_protected_overwrite, "Confirm overwriting read-only, hidden or system files");
@@ -3023,7 +3086,8 @@ fn options_fields(ui: &mut Ui, cfg: &mut Config, font_error: &mut Option<String>
                     });
                 });
             });
-            egui::CollapsingHeader::new("Auto-refresh").show(ui, |ui| {
+            jump(Copy, copy.header_response);
+            let refresh = egui::CollapsingHeader::new("Auto-refresh").open((focus == Some(Refresh)).then_some(true)).show(ui, |ui| {
                 ui.checkbox(&mut cfg.refresh.on_activate, "When switching back to MCommander");
                 ui.horizontal(|ui| {
                     ui.label("Do not remember these drives on exit");
@@ -3049,23 +3113,27 @@ fn options_fields(ui: &mut Ui, cfg: &mut Config, font_error: &mut Option<String>
                 });
                 ui.checkbox(&mut cfg.refresh.slow_paths, "Include network and other slow locations");
             });
+            jump(Refresh, refresh.header_response);
             ui.checkbox(&mut cfg.view_selected, "Browse selected files in Lister (F3)");
-            egui::CollapsingHeader::new("File rules").show(ui, |ui| {
+            let rules = egui::CollapsingHeader::new("File rules").open((focus == Some(Associations)).then_some(true)).show(ui, |ui| {
                 ui.checkbox(&mut cfg.association_extra_actions, "Load extra actions from all matching file rules");
                 crate::associations::draw(ui, &mut cfg.associations, &cfg.search_presets, &cfg.plugins);
             });
-            egui::CollapsingHeader::new("Colors by file type").show(ui, |ui| {
+            jump(Associations, rules.header_response);
+            let colors = egui::CollapsingHeader::new("Colors by file type").open((focus == Some(Colors)).then_some(true)).show(ui, |ui| {
                 ui.checkbox(&mut cfg.file_colors_enabled, "Apply colors by file type");
                 crate::file_colors::draw(ui, &mut cfg.file_colors, &cfg.search_presets, &cfg.plugins);
             });
+            jump(Colors, colors.header_response);
             ui.checkbox(&mut cfg.ignore_enabled, "Use ignore list");
-            egui::CollapsingHeader::new("Ignore patterns").show(ui, |ui| {
+            let ignore = egui::CollapsingHeader::new("Ignore patterns").open((focus == Some(Ignore)).then_some(true)).show(ui, |ui| {
                 ui.add(egui::TextEdit::multiline(&mut cfg.ignore_text).desired_rows(5).desired_width(320.0)
                     .hint_text("One mask or full path per line"));
             });
+            jump(Ignore, ignore.header_response);
             use crate::operation_log::{self as log, Rotation};
             let settings = &mut cfg.operation_log;
-            ui.checkbox(&mut settings.enabled, "Write operation log");
+            jump(Log, ui.checkbox(&mut settings.enabled, "Write operation log"));
             if !settings.enabled {
                 return;
             }

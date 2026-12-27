@@ -763,10 +763,65 @@ pub fn list_results(items: &[PathBuf]) -> Vec<FileEntry> {
 
 /// Recursively lists all files below `dir` (branch view, Ctrl+B).
 pub fn list_branch(dir: &Path, opts: ListOptions, limit: usize, cancel: &std::sync::atomic::AtomicBool) -> (Vec<FileEntry>, bool) {
+    walk_branch(dir, vec![dir.to_owned()], Vec::new(), opts, limit, cancel, false)
+}
+
+pub(crate) fn list_comparison_tree(
+    dir: &Path, opts: ListOptions, cancel: &std::sync::atomic::AtomicBool,
+) -> (Vec<FileEntry>, bool) {
+    walk_branch(dir, vec![dir.to_owned()], Vec::new(), opts, 200_000, cancel, true)
+}
+
+pub(crate) fn list_selected_branch(
+    dir: &Path, selected: &[FileEntry], opts: ListOptions, limit: usize, cancel: &std::sync::atomic::AtomicBool,
+) -> (Vec<FileEntry>, bool) {
     use std::os::windows::fs::MetadataExt;
     use std::sync::atomic::Ordering;
-    let mut out = Vec::new();
-    let mut stack = vec![dir.to_path_buf()];
+    let mut roots = Vec::new();
+    let mut files = std::collections::HashSet::new();
+    let mut incomplete = false;
+    for entry in selected {
+        let path = dir.join(&entry.name);
+        if path.parent() != Some(dir) { continue; }
+        if entry.is_dir {
+            match path.symlink_metadata() {
+                Ok(meta) if meta.is_dir() && !crate::safe_output::is_reparse(&meta) => roots.push(path),
+                Ok(_) => {}
+                Err(_) => incomplete = true,
+            }
+        } else {
+            files.insert(path);
+        }
+    }
+    let mut found = Vec::new();
+    if !files.is_empty() {
+        match std::fs::read_dir(dir) {
+            Ok(entries) => for entry in entries {
+                if cancel.load(Ordering::Relaxed) { return (found, true); }
+                let Ok(entry) = entry else { incomplete = true; continue; };
+                let path = entry.path();
+                if !files.remove(&path) { continue; }
+                let Ok(info) = entry.metadata() else { incomplete = true; continue; };
+                if info.is_dir() || !opts.shows(info.file_attributes()) { continue; }
+                if found.len() >= limit { return (found, true); }
+                let mut row = fs_entry(&entry, &info);
+                row.full_path = Some(path);
+                found.push(row);
+                if files.is_empty() { break; }
+            },
+            Err(_) => incomplete = true,
+        }
+    }
+    let (found, limited) = walk_branch(dir, roots, found, opts, limit, cancel, false);
+    (found, incomplete || limited)
+}
+
+fn walk_branch(
+    dir: &Path, mut stack: Vec<PathBuf>, mut out: Vec<FileEntry>, opts: ListOptions,
+    limit: usize, cancel: &std::sync::atomic::AtomicBool, include_dirs: bool,
+) -> (Vec<FileEntry>, bool) {
+    use std::os::windows::fs::MetadataExt;
+    use std::sync::atomic::Ordering;
     let mut incomplete = false;
     while let Some(d) = stack.pop() {
         if cancel.load(Ordering::Relaxed) {
@@ -796,9 +851,9 @@ pub fn list_branch(dir: &Path, opts: ListOptions, limit: usize, cancel: &std::sy
             let full = entry.path();
             if e.is_dir {
                 if !e.is_link() {
-                    stack.push(full);
+                    stack.push(full.clone());
                 }
-                continue;
+                if !include_dirs { continue; }
             }
             if out.len() >= limit {
                 return (out, true);

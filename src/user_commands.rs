@@ -32,7 +32,7 @@ fn validate(ini: &Ini, name: &str, ancestors: &mut Vec<String>) -> Result<BarBut
         for step in steps {
             match step {
                 Step::Cmd(Cmd::UserCommand { name, .. }) => { validate(ini, &name, ancestors)?; }
-                Step::Unknown(name) => return Err(format!("Unknown command: {name}")),
+                step @ Step::Unknown(_) => return Err(format!("Unknown command: {}", step.error_label().unwrap_or_default())),
                 _ => {}
             }
         }
@@ -47,19 +47,19 @@ impl App {
     }
 
     pub(crate) fn run_user_command(&mut self, ctx: &egui::Context, name: &str, params: &str, dropped: Vec<PathBuf>) {
-        self.run_user_command_with_alias(ctx, name, params, dropped, None);
-    }
-
-    pub(crate) fn run_user_command_with_alias(&mut self, ctx: &egui::Context, name: &str, params: &str, dropped: Vec<PathBuf>, alias: Option<&str>) {
-        match Ini::load_tc(&self.user_command_file()).map_err(|e| e.to_string()).and_then(|ini| validate(&ini, name, &mut Vec::new())) {
-            Ok(mut command) => {
-                if !params.is_empty() {
-                    command.params = params.into();
-                }
-                self.run_button_with_alias(ctx, command, dropped, alias);
-            }
+        match self.load_user_command(name, params) {
+            Ok(button) => self.run_button_with_alias(ctx, button, dropped, None),
             Err(error) => self.error(error),
         }
+    }
+
+    pub(crate) fn load_user_command(&self, name: &str, params: &str) -> Result<BarButton, String> {
+        let ini = Ini::load_tc(&self.user_command_file()).map_err(|e| e.to_string())?;
+        let mut command = validate(&ini, name, &mut Vec::new())?;
+        if !params.is_empty() {
+            command.params = params.into();
+        }
+        Ok(command)
     }
 
     pub(crate) fn edit_user_commands(&self) -> Result<(), String> {
