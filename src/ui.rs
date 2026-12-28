@@ -6025,7 +6025,8 @@ mod tests {
             draw_frame(&mut app, &ctx, dialog_key(Key::Tab));
             let focused = ctx.memory(|m| m.focused()).and_then(|id| ctx.read_response(id)).unwrap();
             assert!(focused.rect.contains(no));
-            draw_frame(&mut app, &ctx, dialog_key(Key::Enter));
+            let modifiers = if theme == ThemeMode::Dark { egui::Modifiers::SHIFT } else { egui::Modifiers::NONE };
+            draw_frame(&mut app, &ctx, modified_key(Key::Enter, modifiers));
             assert!(app.dialog.is_none());
             assert!(app.jobs.is_empty());
             assert_eq!(std::fs::read(&path).unwrap(), b"Keep me");
@@ -6098,7 +6099,13 @@ mod tests {
         use crate::dialogs::{ConfirmAction, Dialog};
         use egui::{Event, Modifiers};
 
-        for (shift_delete, keyboard_confirmation) in [(false, false), (false, true), (true, false)] {
+        for (shift_delete, keyboard_confirmation, focus_yes, release_shift) in [
+            (true, true, false, false),
+            (false, false, false, true),
+            (false, true, true, true),
+            (false, true, false, true),
+            (true, false, false, true),
+        ] {
             let dir = tempfile::tempdir().unwrap();
             let path = dir.path().join("dispose");
             std::fs::create_dir(&path).unwrap();
@@ -6111,12 +6118,9 @@ mod tests {
             app.cfg.use_recycle_bin = true;
             let index = app.atab().index_of("dispose").unwrap();
             app.atab_mut().set_cursor(index);
-            let keys = |key, modifiers| [true, false].into_iter().map(|pressed| Event::Key {
-                key, physical_key: Some(key), pressed, repeat: false, modifiers,
-            }).collect();
             let start_modifiers = if shift_delete { Modifiers::SHIFT } else { Modifiers::NONE };
             draw_frame(&mut app, &ctx, vec![]);
-            draw_frame(&mut app, &ctx, keys(Key::Delete, start_modifiers));
+            draw_frame(&mut app, &ctx, modified_key(Key::Delete, start_modifiers));
             assert!(matches!(&app.dialog, Some(Dialog::Confirm { action: ConfirmAction::Delete(_, recycle), .. }) if *recycle != shift_delete));
             assert!(app.jobs.is_empty());
 
@@ -6125,36 +6129,49 @@ mod tests {
             let normal = draw_frame(&mut app, &ctx, vec![]);
             dialog_label(&normal, expected);
 
-            if keyboard_confirmation {
+            if focus_yes {
                 for _ in 0..2 {
                     draw_frame(&mut app, &ctx, dialog_key(Key::Tab));
                 }
                 let focus = ctx.memory(|m| m.focused()).and_then(|id| ctx.read_response(id)).unwrap();
                 assert!(focus.rect.contains(dialog_label(&normal, "Yes")));
+            } else {
+                assert!(ctx.memory(|m| m.focused().is_none()));
             }
-            let modifiers = if shift_delete { Modifiers::NONE } else { Modifiers::SHIFT };
+            let modifiers = if keyboard_confirmation || !shift_delete { Modifiers::SHIFT } else { Modifiers::NONE };
             let preview = draw_frame(&mut app, &ctx, vec![Event::ModifiersChanged(modifiers)]);
             dialog_label(&preview, "Permanently delete");
             let mut confirmation = if keyboard_confirmation {
-                keys(Key::Enter, modifiers)
+                modified_key(Key::Enter, modifiers)
             } else {
                 let yes = dialog_label(&preview, "Yes");
                 draw_frame(&mut app, &ctx, pointer_button(yes, true, modifiers));
                 pointer_button(yes, false, modifiers)
             };
             // The confirmation carries Shift even when the frame already sees it released.
-            confirmation.push(Event::ModifiersChanged(Modifiers::NONE));
+            if release_shift {
+                confirmation.push(Event::ModifiersChanged(Modifiers::NONE));
+            }
             draw_frame(&mut app, &ctx, confirmation);
 
-            assert!(app.dialog.is_none());
+            assert!(app.dialog.is_none(), "Delete confirmation stayed open after activating Yes");
             wait_for_job(&app.jobs[0], |progress| progress.confirmation.is_some());
+            assert!(matches!(app.jobs[0].progress().confirmation,
+                Some((crate::ops::Change::Delete { recycle: false, nonempty: true }, _))));
             draw_frame(&mut app, &ctx, vec![]);
             let guard = draw_frame(&mut app, &ctx, vec![]);
             dialog_label(&guard, "Permanently delete folder?");
             assert!(path.join("one.txt").is_file());
             let delete = dialog_label(&guard, "Delete");
-            for pressed in [true, false] {
-                draw_frame(&mut app, &ctx, pointer_button(delete, pressed, Modifiers::NONE));
+            if shift_delete && keyboard_confirmation {
+                draw_frame(&mut app, &ctx, dialog_key(Key::ArrowLeft));
+                let focus = ctx.memory(|m| m.focused()).and_then(|id| ctx.read_response(id)).unwrap();
+                assert!(focus.rect.contains(delete));
+                draw_frame(&mut app, &ctx, modified_key(Key::Enter, Modifiers::SHIFT));
+            } else {
+                for pressed in [true, false] {
+                    draw_frame(&mut app, &ctx, pointer_button(delete, pressed, Modifiers::NONE));
+                }
             }
             let job = &app.jobs[0];
             wait_for_job(job, |progress| progress.finished);
