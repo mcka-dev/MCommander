@@ -192,7 +192,7 @@ pub fn read_subdirs(dir: &Path, visibility: ListOptions) -> Vec<Node> {
                 .filter_map(|e| {
                     let a = e.metadata().ok()?.file_attributes();
                     (a & crate::format::ATTR_DIRECTORY != 0 && visibility.shows(a))
-                        .then(|| Node { path: e.path(), hidden: is_hidden_attr(a) })
+                        .then(|| Node { path: crate::vfs::exact_path(e.path()), hidden: is_hidden_attr(a) })
                 })
                 .collect()
         })

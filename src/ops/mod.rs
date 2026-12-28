@@ -866,7 +866,7 @@ impl Worker {
             let Ok(meta) = std::fs::symlink_metadata(&p) else { continue };
             if meta.is_dir() && !crate::safe_output::is_reparse(&meta) {
                 if let Ok(rd) = std::fs::read_dir(&p) {
-                    stack.extend(rd.flatten().map(|e| e.path()));
+                    stack.extend(rd.flatten().map(|e| crate::vfs::exact_path(e.path())));
                 }
             } else {
                 files += 1;
@@ -2531,7 +2531,7 @@ impl Worker {
                 stack.pop();
                 continue;
             };
-            let child = entry.map_err(|error| format!("{}: {error}", path.display()))?.path();
+            let child = crate::vfs::exact_path(entry.map_err(|error| format!("{}: {error}", path.display()))?.path());
             let meta = child.symlink_metadata().map_err(|error| format!("{}: {error}", child.display()))?;
             if meta.file_attributes() & protected_attrs != 0
                 && !self.confirm_change(Change::Delete { recycle, nonempty: false }, &child, &meta)?
@@ -2559,7 +2559,12 @@ impl Worker {
         if sources.iter().any(|s| matches!(s, Source::Remote { .. })) {
             return self.delete_remote(sources);
         }
-        let fs: Vec<PathBuf> = sources.iter().filter_map(|s| if let Source::Fs(p) = s { Some(p.clone()) } else { None }).collect();
+        let fs: Vec<PathBuf> = sources.iter().filter_map(|s| if let Source::Fs(p) = s {
+            Some(crate::vfs::exact_path(p.clone()))
+        } else { None }).collect();
+        if recycle && fs.iter().any(|path| crate::vfs::needs_exact_path(path)) {
+            return Err(crate::vfs::NO_RECYCLE_EXACT.into());
+        }
         let zip: HashSet<String> =
             sources.iter().filter_map(|s| if let Source::Archive { inner, .. } = s { Some(inner.clone()) } else { None }).collect();
         if !zip.is_empty() {
@@ -2655,7 +2660,7 @@ impl Worker {
         }
         if meta.is_dir() && !crate::safe_output::is_reparse(&meta) {
             for c in std::fs::read_dir(path)? {
-                self.remove_tree(&c?.path())?;
+                self.remove_tree(&crate::vfs::exact_path(c?.path()))?;
             }
             clear_readonly(path);
             return std::fs::remove_dir(path);
@@ -3534,6 +3539,97 @@ mod tests {
             assert!(t0.elapsed() < Duration::from_secs(20), "job timed out");
             std::thread::sleep(Duration::from_millis(5));
         }
+    }
+
+    fn check_device_entries(root: &Path) {
+        let exact = root.canonicalize().unwrap();
+        assert!(exact.to_string_lossy().starts_with(r"\\?\"));
+        let mut names: Vec<_> = ["con", "aux.dat", "NUL.txt", "prn"].into_iter().map(String::from).collect();
+        for n in 1..=9 {
+            names.extend([format!("COM{n}"), format!("lpt{n}")]);
+        }
+        let keep = root.join("keep.txt");
+        std::fs::write(&keep, b"preserve").unwrap();
+        for directories in [false, true] {
+            for name in &names {
+                let path = exact.join(name);
+                if directories {
+                    std::fs::create_dir(&path).unwrap();
+                    std::fs::write(path.join("nul"), b"child").unwrap();
+                } else {
+                    std::fs::write(path, b"file").unwrap();
+                }
+            }
+            let entries = crate::vfs::list_fs(root, Default::default()).unwrap();
+            let loc = crate::vfs::Location::fs(root);
+            let sources = names.iter().map(|name| {
+                let entry = entries.iter().find(|e| e.name.eq_ignore_ascii_case(name)).unwrap();
+                assert_eq!(entry.is_dir, directories);
+                let path = loc.child_path(entry).unwrap();
+                if directories {
+                    let inside = loc.entry_dir(entry).unwrap();
+                    assert_eq!(std::fs::read(inside.fs_path().unwrap().join("nul")).unwrap(), b"child");
+                } else {
+                    assert_eq!(std::fs::read(&path).unwrap(), b"file");
+                }
+                Source::Fs(path)
+            }).collect::<Vec<_>>();
+            let progress = run(OpRequest { kind: OpKind::Delete { recycle: false }, sources, dest: None, mask: String::new() });
+            assert!(progress.errors.is_empty(), "{:?}", progress.errors);
+            assert_eq!(progress.done_sources.len(), names.len());
+            assert_eq!(std::fs::read(&keep).unwrap(), b"preserve");
+            assert_eq!(root.read_dir().unwrap().count(), 1);
+        }
+    }
+
+    #[test]
+    fn windows_names_delete_existing_dos_files_and_folders() {
+        let dir = tempfile::tempdir().unwrap();
+        check_device_entries(dir.path());
+    }
+
+    #[test]
+    #[ignore = "set MCOMMANDER_TEST_FAT_DIR to a writable test directory on a mounted FAT volume"]
+    fn windows_names_delete_existing_dos_entries_on_fat() {
+        let base = PathBuf::from(std::env::var_os("MCOMMANDER_TEST_FAT_DIR").unwrap());
+        let letter = crate::vfs::Location::fs(&base).drive_letter().unwrap();
+        assert!(matches!(crate::win::volume::read(letter).unwrap().filesystem.as_str(), "FAT" | "FAT32"));
+        let dir = tempfile::tempdir_in(base).unwrap();
+        check_device_entries(dir.path());
+    }
+
+    #[test]
+    fn windows_names_delete_exact_only_and_refuse_mixed_recycle_before_changes() {
+        let root = tempfile::tempdir().unwrap();
+        let exact = root.path().canonicalize().unwrap();
+        let keep = root.path().join("file");
+        std::fs::write(&keep, b"keep").unwrap();
+        for name in ["file ", "file.", " file", " file "] {
+            std::fs::write(exact.join(name), b"selected").unwrap();
+        }
+        let delete = |names: &[&str], recycle| run(OpRequest {
+            kind: OpKind::Delete { recycle },
+            sources: names.iter().map(|name| Source::Fs(root.path().join(name))).collect(),
+            dest: None, mask: String::new(),
+        });
+        let refused = delete(&["file", "file "], true);
+        assert_eq!(refused.errors, [crate::vfs::NO_RECYCLE_EXACT]);
+        assert_eq!(std::fs::read(&keep).unwrap(), b"keep");
+        assert_eq!(std::fs::read(exact.join("file ")).unwrap(), b"selected");
+        for name in ["file ", "file.", " file", " file "] {
+            let p = delete(&[name], false);
+            assert!(p.errors.is_empty(), "{:?}", p.errors);
+            assert!(!exact.join(name).exists());
+            assert_eq!(std::fs::read(&keep).unwrap(), b"keep");
+        }
+        let tree = root.path().join("tree");
+        std::fs::create_dir(&tree).unwrap();
+        std::fs::create_dir(exact.join(r"tree\sub ")).unwrap();
+        std::fs::write(exact.join(r"tree\sub \prn"), b"nested").unwrap();
+        let p = delete(&["tree"], false);
+        assert!(p.errors.is_empty(), "{:?}", p.errors);
+        assert!(!tree.exists());
+        assert_eq!(std::fs::read(&keep).unwrap(), b"keep");
     }
 
     #[test]

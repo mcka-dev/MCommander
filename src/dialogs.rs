@@ -2411,6 +2411,7 @@ pub(crate) fn planned_names(app: &App, side: Side, value: &str, opened: std::tim
     let base = tab.loc.fs_path().unwrap_or(std::path::Path::new("."));
     let entry = tab.cursor_entry().filter(|e| !e.is_parent);
     let selected = entry.and_then(|e| tab.loc.child_path(e)).unwrap_or_else(|| base.join(""));
+    let value = if tab.loc.fs_path().is_some() { value } else { value.trim() };
     crate::create_names::expand(value, &selected, entry, opened, |name| {
         tab.index_of(name).is_some() || tab.loc.fs_path().is_some_and(|path| !crate::vfs::resolve_input_path(path, name)
             .symlink_metadata().is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound))
@@ -2464,11 +2465,14 @@ fn finish_input(app: &mut App, ctx: &Context, kind: InputKind, value: String, op
             match app.tab(side).loc.clone() {
                 crate::vfs::Location::Wfx { .. } => app.wfx_mkdir(side, names),
                 crate::vfs::Location::Fs(dir) | crate::vfs::Location::FsAlias { target: dir, .. } => {
-                    let mut paths = names.iter().map(|name| crate::vfs::resolve_input_path(&dir, name));
-                    if names.len() == 1 {
-                        app.create_folder(side, paths.next().unwrap(), None);
+                    let mut paths = match crate::create_names::local_paths(&dir, &names) {
+                        Ok(paths) => paths,
+                        Err(error) => { app.error(error); return; }
+                    };
+                    if paths.len() == 1 {
+                        app.create_folder(side, paths.pop().unwrap(), None);
                     } else {
-                        app.start_job(OpRequest { kind: OpKind::CreateDirs(paths.collect()), sources: vec![], dest: None, mask: String::new() });
+                        app.start_job(OpRequest { kind: OpKind::CreateDirs(paths), sources: vec![], dest: None, mask: String::new() });
                     }
                 }
                 crate::vfs::Location::Remote { path, .. } => {
@@ -2511,11 +2515,11 @@ fn finish_input(app: &mut App, ctx: &Context, kind: InputKind, value: String, op
         InputKind::TreeRename => {
             let Some(from) = app.tree_target.take() else { return };
             let (Some(parent), Some(old)) = (from.parent(), from.file_name()) else { return };
-            let new = value.trim();
+            let new = value.as_str();
             if new.is_empty() || new == old.to_string_lossy() {
                 return;
             }
-            if new.contains(['\\', '/']) {
+            if !crate::vfs::valid_file_name(new) {
                 app.error(format!("\"{new}\" is not a folder name."));
                 return;
             }
@@ -2528,12 +2532,10 @@ fn finish_input(app: &mut App, ctx: &Context, kind: InputKind, value: String, op
         }
         InputKind::TreeMkDir => {
             let Some(dir) = app.tree_target.take() else { return };
-            let name = value.trim();
-            if name.is_empty() {
-                return;
+            match crate::create_names::local_path(&dir, &value) {
+                Ok(target) => app.create_folder(side, target, Some(dir)),
+                Err(error) => app.error(error),
             }
-            let target = crate::vfs::resolve_input_path(&dir, name);
-            app.create_folder(side, target, Some(dir));
         }
         InputKind::NewFile { launch } => {
             let names = match planned_names(app, side, &value, opened) {
@@ -2562,9 +2564,12 @@ fn finish_input(app: &mut App, ctx: &Context, kind: InputKind, value: String, op
                 return;
             }
             let Some(dir) = loc.fs_path().map(|p| p.to_path_buf()) else { return };
+            let paths = match crate::create_names::local_paths(&dir, &names) {
+                Ok(paths) => paths,
+                Err(error) => { app.error(error); return; }
+            };
             let mut last = None;
-            for name in names {
-                let path = crate::vfs::resolve_input_path(&dir, &name);
+            for path in paths {
                 if let Err(e) = std::fs::File::create_new(&path)
                     && !(e.kind() == std::io::ErrorKind::AlreadyExists && !multi && path.is_file())
                 {

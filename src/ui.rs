@@ -6165,6 +6165,124 @@ mod tests {
         }
     }
 
+    fn submit_windows_names(app: &mut App, ctx: &egui::Context, command: Cmd, value: &str) {
+        app.exec(ctx, command);
+        let Some(crate::dialogs::Dialog::Input { text, .. }) = &mut app.dialog else { panic!("Expected new item dialog") };
+        *text = value.into();
+        draw_frame(app, ctx, vec![]);
+        draw_frame(app, ctx, dialog_key(Key::Enter));
+    }
+
+    #[test]
+    fn windows_names_dialogs_preflight_lists_and_preserve_leading_spaces() {
+        use crate::dialogs::Dialog;
+        let root = tempfile::tempdir().unwrap();
+        let (mut app, ctx) = test_app(root.path(), ViewMode::Brief);
+        let side = app.active;
+        std::fs::write(root.path().join("plain.txt"), b"keep").unwrap();
+        for (command, input) in [
+            (Cmd::EditNew, "first.txt|nuL.txt"),
+            (Cmd::EditNew, "plain.txt "),
+            (Cmd::MkDir, r"first|parent\CoM1\child"),
+            (Cmd::MkDir, r#""name ""#),
+            (Cmd::MkDir, "<1-2>LPT[C]"),
+        ] {
+            submit_windows_names(&mut app, &ctx, command, input);
+            assert!(matches!(app.dialog.take(), Some(Dialog::Message { error: true, .. })), "{input:?}");
+            assert!(app.jobs.is_empty());
+        }
+        assert_eq!(std::fs::read_dir(root.path()).unwrap().count(), 1);
+        submit_windows_names(&mut app, &ctx, Cmd::CreateNewFile, " plain.txt");
+        assert_eq!(std::fs::read(root.path().join("plain.txt")).unwrap(), b"keep");
+        assert_eq!(std::fs::read(root.path().join(" plain.txt")).unwrap(), b"");
+        submit_windows_names(&mut app, &ctx, Cmd::MkDir, "  папка");
+        wait_for_job(&app.jobs[0], |p| p.finished);
+        draw_frame(&mut app, &ctx, vec![]);
+        assert!(!root.path().join("папка").exists());
+        app.run_command_line(r#"cd "  папка""#, false);
+        assert_eq!(app.atab().loc, Location::fs(root.path().join("  папка")));
+        app.go_parent(side);
+        assert!(app.goto_typed_path(side, "  папка"));
+        assert_eq!(app.atab().loc, Location::fs(root.path().join("  папка")));
+    }
+
+    #[test]
+    fn windows_names_md_cd_rd_keep_quotes_and_trailing_spaces() {
+        let root = tempfile::tempdir().unwrap();
+        let exact = root.path().canonicalize().unwrap();
+        let (mut app, ctx) = test_app(root.path(), ViewMode::Brief);
+        for line in ["md PRN.txt", "mkdir name ", r#"md "name ""#, r"mkdir part\aux\more"] {
+            app.run_command_line(line, false);
+            assert!(app.jobs.is_empty() && app.dialog.take().is_some(), "{line}");
+        }
+        assert_eq!(root.path().read_dir().unwrap().count(), 0);
+        app.run_command_line(r#"md " name""#, false);
+        wait_for_job(&app.jobs[0], |p| p.finished);
+        draw_frame(&mut app, &ctx, vec![]);
+        assert!(exact.join(" name").is_dir());
+        assert!(!exact.join("name").exists());
+        std::fs::create_dir(exact.join("name")).unwrap();
+        std::fs::create_dir(exact.join("name ")).unwrap();
+        app.run_command_line("cd name ", false);
+        assert_eq!(app.atab().loc.fs_path().unwrap().file_name().unwrap(), "name ");
+        app.run_command_line("cd ..", false);
+        app.run_command_line("rd name ", false);
+        assert!(!exact.join("name ").exists());
+        assert!(exact.join("name").is_dir());
+        app.run_command_line("cd name ", false);
+        assert!(app.dialog.take().is_some());
+        assert_eq!(app.atab().loc, Location::fs(root.path()));
+        app.run_command_line(r#"rd " name""#, false);
+        assert!(!exact.join(" name").exists() && exact.join("name").is_dir());
+    }
+
+    #[test]
+    fn windows_names_enter_cd_parent_and_delete_never_select_a_trimmed_neighbor() {
+        use crate::dialogs::{ConfirmAction, Dialog};
+        let root = tempfile::tempdir().unwrap();
+        let exact = root.path().canonicalize().unwrap();
+        let normal = root.path().join("folder");
+        std::fs::create_dir(&normal).unwrap();
+        std::fs::write(normal.join("keep"), b"neighbor").unwrap();
+        for name in ["folder ", " folder ", "con", "aux.log", "LPT9", "folder."] {
+            let dir = exact.join(name);
+            std::fs::create_dir(&dir).unwrap();
+            std::fs::write(dir.join("nul.txt"), b"inside").unwrap();
+        }
+        let (mut app, ctx) = test_app(&exact, ViewMode::Brief);
+        let side = app.active;
+        app.cfg.use_recycle_bin = true;
+        app.cfg.confirm_delete = true;
+        for name in ["folder ", " folder ", "con", "aux.log", "LPT9", "folder."] {
+            let index = app.atab().index_of(name).unwrap();
+            let tree = crate::septree::read_subdirs(root.path(), Default::default());
+            assert!(tree.iter().any(|entry| entry.path == crate::vfs::exact_path(root.path().join(name))));
+            app.open_entry(side, index, false);
+            assert_eq!(app.atab().loc.fs_path().unwrap(), exact.join(name));
+            assert!(app.atab().index_of("nul.txt").is_some());
+            assert!(app.atab().index_of("keep").is_none());
+            app.go_parent(side);
+            assert_eq!(app.atab().cursor_entry().unwrap().name, name);
+            app.run_command_line(&format!("cd \"{name}\""), false);
+            assert_eq!(app.atab().loc.fs_path().unwrap(), exact.join(name));
+            app.run_command_line("cd ..", false);
+            assert!(app.goto_typed_path(side, name));
+            assert_eq!(app.atab().loc.fs_path().unwrap(), exact.join(name));
+            app.go_parent(side);
+            app.exec(&ctx, Cmd::Delete);
+            assert!(matches!(app.dialog.take(), Some(Dialog::Message { error: true, text, .. }) if text.contains("Shift+F8")));
+            app.exec(&ctx, Cmd::DeleteNow);
+            assert!(matches!(&app.dialog, Some(Dialog::Confirm {
+                action: ConfirmAction::Delete(paths, false), ..
+            }) if matches!(paths.as_slice(), [crate::ops::Source::Fs(p)] if *p == exact.join(name))));
+            draw_frame(&mut app, &ctx, vec![]);
+            draw_frame(&mut app, &ctx, dialog_key(Key::Escape));
+            assert!(app.jobs.is_empty() && app.dialog.is_none());
+            assert_eq!(std::fs::read(exact.join(name).join("nul.txt")).unwrap(), b"inside");
+            assert_eq!(std::fs::read(normal.join("keep")).unwrap(), b"neighbor");
+        }
+    }
+
     #[test]
     fn new_item_dialog_creates_ranges_in_the_right_panel_and_handles_quoted_local_lists() {
         let dirs = tempfile::tempdir().unwrap();

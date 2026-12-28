@@ -1,11 +1,10 @@
 use crate::{rename, vfs::FileEntry};
-use std::path::Path;
+use std::path::{Component, Path, PathBuf, Prefix};
 use std::time::SystemTime;
 
 pub(crate) fn expand(
     input: &str, path: &Path, entry: Option<&FileEntry>, at: SystemTime, exists: impl Fn(&str) -> bool,
 ) -> Result<Vec<String>, String> {
-    let input = input.trim();
     let Some(template) = input.strip_prefix('<') else { return split_names(input) };
     if template.contains('|') {
         return Err("Use a counter or a list of names.".into());
@@ -90,9 +89,9 @@ pub(crate) fn expand(
 }
 
 fn split_names(input: &str) -> Result<Vec<String>, String> {
-    if input.starts_with('"') {
+    if input.trim_start().starts_with('"') {
         let mut names = Vec::new();
-        let mut rest = input;
+        let mut rest = input.trim_start();
         while let Some(quoted) = rest.strip_prefix('"') {
             let (name, tail) = quoted.split_once('"').ok_or("Close each quoted name.")?;
             if name.trim().is_empty() {
@@ -103,16 +102,67 @@ fn split_names(input: &str) -> Result<Vec<String>, String> {
         }
         return if rest.is_empty() { Ok(names) } else { Err("Put each name in double quotes.".into()) };
     }
-    let names = input.split('|').map(str::trim).map(str::to_owned).collect::<Vec<_>>();
-    if input.contains('"') || names.iter().any(|name| name.is_empty()) {
+    let names = input.split('|').map(str::to_owned).collect::<Vec<_>>();
+    if input.contains('"') || names.iter().any(|name| name.trim().is_empty()) {
         return Err("Enter a valid name for each item.".into());
     }
     Ok(names)
 }
 
+// Validate the whole batch before creating the first file or intermediate directory.
+pub(crate) fn local_paths(base: &Path, names: &[String]) -> Result<Vec<PathBuf>, String> {
+    names.iter().map(|name| local_path(base, name)).collect()
+}
+
+pub(crate) fn local_path(base: &Path, name: &str) -> Result<PathBuf, String> {
+    let path = crate::vfs::resolve_input_path(base, name);
+    if !path.is_absolute() || path.file_name().is_none()
+        || !matches!(path.components().next(), Some(Component::Prefix(p))
+            if matches!(p.kind(), Prefix::Disk(_) | Prefix::UNC(..) | Prefix::VerbatimDisk(_) | Prefix::VerbatimUNC(..)))
+    {
+        return Err("Enter a file or folder name on a drive or share.".into());
+    }
+    for component in path.strip_prefix(base).unwrap_or(&path).components() {
+        if let Component::Normal(part) = component
+            && !part.to_str().is_some_and(crate::vfs::valid_file_name)
+        {
+            return Err(format!("Invalid Windows name \"{}\". Avoid device names, trailing spaces and trailing dots.", part.to_string_lossy()));
+        }
+    }
+    Ok(path)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn windows_names_devices_extensions_and_edge_spaces() {
+        let base = Path::new(r"C:\test");
+        let check = |name: &str| {
+            assert!(!crate::vfs::valid_file_name(name), "{name:?}");
+            assert!(local_path(base, name).is_err(), "{name:?}");
+            assert!(local_path(base, &format!(r"parent\{name}\leaf")).is_err(), "{name:?}");
+        };
+        for name in ["con", "cOn.txt", "aux", "PRN .txt", "NuL.tar.gz", "conin$", "CONOUT$.dat",
+            "file ", "file.", "   ", "a:b.txt", "a?b"]
+        {
+            check(name);
+        }
+        for prefix in ["lPt", "Com"] {
+            for digit in "123456789¹²³".chars() {
+                check(&format!("{prefix}{digit}"));
+                check(&format!("{prefix}{digit}.log"));
+            }
+        }
+        for name in ["  имя.txt", "two words", "console", "null", "COM10", "LPT10.txt", "x.prn", ".config"] {
+            assert_eq!(local_path(base, name).unwrap(), base.join(name));
+        }
+        assert!(local_path(base, r"\\.\NUL").is_err());
+        assert!(local_path(base, r"\\?\C:\temp\prn").is_err());
+        assert_eq!(split_names(" first| second ").unwrap(), [" first", " second "]);
+        assert_eq!(split_names(r#"" first" " second ""#).unwrap(), [" first", " second "]);
+    }
 
     #[test]
     fn documented_lists_ranges_padding_and_optional_numbering() {

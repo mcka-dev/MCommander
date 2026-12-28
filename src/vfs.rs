@@ -55,7 +55,7 @@ impl Location {
     /// Path shown in the panel header and command-line prompt, e.g. `d:\Work\`.
     pub fn display(&self) -> String {
         match self {
-            Location::Fs(p) => with_trailing_sep(&p.to_string_lossy()),
+            Location::Fs(p) => with_trailing_sep(&display_path(p)),
             Location::FsAlias { path, target, .. } => with_trailing_sep(&alias_display_path(path, target).to_string_lossy()),
             Location::Archive { archive, inner } => {
                 let mut s = archive.to_string_lossy().into_owned();
@@ -175,7 +175,7 @@ impl Location {
     }
 
     pub fn is_windows_network(&self) -> bool {
-        matches!(self, Location::Network(_)) || self.fs_path().is_some_and(|p| p.to_string_lossy().starts_with(r"\\"))
+        matches!(self, Location::Network(_)) || self.fs_path().is_some_and(|p| display_path(p).starts_with(r"\\"))
     }
 
     /// The real directory backing this location (for archives: the folder
@@ -203,10 +203,12 @@ impl Location {
             Location::Archive { archive, .. } => archive.as_path(),
             _ => return None,
         };
-        let s = p.to_string_lossy();
-        let mut chars = s.chars();
-        match (chars.next(), chars.next()) {
-            (Some(c), Some(':')) if c.is_ascii_alphabetic() => Some(c.to_ascii_uppercase()),
+        use std::path::{Component, Prefix};
+        match p.components().next()? {
+            Component::Prefix(prefix) => match prefix.kind() {
+                Prefix::Disk(letter) | Prefix::VerbatimDisk(letter) => Some(letter.to_ascii_uppercase() as char),
+                _ => None,
+            },
             _ => None,
         }
     }
@@ -294,8 +296,8 @@ impl Location {
 
     pub fn child_dir(&self, name: &str) -> Location {
         match self {
-            Location::Fs(p) => Location::Fs(p.join(name)),
-            Location::FsAlias { target, .. } => self.fs_alias_child(name, target.join(name)),
+            Location::Fs(p) => Location::Fs(exact_child(p, name)),
+            Location::FsAlias { target, .. } => self.fs_alias_child(name, exact_child(target, name)),
             Location::Archive { archive, inner } => Location::Archive {
                 archive: archive.clone(),
                 inner: if inner.is_empty() { name.to_string() } else { format!("{inner}/{name}") },
@@ -350,9 +352,9 @@ impl Location {
             return None;
         }
         if let Some(p) = &entry.full_path {
-            return Some(p.clone());
+            return Some(exact_path(p.clone()));
         }
-        self.fs_path().map(|p| p.join(&entry.name))
+        self.fs_path().map(|p| exact_child(p, &entry.name))
     }
 
     /// Path inside the archive for an entry in this archive location.
@@ -369,13 +371,64 @@ pub(crate) fn is_wsl_host(host: &str) -> bool {
     host.eq_ignore_ascii_case("wsl.localhost") || host.eq_ignore_ascii_case("wsl$")
 }
 
+fn dos_device(name: &str) -> bool {
+    let stem = name.split('.').next().unwrap_or("").trim_end_matches(' ');
+    ["CON", "NUL", "PRN", "AUX", "CONIN$", "CONOUT$"].iter().any(|alias| stem.eq_ignore_ascii_case(alias))
+        || stem.split_at_checked(3).is_some_and(|(prefix, digit)|
+            (prefix.eq_ignore_ascii_case("COM") || prefix.eq_ignore_ascii_case("LPT"))
+                && matches!(digit, "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "¹" | "²" | "³"))
+}
+
+fn needs_exact_name(name: &str) -> bool {
+    name.ends_with(['.', ' ']) || dos_device(name)
+}
+
+pub(crate) const NO_RECYCLE_EXACT: &str =
+    "Windows cannot safely recycle this name. Nothing was deleted. Use Shift+F8 to delete permanently.";
+
+pub(crate) fn needs_exact_path(path: &Path) -> bool {
+    path.components().any(|c| matches!(c, std::path::Component::Normal(name) if name.to_str().is_some_and(needs_exact_name)))
+}
+
+// Only prefix absolute filesystem paths. Never canonicalize through a link or a DOS alias.
+pub(crate) fn exact_path(path: PathBuf) -> PathBuf {
+    use std::path::{Component, Prefix};
+    let Some(Component::Prefix(prefix)) = path.components().next() else { return path };
+    if !path.is_absolute() || !matches!(prefix.kind(), Prefix::Disk(_) | Prefix::UNC(..)) || !needs_exact_path(&path) {
+        return path;
+    }
+    let mut exact = std::ffi::OsString::from(r"\\?\");
+    if let Prefix::UNC(host, share) = prefix.kind() {
+        exact.push(r"UNC\");
+        exact.push(host);
+        exact.push(r"\");
+        exact.push(share);
+        for component in path.components().skip(2) {
+            exact.push(r"\");
+            exact.push(component);
+        }
+    } else {
+        exact.push(path);
+    }
+    exact.into()
+}
+
+fn exact_child(parent: &Path, name: &str) -> PathBuf {
+    let path = parent.join(name);
+    if needs_exact_name(name) { exact_path(path) } else { path }
+}
+
+pub(crate) fn display_path(path: &Path) -> std::borrow::Cow<'_, str> {
+    match path.to_str() {
+        Some(s) if let Some(share) = s.strip_prefix(r"\\?\UNC\") => format!(r"\\{share}").into(),
+        Some(s) => s.strip_prefix(r"\\?\").unwrap_or(s).into(),
+        None => path.to_string_lossy(),
+    }
+}
+
 /// A single Windows file name, without a path prefix or DOS device alias.
 pub(crate) fn valid_file_name(name: &str) -> bool {
-    let stem = name.split('.').next().unwrap_or("").trim_end().to_ascii_uppercase();
-    let device = matches!(stem.as_str(), "CON" | "NUL" | "PRN" | "AUX" | "CONIN$" | "CONOUT$")
-        || stem.strip_prefix("COM").or_else(|| stem.strip_prefix("LPT"))
-            .is_some_and(|number| matches!(number, "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "¹" | "²" | "³"));
-    !device && !name.ends_with(['.', ' ']) && !name.contains(['\\', '/', ':', '*', '?', '"', '<', '>', '|'])
+    !needs_exact_name(name) && !name.contains(['\\', '/', ':', '*', '?', '"', '<', '>', '|'])
         && !name.chars().any(|ch| ch < ' ') && matches!(Path::new(name).components().next(), Some(std::path::Component::Normal(_)))
 }
 
@@ -403,21 +456,16 @@ fn with_trailing_sep(s: &str) -> String {
     }
 }
 
-/// `c:` -> `c:\`, strips trailing separators elsewhere, removes `\\?\`.
+/// Keep the verbatim prefix only where Win32 would reinterpret a component.
 pub fn normalize_dir(p: &Path) -> PathBuf {
-    let mut s = p.to_string_lossy().replace('/', "\\");
-    if let Some(rest) = s.strip_prefix(r"\\?\UNC\") {
-        s = format!(r"\\{rest}");
-    } else if let Some(rest) = s.strip_prefix(r"\\?\") {
-        s = rest.to_string();
-    }
+    let mut s = display_path(p).replace('/', "\\");
     while s.len() > 3 && s.ends_with('\\') && !is_unc_root(&s) {
         s.pop();
     }
     if s.len() == 2 && s.ends_with(':') {
         s.push('\\');
     }
-    PathBuf::from(s)
+    exact_path(PathBuf::from(s))
 }
 
 fn is_unc_root(s: &str) -> bool {
@@ -1037,9 +1085,14 @@ fn scan_dir_size(dir: &Path, cancel: &std::sync::atomic::AtomicBool, strict: boo
     Ok(scan)
 }
 
-/// Resolves user input (`..`, `\`, `d:`, relative names, env vars) against a base directory.
+fn unquote(input: &str) -> &str {
+    let trimmed = input.trim();
+    trimmed.strip_prefix('"').and_then(|s| s.strip_suffix('"')).unwrap_or(input)
+}
+
+/// Resolve a path without trimming characters from its first or last component.
 pub fn resolve_input_path(base: &Path, input: &str) -> PathBuf {
-    let expanded = expand_env(input.trim().trim_matches('"'));
+    let expanded = expand_env(unquote(input));
     let s = expanded.replace('/', "\\");
     if s.is_empty() {
         return base.to_path_buf();
@@ -1060,8 +1113,7 @@ pub fn resolve_input_path(base: &Path, input: &str) -> PathBuf {
 /// A wildcard in the last component is a file filter. An empty path
 /// means the current tab, including virtual folders and search results.
 pub fn split_path_mask(input: &str) -> (&str, Option<&str>) {
-    let s = input.trim();
-    let s = s.strip_prefix('"').and_then(|p| p.strip_suffix('"')).unwrap_or(s).trim();
+    let s = unquote(input);
     let last = s.rfind(['\\', '/']).map_or(0, |i| i + 1);
     let tail = s[last..].trim();
     if tail.contains(['*', '?', '|']) {
@@ -1073,7 +1125,7 @@ pub fn split_path_mask(input: &str) -> (&str, Option<&str>) {
 
 /// Only a standalone first component is shorthand for the Windows profile.
 pub fn profile_path(input: &str) -> Option<Result<PathBuf, &'static str>> {
-    let tail = input.trim().trim_matches('"').strip_prefix('~')?;
+    let tail = unquote(input).strip_prefix('~')?;
     if !tail.is_empty() && !tail.starts_with(['\\', '/']) {
         return None;
     }
@@ -1306,6 +1358,23 @@ mod tests {
         let (up3, name3) = up2.parent().unwrap();
         assert_eq!(name3, "a.zip");
         assert_eq!(up3, Location::fs(r"c:\x"));
+    }
+
+    #[test]
+    fn windows_names_keep_exact_disk_and_unc_targets() {
+        for (root, exact) in [(r"D:\files", r"\\?\D:\files"), (r"\\host\share\files", r"\\?\UNC\host\share\files")] {
+            let folder = Location::fs(root);
+            for name in ["nul", "PrN.md", "Lpt².txt", "папка ", "folder."] {
+                let loc = folder.child_dir(name);
+                assert_eq!(loc.fs_path().unwrap(), Path::new(exact).join(name));
+                assert_eq!(loc.display(), format!("{root}\\{name}\\"));
+                assert_eq!(loc.drive_letter(), folder.drive_letter());
+                assert_eq!(loc.is_windows_network(), folder.is_windows_network());
+                assert_eq!(loc.parent(), Some((folder.clone(), name.into())));
+                assert_eq!(Location::fs(loc.display()), loc);
+                assert_eq!(resolve_input_path(Path::new(root), name), loc.fs_path().unwrap());
+            }
+        }
     }
 
     #[test]

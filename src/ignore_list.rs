@@ -121,7 +121,7 @@ impl IgnoreList {
                 if self.names.iter().any(|mask| mask.matches(&name, dir)) { return true; }
             }
             if !self.paths.is_empty() {
-                let full = current.to_string_lossy();
+                let full = crate::vfs::display_path(current);
                 let relative = if full.as_bytes().get(1) == Some(&b':') { &full[2..] } else { &full };
                 if self.paths.iter().any(|(rule, dirs)| {
                     if *dirs && !dir { return false; }
@@ -145,7 +145,7 @@ impl IgnoreList {
                         for item in std::fs::read_dir(&path)? {
                             cancel.check()?;
                             let item = item?;
-                            let path = item.path();
+                            let path = crate::vfs::exact_path(item.path());
                             let meta = path.symlink_metadata()?;
                             if self.hides_below(&path, meta.is_dir(), Some(root)) { return Ok(true); }
                             if meta.is_dir() && !crate::safe_output::is_reparse(&meta) { pending.push(path); }

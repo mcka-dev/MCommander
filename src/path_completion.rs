@@ -45,7 +45,7 @@ pub(crate) fn directories(base: &Path, line: &str, automatic: bool) -> Vec<(Stri
 }
 
 pub(crate) fn path_field(base: &Path, path: &str, automatic: bool) -> Vec<(String, String)> {
-    let path = path.trim().trim_matches('"');
+    let path = path.trim_matches('"');
     matching_paths(base, path, automatic).map(|path| (path.clone(), path)).collect()
 }
 

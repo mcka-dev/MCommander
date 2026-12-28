@@ -1559,8 +1559,8 @@ impl App {
             return;
         }
         match &loc {
-            Location::Fs(dir) | Location::FsAlias { target: dir, .. } => {
-                let path = dir.join(&entry.name);
+            Location::Fs(_) | Location::FsAlias { .. } => {
+                let Some(path) = loc.child_path(&entry) else { return };
                 if !force_archive && (self.open_associated(&entry.name, &path) || self.offer_plugin_package(side, &path)) { return; }
                 if force_archive || crate::archive::is_archive_name(&entry.name) || self.zips.packers.can_enter(&path) {
                     self.go(side, Location::Archive { archive: path, inner: String::new() }, None);
@@ -1769,10 +1769,10 @@ impl App {
                     _ => None,
                 };
             }
-            return Some(Source::Fs(path.clone()));
+            return Some(Source::Fs(vfs::exact_path(path.clone())));
         }
         match &tab.loc {
-            Location::Fs(dir) | Location::FsAlias { target: dir, .. } => Some(Source::Fs(dir.join(&entry.name))),
+            Location::Fs(_) | Location::FsAlias { .. } => tab.loc.child_path(entry).map(Source::Fs),
             Location::Archive { archive, .. } => Some(Source::Archive {
                 archive: archive.clone(), inner: tab.loc.inner_path(&entry.name)?, is_dir: entry.is_dir,
             }),
@@ -1871,7 +1871,7 @@ impl App {
         let cursor = tab.cursor_entry().filter(|entry| !entry.is_parent);
         let context = cursor.and_then(|entry| tab.loc.child_path(entry)).unwrap_or_else(|| base.clone());
         let names = match crate::create_names::expand(names, &context, cursor, opened, |name|
-            !base.join(name).symlink_metadata().is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound))
+            !vfs::exact_path(base.join(name)).symlink_metadata().is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound))
         {
             Ok(names) => names,
             Err(error) => { self.error(error); return; }
@@ -3306,7 +3306,10 @@ impl App {
     }
 
     pub fn run_command_line(&mut self, line: &str, keep_open: bool) {
-        let line = line.trim();
+        let line = line.trim_start();
+        let literal_path = line.split_once(' ').is_some_and(|(verb, arg)| !arg.trim().is_empty()
+            && ["cd", "md", "mkdir", "rd", "rmdir"].iter().any(|v| verb.eq_ignore_ascii_case(v)));
+        let line = if literal_path && self.atab().loc.fs_path().is_some() { line } else { line.trim_end() };
         if line.is_empty() {
             return;
         }
@@ -3355,9 +3358,9 @@ impl App {
         let cd_arg = if lower == "cd" || lower == "chdir" {
             Some("")
         } else if lower.strip_prefix("cd").is_some_and(|r| r.starts_with(['\\', '.', ' ', '/'])) {
-            let arg = line[2..].trim();
+            let arg = line[2..].trim_start();
             let path = match arg.split_once(char::is_whitespace) {
-                Some((flag, path)) if flag.eq_ignore_ascii_case("/d") => path.trim(),
+                Some((flag, path)) if flag.eq_ignore_ascii_case("/d") => path.trim_start(),
                 _ => arg,
             };
             Some(path)
@@ -3402,13 +3405,21 @@ impl App {
         }
         for (prefix, make) in [("md ", true), ("mkdir ", true), ("rd ", false), ("rmdir ", false)] {
             if lower.starts_with(prefix) {
-                let target = vfs::resolve_input_path(&cwd, &line[prefix.len()..]);
+                let arg = line[prefix.len()..].trim_start();
                 if make {
-                    self.create_folder(side, target, None);
-                } else if let Err(e) = std::fs::remove_dir(&target) {
-                    self.error(format!("{}: {e}", target.display()));
+                    match crate::create_names::local_path(&cwd, arg) {
+                        Ok(target) => self.create_folder(side, target, None),
+                        Err(error) => self.error(error),
+                    }
                 } else {
-                    self.refresh(side);
+                    let target = vfs::resolve_input_path(&cwd, arg);
+                    if target == cwd {
+                        self.error("Choose a folder other than the current directory.");
+                    } else if let Err(e) = std::fs::remove_dir(&target) {
+                        self.error(format!("{}: {e}", target.display()));
+                    } else {
+                        self.refresh(side);
+                    }
                 }
                 return;
             }
@@ -6636,14 +6647,14 @@ impl App {
             return;
         }
         let Some(dir) = r.location.fs_path() else { return };
-        if !crate::ops::valid_renamed_component(r.text.trim()) {
+        if !vfs::valid_file_name(&r.text) {
             self.error("Enter a single valid file or folder name.");
             return;
         }
-        let from = dir.join(&r.original);
-        let to = dir.join(r.text.trim());
-        if to.exists() && !r.original.eq_ignore_ascii_case(r.text.trim()) {
-            self.error(format!("\"{}\" already exists.", r.text.trim()));
+        let from = vfs::exact_path(dir.join(&r.original));
+        let to = dir.join(&r.text);
+        if to.exists() && !r.original.eq_ignore_ascii_case(&r.text) {
+            self.error(format!("\"{}\" already exists.", r.text));
             return;
         }
         self.rename_local(r.side, from, to, false);
@@ -6689,11 +6700,17 @@ impl App {
     /// Asks (when configured) and deletes local or archive items; `what`
     /// names them in the question.
     fn confirm_delete(&mut self, sources: Vec<Source>, what: String, permanent: bool) {
+        if self.cfg.use_recycle_bin && !permanent
+            && sources.iter().any(|s| matches!(s, Source::Fs(p) if vfs::needs_exact_path(p)))
+        {
+            self.error(vfs::NO_RECYCLE_EXACT);
+            return;
+        }
         let in_archive = sources.iter().any(|s| matches!(s, Source::Archive { .. }));
         // Network shares have no recycle bin: Windows would delete permanently.
         let network = sources.iter().any(|s| match s {
             Source::Fs(p) => {
-                let text = p.to_string_lossy();
+                let text = vfs::display_path(p);
                 let letter = text.chars().next().filter(|_| text.as_bytes().get(1) == Some(&b':')).map(|c| c.to_ascii_uppercase());
                 text.starts_with("\\\\") || letter.is_some_and(|l| self.drives.iter().any(|d| d.letter == l && d.kind == win::DriveKind::Network))
             }
@@ -7013,7 +7030,14 @@ impl App {
             self.error("Enter file names within the active folder.");
             return;
         }
-        let paths: Vec<_> = names.iter().map(|name| vfs::resolve_input_path(&dir, name)).collect();
+        let paths: Vec<_> = if switches.create {
+            match crate::create_names::local_paths(&dir, &names) {
+                Ok(paths) => paths,
+                Err(error) => { self.error(error); return; }
+            }
+        } else {
+            names.iter().map(|name| vfs::resolve_input_path(&dir, name)).collect()
+        };
         if switches.create {
             let templates = switches.template.as_ref().and_then(|location| match location {
                 Some(location) => Some(vfs::resolve_input_path(&dir, &vfs::expand_env(location))),
