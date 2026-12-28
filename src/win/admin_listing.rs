@@ -19,6 +19,10 @@ use windows::Win32::System::Pipes::{
     PIPE_WAIT, SetNamedPipeHandleState,
 };
 use windows::Win32::System::Threading::{GetCurrentProcess, GetExitCodeProcess, GetProcessId, OpenProcess, PROCESS_DUP_HANDLE, WaitForSingleObject};
+use windows::Win32::UI::WindowsAndMessaging::{
+    FLASHW_TRAY, FLASHWINFO, FlashWindowEx, GetForegroundWindow, GetWindowThreadProcessId,
+    IsIconic, IsWindowVisible, SetForegroundWindow,
+};
 
 const SWITCH: &str = "--list-local-folder";
 const VIEW_SWITCH: &str = "--open-local-file-for-viewing";
@@ -68,7 +72,13 @@ fn request<T>(owner: Option<isize>, path: &Path, operation: &str, receive: impl 
     let pipe = server(&pipe_name(pid, nonce))?;
     let params = format!(r#"{operation} {pid} {nonce} "{}""#, path.display());
     unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok()? };
-    let launch = try_shell_execute_ex(owner.map(|h| HWND(h as _)), "runas", &exe.to_string_lossy(), &params, exe.parent(), 0);
+    let owner = owner.map(|h| HWND(h as _));
+    let launch = with_foreground_owner(
+        owner,
+        || unsafe { GetForegroundWindow() },
+        || try_shell_execute_ex(owner, "runas", &exe.to_string_lossy(), &params, exe.parent(), 0),
+        restore_foreground,
+    );
     unsafe { CoUninitialize() };
     let process = match launch {
         Err(e) if e.code() == ERROR_CANCELLED.to_hresult() => return Ok(None),
@@ -77,6 +87,41 @@ fn request<T>(owner: Option<isize>, path: &Path, operation: &str, receive: impl 
         Ok(Some(raw)) => unsafe { OwnedHandle::from_raw_handle(raw as _) },
     };
     receive(connect(pipe, HANDLE(process.as_raw_handle()))?).map(Some)
+}
+
+fn with_foreground_owner<T>(
+    owner: Option<HWND>,
+    foreground: impl Fn() -> HWND,
+    launch: impl FnOnce() -> T,
+    restore: impl FnOnce(HWND),
+) -> T {
+    let active_owner = owner.filter(|hwnd| !hwnd.is_invalid() && *hwnd == foreground());
+    let result = launch();
+    // Restore after the consent prompt, before waiting for the helper's data.
+    if let Some(hwnd) = active_owner && foreground() != hwnd {
+        restore(hwnd);
+    }
+    result
+}
+
+fn restore_foreground(hwnd: HWND) {
+    unsafe {
+        let mut pid = 0;
+        if GetWindowThreadProcessId(hwnd, Some(&mut pid)) == 0 || pid != std::process::id()
+            || !IsWindowVisible(hwnd).as_bool() || IsIconic(hwnd).as_bool()
+        {
+            return;
+        }
+        if !SetForegroundWindow(hwnd).as_bool() {
+            let _ = FlashWindowEx(&FLASHWINFO {
+                cbSize: size_of::<FLASHWINFO>() as u32,
+                hwnd,
+                dwFlags: FLASHW_TRAY,
+                uCount: 2,
+                dwTimeout: 0,
+            });
+        }
+    }
 }
 
 fn connect(pipe: File, process: HANDLE) -> io::Result<File> {
@@ -262,6 +307,36 @@ fn decode(mut input: impl Read, opts: ListOptions) -> io::Result<Vec<FileEntry>>
 mod tests {
     use super::*;
     use crate::format::ATTR_HIDDEN;
+
+    #[test]
+    fn uac_restores_only_the_previously_active_owner_when_the_launch_returns() {
+        use std::cell::Cell;
+
+        let main = HWND(1usize as _);
+        let other = HWND(2usize as _);
+        for (owner, before, after, should_restore) in [
+            (Some(main), main, other, true),
+            (Some(main), main, HWND::default(), true),
+            (Some(main), main, main, false),
+            (Some(main), other, other, false),
+            (None, main, other, false),
+            (Some(HWND::default()), HWND::default(), other, false),
+        ] {
+            for result in [Ok(()), Err(ERROR_CANCELLED.to_hresult())] {
+                let active = Cell::new(before);
+                let restored = Cell::new(None);
+                let actual = with_foreground_owner(owner, || active.get(), || {
+                    active.set(after);
+                    result
+                }, |hwnd| {
+                    assert_eq!(active.get(), after);
+                    restored.set(Some(hwnd));
+                });
+                assert_eq!(actual, result);
+                assert_eq!(restored.get(), should_restore.then_some(main));
+            }
+        }
+    }
 
     #[test]
     fn folder_reader_transfers_metadata_over_a_local_pipe_without_elevation() {

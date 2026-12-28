@@ -705,14 +705,40 @@ fn shift_on_confirmation(ui: &Ui, response: &egui::Response) -> bool {
     }).unwrap_or(false))
 }
 
+fn delete_buttons(ui: &mut Ui, labels: &[&str], default: usize) -> Option<(usize, bool)> {
+    if let Some((index, response)) = clicked_button(ui, labels, Some(default)) {
+        return Some((index, index == 0 && shift_on_confirmation(ui, &response)));
+    }
+    if !default_button_available(ui) {
+        return None;
+    }
+    // Read modifiers from the Enter event. Shift may be released before this frame is drawn.
+    ui.input_mut(|input| {
+        if input.key_pressed(Key::Escape) {
+            return None;
+        }
+        let (index, shift) = input.events.iter().enumerate().find_map(|(index, event)| match event {
+            egui::Event::Key { key: Key::Enter, pressed: true, repeat: false, modifiers, .. }
+                if modifiers.is_none() || modifiers.shift_only() => Some((index, modifiers.shift_only())),
+            _ => None,
+        })?;
+        input.events.remove(index);
+        Some((default, shift))
+    })
+}
+
 pub(crate) fn enter(ui: &Ui) -> bool {
     ui.input(|i| i.key_pressed(Key::Enter) && !i.modifiers.any() && !i.key_pressed(Key::Escape))
 }
 
-pub(crate) fn default_enter(ui: &Ui) -> bool {
+fn default_button_available(ui: &Ui) -> bool {
     ui.is_visible()
         && ui.memory(|m| m.focused().is_none())
         && !egui::Popup::is_any_open(ui.ctx())
+}
+
+pub(crate) fn default_enter(ui: &Ui) -> bool {
+    default_button_available(ui)
         && enter(ui)
         && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::Enter))
 }
@@ -1297,6 +1323,8 @@ pub fn draw(app: &mut App, ctx: &Context) {
         }
         Dialog::Confirm { title, text, action } => {
             let can_recycle = matches!(action, ConfirmAction::Delete(_, true));
+            let deleting = matches!(action, ConfirmAction::Delete(..) | ConfirmAction::DeleteIncludingIgnored(_)
+                | ConfirmAction::WfxDelete { .. });
             let default = usize::from(matches!(action, ConfirmAction::ReplaceChecksum { .. } | ConfirmAction::DeleteIncludingIgnored(_)
                 | ConfirmAction::RunDownloadList(_)));
             let title = if can_recycle && ctx.input(|i| i.modifiers.shift_only()) { "Permanently delete" } else { title.as_str() };
@@ -1315,9 +1343,11 @@ pub fn draw(app: &mut App, ctx: &Context) {
                         ui.add(egui::Label::new(RichText::new("Hold Shift when choosing Yes to bypass the recycle bin.").weak()).wrap());
                     }
                 });
-                clicked_button(ui, &["Yes", "No"], Some(default))
-                    .map(|(i, response)| (i, i == 0 && can_recycle && shift_on_confirmation(ui, &response)))
-                    .or_else(|| default_enter(ui).then_some((default, false)))
+                if deleting {
+                    delete_buttons(ui, &["Yes", "No"], default)
+                } else {
+                    buttons(ui, &["Yes", "No"], Some(default)).map(|choice| (choice, false))
+                }
             });
             match (r, esc) {
                 (Some((0, permanent)), false) => {
@@ -3467,7 +3497,12 @@ fn draw_job(app: &mut App, ctx: &Context) {
         let (choice, esc) = modal(ctx, "dlg-confirm-file-change", title, &pal, 500.0, |ui| {
             ui.label(message);
             ui.add(egui::Label::new(path).wrap());
-            buttons(ui, &[action, "Skip", "Cancel"], Some(1))
+            let labels = [action, "Skip", "Cancel"];
+            if matches!(change, Change::Delete { .. }) {
+                delete_buttons(ui, &labels, 1).map(|(choice, _)| choice)
+            } else {
+                buttons(ui, &labels, Some(1))
+            }
         });
         match (choice, esc) {
             (_, true) | (Some(2), false) => app.jobs[idx].cancel(),
