@@ -6959,19 +6959,11 @@ impl App {
     }
 
     fn compare_content(&mut self) {
-        let selected: Vec<_> = self.atab().entries.iter().filter(|e| e.selected && !e.is_dir)
-            .filter_map(|entry| self.atab().loc.child_path(entry)).take(3).collect();
-        if let [a, b] = selected.as_slice() {
-            self.dialog = Some(Dialog::Compare(Box::new(crate::compare_view::CompareView::new(&self.ctx_clone(), [a.clone(), b.clone()]))));
-            return;
-        }
-        let a = self.atab().cursor_entry().filter(|e| !e.is_dir).and_then(|e| self.atab().loc.child_path(e));
-        let b = self.tab(self.active.other()).cursor_entry().filter(|e| !e.is_dir).and_then(|e| self.tab(self.active.other()).loc.child_path(e));
-        let (Some(a), Some(b)) = (a, b) else {
-            self.error("Place the cursor on a file in each panel to compare them.");
+        let Some(paths) = crate::compare_view::panel_files(self.atab(), self.tab(self.active.other())) else {
+            self.error("Select two files or place the cursor on a file in each panel.");
             return;
         };
-        self.dialog = Some(Dialog::Compare(Box::new(crate::compare_view::CompareView::new(&self.ctx_clone(), [a, b]))));
+        self.dialog = Some(Dialog::Compare(Box::new(crate::compare_view::CompareView::new(&self.ctx_clone(), paths))));
     }
 
     fn checksum(&mut self) {
@@ -8589,9 +8581,13 @@ impl eframe::App for App {
         let raw_keys = win::take_raw_keys();
         if self.standalone.is_none() {
             self.handle_input(&ctx, &raw_keys);
-        } else if ctx.input(|input| input.viewport().close_requested())
-            && let Some(Dialog::Compare(compare)) = &mut self.dialog && !compare.close_requested()
-        {
+        }
+        let confirm_exit = ctx.input(|input| input.viewport().close_requested())
+            && self.dialog.as_mut().is_some_and(|dialog| match dialog {
+                Dialog::Compare(compare) => !compare.close_requested(true),
+                _ => false,
+            });
+        if confirm_exit {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
         }
         for side in [Side::Left, Side::Right] {
@@ -8754,7 +8750,7 @@ impl eframe::App for App {
             // Keep frames coming while a test script runs.
             ctx.request_repaint_after(self.step_at.saturating_duration_since(Instant::now()).max(Duration::from_millis(15)));
         }
-        if ctx.input(|i| i.viewport().close_requested()) {
+        if !confirm_exit && ctx.input(|i| i.viewport().close_requested()) {
             if !self.wfx_background.is_empty(){
                 ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
                 self.toast("Wait for the WFX transfer or cancel it before closing.");
@@ -8900,7 +8896,7 @@ fn is_typing_key(key: Key) -> bool {
         )
 }
 
-fn letter_of(key: Key) -> Option<char> {
+pub(crate) fn letter_of(key: Key) -> Option<char> {
     let name = key.name();
     let mut chars = name.chars();
     match (chars.next(), chars.next()) {

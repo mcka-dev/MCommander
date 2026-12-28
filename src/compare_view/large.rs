@@ -1,5 +1,5 @@
 use crate::theme::Palette;
-use egui::{Key, Modifiers, RichText, Ui};
+use egui::Ui;
 use std::fs::{File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom};
 use std::os::windows::fs::OpenOptionsExt;
@@ -12,6 +12,7 @@ const TEXT_WIDTH: u64 = 64 * 1024;
 
 pub(super) struct TextPage {
     pub index: u64,
+    pub id: FileId,
     offset: u64,
     end: u64,
     size: u64,
@@ -27,12 +28,14 @@ impl TextPage {
         let mut file = locked(&path)?;
         let size = file.metadata()?.len();
         let (_, prefix) = crate::viewer::read_aligned_page(&mut file, size, 0, 65001, TEXT_WIDTH)?;
-        let cp = match super::decode(&prefix).0 {
-            Some(Encoding::Utf16(true)) => 1201,
-            Some(Encoding::Utf16(false)) => 1200,
-            Some(Encoding::Utf8(_)) => 65001,
-            Some(Encoding::Windows) => 1252,
-            None => return Err(io::Error::other("Binary file. Use Hex.")),
+        // A UTF-8-aligned probe can end halfway through a UTF-16 surrogate pair.
+        let cp = match prefix.as_slice() {
+            [0xfe, 0xff, ..] => 1201,
+            [0xff, 0xfe, ..] => 1200,
+            bytes if crate::viewer::looks_binary(bytes) => return Err(io::Error::other("Binary file. Use Hex.")),
+            [0xef, 0xbb, 0xbf, ..] => 65001,
+            bytes if std::str::from_utf8(bytes).is_ok() => 65001,
+            _ => 1252,
         };
         let (offset, mut bytes) = crate::viewer::read_aligned_page(&mut file, size, index, cp, TEXT_WIDTH)?;
         let end = offset + bytes.len() as u64;
@@ -40,22 +43,31 @@ impl TextPage {
             bytes.splice(..0, prefix[..2].iter().copied());
             2
         } else { 0 };
-        let mut doc = super::Document::from_bytes(path, bytes, Some(Self { index, offset, end, size, file, bom }))?;
-        if doc.encoding.is_none() || cp == 65001 && matches!(doc.encoding, Some(Encoding::Windows)) {
+        let id = identity(&file)?;
+        let (encoding, text) = match cp {
+            1252 => {
+                let (text, _) = encoding_rs::WINDOWS_1252.decode_without_bom_handling(&bytes);
+                (Some(Encoding::Windows), text.into_owned())
+            }
+            65001 if index > 0 => match std::str::from_utf8(&bytes) {
+                Ok(text) => (Some(Encoding::Utf8(false)), text.to_owned()),
+                Err(_) => (None, String::new()),
+            },
+            _ => super::decode(&bytes),
+        };
+        if encoding.is_none() {
             return Err(io::Error::other("Page cannot be decoded without loss. Use Hex."));
         }
-        if cp == 1252 { doc.encoding = Some(Encoding::Windows); }
-        Ok(doc)
+        let page = Self { index, offset, end, size, file, bom, id };
+        Ok(super::Document::decoded(path, bytes, Some(page), encoding, text))
     }
 
-    pub fn replace(&mut self, path: &std::path::Path, old: &[u8], new: &[u8]) -> io::Result<()> {
+    pub fn snapshot(&self) -> io::Result<Self> {
+        Ok(Self { file: self.file.try_clone()?, ..*self })
+    }
+
+    pub fn write_to(&mut self, mut output: &mut File, old: &[u8], new: &[u8]) -> io::Result<(u64, u64)> {
         use std::io::Write;
-        let meta = path.symlink_metadata()?;
-        if !meta.is_file() || meta.permissions().readonly() || crate::safe_output::is_reparse(&meta)
-            || identity(&self.file)? != identity(&locked(path)?)? {
-            return Err(io::Error::other("File changed or is read-only. Edits are still open."));
-        }
-        let (mut output, temp) = crate::archive::temp_output(path.parent().unwrap())?;
         self.file.rewind()?;
         if io::copy(&mut (&mut self.file).take(self.offset), &mut output)? != self.offset {
             return Err(io::ErrorKind::UnexpectedEof.into());
@@ -67,11 +79,24 @@ impl TextPage {
         let end = output.stream_position()?;
         io::copy(&mut self.file, &mut output)?;
         let size = output.stream_position()?;
+        Ok((end, size))
+    }
+
+    pub fn replace(&mut self, path: &std::path::Path, old: &[u8], new: &[u8]) -> io::Result<()> {
+        let meta = path.symlink_metadata()?;
+        if !meta.is_file() || meta.permissions().readonly() || crate::safe_output::is_reparse(&meta)
+            || self.id != identity(&locked(path)?)? {
+            return Err(io::Error::other("File changed or is read-only. Edits are still open."));
+        }
+        let (mut output, temp) = crate::archive::temp_output(path.parent().unwrap())?;
+        let (end, size) = self.write_to(&mut output, old, new)?;
         output.sync_all()?;
         drop(output);
         let replacement = locked(&temp)?;
-        if identity(&self.file)? != identity(&locked(path)?)? { return Err(io::Error::other("File changed.")); }
+        let id = identity(&replacement)?;
+        if self.id != identity(&locked(path)?)? { return Err(io::Error::other("File changed.")); }
         crate::safe_output::replace(&temp, path)?;
+        self.id = id;
         self.file = replacement;
         self.size = size;
         self.end = end;
@@ -84,7 +109,8 @@ fn locked(path: &std::path::Path) -> io::Result<File> {
     OpenOptions::new().read(true).share_mode((FILE_SHARE_READ | FILE_SHARE_DELETE).0).open(path)
 }
 
-fn identity(file: &File) -> io::Result<(u32,u32,u32)> {
+pub(super) type FileId = (u32, u32, u32);
+pub(super) fn identity(file: &File) -> io::Result<FileId> {
     use std::os::windows::io::AsRawHandle;
     use windows::Win32::{Foundation::HANDLE, Storage::FileSystem::GetFileInformationByHandle};
     let mut info = Default::default();
@@ -94,7 +120,7 @@ fn identity(file: &File) -> io::Result<(u32,u32,u32)> {
 
 pub(super) fn text_comparison(paths: [PathBuf;2], index: u64) -> io::Result<super::Comparison> {
     let [a,b] = paths;
-    super::Comparison::from_files([TextPage::open(a,index)?, TextPage::open(b,index)?])
+    super::Comparison::from_files([TextPage::open(a,index)?, TextPage::open(b,index)?], false)
 }
 
 #[test]
@@ -120,12 +146,13 @@ fn text_page_edit_keeps_neighbors_and_rejects_replaced_source() {
     assert_eq!(std::fs::read(&path).unwrap(), b"changed");
 }
 
-const WIDTH: u64 = 16;
+const WIDTH: u64 = super::HEX_WIDTH as u64;
 const PAGE: u64 = 256;
 const SCAN_BLOCK: u64 = 64 * 1024;
 type Readers = Arc<Mutex<[File; 2]>>;
 
 struct Scan {
+    full: bool,
     result: mpsc::Receiver<io::Result<Option<u64>>>,
     cancel: Arc<AtomicBool>,
 }
@@ -137,13 +164,19 @@ impl Drop for Scan {
 }
 
 pub(super) struct View {
+    pub sources: [(PathBuf, FileId); 2],
+    grid: super::grid::Grid,
+    aligned: Vec<super::Row>,
+    changes: Vec<super::Hunk>,
     files: Readers,
     lengths: [u64; 2],
     page: u64,
-    first: Option<u64>,
+    at: Option<u64>,
+    pub identical: bool,
     selected: Option<u64>,
     scroll_to: Option<u64>,
     data: [Vec<u8>; 2],
+    swapped: bool,
     input: String,
     status: String,
     scan: Option<Scan>,
@@ -153,10 +186,14 @@ impl View {
     pub fn open(paths: [PathBuf; 2]) -> io::Result<Self> {
         let [left, right] = paths;
         let files = [locked(&left)?, locked(&right)?];
+        let sources = [(left, identity(&files[0])?), (right, identity(&files[1])?)];
         let lengths = [files[0].metadata()?.len(), files[1].metadata()?.len()];
         let files = Arc::new(Mutex::new(files));
         let mut view = Self {
-            files, lengths, page: 0, first: None, selected: None, scroll_to: None, data: Default::default(),
+            sources,
+            grid: super::grid::Grid::default(),
+            aligned: Vec::new(), changes: Vec::new(), swapped: false,
+            files, lengths, page: 0, at: None, identical: false, selected: None, scroll_to: None, data: Default::default(),
             input: String::new(), status: String::new(), scan: None,
         };
         view.set_page(0)?;
@@ -170,15 +207,25 @@ impl View {
     }
 
     fn set_page(&mut self, row: u64) -> io::Result<()> {
-        self.page = row.min(self.rows().saturating_sub(1)) / PAGE * PAGE;
-        self.data = read_block(&self.files, self.lengths, self.page * WIDTH, PAGE * WIDTH)?;
-        self.input = format!("{:X}", self.page * WIDTH);
+        let page = row.min(self.rows().saturating_sub(1)) / PAGE * PAGE;
+        let mut data = Default::default();
+        read_block(&self.files, self.lengths, page * WIDTH, PAGE * WIDTH, &mut data)?;
+        self.data = data;
+        if self.swapped { self.data.swap(0, 1); }
+        self.page = page;
+        self.grid.reset_widths();
+        let data = self.data.each_ref().map(Vec::as_slice);
+        self.changes = super::hex_changes(data);
+        self.aligned = super::aligned_rows(&self.changes, data.map(|bytes| bytes.len().div_ceil(super::HEX_WIDTH)), false, 0);
+        self.input = format!("0x{:X}", row * WIDTH);
+        self.at = None;
         self.scroll_to = Some(row.saturating_sub(self.page).min(PAGE - 1));
         Ok(())
     }
 
     fn start(&mut self, ctx: &egui::Context, backwards: bool) {
-        let start = self.selected.unwrap_or_else(|| if backwards && self.page == 0 { self.rows().saturating_sub(1) } else { self.page });
+        let last = self.rows().saturating_sub(1);
+        let start = self.selected.or(self.at).unwrap_or(if backwards && self.page == 0 { last } else { self.page });
         let (sender, result) = mpsc::channel();
         let cancel = Arc::new(AtomicBool::new(false));
         let active = cancel.clone();
@@ -186,7 +233,8 @@ impl View {
         let files = self.files.clone();
         let lengths = self.lengths;
         let skip = self.selected.is_some();
-        self.scan = Some(Scan { result, cancel });
+        let full = !skip && start == if backwards { last } else { 0 };
+        self.scan = Some(Scan { result, cancel, full });
         self.status = "Scanning for the next difference…".into();
         std::thread::spawn(move || {
             let _ = sender.send(find_difference(&files, lengths, start, backwards, skip, &active));
@@ -205,76 +253,98 @@ impl View {
             Err(mpsc::TryRecvError::Empty) => return,
             Err(mpsc::TryRecvError::Disconnected) => Err(io::Error::other("The comparison stopped early.")),
         };
+        let full = scan.full;
         self.scan = None;
         match result {
             Ok(Some(row)) => {
-                if self.first.is_none() { self.first = Some(row); }
                 self.selected = Some(row);
-                self.status = self.set_page(row).err().map_or_else(
-                    || format!("Difference at byte offset {:X}", row * WIDTH),
-                    |error| error.to_string(),
-                );
+                self.status = match self.set_page(row) {
+                    Ok(()) => {
+                        let [a, b] = self.data.each_ref().map(|data| row_bytes(data, (row - self.page) * WIDTH));
+                        let byte = a.iter().zip(b).take_while(|(a, b)| a == b).count();
+                        self.input = format!("0x{:X}", row * WIDTH + byte as u64);
+                        format!("Difference at byte offset {}", self.input)
+                    }
+                    Err(error) => error.to_string(),
+                };
             }
-            Ok(None) if self.first.is_none() && self.page == 0 => self.status = "Files are identical".into(),
+            Ok(None) if full => {
+                self.identical = true;
+                self.status.clear();
+            }
             Ok(None) => self.status = "No further difference".into(),
             Err(error) => self.status = error.to_string(),
         }
     }
 
-    pub fn draw(&mut self, ui: &mut Ui, pal: &Palette) {
-        self.poll();
-        ui.horizontal_wrapped(|ui| {
-            let previous = ui.button("Previous difference").clicked()
-                || ui.input_mut(|input| input.consume_key(Modifiers::ALT, Key::ArrowUp));
-            let next = ui.button("Next difference").clicked()
-                || ui.input_mut(|input| input.consume_key(Modifiers::ALT, Key::ArrowDown));
-            if previous || next { self.start(ui.ctx(), previous); }
-            if ui.add_enabled(self.scan.is_some(), egui::Button::new("Cancel scan")).clicked() {
+    pub fn draw(&mut self, ui: &mut Ui, pal: &Palette) -> bool {
+        if ui.is_enabled() { self.poll(); }
+        super::toolbar::bar(ui, pal, |ui| {
+            let button = |label: &'static str| egui::Button::new(label).frame(true).min_size(egui::vec2(0., 24.));
+            if ui.add_enabled(self.scan.is_some(), button("Cancel scan")).clicked() {
                 self.scan = None;
                 self.status = "Scan cancelled".into();
             }
             let mut page = None;
-            if ui.add_enabled(self.page > 0, egui::Button::new("Previous page")).clicked() {
+            if ui.add_enabled(self.page > 0, button("Previous page")).clicked() {
                 page = Some(self.page.saturating_sub(PAGE));
             }
-            if ui.add_enabled(self.page + PAGE < self.rows(), egui::Button::new("Next page")).clicked() {
+            if ui.add_enabled(self.page + PAGE < self.rows(), button("Next page")).clicked() {
                 page = Some(self.page + PAGE);
             }
-            ui.add(crate::text_edit::field(&mut self.input, 116.0).hint_text("Hex offset"));
-            if ui.button("Go to offset").clicked() {
-                match u64::from_str_radix(self.input.trim().trim_start_matches("0x"), 16) {
-                    Ok(offset) if offset / WIDTH < self.rows() => page = Some(offset / WIDTH),
+            let input = ui.add(crate::text_edit::field(&mut self.input, 116.0).hint_text("Hex offset"));
+            let mut target = None;
+            if ui.add(button("Go to offset")).clicked() || (input.lost_focus() && crate::dialogs::enter(ui)) {
+                let value = self.input.trim();
+                let value = value.strip_prefix("0x").or_else(|| value.strip_prefix("0X")).unwrap_or(value);
+                match u64::from_str_radix(value, 16) {
+                    Ok(offset) if offset < self.lengths[0].max(self.lengths[1]) => {
+                        page = Some(offset / WIDTH);
+                        target = Some(offset);
+                    }
                     _ => self.status = "Enter a hexadecimal offset within the files.".into(),
                 }
             }
             if let Some(page) = page {
                 self.scan = None;
                 self.selected = None;
-                self.status = self.set_page(page).err().map_or_else(String::new, |error| error.to_string());
-            }
-        });
-        if !self.status.is_empty() { ui.label(&self.status); }
-        let row_height = ui.text_style_height(&egui::TextStyle::Monospace);
-        let count = self.rows().saturating_sub(self.page).min(PAGE) as usize;
-        let mut area = egui::ScrollArea::both().max_height((ui.available_height() - 34.0).max(64.0));
-        if let Some(row) = self.scroll_to.take() {
-            area = area.vertical_scroll_offset(row as f32 * (row_height + ui.spacing().item_spacing.y));
-        }
-        area.show_rows(ui, row_height, count, |ui, visible| {
-            for index in visible {
-                let offset = self.page + index as u64;
-                let [left, right] = self.data.each_ref().map(|bytes| row_bytes(bytes, index as u64 * WIDTH));
-                let color = if left != right { pal.accent } else { pal.text };
-                ui.horizontal(|ui| {
-                    ui.label(RichText::new(format!("{:012X}", offset * WIDTH)).monospace().color(color));
-                    for bytes in [left, right] {
-                        let text = (0..WIDTH as usize).map(|i| bytes.get(i).map_or("  ".into(), |byte| format!("{byte:02X}")))
-                            .collect::<Vec<_>>().join(" ");
-                        ui.label(RichText::new(text).monospace().color(color));
+                self.status = match self.set_page(page) {
+                    Ok(()) => {
+                        if let Some(offset) = target {
+                            self.at = Some(page);
+                            self.input = format!("0x{offset:X}");
+                            self.grid.target_byte = Some(((page - self.page) as usize, (offset % WIDTH) as usize));
+                        }
+                        String::new()
                     }
-                });
+                    Err(error) => error.to_string(),
+                };
             }
+            let step = super::toolbar::navigation(ui, &mut self.grid.find, true, true, None);
+            if step != 0 { self.start(ui.ctx(), step < 0); }
         });
+        let status = if self.status.is_empty() { " " } else { &self.status };
+        ui.add(egui::Label::new(status).truncate());
+        let selected = self.selected.and_then(|row| row.checked_sub(self.page))
+            .and_then(|i| self.aligned.get(i as usize))
+            .and_then(|row| match row.kind { super::RowKind::Difference(n) => Some(n), _ => None });
+        let content = super::grid::Content::Hex(self.data.each_ref().map(Vec::as_slice), self.page * WIDTH, None);
+        let action = self.grid.show(ui, pal, &self.aligned, selected, self.scroll_to.take().map(|r| r as usize), content, false, None);
+        if action.step != 0 && self.scan.is_none() { self.start(ui.ctx(), action.step < 0); }
+        if let Some(n) = action.select {
+            self.grid.target_byte = None;
+            self.at = None;
+            self.selected = Some(self.page + self.changes[n].left.start.max(self.changes[n].right.start) as u64);
+            ui.ctx().request_repaint();
+        }
+        if action.swap {
+            self.swapped = !self.swapped;
+            self.sources.swap(0, 1);
+            self.data.swap(0, 1);
+            self.grid.swap(&mut self.aligned, &mut self.changes);
+            ui.ctx().request_repaint();
+        }
+        action.swap
     }
 }
 
@@ -283,18 +353,17 @@ fn row_bytes(data: &[u8], offset: u64) -> &[u8] {
     &data[start..(start + WIDTH as usize).min(data.len())]
 }
 
-fn read_block(files: &Readers, lengths: [u64; 2], offset: u64, size: u64) -> io::Result<[Vec<u8>; 2]> {
+fn read_block(files: &Readers, lengths: [u64; 2], offset: u64, size: u64, data: &mut [Vec<u8>; 2]) -> io::Result<()> {
     let mut files = files.lock().unwrap();
-    let mut data = [Vec::new(), Vec::new()];
     for (side, file) in files.iter_mut().enumerate() {
         let len = lengths[side].saturating_sub(offset).min(size);
+        data[side].resize(len as usize, 0);
         if len != 0 {
-            data[side].resize(len as usize, 0);
             file.seek(SeekFrom::Start(offset))?;
             file.read_exact(&mut data[side])?;
         }
     }
-    Ok(data)
+    Ok(())
 }
 
 fn find_difference(files: &Readers, lengths: [u64; 2], start: u64, backwards: bool, mut skip: bool, cancel: &AtomicBool)
@@ -308,7 +377,13 @@ fn find_difference(files: &Readers, lengths: [u64; 2], start: u64, backwards: bo
         let offset = row * WIDTH;
         let block = offset / SCAN_BLOCK * SCAN_BLOCK;
         if current != block {
-            data = read_block(files, lengths, block, SCAN_BLOCK)?;
+            read_block(files, lengths, block, SCAN_BLOCK, &mut data)?;
+            if data[0] == data[1] {
+                skip = false;
+                let first = block / WIDTH;
+                row = if backwards { first.checked_sub(1).unwrap_or(total) } else { first + SCAN_BLOCK / WIDTH };
+                continue;
+            }
             current = block;
         }
         if row_bytes(&data[0], offset - block) == row_bytes(&data[1], offset - block) {
@@ -322,9 +397,31 @@ fn find_difference(files: &Readers, lengths: [u64; 2], start: u64, backwards: bo
 }
 
 #[cfg(test)]
+mod load_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use std::io::Write;
+
+    #[test]
+    fn equal_blocks_end_a_change_and_empty_reads_clear_the_shorter_side() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = [dir.path().join("a"), dir.path().join("b")];
+        let rows = SCAN_BLOCK / WIDTH;
+        File::create(&paths[0]).unwrap().set_len(2 * SCAN_BLOCK).unwrap();
+        let mut right = File::create(&paths[1]).unwrap();
+        right.set_len(3 * SCAN_BLOCK).unwrap();
+        right.seek(SeekFrom::Start(SCAN_BLOCK - 1)).unwrap();
+        right.write_all(&[1]).unwrap();
+        drop(right);
+        let view = View::open(paths).unwrap();
+        let cancel = AtomicBool::new(false);
+        let scan = |row, backward| find_difference(&view.files, view.lengths, row, backward, true, &cancel).unwrap();
+        assert_eq!(scan(rows - 1, false), Some(2 * rows));
+        assert_eq!(scan(3 * rows - 1, true), Some(rows - 1));
+        assert_eq!(scan(rows - 1, true), None);
+    }
 
     #[test]
     fn scans_large_files_in_both_directions_and_finds_an_unmatched_tail() {
@@ -350,6 +447,12 @@ mod tests {
         assert_eq!(find(first, true, true), None);
         view.set_page(first).unwrap();
         assert_eq!(view.scroll_to, Some(first % PAGE));
+        view.swapped = true;
+        view.set_page(tail).unwrap();
+        assert_eq!(view.data[0].len(), view.data[1].len() + 1);
+        assert_eq!(view.aligned.last().unwrap().index[1], None);
+        view.set_page(first).unwrap();
+        assert_eq!(view.data[0][(difference % (PAGE * WIDTH)) as usize], 1);
         cancel.store(true, Ordering::Relaxed);
         assert_eq!(find_difference(&view.files, view.lengths, 0, false, false, &cancel).unwrap_err().kind(), io::ErrorKind::Interrupted);
     }

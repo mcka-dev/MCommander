@@ -243,10 +243,6 @@ pub struct ConnParams {
 }
 
 impl ConnParams {
-    pub fn ascii_transfer(&self, path: &str) -> bool {
-        self.ascii_for_mode(self.transfer_mode, path)
-    }
-
     fn ascii_for_mode(&self, mode: TransferMode, path: &str) -> bool {
         self.protocol.is_ftp() && match mode {
             TransferMode::Binary => false,

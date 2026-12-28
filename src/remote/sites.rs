@@ -234,23 +234,24 @@ mod tests {
 
     #[test]
     fn ftp_text_mode_and_custom_masks_persist_and_keep_sftp_binary() {
+        use crate::remote::TransferMode;
         let tc = Ini::parse("[General]\nTransferMode=X\nAscii=*.rs *.txt\n[Connections]\n1=site\n[site]\nhost=localhost\n");
         let sites = import_tc(&tc);
         let mut ini = Ini::default();
         to_ini(&mut ini, &sites);
         let mut params = from_ini(&ini).remove(0).params;
-        assert!(params.ascii_transfer("/a/Мой файл.RS"));
-        assert!(!params.ascii_transfer("/a/other.png"));
+        assert_eq!(params.transfer_mode, TransferMode::Auto);
+        assert!(params.ascii_for_mode(params.transfer_mode, "/a/Мой файл.RS"));
+        assert!(!params.ascii_for_mode(params.transfer_mode, "/a/other.png"));
         params.ascii_masks.clear();
-        assert!(!params.ascii_transfer("/a/Мой файл.RS"));
+        assert!(!params.ascii_for_mode(params.transfer_mode, "/a/Мой файл.RS"));
         params.ascii_masks = "*.rs".into();
         params.protocol = Protocol::Sftp;
-        assert!(!params.ascii_transfer("/a/Мой файл.RS"));
+        assert!(!params.ascii_for_mode(TransferMode::Auto, "/a/Мой файл.RS"));
+        assert!(!params.ascii_for_mode(TransferMode::Ascii, "/a/Мой файл.RS"));
         params.protocol = Protocol::Ftps;
-        params.transfer_mode = super::super::TransferMode::Ascii;
-        assert!(params.ascii_transfer("/a/other.png"));
-        params.transfer_mode = super::super::TransferMode::Binary;
-        assert!(!params.ascii_transfer("/a/Мой файл.RS"));
+        assert!(params.ascii_for_mode(TransferMode::Ascii, "/a/other.png"));
+        assert!(!params.ascii_for_mode(TransferMode::Binary, "/a/Мой файл.RS"));
     }
 
     #[test]

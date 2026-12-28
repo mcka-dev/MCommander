@@ -110,10 +110,15 @@ fn default_definitions() -> &'static FontDefinitions {
                 fonts.font_data.insert(name.into(), Arc::new(data));
             }
         }
+        if let Some(data) = ["SegoeIcons.ttf", "segmdl2.ttf"].iter().find_map(|file| read_font(&font_dir.join(file), 0)) {
+            fonts.font_data.insert(ICON_FAMILY.into(), Arc::new(data));
+            fonts.families.insert(FontFamily::Name(ICON_FAMILY.into()), vec![ICON_FAMILY.into()]);
+        }
         fonts
     })
 }
 
+pub(crate) const ICON_FAMILY: &str = "windows-icons";
 pub(crate) const HISTORY_FAMILY: &str = "directory-history";
 pub(crate) const LISTER_FAMILIES: [&str; 3] = ["lister-ansi", "lister-oem", "lister-variable"];
 

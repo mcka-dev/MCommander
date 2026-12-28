@@ -207,14 +207,14 @@ fn menu_bar(app: &mut App, ui: &mut Ui) {
     let mut rects = vec![Rect::NOTHING; app.menu_count()];
     let (fnt, color) = (font(app), app.pal.text);
     let open = app.popup.as_ref().and_then(|popup| popup.menu);
-    let focused = open.or(app.menu_focus);
+    let heading_focus = app.menu_focus.filter(|_| open.is_none());
     let alt = ui.input(|i| i.focused && i.modifiers.alt && !i.modifiers.ctrl && !i.modifiers.shift);
     let show_cues = app.menu_focus.is_some() || (alt && (open.is_some() || app.main_input_available()));
     let moving = ui.input(|i| i.pointer.delta() != egui::Vec2::ZERO && !i.pointer.any_down() && !i.pointer.any_released());
     let mut target = None;
     let mut heading = |ui: &mut Ui, title, index, mnemonic| {
         let label = crate::menu::accel_title(title, if show_cues { mnemonic } else { None }, &fnt, color);
-        let selected = focused == Some(index);
+        let selected = heading_focus == Some(index);
         let response = ui.add(egui::Button::new(label).selected(selected).frame_when_inactive(selected));
         if response.clicked() {
             target = Some((index, true));
@@ -5685,6 +5685,45 @@ mod tests {
             let underlined: Vec<_> = show.galley.job.sections.iter().filter(|section| !section.format.underline.is_empty())
                 .map(|section| &show.galley.text()[section.byte_range.start.0..section.byte_range.end.0]).collect();
             assert_eq!(underlined, if visible { &["w"][..] } else { &[] });
+        }
+    }
+
+    #[test]
+    fn main_menu_highlights_only_the_popup_row_after_opening() {
+        use crate::config::ThemeMode;
+
+        for theme in [ThemeMode::Light, ThemeMode::Dark] {
+            let dir = tempfile::tempdir().unwrap();
+            let (mut app, ctx) = test_app(dir.path(), ViewMode::Brief);
+            app.cfg.theme = theme;
+            timed_frame(&mut app, &ctx, 0.0, vec![]);
+            timed_frame(&mut app, &ctx, 0.2, dialog_key(Key::F10));
+            assert_eq!(app.menu_focus, Some(0));
+            assert!(app.popup.is_none());
+
+            timed_frame(&mut app, &ctx, 0.4, dialog_key(Key::ArrowDown));
+            timed_frame(&mut app, &ctx, 0.6, vec![]);
+            timed_frame(&mut app, &ctx, 0.8, dialog_key(Key::ArrowDown));
+            let frame = timed_frame(&mut app, &ctx, 1.0, vec![]);
+            let popup = app.popup.as_ref().unwrap();
+            assert_eq!(popup.menu, Some(0));
+            let heading = app.menu_rects[0];
+            let heading_fill = frame.shapes.iter().any(|clip| {
+                matches!(&clip.shape, egui::Shape::Rect(rect)
+                    if rect.fill != Color32::TRANSPARENT
+                        && heading.expand(2.0).contains_rect(rect.rect)
+                        && rect.rect.contains(heading.center()))
+            });
+            assert!(!heading_fill, "{theme:?}: open menu heading");
+            let (files, _) = painted_text(&frame, heading).find(|(text, _)| text.galley.text() == "Files").unwrap();
+            assert!(files.galley.job.sections.iter().any(|section| !section.format.underline.is_empty()));
+            let (item, _) = painted_text(&frame, ctx.content_rect())
+                .find(|(text, _)| text.pos.y >= heading.bottom() && text.galley.text() == popup.items[popup.sel].label)
+                .unwrap();
+            let item_center = item.pos + item.galley.size() * 0.5;
+            assert!(frame.shapes.iter().any(|clip| {
+                matches!(&clip.shape, egui::Shape::Rect(rect) if rect.fill == app.pal.cursor_fill && rect.rect.contains(item_center))
+            }));
         }
     }
 

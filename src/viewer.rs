@@ -669,13 +669,33 @@ fn save_file_copy(source: &Mutex<File>, target: &Path, cancel: &AtomicBool) -> i
     }
 }
 
-#[derive(Clone, Copy)]
-enum ListerMenu {
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ListerMenu {
     File,
     Edit,
     Options,
     Plugins,
     Encoding,
+}
+
+impl ListerMenu {
+    const HEADINGS: [(Self, &str, char); 5] = [
+        (Self::File, "File", 'f'),
+        (Self::Edit, "Edit", 'e'),
+        (Self::Options, "Options", 'o'),
+        (Self::Plugins, "Plugins", 'p'),
+        (Self::Encoding, "Encoding", 'n'),
+    ];
+
+    fn visible(self, plugins: bool) -> bool {
+        self != Self::Plugins || plugins
+    }
+
+    pub(crate) fn from_mnemonic(letter: char, plugins: bool) -> Option<Self> {
+        Self::HEADINGS.iter().find_map(|&(menu, _, mnemonic)| {
+            (mnemonic == letter.to_ascii_lowercase() && menu.visible(plugins)).then_some(menu)
+        })
+    }
 }
 
 fn caption_colors(pal: &Palette, system_theme: Option<egui::Theme>) -> Option<(Color32, Color32)> {
@@ -844,6 +864,7 @@ pub struct Viewer {
     sequence: Option<Vec<PathBuf>>,
     provider_sequence: Option<ProviderSequence>,
     native_parent: Option<usize>,
+    menu_cues: bool,
     wlx: crate::plugins::lister::View,
     pending_wlx: Option<usize>,
     mode: Mode,
@@ -899,6 +920,7 @@ impl Viewer {
             sequence: None,
             provider_sequence: None,
             native_parent: None,
+            menu_cues: false,
             wlx: Default::default(),
             pending_wlx: None,
             mode: Mode::Text,
@@ -1825,10 +1847,35 @@ impl Viewer {
             let ctx = ui.ctx().clone();
             use crate::win::lister_menu::{self, Input};
             let window = self.native_parent.map(|hwnd| windows::Win32::Foundation::HWND(hwnd as _));
-            let menu_input = window.and_then(|window| lister_menu::take_input(window, &ctx));
+            let menu_enabled = self.input.is_none() && self.printing.is_none();
+            let plugins = self.wlx.available();
+            let (mut menu_input, native_alt) = window.map_or((None, false), |window| {
+                lister_menu::take_input(window, &ctx, menu_enabled.then_some(plugins))
+            });
+            let alt = native_alt || ctx.input(|i| i.focused && i.modifiers.alt && !i.modifiers.ctrl && !i.modifiers.shift);
+            if menu_enabled && menu_input.is_none() {
+                menu_input = ctx.input_mut(|input| {
+                    let mut heading = None;
+                    input.events.retain(|event| {
+                        if let egui::Event::Key { key, modifiers, pressed: true, repeat: false, .. } = event
+                            && modifiers.alt && !modifiers.ctrl && !modifiers.shift
+                            && let Some(menu) = crate::app::letter_of(*key).and_then(|letter| ListerMenu::from_mnemonic(letter, plugins))
+                        {
+                            heading = Some(menu);
+                            return false;
+                        }
+                        !matches!(event, egui::Event::Text(_) if heading.is_some())
+                    });
+                    heading.map(Input::Open)
+                });
+            }
             let popup_open = egui::Popup::is_any_open(&ctx);
-            let open_by_key = menu_input == Some(Input::Toggle) && !popup_open
-                && self.input.is_none() && self.printing.is_none();
+            let open_by_key = match menu_input {
+                Some(Input::Open(menu)) if menu_enabled && menu.visible(plugins) => Some(menu),
+                Some(Input::Toggle) if menu_enabled && !popup_open => Some(ListerMenu::File),
+                _ => None,
+            };
+            self.menu_cues = open_by_key.is_some() || self.menu_cues && popup_open && menu_input.is_none();
             if menu_input.is_some() && popup_open {
                 egui::Popup::close_all(&ctx);
             }
@@ -1899,7 +1946,7 @@ impl Viewer {
             }
             let popup = egui::Panel::top("lister-menu")
                 .frame(egui::Frame::new().fill(pal.bar).inner_margin(egui::Margin::symmetric(4, 2)))
-                .show(ui, |ui| self.main_menu(ui, open_by_key)).inner;
+                .show(ui, |ui| self.main_menu(ui, open_by_key, menu_enabled && (alt || self.menu_cues))).inner;
             if self.closed {
                 return;
             }
@@ -2050,18 +2097,17 @@ impl Viewer {
         self.action(ctx, action);
     }
 
-    fn main_menu(&mut self, ui: &mut egui::Ui, open_by_key: bool) -> Option<egui::Rect> {
+    fn main_menu(&mut self, ui: &mut egui::Ui, open_by_key: Option<ListerMenu>, show_cues: bool) -> Option<egui::Rect> {
         use egui::Popup;
-        use ListerMenu::*;
 
         let headings = egui::MenuBar::new().ui(ui, |ui| {
-            [
-                (File, "File", true),
-                (Edit, "Edit", true),
-                (Options, "Options", true),
-                (Plugins, "Plugins", self.wlx.available()),
-                (Encoding, "Encoding", true),
-            ].map(|(menu, title, shown)| shown.then(|| (menu, ui.button(title))))
+            let font = egui::TextStyle::Body.resolve(ui.style());
+            ListerMenu::HEADINGS.map(|(menu, title, mnemonic)| {
+                menu.visible(self.wlx.available()).then(|| {
+                    let label = crate::menu::accel_title(title, show_cues.then_some(mnemonic), &font, ui.visuals().text_color());
+                    (menu, ui.button(label))
+                })
+            })
         }).inner;
         let ctx = ui.ctx();
         let open = headings.iter().flatten().find(|(_, response)| {
@@ -2071,8 +2117,8 @@ impl Viewer {
         let moving = ctx.input(|input| input.pointer.delta() != egui::Vec2::ZERO);
         let hovered = open.filter(|_| moving)
             .and_then(|_| headings.iter().flatten().find(|(_, response)| response.hovered()));
-        let keyboard = if open_by_key {
-            headings.iter().flatten().next()
+        let keyboard = if let Some(heading) = open_by_key {
+            headings.iter().flatten().find(|(menu, _)| *menu == heading)
         } else {
             open.and_then(|(_, current)| {
                 let offset = ctx.input_mut(|input| {
@@ -2819,6 +2865,73 @@ mod tests {
         assert!(has_item(&draw(&mut viewer, vec![]), "Open…"));
         draw(&mut viewer, key_press(Key::Escape, Modifiers::NONE));
         assert!(!egui::Popup::is_any_open(&ctx));
+        assert!(!viewer.closed);
+
+        unsafe {
+            SendMessageW(parent.0, WM_SYSKEYDOWN, Some(alt), None);
+        }
+        let held = draw(&mut viewer, vec![]);
+        assert_eq!(lister_cue(&held, "Plugins"), Some("P"));
+        assert!(!has_item(&held, "Open…"));
+        for (msg, key, flags) in [
+            (WM_SYSKEYDOWN, b'P' as usize, 1 << 29),
+            (WM_SYSKEYUP, alt.0, 0),
+        ] {
+            unsafe {
+                PostMessageW(Some(child), msg, WPARAM(key), LPARAM(flags)).unwrap();
+                assert!(PeekMessageW(&mut message, Some(child), msg, msg, PM_REMOVE).as_bool());
+            }
+        }
+        let plugins = draw(&mut viewer, vec![]);
+        assert!(has_item(&plugins, "Internal viewer"));
+        assert!(!has_item(&plugins, "Open…"));
+        assert_eq!(lister_cue(&plugins, "Encoding"), Some("n"));
+        assert_eq!(viewer.wlx.active(), Some(0));
+    }
+
+    fn lister_cue<'a>(frame: &'a egui::FullOutput, title: &str) -> Option<&'a str> {
+        let galley = frame.shapes.iter().find_map(|clip| match &clip.shape {
+            egui::Shape::Text(text) if text.galley.text() == title => Some(&text.galley),
+            _ => None,
+        })?;
+        galley.job.sections.iter().find(|section| !section.format.underline.is_empty())
+            .map(|section| &galley.text()[section.byte_range.start.0..section.byte_range.end.0])
+    }
+
+    #[test]
+    fn lister_mnemonics_show_only_on_alt_and_open_the_matching_menu() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("sample.txt");
+        std::fs::write(&path, "Test file").unwrap();
+        let file = ViewerFile::open(&path).unwrap();
+        let mut viewer = Viewer::new(ViewportId::ROOT, path, file, Palette::light());
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(egui::Pos2::ZERO, vec2(640.0, 420.0));
+        let draw = |viewer: &mut Viewer, events| frame(viewer, &ctx, screen, 1.0, events);
+        assert_eq!(lister_cue(&draw(&mut viewer, vec![]), "File"), None);
+        let output = draw(&mut viewer, vec![Event::ModifiersChanged(Modifiers::ALT)]);
+        for (title, cue) in [("File", "F"), ("Edit", "E"), ("Options", "O"), ("Encoding", "n")] {
+            assert_eq!(lister_cue(&output, title), Some(cue));
+        }
+        assert_eq!(lister_cue(&draw(&mut viewer, vec![Event::ModifiersChanged(Modifiers::NONE)]), "File"), None);
+        draw(&mut viewer, key_press(Key::P, Modifiers::ALT));
+        assert!(!egui::Popup::is_any_open(&ctx));
+
+        for (key, item) in [
+            (Key::F, "Open…"),
+            (Key::E, "Find…"),
+            (Key::O, "Binary (fixed width)"),
+            (Key::N, "Other (enter code page…)"),
+        ] {
+            let output = draw(&mut viewer, key_press(key, Modifiers::ALT));
+            assert!(output.shapes.iter().any(|clip| {
+                matches!(&clip.shape, egui::Shape::Text(text) if text.galley.text() == item)
+            }), "{item}");
+        }
+        assert_eq!(lister_cue(&draw(&mut viewer, vec![]), "Encoding"), Some("n"));
+        draw(&mut viewer, key_press(Key::Escape, Modifiers::NONE));
+        assert!(!egui::Popup::is_any_open(&ctx));
+        assert_eq!(lister_cue(&draw(&mut viewer, vec![]), "Encoding"), None);
         assert!(!viewer.closed);
     }
 

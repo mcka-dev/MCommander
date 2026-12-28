@@ -546,10 +546,11 @@ pub(crate) fn modal<R>(ctx: &Context, id: &str, title: &str, pal: &Palette, widt
     modal_layout(ctx, id, title, pal, width, |ui| scroll_panel(ui, pal, "dialog-body", f32::INFINITY, add))
 }
 
-fn modal_layout<R>(ctx: &Context, id: &str, title: &str, pal: &Palette, width: f32, add: impl FnOnce(&mut Ui) -> R) -> (R, bool) {
+pub(crate) fn modal_layout<R>(ctx: &Context, id: &str, title: &str, pal: &Palette, width: f32, add: impl FnOnce(&mut Ui) -> R) -> (R, bool) {
     let frame = modal_frame(ctx).fill(pal.face);
     let modal = egui::Modal::new(egui::Id::unique(id)).frame(frame);
     if !egui::Popup::is_any_open(ctx)
+        && ctx.memory(|m| m.is_above_modal_layer(modal.area.layer()))
         && let Some(focused) = ctx.memory(|m| m.focused())
         && ctx.read_response(focused).is_none_or(|r| r.layer_id != modal.area.layer())
     {
@@ -2215,11 +2216,7 @@ pub fn draw(app: &mut App, ctx: &Context) {
                 crate::rename::RenameResult::Open => !esc,
             }
         }
-        Dialog::Compare(compare) => {
-            let width = (ctx.content_rect().width() - 48.0).clamp(340.0, 1060.0);
-            let (close, esc) = modal_layout(ctx, "compare-by-content", "Compare by content", &pal, width, |ui| compare.draw(ui, &pal));
-            !close && !(esc && compare.close_requested())
-        }
+        Dialog::Compare(compare) => !compare.show(ctx, &pal),
         Dialog::Sync(tool) => {
             let (r, esc) = modal(ctx, "dlg-sync", "Synchronize directories", &pal, 940.0, |ui| tool.ui(ui, &pal, &mut app.cfg.tool_profiles));
             match r {

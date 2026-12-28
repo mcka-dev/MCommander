@@ -1568,6 +1568,12 @@ mod tests {
         params.port = servers::ftp(server.path(), None);
         params.transfer_mode = remote::TransferMode::Auto;
         let conn = Connection::new(params.clone(), "text and binary".into(), trust.clone(), remote::connect(&params, &trust).unwrap());
+        assert!(conn.ascii_transfer("notes.txt"));
+        conn.set_transfer_mode(remote::TransferMode::Binary);
+        assert!(!conn.ascii_transfer("notes.txt"));
+        conn.set_transfer_mode(remote::TransferMode::Ascii);
+        assert!(conn.ascii_transfer("payload.bin"));
+        conn.set_transfer_mode(remote::TransferMode::Auto);
         std::fs::write(local.path().join("notes.txt"), b"one\ntwo\r\nthree").unwrap();
         std::fs::write(local.path().join("payload.bin"), b"\n\r\0").unwrap();
         let sent = run(OpRequest {
