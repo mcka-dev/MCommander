@@ -791,8 +791,10 @@ pub(crate) fn parameterized(input: &str) -> Option<Cmd> {
         return Some(Cmd::OpenNamedColumnSet { name: value.into(), panels });
     }
     if let Some(suffix) = upper.strip_prefix("SELECTFILES").filter(|suffix| !suffix.is_empty()) {
-        if !suffix.chars().all(|flag| matches!(flag, 'D' | 'B' | 'U' | 'L' | 'R' | 'T' | 'S'))
-            || suffix.chars().filter(|flag| matches!(flag, 'B' | 'L' | 'R' | 'T')).count() > 1
+        if !suffix.bytes().enumerate().all(|(index, flag)| b"DBULRTS".contains(&flag)
+            && !suffix.as_bytes()[..index].contains(&flag))
+            || suffix.chars().filter(|flag| matches!(flag, 'L' | 'R' | 'T')).count() > 1
+            || suffix.contains('D') && suffix.contains('B')
         {
             return None;
         }

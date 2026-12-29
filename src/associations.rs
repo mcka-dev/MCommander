@@ -156,6 +156,23 @@ pub(crate) fn launch(command: &str, path: &Path) -> std::io::Result<()> {
     launch_many(command, &[path.to_owned()])
 }
 
+pub(crate) fn launch_with_verb(
+    command: &str,
+    path: &Path,
+    verb: &str,
+    owner: Option<windows::Win32::Foundation::HWND>,
+) -> std::io::Result<()> {
+    let (program, arguments) = if command.starts_with('*') {
+        (path.to_string_lossy().into_owned(), String::new())
+    } else {
+        invocation(command, &[path.to_owned()])
+    };
+    let verb = if verb.is_empty() { "open" } else { verb };
+    crate::win::shell_execute_ex(owner, verb, &program, &arguments, path.parent(), 1)
+        .map(crate::win::close_process)
+        .map_err(std::io::Error::other)
+}
+
 pub(crate) fn launch_many(command: &str, paths: &[std::path::PathBuf]) -> std::io::Result<()> {
     let Some(first) = paths.first() else { return Ok(()); };
     if let Some(verb) = command.strip_prefix('*').filter(|verb| !verb.starts_with('*')) {

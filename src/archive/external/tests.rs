@@ -231,25 +231,42 @@ fn external_packer_writes_and_updates_real_zip_7z_and_rar() -> io::Result<()> {
 #[test]
 #[ignore = "requires the 7-Zip CLI"]
 fn external_packer_copy_keeps_renamed_members_for_o6_and_o9() -> io::Result<()> {
-    use crate::ops::{CopyPolicy, Dest, Job, OpKind, OpRequest, OverwriteMode, Source, TransferBehavior};
-    use std::time::{SystemTime, UNIX_EPOCH};
-
     let exe = std::env::var_os("MCOMMANDER_TEST_7ZIP_EXE").ok_or(io::ErrorKind::NotFound)?;
     let profiles = Profiles {
         seven_zip: PathBuf::from(exe).to_string_lossy().into_owned(), prefer_external_zip: true,
         ..Default::default()
     };
-    let program = profiles.program(Format::Zip)?;
+    check_packer_conflict_modes(profiles, Format::Zip, "data.zip")
+}
+
+#[test]
+#[ignore = "requires the WinRAR CLI"]
+fn rar_copy_keeps_renamed_members_for_o6_and_o9() -> io::Result<()> {
+    let exe = std::env::var_os("MCOMMANDER_TEST_RAR_EXE").ok_or(io::ErrorKind::NotFound)?;
+    let profiles = Profiles { rar: PathBuf::from(exe).to_string_lossy().into_owned(), ..Default::default() };
+    check_packer_conflict_modes(profiles, Format::Rar, "data.rar")
+}
+
+fn check_packer_conflict_modes(profiles: Profiles, format: Format, archive_name: &str) -> io::Result<()> {
+    use crate::ops::{CopyPolicy, Dest, Job, OpKind, OpRequest, OverwriteMode, Source, TransferBehavior};
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    let program = profiles.program(format)?;
     let work = tempfile::tempdir()?;
     let file = work.path().join("данные.txt");
-    let archive = work.path().join("data.zip");
+    let archive = work.path().join(archive_name);
+    let unrelated = work.path().join("unrelated.txt");
+    fs::write(&unrelated, b"unrelated")?;
     let write = |bytes: &[u8], time: SystemTime| -> io::Result<()> {
         fs::write(&file, bytes)?;
         File::options().write(true).open(&file)?.set_modified(time)
     };
     let old = UNIX_EPOCH + Duration::from_secs(1_600_000_000);
     write(b"original", old)?;
-    update(&program, &archive, &[AddItem { source: file.clone(), name: "folder/данные.txt".into() }],
+    update(&program, &archive, &[
+        AddItem { source: file.clone(), name: "folder/данные.txt".into() },
+        AddItem { source: unrelated, name: "unrelated.txt".into() },
+    ],
         None, &PackSettings::default(), &AtomicBool::new(false))?;
     for (mode, age, bytes, skip) in [
         (OverwriteMode::RenameTarget, old + Duration::from_secs(60), b"second".as_slice(), false),
@@ -285,6 +302,9 @@ fn external_packer_copy_keeps_renamed_members_for_o6_and_o9() -> io::Result<()> 
         assert_eq!(fs::read(&path)?, data);
         fs::remove_file(path)?;
     }
+    let path = work.path().join("extracted");
+    super::super::extract_one(&index, "unrelated.txt", &path)?;
+    assert_eq!(fs::read(path)?, b"unrelated");
     Ok(())
 }
 

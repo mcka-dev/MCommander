@@ -344,6 +344,29 @@ fn installed_sftp_wfx_exports_its_network_name_and_lists_its_root() -> io::Resul
                 assert_eq!(inactive.rgba, quick.rgba);
                 assert!(session.icon("\\_F7=new connection.txt").is_none());
                 let rows = list_session(session, "sftpplug", &target, &IgnoreList::default())?;
+                let entry = rows.iter().find(|entry| entry.name == "loopback.txt")
+                    .ok_or_else(|| io::Error::other("Missing file on loopback server"))?;
+                if attempt == 0 {
+                    use crate::ops::OverwriteMode;
+                    let local = tempfile::tempdir()?;
+                    let destination = local.path().join(&entry.name);
+                    std::fs::write(&destination, b"existing")?;
+                    let transfer = |overwrite| Transfer {
+                        source: crate::vfs::Location::Wfx {
+                            module: Arc::new(module.clone()), title: Arc::from("Secure FTP"), dir: target.clone(),
+                        },
+                        target: crate::vfs::Location::fs(local.path()),
+                        entries: vec![entry.clone()],
+                        moving: false,
+                        ignore: Arc::default(),
+                        options: TransferOptions { overwrite: Some(overwrite), ..Default::default() },
+                    }.run(session);
+                    assert!(matches!(transfer(OverwriteMode::Skip)?, Execution::TransferSkipped));
+                    assert_eq!(std::fs::read(&destination)?, b"existing");
+                    assert!(matches!(transfer(OverwriteMode::RenameTarget)?, Execution::RefreshBoth));
+                    assert_eq!(std::fs::read(&destination)?, b"test");
+                    assert_eq!(std::fs::read(local.path().join("loopback(1).txt"))?, b"existing");
+                }
                 assert_eq!(state.connection(&module, &target, None).as_deref(), Some("\\1"));
                 let _ = list_session(session, "sftpplug", "\\", &IgnoreList::default())?;
                 let active = session.icon("\\1").expect("connected lock");
@@ -354,9 +377,6 @@ fn installed_sftp_wfx_exports_its_network_name_and_lists_its_root() -> io::Resul
                 session.disconnect("\\1")?;
                 assert!(state.connection(&module, "\\", None).is_none());
                 assert!(session.icon("\\1").unwrap().rgba == inactive.rgba);
-                if !rows.iter().any(|entry| entry.name == "loopback.txt") {
-                    return Err(io::Error::other("Missing file on loopback server"));
-                }
                 Ok(())
             })
         });
@@ -367,5 +387,6 @@ fn installed_sftp_wfx_exports_its_network_name_and_lists_its_root() -> io::Resul
     assert!(matches!(outcome, Ok(Ok(()))), "{outcome:?}, requests: {prompts:?}");
     assert!(prompts.iter().any(|(kind, _)| *kind == 2));
     assert!(prompts.iter().all(|(_, icons)| !icons.contains(&None)), "Locks missing during login: {prompts:?}");
+    assert_eq!(std::fs::read(root.path().join("loopback.txt"))?, b"test");
     Ok(())
 }

@@ -98,13 +98,23 @@ impl ContentMatcher {
         meta: &Metadata,
         cancel: &AtomicBool,
     ) -> io::Result<bool> {
-        if rules.is_empty() {
-            return Ok(true);
-        }
+        self.matches_with(rules, any, Some(path), cancel, |field| field.builtin_value(path, meta))
+    }
+
+    pub(super) fn needs_file(&self) -> bool {
+        !self.readers.is_empty()
+    }
+
+    pub(super) fn matches_with(
+        &self, rules: &[Rule], any: bool, path: Option<&Path>, cancel: &AtomicBool,
+        builtin: impl Fn(&Reference) -> Option<crate::plugins::content::Value>,
+    ) -> io::Result<bool> {
+        if rules.is_empty() { return Ok(true); }
+        let file_path = || path.ok_or_else(|| io::Error::other("A WDX field requires a local file."));
         for rule in rules {
             let predicate = &rule.predicate;
             if let Some(plugin) = &predicate.plugin
-                && let Some(result) = self.readers[&plugin.path].search(path, predicate, cancel, |text| {
+                && let Some(result) = self.readers[&plugin.path].search(file_path()?, predicate, cancel, |text| {
                     if let Some(regex) = &rule.regex {
                         regex
                             .is_match(text)
@@ -124,8 +134,8 @@ impl ContentMatcher {
                 continue;
             }
             let value = match &predicate.plugin {
-                Some(plugin) => self.readers[&plugin.path].get(path, &predicate.field, cancel)?,
-                None => predicate.field.builtin_value(path, meta),
+                Some(plugin) => self.readers[&plugin.path].get(file_path()?, &predicate.field, cancel)?,
+                None => builtin(&predicate.field),
             };
             let matched = match (value, &rule.regex) {
                 (Some(value), Some(regex)) => {

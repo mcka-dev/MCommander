@@ -4052,6 +4052,25 @@ mod tests {
     }
 
     #[test]
+    fn selectfiles_b_includes_files_and_folders_on_the_requested_panel() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::write(root.path().join("item.txt"), b"file").unwrap();
+        std::fs::create_dir(root.path().join("item-dir")).unwrap();
+        let (mut app, _) = test_app(root.path(), ViewMode::Brief);
+        app.cfg.num_plus_selects_dirs = false;
+        app.active = Side::Left;
+        let selected = |app: &App, side| -> Vec<String> {
+            app.tab(side).entries.iter().filter(|row| row.selected).map(|row| row.name.clone()).collect()
+        };
+        app.run_command_line("SELECTFILESB item*", false);
+        assert_eq!(selected(&app, Side::Left), ["item-dir", "item.txt"]);
+        assert!(selected(&app, Side::Right).is_empty());
+        app.run_command_line("SELECTFILESDU item*,SELECTFILESBR item*", false);
+        assert_eq!(selected(&app, Side::Left), ["item.txt"]);
+        assert_eq!(selected(&app, Side::Right), ["item-dir", "item.txt"]);
+    }
+
+    #[test]
     fn button_chain_waits_between_steps_and_does_not_run_after_a_failed_cd() {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join("two words.txt"), b"").unwrap();
@@ -4416,7 +4435,7 @@ mod tests {
             std::thread::sleep(Duration::from_millis(5));
         }
         assert!(root.join("from child").join("from caller").is_dir());
-        app.run_command_line(r#"SELECTFILESBR missing.*,cm_SelectAll"#, false);
+        app.run_command_line(r#"SELECTFILESBLR missing.*,cm_SelectAll"#, false);
         assert!(matches!(app.dialog.take(), Some(crate::dialogs::Dialog::Message { error: true, .. })));
         app.run_command_line(r#"SELECTFILESDT missing.*,cm_MkDir /N="must not run"G"#, false);
         assert!(!root.join("must not run").exists());
@@ -4536,6 +4555,11 @@ mod tests {
         app.run_command_line(r#"1006 /T1VC1251 "данные, отчет.txt""#, false);
         assert_eq!(app.viewers.last().unwrap().display_state(), (file, crate::viewer::Mode::Text,
             crate::viewer::TextFont::Variable, Some(1251)));
+        let html = root.join("отчет.html");
+        std::fs::write(&html, "<p>Кириллица &amp; UTF-8</p>").unwrap();
+        app.run_command_line(r#"cm_List /T5C65001 "отчет.html""#, false);
+        assert_eq!(app.viewers.last().unwrap().display_state(), (html, crate::viewer::Mode::Html,
+            crate::viewer::TextFont::Auto, Some(65001)));
         app.run_command_line("cm_LeftThumbs 1,cm_RightComments 1", false);
         assert_eq!(app.tab(Side::Left).view, ViewMode::Thumbs);
         assert_eq!(app.tab(Side::Right).view, ViewMode::Comments);
@@ -6480,6 +6504,53 @@ mod tests {
         app.exec(&ctx, Cmd::GotoPath(project.path().display().to_string()));
         wait(&mut app, |app| app.button_chains.is_empty());
         assert!(app.dialog.is_none());
+    }
+
+    #[test]
+    fn p1_wdx_selection_on_wfx_waits_for_matches_and_preserves_selection_on_error() {
+        use crate::plugins::{Kind, Plugin};
+        use std::{sync::Arc, time::{Duration, Instant}};
+
+        let local = tempfile::tempdir().unwrap();
+        let modules = tempfile::tempdir().unwrap();
+        let fixture = crate::plugins::tests::build_fixture(modules.path());
+        let wfx = modules.path().join("chain.wfx64");
+        let wdx = modules.path().join("fixture.wdx64");
+        std::fs::copy(&fixture, &wfx).unwrap();
+        std::fs::copy(fixture, &wdx).unwrap();
+        let (mut app, ctx) = test_app(local.path(), ViewMode::Brief);
+        app.cfg.plugins = vec![Plugin::new(wfx.clone(), Kind::FileSystem, true), Plugin::new(wdx, Kind::Content, true)];
+        let ini = crate::ini::Ini::parse(concat!(
+            "[Searches]\n",
+            "Report_SearchFor=данные.txt\nReport_plugin=tc.path = \\ & fixture.Label.long contains пример\n",
+            "Broken_SearchFor=*.txt\nBroken_plugin=fixture.Absent = value\n",
+        ));
+        app.cfg.import_tc_audit(&ini);
+        let wait = |app: &mut App, done: fn(&App) -> bool| {
+            let deadline = Instant::now() + Duration::from_secs(8);
+            while !done(app) {
+                draw_frame(app, &ctx, vec![]);
+                assert!(Instant::now() < deadline);
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        };
+        app.go(Side::Right, Location::Wfx { module: Arc::new(wfx), title: "Test WFX".into(), dir: "\\".into() }, None);
+        wait(&mut app, |app| app.tab(Side::Right).index_of("данные.txt").is_some());
+        app.active = Side::Right;
+        app.run_command_line("SELECTFILES >Report,cm_Copy", false);
+        wait(&mut app, |app| app.dialog.is_some());
+        assert!(matches!(&app.dialog, Some(crate::dialogs::Dialog::Confirm {
+            action: crate::dialogs::ConfirmAction::WfxTransfer(transfer, _), ..
+        }) if transfer.entries.len() == 1 && transfer.entries[0].name == "данные.txt"));
+        let index = app.atab().index_of("данные.txt").unwrap();
+        assert!(app.atab().entries[index].selected);
+        app.dialog = None;
+        app.run_command_line("SELECTFILESU >Broken,cm_Copy", false);
+        wait(&mut app, |app| app.selection_result.is_some());
+        assert_eq!(app.selection_result, Some(false));
+        assert!(matches!(app.dialog, Some(crate::dialogs::Dialog::Message { error: true, .. })));
+        assert!(app.atab().entries[index].selected);
+        assert!(!local.path().join("данные.txt").exists());
     }
 
     #[test]

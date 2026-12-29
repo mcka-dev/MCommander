@@ -128,10 +128,32 @@ impl Reference {
     }
 
     pub(crate) fn builtin_value(&self, path: &Path, metadata: &std::fs::Metadata) -> Option<Value> {
-        use crate::format::{ATTR_ARCHIVE, ATTR_HIDDEN, ATTR_READONLY, ATTR_SYSTEM};
         use std::os::windows::fs::MetadataExt;
+        self.builtin_value_with(path, metadata.is_file().then(|| metadata.len()), metadata.file_attributes(), |field| {
+            match field {
+                "writedate" => metadata.modified().ok(),
+                "creationdate" => metadata.created().ok(),
+                _ => metadata.accessed().ok(),
+            }
+        })
+    }
+
+    pub(crate) fn builtin_entry_value(&self, path: &Path, entry: &crate::vfs::FileEntry) -> Option<Value> {
+        self.builtin_value_with(path, (!entry.is_dir).then_some(entry.size), entry.attrs, |field| {
+            match field {
+                "writedate" => entry.modified,
+                "creationdate" => entry.created,
+                _ => None,
+            }
+        })
+    }
+
+    fn builtin_value_with(&self, path: &Path, size: Option<u64>, attrs: u32,
+        time: impl FnOnce(&str) -> Option<std::time::SystemTime>,
+    ) -> Option<Value> {
+        use crate::format::{ATTR_ARCHIVE, ATTR_HIDDEN, ATTR_READONLY, ATTR_SYSTEM};
         let text = |value: &std::ffi::OsStr| Value::Text(value.to_string_lossy().into_owned());
-        let flag = |mask| Some(Value::Boolean(metadata.file_attributes() & mask != 0));
+        let flag = |mask| Some(Value::Boolean(attrs & mask != 0));
         match self.field.to_ascii_lowercase().as_str() {
             "name" => path.file_stem().map(text),
             "ext" => Some(Value::Text(
@@ -142,34 +164,23 @@ impl Reference {
             )),
             "fullname" => path.file_name().map(text),
             "path" => path.parent().map(|parent| text(parent.as_os_str())),
-            "size" if metadata.is_file() => {
+            "size" => {
+                let size = size?;
                 let unit = self.unit.as_deref().unwrap_or("bytes");
                 let index = Self::SIZE_UNITS
                     .iter()
                     .position(|known| known.eq_ignore_ascii_case(unit))?;
                 if index == 0 {
-                    i64::try_from(metadata.len()).ok().map(Value::Number)
+                    i64::try_from(size).ok().map(Value::Number)
                 } else {
                     Some(Value::Float(
-                        metadata.len() as f64 / (1024_u64.pow(index as u32)) as f64,
+                        size as f64 / (1024_u64.pow(index as u32)) as f64,
                     ))
                 }
             }
-            "writedate" => metadata
-                .modified()
-                .ok()
-                .map(|time| Value::Text(crate::format::datetime_secs(time))),
-            "creationdate" => metadata
-                .created()
-                .ok()
-                .map(|time| Value::Text(crate::format::datetime_secs(time))),
-            "accessdate" => metadata
-                .accessed()
-                .ok()
-                .map(|time| Value::Text(crate::format::datetime_secs(time))),
-            "attributes" => Some(Value::Text(crate::format::attr_string(
-                metadata.file_attributes(),
-            ))),
+            field @ ("writedate" | "creationdate" | "accessdate") =>
+                time(field).map(|value| Value::Text(crate::format::datetime_secs(value))),
+            "attributes" => Some(Value::Text(crate::format::attr_string(attrs))),
             "hidden" => flag(ATTR_HIDDEN),
             "system" => flag(ATTR_SYSTEM),
             "readonly" => flag(ATTR_READONLY),

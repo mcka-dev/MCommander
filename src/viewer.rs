@@ -13,6 +13,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver};
 use unicode_segmentation::UnicodeSegmentation;
 
+mod html;
+
 const TEXT_CAP: u64 = 32 * 1024 * 1024;
 const TEXT_PAGE_BYTES: u64 = 1024 * 1024;
 const HEX_ROW_BYTES: u64 = 16;
@@ -24,6 +26,13 @@ pub enum Mode {
     Binary,
     Hex,
     Image,
+    Html,
+}
+
+impl Mode {
+    fn is_text(self) -> bool {
+        matches!(self, Self::Text | Self::Html)
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -109,9 +118,10 @@ impl Preferences {
                         Some(b'2') => Mode::Binary,
                         Some(b'3') => Mode::Hex,
                         Some(b'4') => Mode::Image,
+                        Some(b'5') => Mode::Html,
                         Some(b'6') => { *code_page = Some(1200); Mode::Text }
                         Some(b'7') => { *code_page = Some(65001); Mode::Text }
-                        _ => return Err("Supported Lister modes are T1, T2, T3, T4, T6 and T7.".into()),
+                        _ => return Err("Supported internal Lister modes are T1–T7.".into()),
                     });
                     tail = &tail[1..];
                 }
@@ -734,7 +744,8 @@ impl ViewerWindow {
         viewer.fit = preferences.image_scale != 0;
         viewer.set_code_page(code_page.or_else(|| preferences.font.code_page()));
         viewer.encoding_changed = false;
-        viewer.mode = preferences.detect(&viewer.path, &viewer.head);
+        let mode = preferences.detect(&viewer.path, &viewer.head);
+        viewer.set_mode(mode);
     }
 
     pub(crate) fn set_plugins(&mut self, plugins: &[crate::plugins::Plugin], config: &Path) {
@@ -1009,7 +1020,35 @@ impl Viewer {
         self.hex_found = None;
         self.message.clear();
         self.mode = self.preferences.detect(&self.path, &self.head);
+        let large_html = self.mode == Mode::Html && self.paged;
+        if large_html {
+            self.mode = Mode::Text;
+        }
         if self.paged { self.load_page(0); } else { self.decode_text(); }
+        if large_html {
+            self.message = "This file exceeds the 32 MiB HTML view limit. Showing paged text.".into();
+        }
+    }
+
+    fn set_mode(&mut self, mode: Mode) {
+        if mode == Mode::Html && self.paged {
+            self.message = "The HTML view supports files up to 32 MiB.".into();
+            return;
+        }
+        let rebuild = self.mode != mode && (self.mode == Mode::Html || mode == Mode::Html);
+        let offset = self.byte_row_width().map(|width| self.top as u64 * width);
+        self.mode = mode;
+        if rebuild {
+            self.top = 0;
+            self.top_source = None;
+            self.sel = None;
+            self.found = None;
+            self.file_search = None;
+            self.message.clear();
+            self.decode_text();
+        } else if let Some((offset, width)) = offset.zip(self.byte_row_width()) {
+            self.top = (offset / width) as usize;
+        }
     }
 
     fn decode_text(&mut self) {
@@ -1026,6 +1065,7 @@ impl Viewer {
             self.encoding = encoding_name(&self.head).into();
             decode(&self.head)
         };
+        let text = if self.mode == Mode::Html { html::text(&text) } else { text };
         self.lines = text.split('\n').map(str::to_owned).collect();
         self.visual_cols = 0;
     }
@@ -1110,7 +1150,7 @@ impl Viewer {
                 let column = prefix.rsplit('\n').next().unwrap_or("").len();
                 self.top_source = Some((line, column));
             }
-            Mode::Text => self.top = (self.visual.len().saturating_sub(1) as f64 * fraction) as usize,
+            Mode::Text | Mode::Html => self.top = (self.visual.len().saturating_sub(1) as f64 * fraction) as usize,
             Mode::Image => return false,
         }
         true
@@ -1121,13 +1161,15 @@ impl Viewer {
             return;
         }
         self.file_search = None;
-        let position = (self.mode == Mode::Text).then(|| self.visual.get(self.top)).flatten()
+        let position = self.mode.is_text().then(|| self.visual.get(self.top)).flatten()
             .map(|&(line, byte, _)| (line, byte));
         self.code_page = cp;
         self.encoding_changed = true;
         self.sel = None;
         self.found = None;
-        self.mode = Mode::Text;
+        if self.mode != Mode::Html {
+            self.mode = Mode::Text;
+        }
         if self.paged { self.load_page(self.text_page); } else { self.decode_text(); }
         self.top_source = position;
     }
@@ -1350,7 +1392,9 @@ impl Viewer {
         if let Some(selection) = matched {
                 self.found = Some(selection);
                 self.sel = Some(selection);
-                self.mode = Mode::Text;
+                if self.mode != Mode::Html {
+                    self.mode = Mode::Text;
+                }
                 if let Some(v) = self.visual.iter().position(|&(li, s, e)| li == selection.0.line && (s..e).contains(&selection.0.byte)) {
                     self.top = v.saturating_sub(5);
                 }
@@ -1411,7 +1455,7 @@ impl Viewer {
                 self.hex_found = Some(start..end);
                 self.hex_sel = Some((start, end));
                 if self.mode != Mode::Binary {
-                    self.mode = Mode::Hex;
+                    self.set_mode(Mode::Hex);
                 }
                 self.top = (start / self.byte_row_width().unwrap()) as usize;
                 self.message.clear();
@@ -1586,7 +1630,7 @@ impl Viewer {
                     ctx.copy_text(hex_values(bytes));
                 }
             }
-            (Mode::Image, CopyFormat::Hex) => {}
+            (Mode::Image | Mode::Html, CopyFormat::Hex) => {}
         }
     }
 
@@ -1598,7 +1642,7 @@ impl Viewer {
                 ("Copy as text", "Ctrl+C", CopyFormat::Text),
                 ("Copy as hexadecimal", "Ctrl+Shift+C", CopyFormat::Hex),
             ] {
-                if layout.button(ui, has_selection, label, shortcut).clicked() {
+                if layout.button(ui, has_selection && (self.mode != Mode::Html || matches!(format, CopyFormat::Text)), label, shortcut).clicked() {
                     self.copy_selection(ui.ctx(), format);
                     ui.close();
                 }
@@ -1704,7 +1748,7 @@ impl Viewer {
         match action {
             Action::Open => self.pick_file(ctx, false),
             Action::SaveAs => self.pick_file(ctx, true),
-            Action::Print if self.mode == Mode::Text && !self.provider_loading() => {
+            Action::Print if self.mode.is_text() && !self.provider_loading() => {
                 let name = self.path.file_name().unwrap_or_default().to_string_lossy();
                 let (title, lines) = if let Some(selection) = self.selected_text() {
                     (format!("{name} (selection)"), selection.lines().map(str::to_owned).collect())
@@ -1728,7 +1772,7 @@ impl Viewer {
             Action::Copy(format) => self.copy_selection(ctx, format),
             Action::SelectAll => match self.mode {
                 Mode::Hex | Mode::Binary => self.hex_sel = Some((0, self.size)),
-                Mode::Text => {
+                Mode::Text | Mode::Html => {
                     if let Some(last) = self.lines.last() {
                         self.sel = Some((TextPosition { line: 0, byte: 0 }, TextPosition { line: self.lines.len() - 1, byte: last.len() }));
                     }
@@ -1742,11 +1786,7 @@ impl Viewer {
             Action::FindNext { backwards } => self.search_next(backwards, Some(ctx)),
             Action::Mode(mode) => {
                 self.wlx.internal();
-                let offset = self.byte_row_width().map(|width| self.top as u64 * width);
-                self.mode = mode;
-                if let Some((offset, width)) = offset.zip(self.byte_row_width()) {
-                    self.top = (offset / width) as usize;
-                }
+                self.set_mode(mode);
             }
             Action::Font(font) => {
                 self.wlx.internal();
@@ -1754,7 +1794,9 @@ impl Viewer {
                 if let Some(code_page) = font.code_page() {
                     self.set_code_page(Some(code_page));
                 }
-                self.mode = Mode::Text;
+                if self.mode != Mode::Html {
+                    self.mode = Mode::Text;
+                }
                 self.visual_cols = 0;
             }
             Action::Wrap => {
@@ -1764,8 +1806,10 @@ impl Viewer {
             Action::Fit => self.fit = !self.fit,
             Action::Encoding(code) => {
                 self.wlx.internal();
+                if !self.mode.is_text() {
+                    self.set_mode(Mode::Text);
+                }
                 self.set_code_page(code);
-                self.mode = Mode::Text;
                 self.message.clear();
                 ctx.request_repaint_of(ViewportId::ROOT);
             }
@@ -1932,6 +1976,7 @@ impl Viewer {
                     Key(0x31) => self.action(&ctx, Action::Mode(Mode::Text)),
                     Key(0x32) => self.action(&ctx, Action::Mode(Mode::Binary)),
                     Key(0x33) => self.action(&ctx, Action::Mode(Mode::Hex)),
+                    Key(0x35) => self.action(&ctx, Action::Mode(Mode::Html)),
                     Key(0x34) => {
                         if let Some(action) = self.next_plugin() { self.action(&ctx, action); }
                     }
@@ -1966,7 +2011,7 @@ impl Viewer {
                 ui.painter().rect_filled(rect, 0.0, pal.list_bg);
                 if self.draw_wlx(ui, rect, popup) { return; }
                 match self.mode {
-                    Mode::Text => self.draw_text(ui, rect, pal),
+                    Mode::Text | Mode::Html => self.draw_text(ui, rect, pal),
                     Mode::Hex | Mode::Binary => self.draw_bytes(ui, rect, pal),
                     Mode::Image => self.draw_image(ui, rect, pal),
                 }
@@ -2068,6 +2113,8 @@ impl Viewer {
             Action::Mode(Mode::Binary)
         } else if plain && pressed(Key::Num3) {
             Action::Mode(Mode::Hex)
+        } else if plain && pressed(Key::Num5) {
+            Action::Mode(Mode::Html)
         } else if plain && pressed(Key::Num4) {
             let Some(action) = self.next_plugin() else { return };
             action
@@ -2189,7 +2236,7 @@ impl Viewer {
                 action = command(ui, "Open…", "Ctrl+O", true, Action::Open)
                     .or(command(ui, "Save as…", "", self.saving.is_none() && !self.provider_loading(), Action::SaveAs))
                     .or(command(ui, "Reload file", "F2", true, Action::Reload))
-                    .or(command(ui, "Print…", "Ctrl+P", (!internal || self.mode == Mode::Text) && !self.provider_loading(), Action::Print));
+                    .or(command(ui, "Print…", "Ctrl+P", (!internal || self.mode.is_text()) && !self.provider_loading(), Action::Print));
                 ui.separator();
                 action = action
                     .or(command(ui, "Previous file", "P", true, Action::NextFile(-1)))
@@ -2199,13 +2246,13 @@ impl Viewer {
             }
             ListerMenu::Edit => {
                 let selected = match self.mode {
-                    Mode::Text => self.selected_text_range().is_some(),
+                    Mode::Text | Mode::Html => self.selected_text_range().is_some(),
                     Mode::Hex | Mode::Binary => self.selected_hex_range().is_some(),
                     Mode::Image => false,
                 };
                 let select = if self.paged && self.mode == Mode::Text { "Select page" } else { "Select all" };
                 action = command(ui, "Copy as text", "Ctrl+C", !internal || selected, Action::Copy(CopyFormat::Text))
-                    .or(command(ui, "Copy as hexadecimal", "Ctrl+Shift+C", internal && selected, Action::Copy(CopyFormat::Hex)))
+                    .or(command(ui, "Copy as hexadecimal", "Ctrl+Shift+C", internal && selected && self.mode != Mode::Html, Action::Copy(CopyFormat::Hex)))
                     .or(command(ui, select, "Ctrl+A", !internal || self.mode != Mode::Image, Action::SelectAll));
                 ui.separator();
                 let has_query = !self.find.is_empty();
@@ -2215,8 +2262,8 @@ impl Viewer {
             }
             ListerMenu::Options => {
                 for (mode, label, key) in [(Mode::Text, "Text", "1"), (Mode::Binary, "Binary (fixed width)", "2"),
-                    (Mode::Hex, "Hex", "3"), (Mode::Image, "Image", "4")] {
-                    let enabled = mode != Mode::Image || is_image(&self.path);
+                    (Mode::Hex, "Hex", "3"), (Mode::Image, "Image", "4"), (Mode::Html, "HTML text", "5")] {
+                    let enabled = match mode { Mode::Image => is_image(&self.path), Mode::Html => !self.paged, _ => true };
                     action = action.or(item(ui, label, key, enabled, internal && self.mode == mode, Action::Mode(mode)));
                 }
                 ui.separator();
@@ -2225,7 +2272,7 @@ impl Viewer {
                     action = action.or(item(ui, label, key, true, self.preferences.font == font, Action::Font(font)));
                 }
                 ui.separator();
-                action = action.or(item(ui, "Wrap text", "W", !internal || self.mode == Mode::Text, self.wrap, Action::Wrap))
+                action = action.or(item(ui, "Wrap text", "W", !internal || self.mode.is_text(), self.wrap, Action::Wrap))
                     .or(item(ui, "Fit image to window", "F", !internal || self.mode == Mode::Image, self.fit, Action::Fit))
                     .or(command(ui, "Go to position…", "", !internal || self.mode != Mode::Image, Action::Position));
             }
@@ -2284,7 +2331,7 @@ impl Viewer {
         ui.horizontal(|ui| {
             let plugin = self.wlx.active().and_then(|index| self.wlx.plugins().nth(index));
             let internal = plugin.is_none();
-            let display = plugin.map(|p| p.name()).unwrap_or_else(|| if self.mode == Mode::Text { self.encoding.as_str() } else { "" });
+            let display = plugin.map(|p| p.name()).unwrap_or_else(|| if self.mode.is_text() { self.encoding.as_str() } else { "" });
             ui.label(format!(
                 "{}   {} bytes   {}",
                 self.path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default(),

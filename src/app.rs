@@ -6082,15 +6082,14 @@ impl App {
     pub(crate) fn select_on_panels(&mut self, ctx: &egui::Context, spec: &str, flags: &str) -> bool {
         let selected = !flags.contains('U');
         let folders_only = flags.contains('D');
-        let include_folders = folders_only || self.cfg.num_plus_selects_dirs
+        let include_folders = folders_only || flags.contains('B') || self.cfg.num_plus_selects_dirs
             || flags.contains('S') && ctx.input(|input| input.modifiers.shift);
         let side = self.active;
-        let targets = match flags.chars().find(|flag| matches!(flag, 'L' | 'R' | 'T' | 'B')) {
-            Some('L') => &[Side::Left][..],
-            Some('R') => &[Side::Right],
-            Some('T') => &[side.other()],
-            Some('B') => &[Side::Left, Side::Right],
-            _ => &[side],
+        let target = match flags.chars().find(|flag| matches!(flag, 'L' | 'R' | 'T')) {
+            Some('L') => Side::Left,
+            Some('R') => Side::Right,
+            Some('T') => side.other(),
+            _ => side,
         };
         let filter = match crate::search::EntryFilter::parse(spec, &self.cfg.search_presets, &self.cfg.plugins) {
             Ok(filter) => filter,
@@ -6098,11 +6097,7 @@ impl App {
         };
         let reads_contents = filter.reads_contents() && (!folders_only || filter.requires_path());
         if reads_contents {
-            let [target] = targets else {
-                self.error("Content selection applies to one panel at a time.");
-                return false;
-            };
-            self.active = *target;
+            self.active = target;
             let accepted = self.select_matching_entries(filter, selected, include_folders, folders_only);
             self.active = side;
             return accepted;
@@ -6110,14 +6105,12 @@ impl App {
         self.selection_cancel.store(true, Ordering::Relaxed);
         let cancel = AtomicBool::new(false);
         let mut matched = false;
-        for &target in targets {
-            for item in &mut self.tab_mut(target).entries {
-                if !item.is_parent && (include_folders || !item.is_dir) && (!folders_only || item.is_dir)
-                    && filter.matches(item, None, &cancel, None).unwrap_or(false)
-                {
-                    item.selected = selected;
-                    matched = true;
-                }
+        for item in &mut self.tab_mut(target).entries {
+            if !item.is_parent && (include_folders || !item.is_dir) && (!folders_only || item.is_dir)
+                && filter.matches(item, None, &cancel, None).unwrap_or(false)
+            {
+                item.selected = selected;
+                matched = true;
             }
         }
         !selected || matched
@@ -6168,11 +6161,22 @@ impl App {
             self.toast(format!("{} {changed} item(s)", if select { "Selected" } else { "Unselected" }));
             return !select || matched;
         }
-        if tab.loc.fs_path().is_none() && !matches!(tab.loc, Location::Results { origin: None, .. }) {
-            self.error("Content selection requires files accessible through the file system.");
+        let loc = tab.loc.clone();
+        let origin = if let Location::Results { origin: Some(origin), .. } = &loc { origin } else { &loc };
+        let wfx = if let Location::Wfx { module, dir, .. } = origin {
+            let Some(plugin) = self.cfg.plugins.iter().find(|plugin| plugin.path == **module
+                && plugin.kind == crate::plugins::Kind::FileSystem && plugin.enabled).cloned() else {
+                self.error("The WFX plugin is disabled or removed.");
+                return false;
+            };
+            Some((plugin, dir.clone(), self.wfx_context()))
+        } else {
+            None
+        };
+        if wfx.is_none() && loc.fs_path().is_none() && !matches!(loc, Location::Results { origin: None, .. }) {
+            self.error("Content selection requires a file system or WFX panel.");
             return false;
         }
-        let loc = tab.loc.clone();
         let tab_id = tab.id;
         let loaded_at = tab.loaded_at;
         let generation = tab.listing_generation;
@@ -6183,18 +6187,39 @@ impl App {
         let tx = self.bg_tx.clone();
         let ctx = self.ctx_clone();
         std::thread::spawn(move || {
-            let content = filter.content_matcher();
-            let mut rows = std::collections::HashSet::new();
-            let mut failures = 0;
-            for entry in candidates {
-                if cancel.load(Ordering::Relaxed) { return; }
-                match content.as_ref().map_err(|error| std::io::Error::other(error.to_string()))
-                    .and_then(|content| filter.matches(&entry, loc.child_path(&entry).as_deref(), &cancel, Some(content))) {
-                    Ok(true) => { rows.insert((entry.name, entry.full_path)); }
-                    Ok(false) => {}
-                    Err(_) => failures += 1,
+            let stop = cancel.clone();
+            let scan = move |wfx: Option<(&crate::plugins::filesystem::Session, &str)>| {
+                let content = filter.content_matcher()?;
+                let mut rows = HashSet::new();
+                let mut failures = 0;
+                for entry in candidates {
+                    if stop.load(Ordering::Relaxed) { return Err(std::io::ErrorKind::Interrupted.into()); }
+                    let result = if let Some((session, dir)) = wfx {
+                        let remote = if matches!(loc, Location::Results { .. }) {
+                            entry.full_path.as_deref().and_then(Path::to_str).map(str::to_owned)
+                        } else {
+                            Some(format!("{dir}{}", entry.name))
+                        };
+                        remote.ok_or_else(|| std::io::Error::from(std::io::ErrorKind::InvalidInput))
+                            .and_then(|remote| filter.matches_wfx(session, &remote, &entry, &stop, &content))
+                    } else {
+                        filter.matches(&entry, loc.child_path(&entry).as_deref(), &stop, Some(&content))
+                    };
+                    match result {
+                        Ok(true) => { rows.insert((entry.name, entry.full_path)); }
+                        Ok(false) => {}
+                        Err(_) => failures += 1,
+                    }
                 }
-            }
+                Ok((rows, failures))
+            };
+            let finished = match wfx {
+                Some((plugin, dir, (runtime, config, prompt))) => runtime.run_cancellable(
+                    plugin, config, Some(prompt), Some(cancel.clone()), move |session| scan(Some((session, &dir))),
+                ),
+                None => scan(None),
+            };
+            let (rows, failures) = finished.unwrap_or_else(|_| (HashSet::new(), 1));
             let _ = tx.send(BgMsg::FilteredSelection { tab_id, loaded_at, generation, request: cancel, rows, select, failures });
             ctx.request_repaint();
         });
@@ -7011,12 +7036,22 @@ impl App {
     }
 
     pub(crate) fn launch_file_program(&mut self, path: &Path, viewer: bool) {
+        self.launch_file_program_with_verb(path, viewer, None);
+    }
+
+    fn launch_file_program_with_verb(&mut self, path: &Path, viewer: bool, verb: Option<&str>) {
         let name = path.file_name().unwrap_or_default().to_string_lossy();
         let command = self.cfg.file_program_for_path(&name, Some(path), viewer).trim();
         if command.is_empty() || command.eq_ignore_ascii_case("none") {
             if viewer && (!command.is_empty() || !win::try_preview(path)) { self.open_viewer(path.to_owned()); }
-        } else if let Err(error) = crate::associations::launch(command, path) {
-            self.error(format!("Could not launch the configured program: {error}"));
+        } else {
+            let result = match verb {
+                Some(verb) => crate::associations::launch_with_verb(command, path, verb, self.hwnd),
+                None => crate::associations::launch(command, path),
+            };
+            if let Err(error) = result {
+                self.error(format!("Could not launch the configured program: {error}"));
+            }
         }
     }
 
@@ -7066,7 +7101,7 @@ impl App {
             }
             match switches.launch.unwrap_or(1) {
                 0 => {}
-                1 => self.launch_file_program(path, false),
+                1 => self.launch_file_program_with_verb(path, false, switches.verb.as_deref()),
                 mode => {
                     let verb = switches.verb.as_deref().filter(|verb| !verb.is_empty()).unwrap_or("open");
                     let operated = mode == 2 && verb.eq_ignore_ascii_case("open")
@@ -7173,7 +7208,8 @@ impl App {
             Ok(fullscreen) => fullscreen,
             Err(error) => { self.error(error); return; }
         };
-        let builtin = matches!(mode, Cmd::ViewInternal(_)) || options.bytes().any(|byte| byte.eq_ignore_ascii_case(&b'N'));
+        let builtin = matches!(mode, Cmd::ViewInternal(_)) || options.bytes().any(|byte| byte.eq_ignore_ascii_case(&b'N'))
+            || plugin.is_none() && display.startup == Some(crate::viewer::Mode::Html);
         if builtin { display.show_images = false; }
         let previous_count = self.viewers.len();
         if path.is_empty() {

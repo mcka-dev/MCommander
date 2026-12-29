@@ -191,6 +191,44 @@ impl EntryFilter {
             _ => Ok(true),
         }
     }
+
+    pub(crate) fn matches_wfx(
+        &self, session: &crate::plugins::filesystem::Session, remote: &str,
+        entry: &crate::vfs::FileEntry, cancel: &AtomicBool, content: &ContentMatcher,
+    ) -> std::io::Result<bool> {
+        use crate::plugins::filesystem::Execution;
+
+        if entry.is_parent || !self.matches_values(&entry.name, entry.is_dir, entry.size, entry.attrs, entry.modified)
+            || entry.is_dir && self.text.is_some()
+        {
+            return Ok(false);
+        }
+        let local = if content.needs_file() || self.text.is_some() {
+            if entry.is_dir {
+                return Err(std::io::Error::other("External WDX rules require a file when selecting on a WFX panel."));
+            }
+            Some(session.fetch_temp(remote, entry, None)?)
+        } else {
+            None
+        };
+        let path = match &local {
+            Some(Execution::LocalFile { path, .. } | Execution::MappedFile { path, .. }) => Some(path.as_path()),
+            Some(_) => return Err(std::io::Error::other("The WFX plugin did not return a local file.")),
+            None => None,
+        };
+        if cancel.load(Ordering::Relaxed) {
+            return Err(std::io::ErrorKind::Interrupted.into());
+        }
+        if !content.matches_with(&self.content, self.query.content_any, path, cancel, |field|
+            field.builtin_entry_value(Path::new(remote), entry))?
+        {
+            return Ok(false);
+        }
+        match path {
+            Some(path) => self.matches_path_text(path, cancel),
+            None => Ok(true),
+        }
+    }
 }
 
 struct Running {
