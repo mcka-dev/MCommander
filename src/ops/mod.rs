@@ -3599,6 +3599,41 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "requires MCOMMANDER_TEST_LINUX_FAT_DIR with the Linux-populated DOS name fixture"]
+    fn windows_names_delete_entries_written_on_fat_by_linux() {
+        let volume = PathBuf::from(std::env::var_os("MCOMMANDER_TEST_LINUX_FAT_DIR").unwrap());
+        let drive = crate::vfs::Location::fs(&volume).drive_letter().unwrap();
+        assert_eq!(crate::win::volume::read(drive).unwrap().filesystem, "FAT32");
+        let fixture = volume.join("linux-dos-cases");
+        let keep = fixture.join(" keep.txt");
+        assert_eq!(std::fs::read(&keep).unwrap(), b"Keep this file");
+
+        let names = ["PRN", "NUL.txt", "AUX.txt", "CON", "LPT1", "COM9"];
+        let entries = crate::vfs::list_fs(&fixture, Default::default()).unwrap();
+        let location = crate::vfs::Location::fs(&fixture);
+        let sources = names.iter().enumerate().map(|(index, name)| {
+            let entry = entries.iter().find(|entry| entry.name.eq_ignore_ascii_case(name)).unwrap();
+            assert_eq!(entry.is_dir, index >= 3);
+            let path = location.child_path(entry).unwrap();
+            if entry.is_dir {
+                let dir = location.entry_dir(entry).unwrap();
+                assert_eq!(
+                    std::fs::read(dir.fs_path().unwrap().join("payload.txt")).unwrap(),
+                    b"Linux directory data"
+                );
+            } else {
+                assert_eq!(std::fs::read(&path).unwrap(), b"Linux file data");
+            }
+            Source::Fs(path)
+        }).collect();
+        let progress = run(OpRequest { kind: OpKind::Delete { recycle: false }, sources, dest: None, mask: String::new() });
+        assert!(progress.errors.is_empty(), "{:?}", progress.errors);
+        assert_eq!(progress.done_sources.len(), names.len());
+        assert_eq!(std::fs::read(&keep).unwrap(), b"Keep this file");
+        assert_eq!(fixture.read_dir().unwrap().count(), 1);
+    }
+
+    #[test]
     fn windows_names_delete_exact_only_and_refuse_mixed_recycle_before_changes() {
         let root = tempfile::tempdir().unwrap();
         let exact = root.path().canonicalize().unwrap();

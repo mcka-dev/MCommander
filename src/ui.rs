@@ -10876,6 +10876,102 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "set MCOMMANDER_TEST_NTFS_SMB_ROOT and MCOMMANDER_TEST_SMB_DRIVE to the same test share"]
+    fn p2_smb_unc_and_mapped_panels_refresh_for_external_changes() {
+        use std::{fs, path::{Component, PathBuf, Prefix}, time::{Duration, Instant}};
+
+        let unc = PathBuf::from(std::env::var_os("MCOMMANDER_TEST_NTFS_SMB_ROOT").unwrap());
+        assert!(matches!(unc.components().next(), Some(Component::Prefix(prefix))
+            if matches!(prefix.kind(), Prefix::UNC(..) | Prefix::VerbatimUNC(..))));
+        let drive = std::env::var("MCOMMANDER_TEST_SMB_DRIVE").unwrap();
+        let [letter] = drive.as_bytes() else { panic!("Expected a drive letter without punctuation") };
+        assert!(letter.is_ascii_uppercase());
+        let letter = char::from(*letter);
+        assert!(crate::win::drives().iter().any(|entry| entry.letter == letter
+            && matches!(entry.kind, crate::win::DriveKind::Network)));
+        let mapped = PathBuf::from(format!("{letter}:\\"));
+        let share = tempfile::tempdir_in(&unc).unwrap();
+        let mapped_dir = mapped.join(share.path().file_name().unwrap());
+        let created = "новый файл.txt";
+        fs::write(share.path().join(created), b"initial").unwrap();
+        assert_eq!(fs::read(mapped_dir.join(created)).unwrap(), b"initial");
+
+        let state = tempfile::tempdir().unwrap();
+        let (mut app, ctx) = test_app(state.path(), ViewMode::Brief);
+        app.cfg.refresh.slow_paths = true;
+        app.cfg.refresh.on_activate = false;
+        assert!(app.goto_typed_path(Side::Left, &share.path().to_string_lossy()));
+        assert!(app.goto_typed_path(Side::Right, &mapped_dir.to_string_lossy()));
+        let wait_for = |app: &mut App, present: &str, absent: Option<&str>| {
+            let deadline = Instant::now() + Duration::from_secs(8);
+            loop {
+                draw_frame(app, &ctx, vec![]);
+                if [Side::Left, Side::Right].into_iter().all(|side| {
+                    let tab = app.tab(side);
+                    tab.loading.is_none() && tab.index_of(present).is_some()
+                        && absent.is_none_or(|name| tab.index_of(name).is_none())
+                }) {
+                    break;
+                }
+                assert!(Instant::now() < deadline, "Expected {present:?} and no {absent:?} on both SMB panels");
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        };
+        wait_for(&mut app, created, None);
+        app.update_watches();
+        let second = "добавлен.txt";
+        fs::write(mapped_dir.join(second), b"added after opening").unwrap();
+        wait_for(&mut app, second, None);
+        let renamed = "переименован.txt";
+        fs::rename(share.path().join(second), share.path().join(renamed)).unwrap();
+        wait_for(&mut app, renamed, Some(second));
+        fs::remove_file(mapped_dir.join(renamed)).unwrap();
+        wait_for(&mut app, created, Some(renamed));
+        assert_eq!(fs::read(share.path().join(created)).unwrap(), b"initial");
+
+        let nested = "общая папка";
+        fs::create_dir(share.path().join(nested)).unwrap();
+        fs::write(share.path().join(nested).join("nested.txt"), b"paired navigation").unwrap();
+        wait_for(&mut app, nested, None);
+        app.active = Side::Left;
+        app.exec(&ctx, Cmd::SetSyncChangeDir(true));
+        app.open_entry(Side::Left, app.tab(Side::Left).index_of(nested).unwrap(), false);
+        wait_for(&mut app, "nested.txt", Some(created));
+        assert_eq!(app.tab(Side::Left).loc, Location::fs(share.path().join(nested)));
+        assert_eq!(app.tab(Side::Right).loc, Location::fs(mapped_dir.join(nested)));
+    }
+
+    #[test]
+    fn disconnected_network_drive_drops_stale_entries_and_keeps_a_locked_tab() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("previous-share-file.txt"), b"fixture").unwrap();
+        let (mut app, _) = test_app(dir.path(), ViewMode::Brief);
+        let peer = app.tab(Side::Left).loc.clone();
+        let disconnected = Location::fs(r"Z:\previous");
+        app.tab_mut(Side::Right).loc = disconnected.clone();
+        app.tab_mut(Side::Right).locked_name = Some("Share".into());
+        let locked_id = app.tab(Side::Right).id;
+        app.panels[Side::Right.index()].drive_dirs.insert('Z', disconnected.fs_path().unwrap().to_owned());
+        app.drives.push(crate::win::DriveInfo { letter: 'Z', kind: crate::win::DriveKind::Network });
+        app.sync_change_dir = true;
+        let active = app.active;
+        let current = app.drives.iter().filter(|drive| drive.letter != 'Z').cloned().collect();
+
+        app.apply_network_drive_change(current);
+
+        assert_eq!(app.active, active);
+        assert_eq!(app.tab(Side::Left).loc, peer);
+        assert!(app.tab(Side::Left).index_of("previous-share-file.txt").is_some());
+        assert_ne!(app.tab(Side::Right).loc, disconnected);
+        assert!(app.tab(Side::Right).index_of("previous-share-file.txt").is_none());
+        let locked = app.panels[Side::Right.index()].tabs.iter().find(|tab| tab.id == locked_id).unwrap();
+        assert_eq!(locked.loc, disconnected);
+        assert_eq!(locked.locked_name.as_deref(), Some("Share"));
+        assert!(locked.entries.is_empty());
+        assert!(!app.panels[Side::Right.index()].drive_dirs.contains_key(&'Z'));
+    }
+
+    #[test]
     fn p2_help_selects_context_and_returns_to_the_same_dialog() {
         let temp = tempfile::tempdir().unwrap();
         let (mut app, ctx) = test_app(temp.path(), ViewMode::Brief);

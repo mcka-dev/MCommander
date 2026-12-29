@@ -67,17 +67,39 @@ fn assert_no_stage(dir: &Path) {
 #[test]
 fn ntfs_copy_publishes_unicode_tree_with_owner_and_acl() {
     let dir = tempfile::tempdir().unwrap();
-    let source = dir.path().join("папка 한글");
+    let dest = dir.path().join("out");
+    fs::create_dir(&dest).unwrap();
+    check_unicode_tree_permissions(dir.path(), &dest);
+}
+
+#[test]
+#[ignore = "set MCOMMANDER_TEST_NTFS_DEST to a writable test directory on a second local NTFS volume"]
+fn ntfs_copy_preserves_tree_permissions_across_real_volumes() {
+    let source = tempfile::tempdir().unwrap();
+    let root = PathBuf::from(std::env::var_os("MCOMMANDER_TEST_NTFS_DEST")
+        .expect("Set MCOMMANDER_TEST_NTFS_DEST"));
+    let destination = tempfile::tempdir_in(root).unwrap();
+    let drive = |path: &Path| crate::vfs::Location::fs(path.canonicalize().unwrap())
+        .drive_letter().expect("Expected a local drive letter");
+    let source_drive = drive(source.path());
+    let destination_drive = drive(destination.path());
+    assert_ne!(source_drive, destination_drive);
+    for drive in [source_drive, destination_drive] {
+        assert_eq!(crate::win::volume::read(drive).unwrap().filesystem, "NTFS");
+    }
+    check_unicode_tree_permissions(source.path(), destination.path());
+}
+
+fn check_unicode_tree_permissions(parent: &Path, dest: &Path) {
+    let source = parent.join("папка 한글");
     let child = source.join("вложено");
     let file = child.join("данные.txt");
-    let dest = dir.path().join("out");
     fs::create_dir_all(&child).unwrap();
-    fs::create_dir(&dest).unwrap();
     fs::write(&file, b"source data").unwrap();
     let _root_security = dacl(&source, RESTRICTED);
     let _child_security = dacl(&child, WRITABLE);
     let _file_security = dacl(&file, RESTRICTED);
-    let result = wait(&start(&source, &dest, None), |_| {});
+    let result = wait(&start(&source, dest, None), |_| {});
     assert!(result.errors.is_empty() && !result.cancelled, "{result:?}");
     let root = dest.join(source.file_name().unwrap());
     let nested = root.join("вложено");
@@ -91,7 +113,8 @@ fn ntfs_copy_publishes_unicode_tree_with_owner_and_acl() {
             from.display()
         );
     }
-    assert_no_stage(&dest);
+    assert_eq!(fs::read(file).unwrap(), b"source data");
+    assert_no_stage(dest);
 }
 
 #[test]
@@ -239,6 +262,11 @@ fn ntfs_copy_preserves_inherited_entries_across_different_parent_permissions() {
     let result = wait(&start(&file, &dest, None), |_| {});
     assert!(result.errors.is_empty(), "{result:?}");
     let copied = security::test_sddl(&dest.join("inherited.txt")).unwrap();
+    assert_inherited_file_security_preserved(&acl, &copied);
+    assert_eq!(security::test_sddl(&file).unwrap(), acl);
+}
+
+fn assert_inherited_file_security_preserved(acl: &str, copied: &str) {
     let (source_header, source_entries) = acl.split_once('(').unwrap();
     let (target_header, target_entries) = copied.split_once('(').unwrap();
     assert_eq!(
@@ -247,7 +275,6 @@ fn ntfs_copy_preserves_inherited_entries_across_different_parent_permissions() {
     );
     assert!(target_header.contains("D:P"), "{copied}");
     assert_eq!(target_entries, source_entries.replace(";ID;", ";;"));
-    assert_eq!(security::test_sddl(&file).unwrap(), acl);
 }
 
 #[test]
@@ -418,18 +445,27 @@ fn ntfs_copy_through_a_real_smb_share() {
     );
     let local = tempfile::tempdir().unwrap();
     let remote = tempfile::tempdir_in(root).unwrap();
-    let source = local.path().join("данные.txt");
+    let parent = local.path().join("source");
+    fs::create_dir(&parent).unwrap();
+    let _parent_security = dacl(&parent, "D:P(A;OICI;FA;;;AU)(A;OICI;FR;;;SY)");
+    let source = parent.join("данные.txt");
     fs::write(&source, b"SMB NTFS copy").unwrap();
     let acl = security::test_sddl(&source).unwrap();
+    assert!(acl.contains(";ID;"), "{acl}");
     let result = wait(&start(&source, remote.path(), None), |_| {});
     assert!(result.errors.is_empty(), "{result:?}");
     let copied = remote.path().join("данные.txt");
     assert_eq!(fs::read(&copied).unwrap(), b"SMB NTFS copy");
-    assert_eq!(security::test_sddl(&copied).unwrap(), acl);
+    let copied_acl = security::test_sddl(&copied).unwrap();
+    assert_inherited_file_security_preserved(&acl, &copied_acl);
     let back = local.path().join("back");
     fs::create_dir(&back).unwrap();
     let result = wait(&start(&copied, &back, None), |_| {});
     assert!(result.errors.is_empty(), "{result:?}");
-    assert_eq!(security::test_sddl(&back.join("данные.txt")).unwrap(), acl);
+    let round_trip = back.join("данные.txt");
+    assert_inherited_file_security_preserved(&acl, &security::test_sddl(&round_trip).unwrap());
+    assert_eq!(fs::read(round_trip).unwrap(), b"SMB NTFS copy");
+    assert_eq!(fs::read(&source).unwrap(), b"SMB NTFS copy");
+    assert_eq!(security::test_sddl(&source).unwrap(), acl);
     assert_no_stage(remote.path());
 }

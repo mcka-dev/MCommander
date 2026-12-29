@@ -1418,6 +1418,34 @@ impl App {
         self.refresh(Side::Right);
     }
 
+    pub(crate) fn apply_network_drive_change(&mut self, drives: Vec<win::DriveInfo>) {
+        let disconnected: Vec<_> = self.drives.iter()
+            .filter(|old| old.kind == win::DriveKind::Network
+                && !drives.iter().any(|new| new.letter == old.letter && new.kind == win::DriveKind::Network))
+            .map(|drive| drive.letter)
+            .collect();
+        self.drives = drives;
+        self.drive_requested.clear();
+        let lost = |location: &Location| location.drive_letter().is_some_and(|letter| disconnected.contains(&letter));
+        for side in [Side::Left, Side::Right] {
+            let panel = &mut self.panels[side.index()];
+            for tab in &mut panel.tabs {
+                if lost(&tab.loc) {
+                    tab.cancel_listing();
+                    let _ = tab.finish_go(tab.loc.clone(), Ok((Vec::new(), None)), None, None);
+                } else if tab.loading.as_ref().is_some_and(lost) {
+                    tab.cancel_listing();
+                }
+            }
+            panel.drive_dirs.retain(|letter, _| !disconnected.contains(letter));
+            if lost(&panel.tab().loc) {
+                self.go_filtered_inner(side, startup_folder(), None, None);
+            } else {
+                self.refresh(side);
+            }
+        }
+    }
+
     pub fn refresh_visibility(&mut self) {
         let opts = self.list_opts();
         for side in [Side::Left, Side::Right] {
@@ -4359,11 +4387,7 @@ impl App {
             MapNetworkDrive | DisconnectNetworkDrive => {
                 let disconnect = cmd == DisconnectNetworkDrive;
                 match win::network_drive_dialog(self.hwnd, disconnect) {
-                    Ok(true) => {
-                        self.drives = win::drives();
-                        self.drive_requested.clear();
-                        self.refresh_all();
-                    }
+                    Ok(true) => self.apply_network_drive_change(win::drives()),
                     Ok(false) => {}
                     Err(error) => {
                         let action = if disconnect { "disconnect" } else { "map" };
