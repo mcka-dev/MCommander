@@ -301,6 +301,7 @@ fn fkey_bar(app: &mut App, ui: &mut Ui) {
     }
     let full = ui.max_rect();
     let w = full.width() / keys.len() as f32;
+    let text_font = font(app);
     for (i, (label, cmd)) in keys.into_iter().enumerate() {
         let label = match cmd {
             Cmd::View => app.cfg.language.function(0, label),
@@ -331,7 +332,12 @@ fn fkey_bar(app: &mut App, ui: &mut Ui) {
         if i > 0 {
             ui.painter().vline(r.left(), r.y_range().shrink(4.0), Stroke::new(1.0, pal.border));
         }
-        ui.painter().text(r.center(), Align2::CENTER_CENTER, label, font(app), pal.text);
+        let label_rect = r.shrink2(vec2(3.0, 0.0));
+        let painter = ui.painter().with_clip_rect(label_rect);
+        let galley = painter.layout_job(truncated_single_line(label.into(), &text_font, label_rect.width()));
+        let resp = if galley.elided { resp.on_hover_text(label) } else { resp };
+        let text_pos = Align2::CENTER_CENTER.anchor_size(r.center(), galley.size()).min;
+        painter.galley(text_pos, galley, pal.text);
         if resp.secondary_clicked() && matches!(cmd, Cmd::Delete | Cmd::DeleteNow) {
             app.pending.push(Cmd::RecycleBinMenu(r.left_top()));
         } else if resp.clicked() {
@@ -1301,8 +1307,8 @@ struct BriefColumnWidth {
     width: f32,
 }
 
-fn brief_name_job(name: String, font: &FontId, width: f32) -> egui::text::LayoutJob {
-    let mut job = egui::text::LayoutJob::simple_singleline(name, font.clone(), Color32::PLACEHOLDER);
+fn truncated_single_line(text: String, font: &FontId, width: f32) -> egui::text::LayoutJob {
+    let mut job = egui::text::LayoutJob::simple_singleline(text, font.clone(), Color32::PLACEHOLDER);
     job.wrap = egui::text::TextWrapping::truncate_at_width(width);
     job
 }
@@ -1311,7 +1317,7 @@ fn measure_brief_width(ui: &Ui, entries: &[FileEntry], font: &FontId, dir_bracke
     ui.fonts_mut(|fonts| {
         let mut width = BRIEF_MIN_COLUMN_W;
         for entry in entries {
-            let job = brief_name_job(entry_name(entry, dir_brackets), font, f32::INFINITY);
+            let job = truncated_single_line(entry_name(entry, dir_brackets), font, f32::INFINITY);
             let text_width = fonts.layout_job(job).size().x;
             width = width.max((text_width + FILE_NAME_INSET + FILE_NAME_PAD).ceil());
             if width >= limit {
@@ -1837,7 +1843,7 @@ fn file_list(app: &mut App, ui: &mut Ui, body: Rect, side: Side) {
         let name_rect = Rect::from_min_max(pos2(name_x, row_rect.top()), pos2(name_left + name_w - FILE_NAME_PAD, row_rect.bottom())).intersect(list_rect);
         let name_painter = painter.with_clip_rect(name_rect);
         let galley = if view == ViewMode::Brief && name_rect.is_positive() {
-            name_painter.layout_job(brief_name_job(name, &fnt, name_rect.width()))
+            name_painter.layout_job(truncated_single_line(name, &fnt, name_rect.width()))
         } else {
             name_painter.layout_no_wrap(name, fnt.clone(), color)
         };
@@ -2452,7 +2458,7 @@ fn status_line(app: &App, ui: &Ui, rect: Rect, side: Side) {
         let details_x = (text_rect.right() - 4.0 - details.size().x).max(left);
         let name_width = details_x - left - 8.0;
         if name_width > 0.0 {
-            let galley = painter.layout_job(brief_name_job(name, &font, name_width));
+            let galley = painter.layout_job(truncated_single_line(name, &font, name_width));
             painter.galley(pos2(left, y - galley.size().y / 2.0), galley, pal.text);
         }
         painter.galley(pos2(details_x, y - details.size().y / 2.0), details, pal.text);
@@ -7894,6 +7900,99 @@ mod tests {
     }
 
     #[test]
+    fn interface_scale_previews_at_each_step_without_changing_saved_window_size() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut app, ctx) = test_app(dir.path(), ViewMode::Brief);
+        ctx.all_styles_mut(|style| style.animation_time = 0.0);
+        let render = |app: &mut App, ctx: &egui::Context, events| {
+            let zoom = ctx.zoom_factor();
+            let size = vec2(640.0, 420.0) / zoom;
+            let bounds = Rect::from_min_size(Pos2::ZERO, size);
+            let mut input = egui::RawInput { screen_rect: Some(bounds), events, ..Default::default() };
+            let viewport = input.viewports.get_mut(&egui::ViewportId::ROOT).unwrap();
+            viewport.native_pixels_per_point = Some(1.5);
+            viewport.outer_rect = Some(Rect::from_min_size(egui::pos2(40.0, 60.0) / zoom, size));
+            viewport.inner_rect = Some(Rect::from_min_size(egui::pos2(48.0, 88.0) / zoom, size));
+            render_frame(app, ctx, input)
+        };
+        let click = |app: &mut App, label: &str| {
+            render(app, &ctx, vec![]);
+            let output = render(app, &ctx, vec![]);
+            let pos = painted_text(&output, ctx.content_rect()).find_map(|(text, clip)| {
+                let center = text.pos + text.galley.size() * 0.5;
+                (text.galley.text() == label && clip.contains(center)).then_some(center)
+            }).unwrap_or_else(|| panic!("{label} is outside the visible dialog"));
+            for pressed in [true, false] {
+                render(app, &ctx, pointer_button(pos, pressed, egui::Modifiers::NONE));
+            }
+            render(app, &ctx, vec![]);
+        };
+        let expect_scale = |percent: u16| {
+            let factor = f32::from(percent) / 100.0;
+            assert_eq!(ctx.zoom_factor(), factor);
+            assert!((ctx.pixels_per_point() - 1.5 * factor).abs() < 0.001);
+        };
+
+        app.exec(&ctx, Cmd::Options);
+        for percent in (105..=140).step_by(5) {
+            click(&mut app, "+");
+            expect_scale(percent);
+        }
+        click(&mut app, "+");
+        expect_scale(140);
+        let frame = render(&mut app, &ctx, vec![]);
+        for label in ["Options", "Interface scale", "OK", "Cancel"] {
+            let (text, clip) = painted_text(&frame, ctx.content_rect())
+                .find(|(text, _)| text.galley.text() == label).unwrap();
+            let bounds = Rect::from_min_size(text.pos, text.galley.size());
+            assert!(clip.intersect(ctx.content_rect()).expand(1.0).contains_rect(bounds), "{label} is clipped at 140%");
+        }
+        let (text, clip) = painted_text(&frame, ctx.content_rect())
+            .find(|(text, _)| text.galley.text() == "F7 NewFolder").unwrap();
+        assert!(text.galley.elided);
+        assert!(clip.expand(1.0).contains_rect(Rect::from_min_size(text.pos, text.galley.size())));
+        click(&mut app, "140%");
+        expect_scale(100);
+        for percent in [95, 90] {
+            click(&mut app, "−");
+            expect_scale(percent);
+        }
+        click(&mut app, "−");
+        expect_scale(90);
+        assert_eq!(app.cfg.interface_scale.percent(), 100);
+        click(&mut app, "Cancel");
+        assert!(app.dialog.is_none());
+        expect_scale(100);
+
+        app.exec(&ctx, Cmd::Options);
+        click(&mut app, "−");
+        expect_scale(95);
+        render(&mut app, &ctx, dialog_key(Key::Escape));
+        render(&mut app, &ctx, vec![]);
+        assert!(app.dialog.is_none());
+        expect_scale(100);
+
+        app.exec(&ctx, Cmd::Options);
+        click(&mut app, "+");
+        click(&mut app, "+");
+        click(&mut app, "OK");
+        expect_scale(110);
+        assert!(app.dialog.is_none());
+        let saved = crate::config::Config::load(app.cfg.file.clone());
+        assert_eq!(saved.interface_scale.percent(), 110);
+        for (actual, expected) in saved.window.unwrap().into_iter().zip([40.0, 60.0, 640.0, 420.0]) {
+            assert!((actual - expected).abs() < 0.01, "{actual} != {expected}");
+        }
+
+        let restored_ctx = egui::Context::default();
+        let opts = crate::app::Options { config: saved.file.clone(), left: None, right: None, steps: Default::default() };
+        let mut restored = App::new(&eframe::CreationContext::_new_kittest(restored_ctx.clone()), saved, opts);
+        render(&mut restored, &restored_ctx, vec![]);
+        assert_eq!(restored_ctx.zoom_factor(), 1.1);
+        assert!((restored_ctx.pixels_per_point() - 1.65).abs() < 0.001);
+    }
+
+    #[test]
     fn mouse_back_and_forward_walk_the_active_tabs_folder_history() {
         use egui::{Event, Modifiers, PointerButton};
 
@@ -8524,7 +8623,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let (mut app, ctx) = test_app(dir.path(), ViewMode::Brief);
         let short = Rect::from_min_size(Pos2::ZERO, vec2(900.0, 420.0));
-        let tall = Rect::from_min_size(Pos2::ZERO, vec2(900.0, 960.0));
+        let tall = Rect::from_min_size(Pos2::ZERO, vec2(900.0, 1000.0));
         let render = |app: &mut App, screen, events| {
             let mut input = egui::RawInput { screen_rect: Some(screen), events, ..Default::default() };
             input.viewports.get_mut(&egui::ViewportId::ROOT).unwrap().native_pixels_per_point = Some(1.75);
@@ -8562,6 +8661,7 @@ mod tests {
         render(&mut app, tall, vec![]);
         let frame = render(&mut app, tall, vec![]);
         assert!(label_rect(&frame, tall, "Theme").is_some());
+        assert!(label_rect(&frame, tall, "Interface scale").is_some());
         assert!(label_rect(&frame, tall, "Viewer (F3)").is_some());
         assert!(label_rect(&frame, tall, "Command prompt").is_some());
         assert!(label_rect(&frame, tall, "Archive tools").is_some());
@@ -10365,9 +10465,10 @@ mod tests {
             draw_frame(&mut app, &ctx, Vec::new());
         }
         for scale in [1.0, 1.5, 2.0] {
-            ctx.set_pixels_per_point(scale);
-            draw_frame(&mut app, &ctx, Vec::new());
-            draw_frame(&mut app, &ctx, Vec::new());
+            let mut input = egui::RawInput::default();
+            input.viewports.get_mut(&egui::ViewportId::ROOT).unwrap().native_pixels_per_point = Some(scale);
+            let frame = render_frame(&mut app, &ctx, input);
+            assert_eq!(frame.pixels_per_point, scale);
             let [top, bottom] = app.panel_rects;
             assert!(top.bottom() < bottom.top() && top.left() == bottom.left() && top.width() == bottom.width());
             assert!(top.height() < bottom.height());

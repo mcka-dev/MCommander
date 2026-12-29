@@ -3,7 +3,7 @@
 use crate::app::App;
 use crate::attributes::BITS as ATTR_BITS;
 use crate::checksum::Algorithm;
-use crate::config::{Config, HotlistEntry, QuickSearchMode, ThemeMode};
+use crate::config::{Config, HotlistEntry, InterfaceScale, QuickSearchMode, ThemeMode};
 use crate::{fonts, format};
 use crate::ops::{Decision, OpKind, OpRequest, Source};
 use crate::panel::{FileFilter, Side};
@@ -427,6 +427,16 @@ impl AttrState {
 }
 
 impl Dialog {
+    pub(crate) fn interface_scale_preview(&self) -> Option<InterfaceScale> {
+        match self {
+            Self::Options { config, .. } => Some(config.interface_scale),
+            Self::Help { return_to: Some(dialog), .. } | Self::WfxRequest { resume: Some(dialog), .. } => {
+                dialog.interface_scale_preview()
+            }
+            _ => None,
+        }
+    }
+
     pub(crate) fn accepts_command_chain(&self) -> bool {
         matches!(self,
             Self::Transfer { .. } | Self::Pack { .. } | Self::Unpack { .. } | Self::DeleteCheck(_)
@@ -622,6 +632,7 @@ pub(crate) fn list_height(ui: &Ui, preferred: f32, below: f32) -> f32 {
 
 const ACTION_HEIGHT: f32 = 24.0;
 const ACTION_TOP_SPACE: f32 = 10.0;
+const OPTIONS_WIDTH: f32 = 560.0;
 
 fn action_footer_height(ui: &Ui) -> f32 {
     ACTION_TOP_SPACE + ACTION_HEIGHT + ui.spacing().item_spacing.y
@@ -2080,7 +2091,8 @@ pub fn draw(app: &mut App, ctx: &Context) {
         }
         Dialog::Options { config, font_error, page } => {
             let title = if *page == OptionsPage::MainMenu { "Change Main Menu" } else { "Options" };
-            let (r, esc) = modal_layout(ctx, "dlg-options", title, &pal, 560.0, |ui| options_ui(ui, &pal, config, font_error, page));
+            let width = (ctx.content_rect().width() - 36.0).clamp(0.0, OPTIONS_WIDTH);
+            let (r, esc) = modal_layout(ctx, "dlg-options", title, &pal, width, |ui| options_ui(ui, &pal, config, font_error, page));
             match (r, esc) {
                 (Some(2), false) => {
                     config.directory_history = app.snapshot_directory_history(&config.history_settings);
@@ -2141,7 +2153,7 @@ pub fn draw(app: &mut App, ctx: &Context) {
                         Err(error) => { *font_error = Some(format!("Could not change the main menu: {error}")); true }
                     }
                 }
-                (Some(0), _) => {
+                (Some(0), false) => {
                     let new = (**config).clone();
                     let menu = if new.main_menu_file != app.cfg.main_menu_file {
                         crate::main_menu_file::Layout::from_setting(&new.main_menu_file, &new.file).map(Some)
@@ -2855,10 +2867,24 @@ pub enum GeneralSection {
     Display, Font, Layout, Operation, QuickSearch, Confirmation, Editor, Copy, Refresh, Colors, Ignore, Log, Associations,
 }
 
+fn scroll_options(ui: &mut Ui, pal: &Palette, id: &str, add: impl FnOnce(&mut Ui)) {
+    if ui.available_width() < OPTIONS_WIDTH {
+        let height = (ui.available_height() - action_footer_height(ui)).max(0.0);
+        egui::ScrollArea::both()
+            .id_salt(id)
+            .max_height(height)
+            .min_scrolled_height(0.0)
+            .auto_shrink([false, true])
+            .show(ui, add);
+    } else {
+        scroll_above_actions(ui, pal, id, add);
+    }
+}
+
 fn options_ui(ui: &mut Ui, pal: &Palette, cfg: &mut Config, font_error: &mut Option<String>, page: &mut OptionsPage) -> Option<usize> {
     let mut history_action = None;
     match page {
-        OptionsPage::General | OptionsPage::GeneralAt(_) => scroll_above_actions(ui, pal, "options-fields", |ui| {
+        OptionsPage::General | OptionsPage::GeneralAt(_) => scroll_options(ui, pal, "options-fields", |ui| {
             let focus = match *page { OptionsPage::GeneralAt(section) => Some(section), _ => None };
             if focus.is_some() && !ui.is_sizing_pass() { *page = OptionsPage::General; }
             options_fields(ui, cfg, font_error, page, focus);
@@ -2872,7 +2898,7 @@ fn options_ui(ui: &mut Ui, pal: &Palette, cfg: &mut Config, font_error: &mut Opt
                 ui.add(egui::Label::new(RichText::new(format!("Settings file: {}", cfg.file.display())).weak().small()).truncate());
             });
         }),
-        OptionsPage::Language => scroll_above_actions(ui, pal, "options-language", |ui| {
+        OptionsPage::Language => scroll_options(ui, pal, "options-language", |ui| {
             if ui.button("Back to general options").clicked() { *page = OptionsPage::General; }
             let current = cfg.language.file.as_deref().and_then(std::path::Path::file_name)
                 .map_or_else(|| "English".into(), |name| name.to_string_lossy());
@@ -2895,7 +2921,7 @@ fn options_ui(ui: &mut Ui, pal: &Palette, cfg: &mut Config, font_error: &mut Opt
             });
             if let Some(error) = font_error.as_deref() { ui.colored_label(pal.error, error); }
         }),
-        OptionsPage::Archivers => scroll_above_actions(ui, pal, "options-archivers", |ui| {
+        OptionsPage::Archivers => scroll_options(ui, pal, "options-archivers", |ui| {
             if ui.button("Back to general options").clicked() { *page = OptionsPage::General; }
             let profiles = &mut cfg.external_packers;
             ui.checkbox(&mut profiles.prefer_external_zip, "Use external 7-Zip for ZIP by default");
@@ -2916,7 +2942,7 @@ fn options_ui(ui: &mut Ui, pal: &Palette, cfg: &mut Config, font_error: &mut Opt
                 });
             }
         }),
-        OptionsPage::FileList => scroll_above_actions(ui, pal, "options-panel-formats", |ui| {
+        OptionsPage::FileList => scroll_options(ui, pal, "options-panel-formats", |ui| {
             if ui.button("Back to general options").clicked() { *page = OptionsPage::General; }
             if ui.button("File icons and panel layout").clicked() { *page = OptionsPage::Icons; }
             crate::panel_format::edit(ui, &mut cfg.panel_formats);
@@ -2927,7 +2953,7 @@ fn options_ui(ui: &mut Ui, pal: &Palette, cfg: &mut Config, font_error: &mut Opt
             ui.radio_value(&mut cfg.directory_sort, DirectorySort::Panel, "Use the panel sort order");
             ui.radio_value(&mut cfg.directory_sort, DirectorySort::PanelWithExtension, "Use the panel sort order, including extensions");
         }),
-        OptionsPage::Icons => scroll_above_actions(ui, pal, "options-file-icons", |ui| {
+        OptionsPage::Icons => scroll_options(ui, pal, "options-file-icons", |ui| {
             if ui.button("Back to general options").clicked() { *page = OptionsPage::General; }
             ui.checkbox(&mut cfg.show_file_icons, "Show icons beside file names");
             ui.checkbox(&mut cfg.show_overlay_icons, "Show link overlays");
@@ -2940,7 +2966,7 @@ fn options_ui(ui: &mut Ui, pal: &Palette, cfg: &mut Config, font_error: &mut Opt
             ui.checkbox(&mut cfg.show_long_names, "Show long file names");
             ui.checkbox(&mut cfg.lowercase_short_names, "Show short names in lowercase");
         }),
-        OptionsPage::Ftp => scroll_above_actions(ui, pal, "options-ftp", |ui| {
+        OptionsPage::Ftp => scroll_options(ui, pal, "options-ftp", |ui| {
             use crate::remote::TransferMode;
             if ui.button("Back to general options").clicked() { *page = OptionsPage::General; }
             let defaults = &mut cfg.ftp_defaults;
@@ -2955,7 +2981,7 @@ fn options_ui(ui: &mut Ui, pal: &Palette, cfg: &mut Config, font_error: &mut Opt
             let label = ui.label("Text file masks in automatic mode");
             ui.add(crate::text_edit::field(&mut defaults.ascii_masks, f32::INFINITY)).labelled_by(label.id);
         }),
-        OptionsPage::Thumbnails => scroll_above_actions(ui, pal, "options-thumbnails", |ui| {
+        OptionsPage::Thumbnails => scroll_options(ui, pal, "options-thumbnails", |ui| {
             if ui.button("Back to general options").clicked() { *page = OptionsPage::General; }
             let settings = &mut cfg.thumbnails;
             ui.horizontal_wrapped(|ui| {
@@ -2983,7 +3009,7 @@ fn options_ui(ui: &mut Ui, pal: &Palette, cfg: &mut Config, font_error: &mut Opt
                 if ui.button("Clear thumbnail disk cache").clicked() { history_action = Some(7); }
             });
         }),
-        OptionsPage::FolderTabs => scroll_above_actions(ui, pal, "options-folder-tabs", |ui| {
+        OptionsPage::FolderTabs => scroll_options(ui, pal, "options-folder-tabs", |ui| {
             if ui.button("Back to general options").clicked() { *page = OptionsPage::General; }
             let settings = &mut cfg.folder_tabs;
             ui.checkbox(&mut settings.show_single, "Show the tab bar for a single tab");
@@ -2996,7 +3022,7 @@ fn options_ui(ui: &mut Ui, pal: &Palette, cfg: &mut Config, font_error: &mut Opt
             });
             ui.checkbox(&mut settings.return_on_switch, "Return to the locked folder when switching back to a tab");
         }),
-        OptionsPage::Lister => scroll_above_actions(ui, pal, "options-lister", |ui| {
+        OptionsPage::Lister => scroll_options(ui, pal, "options-lister", |ui| {
             use crate::viewer::{Mode, TextFont};
             if ui.button("Back to general options").clicked() { *page = OptionsPage::General; }
             ui.label(RichText::new("Lister display").strong());
@@ -3046,7 +3072,7 @@ fn options_ui(ui: &mut Ui, pal: &Palette, cfg: &mut Config, font_error: &mut Opt
                 ui.radio_value(&mut cfg.lister.image_scale, 2, "Shrink only");
             });
         }),
-        OptionsPage::History => scroll_above_actions(ui, pal, "options-history", |ui| {
+        OptionsPage::History => scroll_options(ui, pal, "options-history", |ui| {
             if ui.button("Back to general options").clicked() { *page = OptionsPage::General; }
             ui.label(RichText::new("Save on exit").strong());
             ui.checkbox(&mut cfg.save_directories, "Directories and folder tabs");
@@ -3109,7 +3135,7 @@ fn options_ui(ui: &mut Ui, pal: &Palette, cfg: &mut Config, font_error: &mut Opt
             }).inner);
             if let Some(error) = font_error { ui.colored_label(pal.marked, error.as_str()); }
         }),
-        OptionsPage::MainMenu => scroll_above_actions(ui, pal, "options-main-menu", |ui| {
+        OptionsPage::MainMenu => scroll_options(ui, pal, "options-main-menu", |ui| {
             ui.label("Main menu file (.mnu)");
             ui.add(crate::text_edit::field(&mut cfg.main_menu_file, ui.available_width()).hint_text("Default menu"));
             ui.horizontal(|ui| {
@@ -3144,6 +3170,28 @@ fn options_fields(ui: &mut Ui, cfg: &mut Config, font_error: &mut Option<String>
             ui.radio_value(&mut cfg.theme, ThemeMode::Light, "Light");
             ui.radio_value(&mut cfg.theme, ThemeMode::Dark, "Dark");
             ui.radio_value(&mut cfg.theme, ThemeMode::System, "Follow Windows");
+        });
+        ui.end_row();
+        let label = ui.label("Interface scale");
+        ui.horizontal(|ui| {
+            let scale = cfg.interface_scale;
+            let smaller = scale.stepped(-1);
+            let larger = scale.stepped(1);
+            if ui.add_enabled(smaller != scale, action_button(ui, "−", 28.0, false))
+                .on_hover_text("Decrease interface scale").clicked()
+            {
+                cfg.interface_scale = smaller;
+            }
+            if ui.add(egui::Button::new(format!("{}%", scale.percent())).min_size(egui::vec2(56.0, ACTION_HEIGHT)))
+                .labelled_by(label.id).on_hover_text("Reset to 100%").clicked()
+            {
+                cfg.interface_scale = InterfaceScale::default();
+            }
+            if ui.add_enabled(larger != scale, action_button(ui, "+", 28.0, false))
+                .on_hover_text("Increase interface scale").clicked()
+            {
+                cfg.interface_scale = larger;
+            }
         });
         ui.end_row();
         jump(Font, ui.label("Font size"));

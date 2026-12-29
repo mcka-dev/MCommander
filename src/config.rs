@@ -15,6 +15,38 @@ pub enum ThemeMode {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct InterfaceScale(u16);
+
+impl InterfaceScale {
+    const MIN: i32 = 90;
+    const MAX: i32 = 140;
+    const STEP: i32 = 5;
+
+    fn from_percent(percent: i32) -> Self {
+        let percent = percent.clamp(Self::MIN, Self::MAX);
+        Self((((percent + Self::STEP / 2) / Self::STEP) * Self::STEP) as u16)
+    }
+
+    pub(crate) fn stepped(self, direction: i32) -> Self {
+        Self::from_percent(i32::from(self.0) + direction * Self::STEP)
+    }
+
+    pub(crate) fn percent(self) -> u16 {
+        self.0
+    }
+
+    pub(crate) fn factor(self) -> f32 {
+        f32::from(self.0) / 100.0
+    }
+}
+
+impl Default for InterfaceScale {
+    fn default() -> Self {
+        Self(100)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum QuickSearchMode {
     CtrlAlt = 0,
     Alt = 1,
@@ -285,6 +317,7 @@ pub struct Config {
     pub terminal: String,
     pub font_family: String,
     pub font_size: f32,
+    pub interface_scale: InterfaceScale,
     pub show_toolbar: bool,
     pub show_drive_buttons: bool,
     pub(crate) two_drive_bars: bool,
@@ -413,6 +446,7 @@ impl Default for Config {
             terminal: "cmd.exe".into(),
             font_family: crate::fonts::DEFAULT_UI_FONT.into(),
             font_size: 12.0,
+            interface_scale: InterfaceScale::default(),
             show_toolbar: true,
             show_drive_buttons: true,
             two_drive_bars: true,
@@ -766,6 +800,8 @@ impl Config {
                 .and_then(|v| v.parse().ok())
                 .unwrap_or(d.font_size)
                 .clamp(9.0, 24.0),
+            interface_scale: ini.get("Configuration", "InterfaceScale")
+                .and_then(|value| value.parse().ok()).map(InterfaceScale::from_percent).unwrap_or_default(),
             show_toolbar: b("ShowToolbar", true),
             show_drive_buttons: b("ShowDriveButtons", true),
             two_drive_bars: b("TwoDriveBars", true),
@@ -933,6 +969,7 @@ impl Config {
         self.directory_sort.write(&mut ini);
         ini.set(c, "FontFamily", &self.font_family);
         ini.set(c, "FontSize", self.font_size);
+        ini.set(c, "InterfaceScale", self.interface_scale.percent());
         if let Some(src) = &self.imported_from {
             ini.set(c, "ImportedFrom", src);
             ini.set(c, "SftpProfilesImported", self.sftp_profiles_imported as u8);
@@ -1655,6 +1692,21 @@ PopupDelay=800
         assert!(read.single_click_open && read.unbuffered_large_copy);
         assert_eq!(read.operation_sound, cfg.operation_sound);
         assert_eq!(read.operation_sound_seconds, 42);
+    }
+
+    #[test]
+    fn interface_scale_ini_defaults_and_normalizes_to_five_percent_steps() {
+        for (setting, expected) in [("", 100), ("invalid", 100), ("-5", 90), ("80", 90),
+            ("85", 90), ("90", 90), ("92", 90), ("93", 95), ("127", 125), ("128", 130), ("140", 140), ("999", 140)]
+        {
+            let ini = Ini::parse(&format!("[Configuration]\nInterfaceScale={setting}\n"));
+            let config = Config::from_ini(&ini);
+            assert_eq!(config.interface_scale.percent(), expected, "{setting:?}");
+            let saved = config.to_ini();
+            assert_eq!(saved.get("Configuration", "InterfaceScale").unwrap(), expected.to_string());
+        }
+        assert_eq!(Config::default().interface_scale.percent(), 100);
+        assert_eq!(Config::from_ini(&Ini::parse("[Configuration]\nFontSize=14\n")).interface_scale.percent(), 100);
     }
 
     #[test]

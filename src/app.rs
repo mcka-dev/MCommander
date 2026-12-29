@@ -355,6 +355,7 @@ pub struct App {
     pub(crate) selection_result: Option<bool>,
     dir_size_scans: Vec<Arc<DirSizeScan>>,
     pub window_rect: Option<egui::Rect>,
+    window_zoom: f32,
     pub maximized: bool,
     pub frame_no: u64,
     /// Screen rectangles of the main menu titles (for keyboard menus).
@@ -461,6 +462,8 @@ fn compare_tree_roots(
 impl App {
     pub fn new(cc: &eframe::CreationContext<'_>, mut cfg: Config, opts: Options) -> App {
         let ctx = cc.egui_ctx.clone();
+        ctx.options_mut(|options| options.zoom_with_keyboard = false);
+        ctx.set_zoom_factor(cfg.interface_scale.factor());
         while let Err(family) = fonts::set_ui_family(&ctx, &cfg.font_family, &cfg.history_settings.font, &cfg.lister_fonts) {
             if family == cfg.font_family { cfg.font_family = fonts::DEFAULT_UI_FONT.into(); }
             if family == cfg.history_settings.font { cfg.history_settings.font = "0".into(); }
@@ -602,6 +605,7 @@ impl App {
             selection_result: Some(true),
             dir_size_scans: Vec::new(),
             window_rect: None,
+            window_zoom: 1.0,
             maximized: cfg.maximized,
             frame_no: 0,
             menu_rects: Vec::new(),
@@ -8581,14 +8585,19 @@ impl eframe::App for App {
         self.frame_no += 1;
         self.ppp = ctx.pixels_per_point();
         self.apply_theme(&ctx);
+        let zoom = ctx.zoom_factor();
+        let viewport_measured_at_zoom = self.window_zoom == zoom;
+        self.window_zoom = zoom;
+        if !viewport_measured_at_zoom {
+            ctx.request_repaint();
+        }
         ctx.input(|i| {
             let vp = i.viewport();
-            if let (Some(outer), Some(inner)) = (vp.outer_rect, vp.inner_rect) {
-                if vp.maximized != Some(true) && vp.minimized != Some(true) {
-                    // Position of the window frame, size of the client area
-                    // (matches ViewportBuilder::with_position / with_inner_size).
-                    self.window_rect = Some(egui::Rect::from_min_size(outer.min, inner.size()));
-                }
+            if viewport_measured_at_zoom && vp.maximized != Some(true) && vp.minimized != Some(true)
+                && let (Some(outer), Some(inner)) = (vp.outer_rect, vp.inner_rect)
+            {
+                // Save native logical units, which the startup builder uses before zoom is applied.
+                self.window_rect = Some(egui::Rect::from_min_size(outer.min * zoom, inner.size() * zoom));
             }
             if let Some(m) = vp.maximized {
                 self.maximized = m;
@@ -8764,6 +8773,10 @@ impl eframe::App for App {
         let pending = std::mem::take(&mut self.pending);
         for cmd in pending {
             self.exec(&ctx, cmd);
+        }
+        let scale = self.dialog.as_ref().and_then(Dialog::interface_scale_preview).unwrap_or(self.cfg.interface_scale);
+        if zoom != scale.factor() {
+            ctx.set_zoom_factor(scale.factor());
         }
         // Publish the final target, including mouse clicks and commands from this frame.
         if self.focus != MainFocus::CommandLine {
