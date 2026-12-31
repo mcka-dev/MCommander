@@ -758,9 +758,7 @@ pub(crate) fn command_picker(
     }
     let search = crate::text_edit::field(filter, ui.available_width()).id(id).hint_text("Find by command name or description");
     let response = ui.add(search);
-    let query = filter.to_ascii_lowercase();
-    let mut matches = crate::commands::tc_commands().iter().filter(|entry| query.is_empty()
-        || entry.name.to_ascii_lowercase().contains(&query) || entry.help.to_ascii_lowercase().contains(&query));
+    let mut matches = crate::navigation::matches(ui, salt, filter);
     let first = matches.next();
     let mut picked = if response.lost_focus() && crate::dialogs::default_enter(ui) { first.map(|entry| entry.name) } else { None };
     crate::dialogs::scroll_panel(ui, pal, salt, height, |ui| {
@@ -854,7 +852,12 @@ fn bar_button(app: &mut App, ui: &mut Ui, rect: Rect, kind: BarKind, index: usiz
         let c = rect.right_bottom() + vec2(-5.0, -5.0);
         painter.add(egui::Shape::convex_polygon(vec![c + vec2(-3.0, -2.0), c + vec2(3.0, -2.0), c + vec2(0.0, 1.5)], pal.text, Stroke::NONE));
     }
-    let resp = resp.on_hover_text(b.tooltip());
+    let resp = resp.on_hover_ui(|ui| {
+        ui.label(b.tooltip_with(|cmd| {
+            let key = crate::shortcuts::effective(app, cmd, crate::commands::shortcut_of(cmd).unwrap_or_default());
+            crate::buttonbar::describe_key(cmd, &key)
+        }));
+    });
     if resp.clicked() && enabled {
         app.bar_anchor = Some(rect.left_bottom());
         app.pending.push(Cmd::RunButton { button: Box::new(b), dropped: Vec::new() });

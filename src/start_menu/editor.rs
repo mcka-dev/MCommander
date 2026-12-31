@@ -200,10 +200,10 @@ impl Editor {
             let query = self.search.trim().to_ascii_lowercase();
             let mut chosen = None;
             crate::dialogs::scroll_panel(ui, pal, "start-command-picker", 148.0, |ui| {
-                for (name, description) in crate::commands::tc_commands().iter().map(|command| (command.name, command.help))
-                    .chain(self.user_commands.iter().map(|name| (name.as_str(), "User command"))) {
-                    if (name.to_ascii_lowercase().contains(&query) || description.to_ascii_lowercase().contains(&query))
-                        && ui.selectable_label(button.cmd == name, format!("{name} — {description}")).clicked() {
+                for (name, description) in crate::navigation::matches(ui, "start", &self.search).map(|command| (command.name, command.help))
+                    .chain(self.user_commands.iter().filter(|name| name.to_ascii_lowercase().contains(&query) || "user command".contains(&query))
+                        .map(|name| (name.as_str(), "User command"))) {
+                    if ui.selectable_label(button.cmd == name, format!("{name} — {description}")).clicked() {
                         chosen = Some(name.to_owned());
                     }
                 }

@@ -1048,16 +1048,8 @@ impl Config {
             ("ShowFrequentlyUsedMaxInMiddle", u64::from(!history.most_used_last)), ("HistoryIcons", u64::from(history.icons)),
         ] { ini.set("Configuration", key, value); }
         ini.set("Configuration", "HistoryFont", &history.font);
-        for (section, paths) in ["LeftHistory", "RightHistory"].into_iter().zip(&self.directory_history) {
-            for (index, (path, visible)) in paths.iter().enumerate() {
-                ini.set(section, &index.to_string(), path);
-                ini.set(section, &format!("Visible{index}"), u8::from(*visible));
-            }
-        }
-        for (index, (path, count)) in self.frequent_folders.iter().enumerate() {
-            ini.set("FrequentFolders", &format!("Path{index}"), path);
-            ini.set("FrequentFolders", &format!("Count{index}"), count);
-        }
+        self.write_directory_history(&mut ini);
+        self.write_frequent_folders(&mut ini);
         ini.set("Configuration", "Viewer", &self.viewer);
         ini.set("Configuration", "ViewExternalByDefault", self.view_external_by_default as u8);
         ini.set("Configuration", "ViewSelected", self.view_selected as u8);
@@ -1095,6 +1087,44 @@ impl Config {
         ini.save(&self.file)
     }
 
+    fn write_directory_history(&self, ini: &mut Ini) {
+        for (section, paths) in ["LeftHistory", "RightHistory"].into_iter().zip(&self.directory_history) {
+            for (index, (path, visible)) in paths.iter().enumerate() {
+                ini.set(section, &index.to_string(), path);
+                ini.set(section, &format!("Visible{index}"), u8::from(*visible));
+            }
+        }
+    }
+
+    fn write_frequent_folders(&self, ini: &mut Ini) {
+        for (index, (path, count)) in self.frequent_folders.iter().enumerate() {
+            ini.set("FrequentFolders", &format!("Path{index}"), path);
+            ini.set("FrequentFolders", &format!("Count{index}"), count);
+        }
+    }
+
+    pub(crate) fn edit_profile(&self, edit: impl FnOnce(&mut Ini)) -> std::io::Result<()> {
+        let mut ini = match Ini::load(&self.file) {
+            Ok(ini) => ini,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ini::default(),
+            Err(error) => return Err(error),
+        };
+        edit(&mut ini);
+        ini.save(&self.file)
+    }
+
+    pub(crate) fn save_history_only(&self, frequent: bool) -> std::io::Result<()> {
+        self.edit_profile(|ini| {
+            let sections: &[&str] = if frequent { &["FrequentFolders"] } else { &["LeftHistory", "RightHistory"] };
+            for section in sections {
+                ini.section_mut(section).entries.retain(|(key, _)| {
+                    !history_key(&section.to_ascii_lowercase(), &key.to_ascii_lowercase())
+                });
+            }
+            if frequent { self.write_frequent_folders(ini); } else { self.write_directory_history(ini); }
+        })
+    }
+
     pub(crate) fn save_settings(&self, manual: bool) -> std::io::Result<()> {
         if let Some(path) = &self.site_file {
             let mut profile = match Ini::load_tc(path) {
@@ -1107,6 +1137,10 @@ impl Config {
             crate::remote::sites::to_ini(&mut profile, &self.sites);
             profile.save_utf16(path)?;
         }
+        self.save_profile(manual)
+    }
+
+    pub(crate) fn save_profile(&self, manual: bool) -> std::io::Result<()> {
         let mut next = self.to_ini();
         let save_commands = manual || self.save_command_lines;
         if !save_commands {
@@ -1132,8 +1166,7 @@ impl Config {
                     "hotlist" => numbered(&lower, "name") || numbered(&lower, "path") || numbered(&lower, "target"),
                     "cmdhistory" => save_commands && numbered(&lower, ""),
                     "selecthistory" | "searchhistory" | "ftphistory" | "ignored" => numbered(&lower, ""),
-                    "lefthistory" | "righthistory" => numbered(&lower, "") || numbered(&lower, "visible"),
-                    "frequentfolders" => numbered(&lower, "path") || numbered(&lower, "count"),
+                    "lefthistory" | "righthistory" | "frequentfolders" => history_key(&name, &lower),
                     "shortcuts" => crate::shortcuts::owns_key(&lower),
                     "alias" => true,
                     _ if numbered(&name, "association") && next.section(&section.name).is_some() => numbered(&lower, "verb") || numbered(&lower, "command"),
@@ -1410,6 +1443,11 @@ impl Config {
         let fallback = if viewer { &self.viewer } else { &self.editor };
         crate::associations::choose(&self.associations, name, path, viewer, fallback)
     }
+}
+
+fn history_key(section: &str, key: &str) -> bool {
+    let prefixes = if section == "frequentfolders" { ["path", "count"] } else { ["", "visible"] };
+    prefixes.iter().any(|prefix| key.strip_prefix(prefix).is_some_and(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit())))
 }
 
 fn site_section(name: &str) -> bool {

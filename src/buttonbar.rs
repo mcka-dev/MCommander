@@ -124,6 +124,10 @@ impl BarButton {
     /// Tooltip text: the configured one (`|` = new line, `||` = `|`) or a
     /// description of the command.
     pub fn tooltip(&self) -> String {
+        self.tooltip_with(describe)
+    }
+
+    pub(crate) fn tooltip_with(&self, description: impl Fn(&Cmd) -> String) -> String {
         let tip = self.tip.trim();
         if !tip.is_empty() {
             return tip.replace("||", "\u{1}").replace('|', "\n").replace('\u{1}', "|");
@@ -132,7 +136,7 @@ impl BarButton {
             Action::Internal(steps) => steps
                 .iter()
                 .map(|s| match s {
-                    Step::Cmd(c) => describe(c),
+                    Step::Cmd(c) => description(c),
                     Step::Cd(p) => format!("Change directory: {p}"),
                     Step::Wait(ms) => format!("Wait {ms} ms"),
                     Step::Unknown(n) => format!("{n} (not available in MCommander)"),
@@ -153,11 +157,12 @@ impl BarButton {
 
 /// A command's description with its keyboard shortcut, for tooltips.
 pub fn describe(cmd: &Cmd) -> String {
+    describe_key(cmd, commands::shortcut_of(cmd).unwrap_or_default())
+}
+
+pub(crate) fn describe_key(cmd: &Cmd, key: &str) -> String {
     let help = commands::tc_commands().iter().find(|c| &c.cmd == cmd).map(|c| c.help).unwrap_or("Command");
-    match commands::shortcut_of(cmd) {
-        Some(key) => format!("{help} ({key})"),
-        None => help.to_string(),
-    }
+    if key.is_empty() { help.to_string() } else { format!("{help} ({key})") }
 }
 
 /// What pressing a button does.

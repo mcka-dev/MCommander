@@ -28,6 +28,7 @@ mod internet_shortcut;
 mod language;
 mod mask;
 mod menu;
+mod navigation;
 mod main_menu_file;
 mod mime_file;
 mod operation_log;

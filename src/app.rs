@@ -262,7 +262,7 @@ pub struct App {
     pub pal: Palette,
     standalone: Option<Standalone>,
     pub(crate) custom_menu: Option<crate::main_menu_file::Layout>,
-    start_menu: crate::start_menu::Menu,
+    pub(crate) start_menu: crate::start_menu::Menu,
     pub panels: [Panel; 2],
     pub active: Side,
     pub zips: ArchiveCache,
@@ -2863,6 +2863,18 @@ impl App {
                     if kc.editing && key == Key::Tab && m.is_none() && ignore_empty_tab {
                         return false;
                     }
+                    let navigation = m.ctrl && !m.alt && ((m.shift && matches!(key, Key::P | Key::O)) || (!m.shift && key == Key::Comma));
+                    if navigation {
+                        eat_alt_text = if key == Key::Comma { Some(',') } else { letter_of(key) };
+                        if *repeat || quick_open || self.drag.is_some() || self.focused_tree().is_some_and(|(t, _)| self.trees[t].quick.is_some()) {
+                            return false;
+                        }
+                        let binding = self.panel_shortcut(key, *m);
+                        if !kc.editing && !in_tree || matches!(binding, Some(Cmd::CommandPalette | Cmd::CmdCopyTargetPath | Cmd::Options)) {
+                            if let Some(cmd) = binding.or_else(|| map_key(key, *m, kc)) { cmds.push(cmd); }
+                            return false;
+                        }
+                    }
                     if file_keys && !in_tree && !kc.editing && key != Key::Escape
                         && (!quick_open || key == Key::F2 && m.is_none())
                         && let Some(command) = self.panel_shortcut(key, *m)
@@ -4010,6 +4022,19 @@ impl App {
     }
 
     fn save_settings(&mut self, manual: bool) {
+        if let Err(e) = self.persist_settings(manual, false) {
+            self.toast = Some(Toast { text: format!("Could not save settings: {e}"), at: Instant::now(), error: true });
+        }
+    }
+
+    pub(crate) fn save_options(&mut self, candidate: &mut Config) -> std::io::Result<()> {
+        std::mem::swap(&mut self.cfg, candidate);
+        let result = self.persist_settings(false, true);
+        std::mem::swap(&mut self.cfg, candidate);
+        result
+    }
+
+    fn persist_settings(&mut self, manual: bool, profile_only: bool) -> std::io::Result<()> {
         if let Some(tool) = self.standalone {
             let mut shared = Config::load(self.cfg.file.clone());
             match tool {
@@ -4019,10 +4044,9 @@ impl App {
                 }
                 Standalone::Lister => shared.lister_code_page = self.cfg.lister_code_page,
                 Standalone::Sync => shared.tool_profiles.clone_from(&self.cfg.tool_profiles),
-                Standalone::Compare => return,
+                Standalone::Compare => return Ok(()),
             }
-            let _ = shared.save();
-            return;
+            return shared.save();
         }
         let cfg = &mut self.cfg;
         let save_directories = manual || cfg.save_directories;
@@ -4107,13 +4131,11 @@ impl App {
         let session: Vec<_> = self.visibility_before_override.iter().map(|(&item, &persistent)| {
             (item, std::mem::replace(item.setting(cfg), persistent))
         }).collect();
-        let result = cfg.save_settings(manual);
+        let result = if profile_only { cfg.save_profile(manual) } else { cfg.save_settings(manual) };
         for (item, value) in session {
             *item.setting(cfg) = value;
         }
-        if let Err(e) = result {
-            self.toast = Some(Toast { text: format!("Could not save settings: {e}"), at: Instant::now(), error: true });
-        }
+        result
     }
 
     // ---- command execution -----------------------------------------------------------
@@ -5532,7 +5554,11 @@ impl App {
             }
             Options => self.exec(ctx, ConfigurePage(Default::default())),
             ConfigureMainMenu => self.exec(ctx, ConfigurePage(crate::dialogs::OptionsPage::MainMenu)),
-            ConfigurePage(page) => self.dialog = Some(Dialog::Options { config: Box::new(self.cfg.clone()), font_error: None, page }),
+            CommandPalette => {
+                self.reload_start_menu();
+                self.dialog = Some(crate::dialogs::command_palette::open(self));
+            }
+            ConfigurePage(page) => self.dialog = Some(crate::dialogs::options::open(&self.cfg, page, None)),
             ConfigureStartMenu => match crate::start_menu::Editor::open(&self.user_command_file()) {
                 Ok(editor) => self.dialog = Some(Dialog::StartMenu(editor)),
                 Err(error) => self.error(format!("Could not open the Start menu settings: {error}")),
@@ -7626,7 +7652,7 @@ impl App {
         self.open_popup_with_placement(items, PopupPlacement::Point(pos), selected);
     }
 
-    fn add_named_view_items(&self, side: Side, items: &mut Vec<PopupItem>) {
+    pub(crate) fn add_named_view_items(&self, side: Side, items: &mut Vec<PopupItem>) {
         let current = self.tab(side).mode.current;
         if self.cfg.view_modes.profiles.is_empty() { return; }
         items.push(PopupItem::separator());
@@ -7668,7 +7694,7 @@ impl App {
         })
     }
 
-    fn panel_shortcut(&self, key: Key, mods: Modifiers) -> Option<Cmd> {
+    pub(crate) fn panel_shortcut(&self, key: Key, mods: Modifiers) -> Option<Cmd> {
         crate::shortcuts::binding(&self.cfg.shortcuts, key, mods).or_else(|| self.start_menu.binding(key, mods))
     }
 
@@ -7748,7 +7774,7 @@ impl App {
                 None => PopupItem::separator(),
                 Some(cmd) => PopupItem {
                     checked: crate::ui::checked(self, &cmd) == Some(true),
-                    ..PopupItem::new(self.cfg.language.command(&cmd, it.label), it.shortcut, cmd)
+                    ..PopupItem::new(self.cfg.language.command(&cmd, it.label), crate::shortcuts::effective(self, &cmd, it.shortcut), cmd)
                 },
             })
             .collect();

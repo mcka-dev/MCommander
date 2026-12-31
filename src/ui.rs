@@ -3152,7 +3152,7 @@ pub fn wheel_lines(ui: &Ui, row_h: f32, page: usize) -> isize {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     #[test]
     fn browser_shortcut_drop_uses_the_folder_under_the_inactive_panel_pointer() {
         let root = tempfile::tempdir().unwrap();
@@ -4844,7 +4844,7 @@ mod tests {
         assert!(app.dialog.is_none());
     }
 
-    fn test_app(dir: &std::path::Path, left_view: ViewMode) -> (App, egui::Context) {
+    pub(crate) fn test_app(dir: &std::path::Path, left_view: ViewMode) -> (App, egui::Context) {
         let dir_name = dir.to_string_lossy().into_owned();
         let mut cfg = crate::config::Config {
             file: dir.join("mcommander.ini"),
@@ -4864,6 +4864,238 @@ mod tests {
 
     fn draw_frame(app: &mut App, ctx: &egui::Context, events: Vec<egui::Event>) -> egui::FullOutput {
         render_frame(app, ctx, egui::RawInput { events, ..Default::default() })
+    }
+
+    #[test]
+    fn command_palette_opens_filters_and_routes_current_input_once() {
+        use crate::dialogs::{Dialog, GeneralSection, OptionsPage};
+        let dir = tempfile::tempdir().unwrap();
+        let (mut app, ctx) = test_app(dir.path(), ViewMode::Brief);
+        let keys = egui::Modifiers::CTRL | egui::Modifiers::SHIFT;
+        app.cmdline = "cd draft".into();
+        for side in [Side::Left, Side::Right] {
+            app.active = side;
+            draw_frame(&mut app, &ctx, modified_key(Key::P, keys));
+            draw_frame(&mut app, &ctx, vec![]);
+            assert!(matches!(app.dialog, Some(Dialog::Palette(_))));
+            let mut events = vec![egui::Event::Text("settings:ShowHidden".into())];
+            events.extend(dialog_key(Key::Enter));
+            draw_frame(&mut app, &ctx, events);
+            assert!(matches!(
+                app.dialog,
+                Some(Dialog::Options {
+                    page: OptionsPage::GeneralAt(GeneralSection::Display),
+                    ..
+                })
+            ));
+            draw_frame(&mut app, &ctx, vec![]);
+            draw_frame(&mut app, &ctx, dialog_key(Key::Escape));
+            assert!(app.dialog.is_none());
+            assert_eq!(app.active, side);
+            assert_eq!(app.cmdline, "cd draft");
+        }
+        let mut events = modified_key(Key::Comma, egui::Modifiers::CTRL);
+        events.push(egui::Event::Text(",".into()));
+        draw_frame(&mut app, &ctx, events);
+        assert!(matches!(app.dialog, Some(Dialog::Options { .. })));
+        assert_eq!(app.cmdline, "cd draft");
+        draw_frame(&mut app, &ctx, vec![]);
+        draw_frame(&mut app, &ctx, vec![egui::Event::Text("VerifyCopy".into())]);
+        draw_frame(&mut app, &ctx, dialog_key(Key::Enter));
+        assert!(matches!(app.dialog, Some(Dialog::Options {
+            page: OptionsPage::GeneralAt(GeneralSection::Copy), ..
+        })));
+    }
+
+    #[test]
+    fn command_palette_focus_guards_and_shortcut_editor() {
+        use crate::app::MainFocus;
+        use crate::dialogs::Dialog;
+        let dir = tempfile::tempdir().unwrap();
+        let (mut app, ctx) = test_app(dir.path(), ViewMode::Brief);
+        let keys = egui::Modifiers::CTRL | egui::Modifiers::SHIFT;
+        app.cmdline = "cd draft".into();
+        app.focus_command_line(&ctx);
+        draw_frame(&mut app, &ctx, vec![]);
+        draw_frame(&mut app, &ctx, modified_key(Key::P, keys));
+        draw_frame(&mut app, &ctx, vec![]);
+        assert!(matches!(app.dialog, Some(Dialog::Palette(_))));
+        draw_frame(&mut app, &ctx, dialog_key(Key::Escape));
+        draw_frame(&mut app, &ctx, vec![]);
+        assert!(app.dialog.is_none());
+        assert_eq!(app.focus, MainFocus::CommandLine);
+        assert_eq!(app.cmdline, "cd draft");
+        app.exec(&ctx, Cmd::FocusPanel);
+        app.set_separate_tree(1);
+        app.exec(&ctx, Cmd::ToggleTreeFocus);
+        assert_eq!(app.focus, MainFocus::Tree);
+        draw_frame(&mut app, &ctx, modified_key(Key::P, keys));
+        draw_frame(&mut app, &ctx, vec![]);
+        assert!(matches!(app.dialog, Some(Dialog::Palette(_))));
+        draw_frame(&mut app, &ctx, vec![egui::Event::Text("2022".into())]);
+        draw_frame(&mut app, &ctx, modified_key(Key::Enter, egui::Modifiers::CTRL));
+        assert!(matches!(app.dialog, Some(Dialog::Shortcuts(_))));
+        draw_frame(&mut app, &ctx, vec![]);
+        let frame = draw_frame(&mut app, &ctx, vec![]);
+        dialog_label(&frame, "cm_CompareFilesByContent");
+    }
+
+    #[test]
+    fn options_search_preserves_draft_and_never_toggles_a_result() {
+        use crate::dialogs::{Dialog, GeneralSection, OptionsPage};
+        let dir = tempfile::tempdir().unwrap();
+        let (mut app, ctx) = test_app(dir.path(), ViewMode::Brief);
+        app.exec(&ctx, Cmd::Options);
+        let default = app.cfg.verify_copy;
+        let Some(Dialog::Options { config, .. }) = &mut app.dialog else {
+            panic!()
+        };
+        config.show_hidden = !app.cfg.show_hidden;
+        for _ in 0..2 {
+            draw_frame(&mut app, &ctx, vec![]);
+        }
+        draw_frame(&mut app, &ctx, modified_key(Key::F, egui::Modifiers::CTRL));
+        draw_frame(&mut app, &ctx, vec![egui::Event::Text("VerifyCopy".into())]);
+        draw_frame(&mut app, &ctx, dialog_key(Key::Enter));
+        assert!(
+            matches!(&app.dialog,Some(Dialog::Options{page:OptionsPage::GeneralAt(GeneralSection::Copy),config,..}) if config.verify_copy==default && config.show_hidden!=app.cfg.show_hidden)
+        );
+        draw_frame(&mut app, &ctx, dialog_key(Key::F1));
+        assert!(matches!(app.dialog, Some(Dialog::Help { .. })));
+        draw_frame(&mut app, &ctx, vec![]);
+        draw_frame(&mut app, &ctx, dialog_key(Key::Escape));
+        assert!(matches!(&app.dialog,Some(Dialog::Options{config,..}) if config.show_hidden!=app.cfg.show_hidden));
+        draw_frame(&mut app, &ctx, vec![]);
+        draw_frame(&mut app, &ctx, dialog_key(Key::Escape));
+        assert!(app.dialog.is_none());
+        assert!(!app.cfg.file.exists());
+    }
+
+    #[test]
+    fn command_palette_stale_selection_never_deletes_the_replacement() {
+        let dir = tempfile::tempdir().unwrap();
+        for name in ["a.txt", "b.txt"] {
+            std::fs::write(dir.path().join(name), name).unwrap();
+        }
+        let (mut app, ctx) = test_app(dir.path(), ViewMode::Brief);
+        app.cfg.confirm_delete = false;
+        app.cfg.use_recycle_bin = false;
+        app.atab_mut()
+            .entries
+            .iter_mut()
+            .for_each(|e| e.selected = e.name == "a.txt");
+        app.exec(&ctx, Cmd::CommandPalette);
+        for _ in 0..3 {
+            draw_frame(&mut app, &ctx, vec![]);
+        }
+        app.atab_mut()
+            .entries
+            .iter_mut()
+            .for_each(|e| e.selected = e.name == "b.txt");
+        draw_frame(&mut app, &ctx, vec![egui::Event::Text("cm_Delete".into())]);
+        draw_frame(&mut app, &ctx, dialog_key(Key::Enter));
+        let frame = draw_frame(&mut app, &ctx, vec![]);
+        assert!(matches!(app.dialog, Some(crate::dialogs::Dialog::Palette(_))));
+        dialog_label(&frame, "Panel changed. Close the palette and select files again.");
+        for name in ["a.txt", "b.txt"] {
+            assert_eq!(std::fs::read_to_string(dir.path().join(name)).unwrap(), name);
+        }
+    }
+
+    #[test]
+    fn command_palette_legacy_binding_and_comma_survive_profile_roundtrip() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut app, ctx) = test_app(dir.path(), ViewMode::Brief);
+        let mut ini = crate::ini::Ini::default();
+        ini.set("Shortcuts", "Ctrl+Shift+P", "cm_AddTargetPathToCmdLine");
+        ini.set("Shortcuts", "Ctrl+,", "cm_CommandPalette");
+        app.cfg.shortcuts = crate::shortcuts::read(&ini);
+        app.cfg.save().unwrap();
+        app.cfg.shortcuts = crate::config::Config::load(app.cfg.file.clone()).shortcuts;
+        assert_eq!(
+            crate::shortcuts::effective(&app, &Cmd::CommandPalette, "Ctrl+Shift+P"),
+            "Ctrl+,"
+        );
+        assert_eq!(crate::shortcuts::effective(&app, &Cmd::Options, "Ctrl+,"), "");
+        let keys = egui::Modifiers::CTRL | egui::Modifiers::SHIFT;
+        draw_frame(&mut app, &ctx, modified_key(Key::P, keys));
+        assert_eq!(app.cmdline, app.tab(Side::Left).loc.display());
+        draw_frame(&mut app, &ctx, modified_key(Key::Comma, egui::Modifiers::CTRL));
+        assert!(matches!(app.dialog, Some(crate::dialogs::Dialog::Palette(_))));
+    }
+
+    #[test]
+    fn options_external_change_keeps_draft_and_site_file() {
+        use crate::dialogs::Dialog;
+        let dir = tempfile::tempdir().unwrap();
+        let (mut app, ctx) = test_app(dir.path(), ViewMode::Brief);
+        let sites = dir.path().join("sites.ini");
+        std::fs::write(&sites, b"preserve").unwrap();
+        app.cfg.site_file = Some(sites.clone());
+        let original = app.cfg.verify_copy;
+        app.exec(&ctx, Cmd::Options);
+        let Some(Dialog::Options { config, .. }) = &mut app.dialog else {
+            panic!()
+        };
+        config.verify_copy = !original;
+        app.cfg.cmd_history.push("live".into());
+        std::fs::write(&app.cfg.file, b"[Foreign]\nValue=outside\n").unwrap();
+        for _ in 0..2 {
+            draw_frame(&mut app, &ctx, vec![]);
+        }
+        draw_frame(&mut app, &ctx, dialog_key(Key::Enter));
+        assert!(
+            matches!(&app.dialog,Some(Dialog::Options{font_error:Some(_),config,..}) if config.verify_copy!=original)
+        );
+        assert_eq!(app.cfg.verify_copy, original);
+        assert_eq!(std::fs::read(&app.cfg.file).unwrap(), b"[Foreign]\nValue=outside\n");
+        draw_frame(&mut app, &ctx, dialog_key(Key::Escape));
+        app.exec(&ctx, Cmd::Options);
+        let Some(Dialog::Options { config, .. }) = &mut app.dialog else {
+            panic!()
+        };
+        config.verify_copy = !original;
+        app.cfg.cmd_history.push("newer".into());
+        for _ in 0..2 {
+            draw_frame(&mut app, &ctx, vec![]);
+        }
+        draw_frame(&mut app, &ctx, dialog_key(Key::Enter));
+        assert!(app.dialog.is_none());
+        assert_eq!(app.cfg.verify_copy, !original);
+        assert_eq!(app.cfg.cmd_history.last().unwrap(), "newer");
+        assert_eq!(std::fs::read(sites).unwrap(), b"preserve");
+        assert_eq!(
+            crate::ini::Ini::load(&app.cfg.file).unwrap().get("Foreign", "Value"),
+            Some("outside")
+        );
+    }
+    #[test]
+    fn command_palette_cancel_implicit_delete_keeps_the_file_and_selection() {
+        let root = tempfile::tempdir().unwrap();
+        let file = root.path().join("keep.txt");
+        std::fs::write(&file, b"original").unwrap();
+        let (mut app, ctx) = test_app(root.path(), ViewMode::Brief);
+        app.cfg.confirm_delete = false;
+        app.cfg.use_recycle_bin = false;
+        app.atab_mut()
+            .entries
+            .iter_mut()
+            .for_each(|e| e.selected = e.name == "keep.txt");
+        app.exec(&ctx, Cmd::CommandPalette);
+        for _ in 0..2 {
+            draw_frame(&mut app, &ctx, vec![]);
+        }
+        draw_frame(&mut app, &ctx, vec![egui::Event::Text("cm_Delete".into())]);
+        draw_frame(&mut app, &ctx, dialog_key(Key::Enter));
+        let frame = draw_frame(&mut app, &ctx, vec![]);
+        dialog_label(&frame, "Run this action with the current selection?");
+        draw_frame(&mut app, &ctx, dialog_key(Key::Escape));
+        assert!(matches!(app.dialog, Some(crate::dialogs::Dialog::Palette(_))));
+        draw_frame(&mut app, &ctx, vec![]);
+        draw_frame(&mut app, &ctx, dialog_key(Key::Escape));
+        assert!(app.dialog.is_none());
+        assert_eq!(std::fs::read(&file).unwrap(), b"original");
+        assert!(app.atab().entries.iter().any(|e| e.name == "keep.txt" && e.selected));
     }
 
     #[test]
@@ -7073,7 +7305,7 @@ mod tests {
             ("Show hidden files", false, true),
             ("Show system files", false, false),
         ] {
-            app.exec(&ctx, Cmd::Options);
+            app.exec(&ctx, Cmd::ConfigurePage(crate::dialogs::OptionsPage::GeneralAt(crate::dialogs::GeneralSection::Display)));
             render(&mut app, vec![]);
             for label in [checkbox, "OK"] {
                 let frame = render(&mut app, vec![]);
@@ -7852,7 +8084,7 @@ mod tests {
             std::fs::remove_file(&probe).unwrap();
         };
 
-        app.exec(&ctx, Cmd::Options);
+        app.exec(&ctx, Cmd::ConfigurePage(crate::dialogs::OptionsPage::GeneralAt(crate::dialogs::GeneralSection::Editor)));
         click_option(&mut app, "External viewer");
         click_option(&mut app, "OK");
         let saved = crate::config::Config::load(app.cfg.file.clone());
@@ -8638,7 +8870,7 @@ mod tests {
         assert_eq!(app.atab().loc.fs_path(), Some(temp.path()));
         assert_eq!(app.cfg.cmd_history[0], "cd \"%commander_ini_path%\"");
         app.go(Side::Left, Location::fs(&folder), None);
-        draw_frame(&mut app, &ctx, modified_key(Key::P, egui::Modifiers::CTRL | egui::Modifiers::SHIFT));
+        draw_frame(&mut app, &ctx, modified_key(Key::O, egui::Modifiers::CTRL | egui::Modifiers::SHIFT));
         assert_eq!(app.cmdline, Location::fs(&folder).display());
         assert_eq!(app.active, Side::Right);
     }
@@ -8707,37 +8939,40 @@ mod tests {
         render(&mut app, short, vec![]);
         let frame = render(&mut app, short, vec![]);
         let (title, _) = label_rect(&frame, short, "Options").expect("The title must fit in the window");
-        let (display, _) = label_rect(&frame, short, "Display").expect("The first settings group must fit");
+        let (display, _) = label_rect(&frame, short, "Appearance").expect("The first settings group must fit");
         assert!(display.y - title.y > 18.0, "The title must stay above the settings");
-        let (theme, fields_clip) = label_rect(&frame, short, "Theme").unwrap();
+        let (_, fields_clip) = label_rect(&frame, short, "Theme").unwrap();
         let (ok, _) = label_rect(&frame, short, "OK").unwrap();
         assert!(ok.y - fields_clip.bottom() < 36.0, "The buttons must follow the scroll area");
         assert!(label_rect(&frame, short, "Cancel").is_some());
-        assert!(label_rect(&frame, short, "Command prompt").is_none());
+        assert!(label_rect(&frame, short, "Session and history").is_none());
 
         render(&mut app, short, vec![
-            egui::Event::PointerMoved(theme),
+            egui::Event::PointerMoved(display),
             egui::Event::MouseWheel {
                 unit: egui::MouseWheelUnit::Point, delta: vec2(0.0, -2500.0), phase: egui::TouchPhase::Move,
                 source: egui::MouseWheelSource::Wheel, modifiers: egui::Modifiers::NONE,
             },
         ]);
         let frame = render(&mut app, short, vec![]);
-        assert!(label_rect(&frame, short, "Command prompt").is_some());
+        assert!(label_rect(&frame, short, "Session and history").is_some());
         assert!(label_rect(&frame, short, "OK").unwrap().0.distance(ok) < 4.0);
 
         render(&mut app, tall, vec![]);
         let frame = render(&mut app, tall, vec![]);
         assert!(label_rect(&frame, tall, "Theme").is_some());
         assert!(label_rect(&frame, tall, "Interface scale").is_some());
+        let (programs, _) = label_rect(&frame, tall, "Viewer and editor").unwrap();
+        for pressed in [true, false] {
+            render(&mut app, tall, pointer_button(programs, pressed, egui::Modifiers::NONE));
+        }
+        let frame = render(&mut app, tall, vec![]);
         assert!(label_rect(&frame, tall, "Viewer (F3)").is_some());
         assert!(label_rect(&frame, tall, "Command prompt").is_some());
         assert!(label_rect(&frame, tall, "Archive tools").is_some());
-        let (settings_file, _) = painted_text(&frame, tall)
-            .find(|(text, _)| text.galley.text().starts_with("Settings file:")).unwrap();
-        let content_end = settings_file.pos.y + settings_file.galley.size().y;
+        let (profile, _) = painted_text(&frame, tall).find(|(t, _)| t.galley.text().starts_with("Profile   ")).unwrap();
         let (ok, _) = label_rect(&frame, tall, "OK").unwrap();
-        assert!(ok.y - content_end < 36.0, "The buttons must follow the settings without a large gap. Content ends at {content_end}, OK: {ok:?}");
+        assert!((ok.y - profile.pos.y).abs() < 24.0);
     }
 
     #[test]

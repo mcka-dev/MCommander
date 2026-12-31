@@ -21,6 +21,7 @@ impl ShortcutKey {
         let key = loop {
             let part = parts.next()?.trim();
             if parts.peek().is_none() {
+                if part == "," { break Key::Comma; }
                 break Key::ALL.iter().copied().find(|k| k.name().eq_ignore_ascii_case(part))?;
             }
             match part {
@@ -40,7 +41,7 @@ impl ShortcutKey {
 
     pub(crate) fn name(self) -> String {
         format!("{}{}{}{}", if self.ctrl { "Ctrl+" } else { "" }, if self.alt { "Alt+" } else { "" },
-            if self.shift { "Shift+" } else { "" }, self.key.name())
+            if self.shift { "Shift+" } else { "" }, if self.key == Key::Comma { "," } else { self.key.name() })
     }
 }
 
@@ -97,6 +98,19 @@ pub(crate) fn binding(shortcuts: &[Shortcut], key: Key, mods: Modifiers) -> Opti
     })
 }
 
+pub(crate) fn effective(app: &crate::app::App, cmd: &Cmd, fallback: &str) -> String {
+    for s in app.cfg.shortcuts.iter().rev() {
+        if s.params.is_empty() && crate::commands::tc_command(&s.command).is_some_and(|c| &c.cmd == cmd) {
+            return s.key.name();
+        }
+    }
+    if let Some(key) = ShortcutKey::parse(fallback) {
+        let mods = Modifiers { ctrl: key.ctrl, shift: key.shift, alt: key.alt, ..Modifiers::NONE };
+        if app.panel_shortcut(key.key, mods).is_some_and(|bound| &bound != cmd) { return String::new(); }
+    }
+    fallback.into()
+}
+
 const F2: ShortcutKey = ShortcutKey { key: Key::F2, ctrl: false, shift: false, alt: false };
 
 const F2_PRESETS: [(&str, Cmd, Option<&str>); 3] = [
@@ -114,6 +128,7 @@ pub(crate) struct Editor {
 }
 
 impl Editor {
+    pub(crate) fn select_command(&mut self, command: &str) { self.command = command.into(); }
     pub fn new(pending: Vec<Shortcut>) -> Self {
         Self { pending, key: String::new(), command: String::new(), params: String::new(), message: String::new() }
     }
@@ -146,11 +161,8 @@ impl Editor {
             ui.add(crate::text_edit::field(&mut self.command, 240.0).hint_text("Command name or number"));
         });
         if !self.command.trim().is_empty() && crate::commands::tc_command(&self.command).is_none() {
-            let query = self.command.to_ascii_lowercase();
             ui.horizontal_wrapped(|ui| {
-                for cmd in crate::commands::tc_commands().iter().filter(|cmd| {
-                    cmd.name.to_ascii_lowercase().contains(&query) || cmd.help.to_ascii_lowercase().contains(&query)
-                }).take(8) {
+                for cmd in crate::navigation::matches(ui, "shortcut", &self.command).take(8) {
                     if ui.small_button(cmd.name).clicked() {
                         self.command = cmd.name.to_owned();
                     }
