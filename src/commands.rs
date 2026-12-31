@@ -1288,7 +1288,7 @@ pub fn main_menu() -> Vec<(&'static str, Vec<MenuItem>)> {
 }
 
 /// The keyboard shortcut of a command, for tooltips.
-pub fn shortcut_of(cmd: &Cmd) -> Option<&'static str> {
+pub(crate) fn non_menu_shortcut(cmd: &Cmd) -> Option<&'static str> {
     use Cmd::*;
     let fkey = match cmd {
         View => "F3",
@@ -1314,8 +1314,12 @@ pub fn shortcut_of(cmd: &Cmd) -> Option<&'static str> {
         },
         _ => "",
     };
-    if !fkey.is_empty() {
-        return Some(fkey);
+    (!fkey.is_empty()).then_some(fkey)
+}
+
+pub fn shortcut_of(cmd: &Cmd) -> Option<&'static str> {
+    if let Some(key) = non_menu_shortcut(cmd) {
+        return Some(key);
     }
     main_menu()
         .into_iter()

@@ -4908,6 +4908,65 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn command_palette_recent_shows_only_on_empty_search_and_reopens_the_setting() {
+        use crate::dialogs::Dialog;
+        let dir = tempfile::tempdir().unwrap();
+        let (mut app, ctx) = test_app(dir.path(), ViewMode::Brief);
+        let show = |app: &mut App| {
+            app.exec(&ctx, Cmd::CommandPalette);
+            draw_frame(app, &ctx, vec![]);
+            draw_frame(app, &ctx, vec![])
+        };
+        let recent_count = |frame: &egui::FullOutput| {
+            painted_text(frame, Rect::EVERYTHING).filter(|(t, _)| t.galley.text() == "Recent").count()
+        };
+        for (i, query) in ["cm_DisableDarkMode", "cm_EnableDarkMode", "InterfaceScale"].into_iter().enumerate() {
+            assert_eq!(recent_count(&show(&mut app)), i);
+            let filtered = draw_frame(&mut app, &ctx, vec![egui::Event::Text(query.into())]);
+            assert_eq!(recent_count(&filtered), 0);
+            // A directory refresh must not block a theme change.
+            app.atab_mut().listing_generation += 1;
+            draw_frame(&mut app, &ctx, dialog_key(Key::Enter));
+            if i < 2 {
+                assert!(app.dialog.is_none());
+                assert_eq!(app.cfg.theme == crate::config::ThemeMode::Dark, i == 1);
+            }
+        }
+        assert!(matches!(app.dialog, Some(Dialog::Options { .. })));
+        draw_frame(&mut app, &ctx, vec![]);
+        draw_frame(&mut app, &ctx, dialog_key(Key::Escape));
+        let frame = show(&mut app);
+        assert_eq!(recent_count(&frame), 3);
+        draw_frame(&mut app, &ctx, dialog_key(Key::Enter));
+        assert!(matches!(app.dialog, Some(Dialog::Options { .. })));
+        let (mut fresh, fresh_ctx) = test_app(dir.path(), ViewMode::Brief);
+        fresh.exec(&fresh_ctx, Cmd::CommandPalette);
+        draw_frame(&mut fresh, &fresh_ctx, vec![]);
+        assert_eq!(recent_count(&draw_frame(&mut fresh, &fresh_ctx, vec![])), 0);
+    }
+
+    #[test]
+    fn command_palette_import_requires_confirmation_and_cancel_keeps_profile() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut app, ctx) = test_app(dir.path(), ViewMode::Brief);
+        app.cfg.save().unwrap();
+        let before = std::fs::read(&app.cfg.file).unwrap();
+        app.exec(&ctx, Cmd::CommandPalette);
+        for _ in 0..2 {
+            draw_frame(&mut app, &ctx, vec![]);
+        }
+        draw_frame(&mut app, &ctx, vec![egui::Event::Text("Import Total Commander Settings".into())]);
+        draw_frame(&mut app, &ctx, dialog_key(Key::Enter));
+        let frame = draw_frame(&mut app, &ctx, vec![]);
+        dialog_label(&frame, "Importing replaces current settings, shortcuts and button bars.");
+        draw_frame(&mut app, &ctx, dialog_key(Key::Escape));
+        draw_frame(&mut app, &ctx, vec![]);
+        draw_frame(&mut app, &ctx, dialog_key(Key::Escape));
+        assert!(app.dialog.is_none());
+        assert_eq!(std::fs::read(&app.cfg.file).unwrap(), before);
+    }
+
+    #[test]
     fn command_palette_focus_guards_and_shortcut_editor() {
         use crate::app::MainFocus;
         use crate::dialogs::Dialog;

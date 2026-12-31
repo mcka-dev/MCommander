@@ -98,12 +98,21 @@ pub(crate) fn binding(shortcuts: &[Shortcut], key: Key, mods: Modifiers) -> Opti
     })
 }
 
+pub(crate) fn assigned(shortcuts: &[Shortcut]) -> impl Iterator<Item = (&'static Cmd, ShortcutKey)> + '_ {
+    shortcuts.iter().rev().filter(|s| s.params.is_empty()).filter_map(|s| {
+        crate::commands::tc_command(&s.command).map(|c| (&c.cmd, s.key))
+    })
+}
+
 pub(crate) fn effective(app: &crate::app::App, cmd: &Cmd, fallback: &str) -> String {
-    for s in app.cfg.shortcuts.iter().rev() {
-        if s.params.is_empty() && crate::commands::tc_command(&s.command).is_some_and(|c| &c.cmd == cmd) {
-            return s.key.name();
-        }
+    if let Some((_, key)) = assigned(&app.cfg.shortcuts).find(|(bound, _)| *bound == cmd) {
+        return key.name();
     }
+    unshadowed(app, cmd, fallback)
+}
+
+pub(crate) fn unshadowed(app: &crate::app::App, cmd: &Cmd, fallback: &str) -> String {
+    if fallback.is_empty() { return String::new(); }
     if let Some(key) = ShortcutKey::parse(fallback) {
         let mods = Modifiers { ctrl: key.ctrl, shift: key.shift, alt: key.alt, ..Modifiers::NONE };
         if app.panel_shortcut(key.key, mods).is_some_and(|bound| &bound != cmd) { return String::new(); }

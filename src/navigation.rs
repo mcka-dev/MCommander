@@ -46,6 +46,10 @@ impl<T> Entry<T> {
         if self.exact.split_whitespace().any(|key| key == query.raw) || self.title_key == query.text {
             return Some(0);
         }
+        // A nonempty query made up of separators is not a request for every command.
+        if !query.raw.is_empty() && query.words.is_empty() {
+            return None;
+        }
         let mut rank = 1;
         for word in &query.words {
             let value = if self.title_key.starts_with(word) {

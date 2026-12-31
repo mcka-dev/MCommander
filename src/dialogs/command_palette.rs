@@ -6,7 +6,7 @@ use crate::{
     navigation::{self, Entry, Results},
 };
 
-#[derive(Clone)]
+#[derive(Clone, PartialEq)]
 enum Target {
     Command(Cmd),
     Setting(options::Setting),
@@ -77,6 +77,7 @@ fn needs_confirmation(app: &App, cmd: &Cmd) -> bool {
         | Edit
         | EditSettingsFiles
         | ClipPaste
+        | ImportTc
         | SaveSettings
         | SaveWindowPosition
         | SaveDirectoryHistory
@@ -105,12 +106,10 @@ fn add(app: &App, index: &mut Index, cmd: Cmd, title: &str, path: &str, key: &st
             entry.title = title.into();
         }
         if entry.target.key.is_empty() && !key.is_empty() {
-            entry.target.key = crate::shortcuts::effective(app, &cmd, key);
-            entry.exact_alias(&entry.target.key.clone());
+            entry.target.key = key.into();
         }
         return;
     }
-    let key = crate::shortcuts::effective(app, &cmd, key);
     let disabled = unavailable(app, &cmd);
     let checked = crate::ui::checked(app, &cmd) == Some(true);
     let binding = name.split_whitespace().next().map(str::to_owned);
@@ -121,7 +120,7 @@ fn add(app: &App, index: &mut Index, cmd: Cmd, title: &str, path: &str, key: &st
     };
     let item = Item {
         path: path.into(),
-        key: key.clone(),
+        key: key.into(),
         binding,
         disabled,
         checked,
@@ -131,7 +130,7 @@ fn add(app: &App, index: &mut Index, cmd: Cmd, title: &str, path: &str, key: &st
         item,
         label,
         &format!("{path} {}", navigation::command_alias(&cmd)),
-        &format!("{name} {key}"),
+        name,
     ));
 }
 fn custom_rows(app: &App, index: &mut Index, path: &str, rows: &[Row]) {
@@ -258,17 +257,7 @@ fn catalog(app: &App) -> Index {
         }
     }
     for c in commands::tc_commands() {
-        let key = match c.cmd {
-            Cmd::Copy => "F5",
-            Cmd::Move => "F6",
-            Cmd::Delete => "F8",
-            Cmd::View => "F3",
-            Cmd::Edit => "F4",
-            Cmd::MkDir => "F7",
-            Cmd::CmdCopyTargetPath => "Ctrl+Shift+O",
-            Cmd::CmdCopyPath => "Ctrl+P",
-            _ => "",
-        };
+        let key = commands::non_menu_shortcut(&c.cmd).unwrap_or_default();
         add(
             app,
             &mut index,
@@ -278,6 +267,20 @@ fn catalog(app: &App) -> Index {
             key,
             &navigation::command_names(c),
         );
+    }
+    // Resolve user bindings once per opening, not once per command.
+    let assigned: Vec<_> = crate::shortcuts::assigned(&app.cfg.shortcuts).collect();
+    for entry in &mut index {
+        let item = &entry.target;
+        let Target::Command(cmd) = &item.target else { continue };
+        let key = match assigned.iter().find(|(bound, _)| *bound == cmd) {
+            Some((_, key)) => key.name(),
+            None => crate::shortcuts::unshadowed(app, cmd, &item.key),
+        };
+        if !key.is_empty() {
+            entry.exact_alias(&key);
+        }
+        entry.target.key = key;
     }
     for e in options::SETTINGS.iter() {
         let path = e.target.path();
@@ -361,12 +364,14 @@ pub(crate) fn open(app: &App) -> Dialog {
     }))
 }
 // Match on original UTF-8 boundaries. Never reuse byte offsets from case folding.
-fn highlight(ui: &Ui, title: &str, query: &str) -> egui::text::LayoutJob {
+fn highlight(ui: &Ui, title: &str, words: &[String]) -> egui::text::LayoutJob {
     let mut job = egui::text::LayoutJob::default();
     let font = egui::TextStyle::Button.resolve(ui.style());
-    let query = query.split_once(':').map_or(query, |(_, s)| s);
+    if words.is_empty() {
+        job.append(title, 0., egui::TextFormat::simple(font, ui.visuals().text_color()));
+        return job;
+    }
     let mut rest = title;
-    let words: Vec<_> = query.split_whitespace().map(|w| w.to_lowercase()).collect();
     let mut plain = 0;
     for (i, c) in title.char_indices() {
         if i < plain || c.is_whitespace() {
@@ -392,26 +397,38 @@ fn highlight(ui: &Ui, title: &str, query: &str) -> egui::text::LayoutJob {
     job.append(rest, 0., egui::TextFormat::simple(font, ui.visuals().text_color()));
     job
 }
-fn recent(cmd: &Cmd) -> bool {
-    matches!(
-        cmd,
-        Cmd::Options
-            | Cmd::Search
-            | Cmd::CompareContent
-            | Cmd::ConfigurePage(_)
-            | Cmd::ConfigureShortcuts
-            | Cmd::ConfigureColumns
-            | Cmd::ConfigurePlugins
-            | Cmd::KeyboardHelp
-            | Cmd::HelpIndex
-            | Cmd::FtpConnect
-            | Cmd::CommandBrowser
-            | Cmd::Hotlist
-            | Cmd::SyncDirs
-    )
+const RECENT_LIMIT: usize = 5;
+
+// Only session-local, path-free targets. Never retain command lines or user arguments.
+#[derive(Default)]
+pub(crate) struct Recent(Vec<Target>);
+
+impl Recent {
+    fn remember(&mut self, target: &Target) {
+        use Cmd::*;
+        match target {
+            Target::Setting(_) => {}
+            Target::Command(
+                Options | Search | CompareContent | ConfigurePage(_) | ConfigureShortcuts | ConfigureColumns
+                | ConfigurePlugins | ConfigureViews(_) | ConfigureHotlist | ConfigureBar(_) | ConfigureMainMenu
+                | ConfigureStartMenu | KeyboardHelp | HelpIndex | FtpConnect | CommandBrowser | Hotlist | SyncDirs
+                | ToggleTheme | SetDarkMode(_) | Brief | Full | Thumbnails | ToggleHidden | QuickView
+                | ToggleStackedPanels | Reread | CdTree | HistoryMenu | OpenTransferQueue,
+            ) => {}
+            _ => return,
+        }
+        self.0.retain(|entry| entry != target);
+        self.0.truncate(RECENT_LIMIT - 1);
+        self.0.insert(0, target.clone());
+    }
+
+    fn position(&self, target: &Target) -> Option<usize> {
+        self.0.iter().position(|entry| entry == target)
+    }
 }
+
 impl State {
-    fn update(&mut self, history: &[Cmd]) {
+    fn update(&mut self, history: &Recent) {
         let (scope, text) = match self.query.trim().split_once(':') {
             Some((s, t)) if s.eq_ignore_ascii_case("settings") => (Scope::Settings, t),
             Some((s, t)) if s.eq_ignore_ascii_case("commands") => (Scope::Commands, t),
@@ -433,20 +450,19 @@ impl State {
                 if item.disabled.is_some() {
                     return 100;
                 }
-                if let Target::Command(cmd) = &item.target {
-                    if let Some(i) = history.iter().position(|v| v == cmd) {
-                        return i;
-                    }
-                    if text.trim().is_empty() {
-                        return match cmd {
-                            Cmd::Options => 8,
-                            Cmd::Search => 9,
-                            Cmd::CompareContent => 10,
-                            _ => 11,
-                        };
-                    }
+                if let Some(i) = history.position(&item.target) {
+                    return i;
                 }
-                11
+                if !text.trim().is_empty() {
+                    return RECENT_LIMIT;
+                }
+                RECENT_LIMIT
+                    + match item.target {
+                        Target::Command(Cmd::Options) => 0,
+                        Target::Command(Cmd::Search) => 1,
+                        Target::Command(Cmd::CompareContent) => 2,
+                        _ => 3,
+                    }
             },
         );
     }
@@ -456,8 +472,7 @@ impl State {
         let mut picked = None;
         let mut approved = false;
         let mut assign = false;
-        let history_id = egui::Id::unique("palette-recent");
-        let mut history = ctx.data(|d| d.get_temp::<Vec<Cmd>>(history_id)).unwrap_or_default();
+        let history = &app.palette_recent;
         let frame = modal_frame(ctx).fill(app.pal.face);
         let modal = egui::Modal::new(egui::Id::unique("command-palette"));
         let area = modal
@@ -468,19 +483,24 @@ impl State {
             ui.set_width(width);
             if let Some(n) = self.confirm {
                 ui.strong(&self.index[n].title);
-                ui.label(format!(
-                    "{}  ·  {}",
-                    app.atab().loc.display(),
-                    app.atab().cursor_entry().map_or("", |e| &e.name)
-                ));
-                ui.label("Run this action with the current selection?");
-                egui::ScrollArea::vertical()
-                    .max_height((screen.height() * 0.32).max(44.))
-                    .show(ui, |ui| {
-                        for e in app.atab().entries.iter().filter(|e| e.selected) {
-                            ui.label(&e.name);
-                        }
-                    });
+                if matches!(self.index[n].target.target, Target::Command(Cmd::ImportTc)) {
+                    ui.label("Importing replaces current settings, shortcuts and button bars.");
+                    ui.label(app.cfg.file.display().to_string());
+                } else {
+                    ui.label(format!(
+                        "{}  ·  {}",
+                        app.atab().loc.display(),
+                        app.atab().cursor_entry().map_or("", |e| &e.name)
+                    ));
+                    ui.label("Run this action with the current selection?");
+                    egui::ScrollArea::vertical()
+                        .max_height((screen.height() * 0.32).max(44.))
+                        .show(ui, |ui| {
+                            for e in app.atab().entries.iter().filter(|e| e.selected) {
+                                ui.label(&e.name);
+                            }
+                        });
+                }
                 match buttons(ui, &["Run", "Cancel"], Some(1)) {
                     Some(0) => {
                         approved = true;
@@ -522,22 +542,29 @@ impl State {
             if self.focus {
                 ui.memory_mut(|m| m.request_focus(id));
             }
-            let response = ui.add(
-                crate::text_edit::field(&mut self.query, width)
-                    .id(id)
-                    .hint_text("Search commands and settings…"),
-            );
-            if self.focus && !ui.is_sizing_pass() {
-                response.request_focus();
-                self.focus = false;
-            }
-            if response.changed() {
-                self.message = None;
-            }
-            self.update(&history);
-            if !popup {
-                self.results.navigate(ui, count);
-            }
+            ui.horizontal(|ui| {
+                let response = ui.add(
+                    crate::text_edit::field(&mut self.query, (width - 100.).max(40.))
+                        .id(id)
+                        .hint_text("Search commands and settings…"),
+                );
+                if self.focus && !ui.is_sizing_pass() {
+                    response.request_focus();
+                    self.focus = false;
+                }
+                if response.changed() {
+                    self.message = None;
+                }
+                self.update(history);
+                if !popup {
+                    self.results.navigate(ui, count);
+                }
+                let total = self.results.hits.len();
+                let position = if total == 0 { 0 } else { self.results.selected + 1 };
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    ui.weak(format!("{position}/{total}"));
+                });
+            });
             if enter {
                 picked = self.results.current();
             }
@@ -560,6 +587,8 @@ impl State {
                         scroll.vertical_scroll_offset(self.results.selected.saturating_sub(count / 2) as f32 * row);
                     self.results.reveal = false;
                 }
+                let query = self.query.split_once(':').map_or(self.query.as_str(), |(_, s)| s);
+                let words: Vec<_> = query.split_whitespace().map(str::to_lowercase).collect();
                 let spacing = ui.spacing().item_spacing.y;
                 scroll.show_rows(ui, row - spacing, self.results.hits.len(), |ui, range| {
                     for pos in range {
@@ -573,10 +602,22 @@ impl State {
                             format!("{path}  ›  {}", e.title)
                         };
                         let title = if item.checked { format!("✓  {title}") } else { title };
+                        let recent = self.query.trim().is_empty()
+                            && item.disabled.is_none()
+                            && history.position(&item.target).is_some();
+                        let label;
+                        let hint = match (recent, item.key.is_empty()) {
+                            (true, false) => {
+                                label = format!("Recent     {}", item.key);
+                                label.as_str()
+                            }
+                            (true, true) => "Recent",
+                            _ => item.key.as_str(),
+                        };
                         let mut b =
-                            egui::Button::selectable(pos == self.results.selected, highlight(ui, &title, &self.query))
+                            egui::Button::selectable(pos == self.results.selected, highlight(ui, &title, &words))
                                 .truncate()
-                                .shortcut_text(&item.key);
+                                .shortcut_text(hint);
                         b = b.min_size(egui::vec2(ui.available_width(), row - spacing));
                         let resp = ui.add_enabled(item.disabled.is_none(), b);
                         if resp.clicked() {
@@ -649,7 +690,13 @@ impl State {
                 }
                 if !matches!(
                     cmd,
-                    Cmd::Options | Cmd::ConfigurePage(_) | Cmd::HelpIndex | Cmd::KeyboardHelp | Cmd::ConfigureShortcuts
+                    Cmd::Options
+                        | Cmd::ConfigurePage(_)
+                        | Cmd::HelpIndex
+                        | Cmd::KeyboardHelp
+                        | Cmd::ConfigureShortcuts
+                        | Cmd::ToggleTheme
+                        | Cmd::SetDarkMode(_)
                 ) && self.initial != ContextStamp::capture(app)
                 {
                     self.confirm = None;
@@ -676,14 +723,11 @@ impl State {
                     self.message = Some("Start menu changed. Reopen the palette.");
                     return true;
                 }
-                if recent(cmd) {
-                    history.retain(|c| c != cmd);
-                    history.insert(0, cmd.clone());
-                    history.truncate(8);
-                    ctx.data_mut(|d| d.insert_temp(history_id, history));
-                }
                 app.exec(ctx, cmd.clone());
             }
+        }
+        if !matches!(app.dialog, Some(Dialog::Message { error: true, .. })) {
+            app.palette_recent.remember(&item.target);
         }
         false
     }

@@ -31,21 +31,21 @@ STARTMENU
         panic!()
     };
     state.query = "reports notes".into();
-    state.update(&[]);
+    state.update(&app.palette_recent);
     let found = &state.index[state.results.current().unwrap()];
     assert_eq!(found.target.path, "Tools  ›  Reports");
     assert!(matches!(found.target.target, Target::Command(Cmd::CompareContent)));
     state.query = "em_demo".into();
-    state.update(&[]);
+    state.update(&app.palette_recent);
     let found = &state.index[state.results.current().unwrap()];
     assert!(matches!(&found.target.target,Target::Command(cmd) if needs_confirmation(&app,cmd)));
     for query in ["privateArgument123", "secretProgram.exe", "sessionDraft123"] {
         state.query = query.into();
-        state.update(&[]);
+        state.update(&app.palette_recent);
         assert!(state.results.hits.is_empty());
     }
     state.query = "future".into();
-    state.update(&[]);
+    state.update(&app.palette_recent);
     assert!(state.index[state.results.current().unwrap()].target.disabled.is_some());
 }
 
@@ -64,7 +64,7 @@ fn command_palette_catalog_and_ranking() {
     );
     for cmd in commands::tc_commands() {
         state.query = cmd.name.into();
-        state.update(&[]);
+        state.update(&app.palette_recent);
         assert!(
             matches!(&state.index[state.results.current().unwrap()].target.target,Target::Command(c) if c==&cmd.cmd),
             "{}",
@@ -86,7 +86,7 @@ fn command_palette_catalog_and_ranking() {
     }
     for setting in options::SETTINGS.iter() {
         state.query = format!("settings:{}", setting.title);
-        state.update(&[]);
+        state.update(&app.palette_recent);
         assert!(
             state
                 .results
@@ -108,7 +108,7 @@ fn command_palette_catalog_and_ranking() {
         ("Ctrl+Shift+O", Cmd::CmdCopyTargetPath),
     ] {
         state.query = query.into();
-        state.update(&[]);
+        state.update(&app.palette_recent);
         let hit = &state.index[state.results.current().unwrap()];
         assert!(
             matches!(&hit.target.target,Target::Command(c) if *c==cmd),
@@ -126,14 +126,88 @@ fn command_palette_catalog_and_ranking() {
         ("UseEverythingInstance", "Everything instance"),
     ] {
         state.query = query.into();
-        state.update(&[]);
+        state.update(&app.palette_recent);
         let hit = &state.index[state.results.current().unwrap()];
         assert!(hit.title.starts_with(term), "{query} => {}", hit.title);
     }
     state.query = "😀".repeat(2000);
-    state.update(&[]);
+    state.update(&app.palette_recent);
     assert!(state.results.hits.is_empty());
 }
+#[test]
+fn command_palette_recent_is_bounded_unique_and_keeps_settings_separate() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut app, _) = test_app(dir.path(), ViewMode::Brief);
+    let setting = options::SETTINGS
+        .iter()
+        .find(|e| e.title == "Interface scale")
+        .unwrap()
+        .target;
+    let history = &mut app.palette_recent;
+    for command in [
+        Cmd::Search,
+        Cmd::CompareContent,
+        Cmd::SetDarkMode(true),
+        Cmd::SetDarkMode(false),
+        Cmd::Options,
+        Cmd::SetDarkMode(true),
+    ] {
+        history.remember(&Target::Command(command));
+    }
+    history.remember(&Target::Setting(setting));
+    assert_eq!(history.0.len(), 5);
+    assert_eq!(history.position(&Target::Command(Cmd::Search)), None);
+    assert_eq!(history.position(&Target::Command(Cmd::SetDarkMode(true))), Some(1));
+    let Dialog::Palette(mut state) = open(&app) else {
+        panic!()
+    };
+    state.update(&app.palette_recent);
+    let selection = |state: &State| state.index[state.results.current().unwrap()].target.target.clone();
+    assert!(matches!(selection(&state), Target::Setting(s) if s == setting));
+    assert_eq!(state.results.hits.len(), state.index.len());
+    for query in ["commands:", "cm_EnableDarkMode", "2951"] {
+        state.query = query.to_string();
+        state.update(&app.palette_recent);
+        assert!(matches!(selection(&state), Target::Command(Cmd::SetDarkMode(true))));
+    }
+    state.query = "cm_DisableDarkMode".into();
+    state.update(&app.palette_recent);
+    assert!(matches!(selection(&state), Target::Command(Cmd::SetDarkMode(false))));
+    for query in ["---", "_", ":", "commands:..."] {
+        state.query = query.into();
+        state.update(&app.palette_recent);
+        assert_eq!(state.results.current(), None);
+    }
+    state.query.clear();
+    state.update(&app.palette_recent);
+    assert!(matches!(selection(&state), Target::Setting(s) if s == setting));
+}
+
+#[test]
+fn command_palette_recent_excludes_private_or_dangerous_actions() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut app, _) = test_app(dir.path(), ViewMode::Brief);
+    assert!(needs_confirmation(&app, &Cmd::ImportTc));
+    for cmd in [
+        Cmd::Run("secret".into()),
+        Cmd::UserCommand {
+            name: "em_test".into(),
+            params: "secret".into(),
+        },
+        Cmd::StartMenuItem(1),
+        Cmd::Delete,
+        Cmd::DeleteNow,
+        Cmd::ClipPaste,
+        Cmd::ImportTc,
+        Cmd::FrequentFolder(dir.path().into()),
+        Cmd::CommandPalette,
+    ] {
+        app.palette_recent.remember(&Target::Command(cmd));
+    }
+    app.palette_recent.remember(&Target::Unknown);
+    assert!(app.palette_recent.0.is_empty());
+}
+
 #[test]
 #[ignore = "Release measurements, run with --ignored --nocapture"]
 fn command_palette_latency() {
@@ -204,7 +278,7 @@ fn command_palette_latency() {
                     "",
                 ][i % 10]
                     .into();
-                state.update(&[]);
+                state.update(&app.palette_recent);
                 std::hint::black_box(&state.results);
             }),
         );

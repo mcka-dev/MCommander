@@ -263,6 +263,7 @@ pub struct App {
     standalone: Option<Standalone>,
     pub(crate) custom_menu: Option<crate::main_menu_file::Layout>,
     pub(crate) start_menu: crate::start_menu::Menu,
+    pub(crate) palette_recent: crate::dialogs::command_palette::Recent,
     pub panels: [Panel; 2],
     pub active: Side,
     pub zips: ArchiveCache,
@@ -631,6 +632,7 @@ impl App {
             standalone: None,
             custom_menu: crate::main_menu_file::Layout::from_setting(&cfg.main_menu_file, &cfg.file).ok().flatten(),
             start_menu: crate::start_menu::Menu::load(&cfg.file.with_file_name("usercmd.ini")).unwrap_or_else(|_| crate::start_menu::Menu::standard()),
+            palette_recent: Default::default(),
             cfg,
         };
         match drop_receiver {
