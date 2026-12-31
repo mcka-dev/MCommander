@@ -2687,15 +2687,12 @@ fn draw_drag_overlay(app: &mut App, ui: &mut Ui) {
         app.steps.is_empty()) {
         if crate::win::cursor_outside(hwnd) {
             let drag = app.drag.take().unwrap();
-            let paths = app.dragged_paths(&drag);
-            if !paths.is_empty() {
-                let result = crate::win::drag_files_out(hwnd, &paths, drag.button == egui::PointerButton::Secondary);
-                app.release_pointer = Some(drag.button);
-                match result {
-                    Ok(0) => {}
-                    Ok(_) => app.refresh_all(),
-                    Err(e) => app.toast(format!("Drag & drop: {e}")),
-                }
+            let result = app.drag_out(hwnd, &drag);
+            app.release_pointer = Some(drag.button);
+            match result {
+                Ok(0) => {}
+                Ok(_) => app.refresh_all(),
+                Err(e) => app.toast(format!("Drag & drop: {e}")),
             }
             return;
         }

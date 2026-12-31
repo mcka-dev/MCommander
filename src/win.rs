@@ -11,6 +11,7 @@ pub(crate) mod shares;
 pub mod instance;
 pub(crate) mod lister_menu;
 mod menu_site;
+pub(crate) mod archive_drag;
 pub mod places;
 pub mod wsl;
 pub(crate) mod volume;
@@ -862,7 +863,7 @@ pub(crate) fn set_clipboard_text(owner: Option<HWND>, text: &str) -> Result<(), 
     }
 }
 
-pub fn set_clipboard_files(paths: &[PathBuf], cut: bool) -> Result<(), String> {
+fn file_drop_bytes(paths: &[PathBuf]) -> Vec<u8> {
     let mut data = Vec::new();
     let header = DROPFILES {
         pFiles: std::mem::size_of::<DROPFILES>() as u32,
@@ -879,6 +880,11 @@ pub fn set_clipboard_files(paths: &[PathBuf], cut: bool) -> Result<(), String> {
         }
     }
     data.extend_from_slice(&[0, 0]);
+    data
+}
+
+pub fn set_clipboard_files(paths: &[PathBuf], cut: bool) -> Result<(), String> {
+    let data = file_drop_bytes(paths);
     let effect = if cut { DROPEFFECT_MOVE } else { DROPEFFECT_COPY | DROPEFFECT_LINK };
     unsafe {
         OpenClipboard(None).map_err(|e| e.to_string())?;
@@ -1565,11 +1571,15 @@ fn drag_data(hwnd: HWND, paths: &[PathBuf]) -> Result<windows::Win32::System::Co
 /// Drags files out of the window with OLE (to Explorer, browsers, editors).
 /// Blocks until the drop; returns the effect the target chose (1 copy, 2 move, 4 link, 0 none).
 pub fn drag_files_out(hwnd: HWND, paths: &[PathBuf], right: bool) -> Result<u32, String> {
+    let data = drag_data(hwnd, paths)?;
+    drag_data_out(hwnd, &data, right, DROPEFFECT_COPY | DROPEFFECT_MOVE | DROPEFFECT_LINK)
+}
+
+fn drag_data_out(hwnd: HWND, data: &windows::Win32::System::Com::IDataObject, right: bool, effects: u32) -> Result<u32, String> {
     use windows::Win32::System::Ole::{DROPEFFECT, IDropSource};
     use windows::Win32::UI::Shell::SHDoDragDrop;
-    let data = drag_data(hwnd, paths)?;
     let source: Option<IDropSource> = right.then(|| RightDrag.into());
-    unsafe { SHDoDragDrop(Some(hwnd), &data, source.as_ref(), DROPEFFECT(1 | 2 | 4)) }
+    unsafe { SHDoDragDrop(Some(hwnd), data, source.as_ref(), DROPEFFECT(effects)) }
         .map(|effect| effect.0).map_err(|error| error.message())
 }
 

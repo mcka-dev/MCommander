@@ -8082,6 +8082,22 @@ impl App {
         tab.entries.iter().filter(|e| drag.names.contains(&e.name)).filter_map(|e| tab.loc.child_path(e)).collect()
     }
 
+    pub(crate) fn drag_out(&self, hwnd: windows::Win32::Foundation::HWND, drag: &DragState) -> Result<u32, String> {
+        let right = drag.button == egui::PointerButton::Secondary;
+        if drag.paths.is_empty() && matches!(self.tab(drag.side).loc, Location::Archive { .. } | Location::Results { .. }) {
+            let sources: Vec<_> = self.tab(drag.side).entries.iter().enumerate()
+                .filter(|(_, entry)| drag.names.contains(&entry.name))
+                .filter_map(|(index, _)| self.source_at(drag.side, index))
+                .collect();
+            if sources.iter().any(|source| matches!(source, Source::Archive { .. })) {
+                return win::archive_drag::start(hwnd, sources, self.zips.packers.clone(), right);
+            }
+        }
+        let paths = self.dragged_paths(drag);
+        if paths.is_empty() { return Ok(0); }
+        win::drag_files_out(hwnd, &paths, right)
+    }
+
     /// What a drag moves or copies (dragged panel entries become the selection).
     pub fn drag_sources(&mut self, drag: &DragState) -> Vec<Source> {
         if !drag.paths.is_empty() {
