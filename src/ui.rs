@@ -261,48 +261,64 @@ fn menu_bar(app: &mut App, ui: &mut Ui) {
 // ---- F-key bar and command line ---------------------------------------------------
 
 fn fkey_bar(app: &mut App, ui: &mut Ui) {
-    let pal = app.pal.clone();
+    const DEFAULT: &[(&str, Cmd)] = &[
+        ("F3 View", Cmd::View),
+        ("F4 Edit", Cmd::Edit),
+        ("F5 Copy", Cmd::Copy),
+        ("F6 Move", Cmd::Move),
+        ("F7 NewFolder", Cmd::MkDir),
+        ("F8 Delete", Cmd::Delete),
+        ("Alt+F4 Exit", Cmd::Exit),
+    ];
+    const SHIFT: &[(&str, Cmd)] = &[
+        ("F3 View", Cmd::View),
+        ("Shift+F4 New file", Cmd::EditNew),
+        ("Shift+F5 Copy here", Cmd::CopySame),
+        ("Shift+F6 Rename", Cmd::Rename),
+        ("F7 NewFolder", Cmd::MkDir),
+        ("Shift+F8 Delete!", Cmd::DeleteNow),
+        ("Alt+F4 Exit", Cmd::Exit),
+    ];
+    const ALT: &[(&str, Cmd)] = &[
+        ("Alt+F1 Left drive", Cmd::DriveMenu(Side::Left)),
+        ("Alt+F2 Right drive", Cmd::DriveMenu(Side::Right)),
+        ("Alt+F5 Pack", Cmd::Pack),
+        ("Alt+F7 Search", Cmd::Search),
+        ("Alt+F8 History", Cmd::CmdHistory),
+        ("Alt+F9 Unpack", Cmd::Unpack),
+        ("Alt+F4 Exit", Cmd::Exit),
+    ];
+    const CTRL: &[(&str, Cmd)] = &[
+        ("Ctrl+F1 Brief", Cmd::Brief),
+        ("Ctrl+F2 Full", Cmd::Full),
+        ("Ctrl+F3 Name", Cmd::SortBy(SortColumn::Name)),
+        ("Ctrl+F4 Ext", Cmd::SortBy(SortColumn::Ext)),
+        ("Ctrl+F5 Date", Cmd::SortBy(SortColumn::Date)),
+        ("Ctrl+F6 Size", Cmd::SortBy(SortColumn::Size)),
+        ("Ctrl+F7 Unsorted", Cmd::SortBy(SortColumn::Unsorted)),
+        ("Ctrl+F8 Tree", Cmd::PanelTree(commands::PanelRef::Source)),
+        ("Alt+F4 Exit", Cmd::Exit),
+    ];
+
     let m = ui.input(|i| i.modifiers);
-    let mut keys: [(&str, Cmd); 7] = if m.shift && !m.alt {
-        [
-            ("F3 View", Cmd::View),
-            ("Shift+F4 New file", Cmd::EditNew),
-            ("Shift+F5 Copy here", Cmd::CopySame),
-            ("Shift+F6 Rename", Cmd::Rename),
-            ("F7 NewFolder", Cmd::MkDir),
-            ("Shift+F8 Delete!", Cmd::DeleteNow),
-            ("Alt+F4 Exit", Cmd::Exit),
-        ]
-    } else if m.alt && !m.shift {
-        [
-            ("Alt+F1 Left drive", Cmd::DriveMenu(Side::Left)),
-            ("Alt+F2 Right drive", Cmd::DriveMenu(Side::Right)),
-            ("Alt+F5 Pack", Cmd::Pack),
-            ("Alt+F7 Search", Cmd::Search),
-            ("Alt+F8 History", Cmd::CmdHistory),
-            ("Alt+F9 Unpack", Cmd::Unpack),
-            ("Alt+F4 Exit", Cmd::Exit),
-        ]
-    } else {
-        [
-            ("F3 View", Cmd::View),
-            ("F4 Edit", Cmd::Edit),
-            ("F5 Copy", Cmd::Copy),
-            ("F6 Move", Cmd::Move),
-            ("F7 NewFolder", Cmd::MkDir),
-            ("F8 Delete", Cmd::Delete),
-            ("Alt+F4 Exit", Cmd::Exit),
-        ]
-    };
     let drop_at = drop_position(app, ui);
-    if drop_at.is_some() {
-        keys[0] = ("F3 View", Cmd::View);
-        keys[1] = ("F4 Edit", Cmd::Edit);
-    }
+    // Keep the regular F3, F4 and F8 drop targets while dragging with Ctrl.
+    let ctrl = m.ctrl && !m.shift && !m.alt && drop_at.is_none();
+    let keys = if ctrl {
+        CTRL
+    } else if m.shift && !m.alt {
+        SHIFT
+    } else if m.alt && !m.shift {
+        ALT
+    } else {
+        DEFAULT
+    };
     let full = ui.max_rect();
     let w = full.width() / keys.len() as f32;
     let text_font = font(app);
-    for (i, (label, cmd)) in keys.into_iter().enumerate() {
+    let pal = &app.pal;
+    for (i, entry) in keys.iter().enumerate() {
+        let (label, cmd) = if drop_at.is_some() && i < 2 { &DEFAULT[i] } else { entry };
         let label = match cmd {
             Cmd::View => app.cfg.language.function(0, label),
             Cmd::Edit => app.cfg.language.function(1, label),
@@ -311,7 +327,16 @@ fn fkey_bar(app: &mut App, ui: &mut Ui) {
             Cmd::MkDir => app.cfg.language.function(4, label),
             Cmd::Delete => app.cfg.language.function(5, label),
             Cmd::Exit => app.cfg.language.function(6, label),
-            _ => label,
+            _ => *label,
+        };
+        let label = if ctrl
+            && let Some((key, caption)) = label.strip_prefix("Ctrl+").and_then(|rest| rest.split_once(' '))
+            && let Some(key) = Key::from_name(key)
+            && app.panel_shortcut(key, m).is_some_and(|bound| bound != *cmd)
+        {
+            caption
+        } else {
+            label
         };
         let r = Rect::from_min_size(pos2(full.left() + i as f32 * w, full.top()), vec2(w, full.height()));
         let resp = ui.allocate_rect(r, Sense::click());
@@ -341,7 +366,7 @@ fn fkey_bar(app: &mut App, ui: &mut Ui) {
         if resp.secondary_clicked() && matches!(cmd, Cmd::Delete | Cmd::DeleteNow) {
             app.pending.push(Cmd::RecycleBinMenu(r.left_top()));
         } else if resp.clicked() {
-            app.pending.push(cmd);
+            app.pending.push(cmd.clone());
         }
     }
 }
@@ -5931,6 +5956,63 @@ pub(crate) mod tests {
         draw_frame(&mut app, &ctx, vec![]);
         assert!(matches!(app.popup.as_ref().unwrap().placement, PopupPlacement::Drive(Side::Right)));
         unsafe { DestroyWindow(hwnd).unwrap(); }
+    }
+
+    #[test]
+    fn ctrl_function_bar_shows_and_invokes_panel_shortcuts() {
+        use egui::{Event, Modifiers, PointerButton};
+
+        let dir = tempfile::tempdir().unwrap();
+        let (mut app, ctx) = test_app(dir.path(), ViewMode::Brief);
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1080.0, 24.0));
+        let render = |app: &mut App, events| {
+            let mut output = ctx.run_ui(
+                egui::RawInput { screen_rect: Some(screen), events, ..Default::default() },
+                |ui| fkey_bar(app, ui),
+            );
+            output.textures_delta.clear();
+            output
+        };
+        let frame = render(&mut app, vec![Event::ModifiersChanged(Modifiers::CTRL)]);
+        for (key, label) in [
+            (Key::F1, "Ctrl+F1 Brief"),
+            (Key::F2, "Ctrl+F2 Full"),
+            (Key::F3, "Ctrl+F3 Name"),
+            (Key::F4, "Ctrl+F4 Ext"),
+            (Key::F5, "Ctrl+F5 Date"),
+            (Key::F6, "Ctrl+F6 Size"),
+            (Key::F7, "Ctrl+F7 Unsorted"),
+            (Key::F8, "Ctrl+F8 Tree"),
+        ] {
+            let pos = dialog_label(&frame, label);
+            for pressed in [true, false] {
+                render(&mut app, pointer_button(pos, pressed, Modifiers::CTRL));
+            }
+            let expected = commands::map_key(key, Modifiers::CTRL, commands::KeyCtx { editing: false, brief: false }).unwrap();
+            assert_eq!(std::mem::take(&mut app.pending), [expected], "{label}");
+        }
+        assert!(dialog_label(&frame, "Alt+F4 Exit").x > dialog_label(&frame, "Ctrl+F8 Tree").x);
+
+        let shortcuts = crate::ini::Ini::parse("[Shortcuts]\nCtrl+F1=cm_RereadSource\n");
+        app.cfg.shortcuts = crate::shortcuts::read(&shortcuts);
+        let frame = render(&mut app, vec![]);
+        let pos = dialog_label(&frame, "Brief");
+        assert!(!painted_text(&frame, screen).any(|(text, _)| text.galley.text() == "Ctrl+F1 Brief"));
+        for pressed in [true, false] {
+            render(&mut app, pointer_button(pos, pressed, Modifiers::CTRL));
+        }
+        assert_eq!(std::mem::take(&mut app.pending), [Cmd::Brief]);
+
+        let frame = render(&mut app, vec![Event::ModifiersChanged(Modifiers::NONE)]);
+        let delete = dialog_label(&frame, "F8 Delete");
+        assert!(!painted_text(&frame, screen).any(|(text, _)| text.galley.text().starts_with("Ctrl+F")));
+        app.drag = Some(DragState {
+            side: Side::Left, names: vec!["file.txt".into()], file: None,
+            start: delete, active: true, button: PointerButton::Primary, paths: vec![],
+        });
+        let frame = render(&mut app, vec![Event::ModifiersChanged(Modifiers::CTRL), Event::PointerMoved(delete)]);
+        assert_eq!(dialog_label(&frame, "F8 Delete"), delete);
+        assert!(matches!(app.drop_target, Some(DropTarget::Key(Cmd::Delete))));
     }
 
     #[test]
