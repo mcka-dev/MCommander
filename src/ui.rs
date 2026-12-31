@@ -261,85 +261,122 @@ fn menu_bar(app: &mut App, ui: &mut Ui) {
 // ---- F-key bar and command line ---------------------------------------------------
 
 fn fkey_bar(app: &mut App, ui: &mut Ui) {
-    const DEFAULT: &[(&str, Cmd)] = &[
-        ("F3 View", Cmd::View),
-        ("F4 Edit", Cmd::Edit),
-        ("F5 Copy", Cmd::Copy),
-        ("F6 Move", Cmd::Move),
-        ("F7 NewFolder", Cmd::MkDir),
-        ("F8 Delete", Cmd::Delete),
-        ("Alt+F4 Exit", Cmd::Exit),
+    use egui::Modifiers;
+
+    const DEFAULT: &[(Key, &str)] = &[
+        (Key::F3, "View"),
+        (Key::F4, "Edit"),
+        (Key::F5, "Copy"),
+        (Key::F6, "Move"),
+        (Key::F7, "NewFolder"),
+        (Key::F8, "Delete"),
     ];
-    const SHIFT: &[(&str, Cmd)] = &[
-        ("F3 View", Cmd::View),
-        ("Shift+F4 New file", Cmd::EditNew),
-        ("Shift+F5 Copy here", Cmd::CopySame),
-        ("Shift+F6 Rename", Cmd::Rename),
-        ("F7 NewFolder", Cmd::MkDir),
-        ("Shift+F8 Delete!", Cmd::DeleteNow),
-        ("Alt+F4 Exit", Cmd::Exit),
+    const SHIFT: &[(Key, &str)] = &[
+        (Key::F2, "Compare"),
+        (Key::F3, "View alternate"),
+        (Key::F4, "New file"),
+        (Key::F5, "Copy here"),
+        (Key::F6, "Rename"),
+        (Key::F7, "New folder there"),
+        (Key::F8, "Delete!"),
     ];
-    const ALT: &[(&str, Cmd)] = &[
-        ("Alt+F1 Left drive", Cmd::DriveMenu(Side::Left)),
-        ("Alt+F2 Right drive", Cmd::DriveMenu(Side::Right)),
-        ("Alt+F5 Pack", Cmd::Pack),
-        ("Alt+F7 Search", Cmd::Search),
-        ("Alt+F8 History", Cmd::CmdHistory),
-        ("Alt+F9 Unpack", Cmd::Unpack),
-        ("Alt+F4 Exit", Cmd::Exit),
+    const ALT: &[(Key, &str)] = &[
+        (Key::F1, "Left drive"),
+        (Key::F2, "Right drive"),
+        (Key::F3, "Other viewer"),
+        (Key::F5, "Pack"),
+        (Key::F7, "Search"),
+        (Key::F8, "History"),
+        (Key::F9, "Unpack"),
     ];
-    const CTRL: &[(&str, Cmd)] = &[
-        ("Ctrl+F1 Brief", Cmd::Brief),
-        ("Ctrl+F2 Full", Cmd::Full),
-        ("Ctrl+F3 Name", Cmd::SortBy(SortColumn::Name)),
-        ("Ctrl+F4 Ext", Cmd::SortBy(SortColumn::Ext)),
-        ("Ctrl+F5 Date", Cmd::SortBy(SortColumn::Date)),
-        ("Ctrl+F6 Size", Cmd::SortBy(SortColumn::Size)),
-        ("Ctrl+F7 Unsorted", Cmd::SortBy(SortColumn::Unsorted)),
-        ("Ctrl+F8 Tree", Cmd::PanelTree(commands::PanelRef::Source)),
-        ("Alt+F4 Exit", Cmd::Exit),
+    const CTRL: &[(Key, &str)] = &[
+        (Key::F1, "Brief"),
+        (Key::F2, "Full"),
+        (Key::F3, "Name"),
+        (Key::F4, "Ext"),
+        (Key::F5, "Date"),
+        (Key::F6, "Size"),
+        (Key::F7, "Unsorted"),
+        (Key::F8, "Tree"),
+    ];
+    const ALT_SHIFT: &[(Key, &str)] = &[
+        (Key::F3, "Internal viewer"),
+        (Key::F5, "Move to archive"),
+        (Key::F7, "Separate search"),
+        (Key::F9, "Test archive"),
+    ];
+    const CTRL_SHIFT: &[(Key, &str)] = &[
+        (Key::F1, "Thumbnails"),
+        (Key::F2, "Comments"),
+        (Key::F5, "Create shortcuts"),
+        (Key::F8, "Separate tree"),
     ];
 
-    let m = ui.input(|i| i.modifiers);
+    let (shift, alt, ctrl) = ui.input(|input| {
+        let m = app.drag.as_ref()
+            .and_then(|drag| drag_release(input, drag.button))
+            .map_or(input.modifiers, |(_, modifiers)| modifiers);
+        (m.shift, m.alt, m.ctrl)
+    });
     let drop_at = drop_position(app, ui);
-    // Keep the regular F3, F4 and F8 drop targets while dragging with Ctrl.
-    let ctrl = m.ctrl && !m.shift && !m.alt && drop_at.is_none();
-    let keys = if ctrl {
-        CTRL
-    } else if m.shift && !m.alt {
-        SHIFT
-    } else if m.alt && !m.shift {
-        ALT
+    // Keep the drop targets in the base row, even when a modifier is pressed.
+    let (modifiers, keys) = if drop_at.is_some() {
+        (Modifiers::NONE, DEFAULT)
     } else {
-        DEFAULT
+        match (shift, alt, ctrl) {
+            (true, false, false) => (Modifiers::SHIFT, SHIFT),
+            (false, true, false) => (Modifiers::ALT, ALT),
+            (false, false, true) => (Modifiers::CTRL, CTRL),
+            (true, true, false) => (Modifiers::ALT | Modifiers::SHIFT, ALT_SHIFT),
+            (true, false, true) => (Modifiers::CTRL | Modifiers::SHIFT, CTRL_SHIFT),
+            // Ctrl+Alt can also come from AltGr. It has no function-key row.
+            _ => (Modifiers::NONE, DEFAULT),
+        }
     };
     let full = ui.max_rect();
-    let w = full.width() / keys.len() as f32;
+    let w = full.width() / (keys.len() + 1) as f32;
     let text_font = font(app);
     let pal = &app.pal;
-    for (i, entry) in keys.iter().enumerate() {
-        let (label, cmd) = if drop_at.is_some() && i < 2 { &DEFAULT[i] } else { entry };
-        let label = match cmd {
-            Cmd::View => app.cfg.language.function(0, label),
-            Cmd::Edit => app.cfg.language.function(1, label),
-            Cmd::Copy => app.cfg.language.function(2, label),
-            Cmd::Move => app.cfg.language.function(3, label),
-            Cmd::MkDir => app.cfg.language.function(4, label),
-            Cmd::Delete => app.cfg.language.function(5, label),
-            Cmd::Exit => app.cfg.language.function(6, label),
-            _ => *label,
+    for (i, (key, caption)) in keys.iter().copied().chain([(Key::F4, "Exit")]).enumerate() {
+        let exit = i == keys.len();
+        let (modifiers, caption) = if exit {
+            (Modifiers::ALT, caption)
+        } else if drop_at.is_some() && shift && key == Key::F8 {
+            (Modifiers::SHIFT, "Delete!")
+        } else {
+            (modifiers, caption)
         };
-        let label = if ctrl
-            && let Some((key, caption)) = label.strip_prefix("Ctrl+").and_then(|rest| rest.split_once(' '))
-            && let Some(key) = Key::from_name(key)
-            && app.panel_shortcut(key, m).is_some_and(|bound| bound != *cmd)
-        {
+        let cmd = if exit {
+            Cmd::Exit // The window manager handles Alt+F4.
+        } else if let Some(cmd) = commands::map_key(key, modifiers, commands::KeyCtx { editing: false, brief: false }) {
+            cmd
+        } else {
+            continue;
+        };
+        let shortcut = ui.ctx().format_shortcut(&egui::KeyboardShortcut::new(modifiers, key));
+        let localized = if exit {
+            app.cfg.language.function(6, "")
+        } else if modifiers.is_none() {
+            app.cfg.language.function(i, "")
+        } else {
+            ""
+        };
+        let caption = if localized.is_empty() {
             caption
         } else {
-            label
+            localized.strip_prefix(&shortcut).unwrap_or(localized).trim_start()
+        };
+        let label = if !exit && app.panel_shortcut(key, modifiers).is_some_and(|bound| bound != cmd) {
+            caption.to_owned()
+        } else if !localized.is_empty() {
+            localized.to_owned()
+        } else {
+            format!("{shortcut} {caption}")
         };
         let r = Rect::from_min_size(pos2(full.left() + i as f32 * w, full.top()), vec2(w, full.height()));
-        let resp = ui.allocate_rect(r, Sense::click());
+        // A release in another row must not activate its command.
+        let id = ui.make_persistent_id(("fkey", key, modifiers.ctrl, modifiers.alt, modifiers.shift));
+        let resp = ui.interact(r, id, Sense::click());
         let file_action = matches!(cmd, Cmd::View | Cmd::Edit);
         let dropping = matches!(cmd, Cmd::View | Cmd::Edit | Cmd::Delete | Cmd::DeleteNow)
             && drop_at.is_some_and(|p| r.contains(p));
@@ -359,14 +396,19 @@ fn fkey_bar(app: &mut App, ui: &mut Ui) {
         }
         let label_rect = r.shrink2(vec2(3.0, 0.0));
         let painter = ui.painter().with_clip_rect(label_rect);
-        let galley = painter.layout_job(truncated_single_line(label.into(), &text_font, label_rect.width()));
-        let resp = if galley.elided { resp.on_hover_text(label) } else { resp };
+        let galley = painter.layout_job(truncated_single_line(label, &text_font, label_rect.width()));
+        let (galley, resp) = if galley.elided {
+            let resp = resp.on_hover_text(galley.job.text.as_str());
+            (painter.layout_job(truncated_single_line(caption.to_owned(), &text_font, label_rect.width())), resp)
+        } else {
+            (galley, resp)
+        };
         let text_pos = Align2::CENTER_CENTER.anchor_size(r.center(), galley.size()).min;
         painter.galley(text_pos, galley, pal.text);
         if resp.secondary_clicked() && matches!(cmd, Cmd::Delete | Cmd::DeleteNow) {
             app.pending.push(Cmd::RecycleBinMenu(r.left_top()));
         } else if resp.clicked() {
-            app.pending.push(cmd.clone());
+            app.pending.push(cmd);
         }
     }
 }
@@ -5959,60 +6001,143 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn ctrl_function_bar_shows_and_invokes_panel_shortcuts() {
-        use egui::{Event, Modifiers, PointerButton};
+    fn function_bar_matches_the_keyboard_in_all_modifier_states() {
+        use egui::{Event, Modifiers};
 
         let dir = tempfile::tempdir().unwrap();
         let (mut app, ctx) = test_app(dir.path(), ViewMode::Brief);
-        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1080.0, 24.0));
-        let render = |app: &mut App, events| {
-            let mut output = ctx.run_ui(
-                egui::RawInput { screen_rect: Some(screen), events, ..Default::default() },
-                |ui| fkey_bar(app, ui),
-            );
-            output.textures_delta.clear();
-            output
-        };
-        let frame = render(&mut app, vec![Event::ModifiersChanged(Modifiers::CTRL)]);
-        for (key, label) in [
-            (Key::F1, "Ctrl+F1 Brief"),
-            (Key::F2, "Ctrl+F2 Full"),
-            (Key::F3, "Ctrl+F3 Name"),
-            (Key::F4, "Ctrl+F4 Ext"),
-            (Key::F5, "Ctrl+F5 Date"),
-            (Key::F6, "Ctrl+F6 Size"),
-            (Key::F7, "Ctrl+F7 Unsorted"),
-            (Key::F8, "Ctrl+F8 Tree"),
-        ] {
-            let pos = dialog_label(&frame, label);
-            for pressed in [true, false] {
-                render(&mut app, pointer_button(pos, pressed, Modifiers::CTRL));
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1400.0, 24.0));
+        let base = ["F3 View", "F4 Edit", "F5 Copy", "F6 Move", "F7 NewFolder", "F8 Delete"];
+        let states: &[(Modifiers, Modifiers, &[&str])] = &[
+            (Modifiers::NONE, Modifiers::NONE, &base),
+            (Modifiers::ALT, Modifiers::ALT, &[
+                "Alt+F1 Left drive", "Alt+F2 Right drive", "Alt+F3 Other viewer",
+                "Alt+F5 Pack", "Alt+F7 Search", "Alt+F8 History", "Alt+F9 Unpack",
+            ]),
+            (Modifiers::ALT | Modifiers::SHIFT, Modifiers::ALT | Modifiers::SHIFT, &[
+                "Alt+Shift+F3 Internal viewer", "Alt+Shift+F5 Move to archive",
+                "Alt+Shift+F7 Separate search", "Alt+Shift+F9 Test archive",
+            ]),
+            (Modifiers::SHIFT, Modifiers::SHIFT, &[
+                "Shift+F2 Compare", "Shift+F3 View alternate", "Shift+F4 New file",
+                "Shift+F5 Copy here", "Shift+F6 Rename", "Shift+F7 New folder there", "Shift+F8 Delete!",
+            ]),
+            (Modifiers::CTRL | Modifiers::SHIFT, Modifiers::CTRL | Modifiers::SHIFT, &[
+                "Ctrl+Shift+F1 Thumbnails", "Ctrl+Shift+F2 Comments",
+                "Ctrl+Shift+F5 Create shortcuts", "Ctrl+Shift+F8 Separate tree",
+            ]),
+            (Modifiers::CTRL, Modifiers::CTRL, &[
+                "Ctrl+F1 Brief", "Ctrl+F2 Full", "Ctrl+F3 Name", "Ctrl+F4 Ext",
+                "Ctrl+F5 Date", "Ctrl+F6 Size", "Ctrl+F7 Unsorted", "Ctrl+F8 Tree",
+            ]),
+            (Modifiers::CTRL | Modifiers::ALT, Modifiers::NONE, &base),
+            (Modifiers::CTRL | Modifiers::ALT | Modifiers::SHIFT, Modifiers::NONE, &base),
+        ];
+        for &(held, mapped, labels) in states {
+            let frame = render_function_bar(&mut app, &ctx, screen, vec![Event::ModifiersChanged(held)]);
+            let expected = labels.iter().copied().chain(["Alt+F4 Exit"]).collect::<Vec<_>>();
+            assert_eq!(function_bar_labels(&frame, screen), expected, "{held:?}");
+            for label in expected {
+                let shortcut = label.split_once(' ').unwrap().0;
+                let key = Key::from_name(shortcut.rsplit('+').next().unwrap()).unwrap();
+                let command = if label == "Alt+F4 Exit" {
+                    Cmd::Exit
+                } else {
+                    commands::map_key(key, mapped, commands::KeyCtx { editing: false, brief: false }).unwrap()
+                };
+                let pos = dialog_label(&frame, label);
+                for pressed in [true, false] {
+                    render_function_bar(&mut app, &ctx, screen, pointer_button(pos, pressed, held));
+                }
+                assert_eq!(std::mem::take(&mut app.pending), [command], "{held:?} {label}");
             }
-            let expected = commands::map_key(key, Modifiers::CTRL, commands::KeyCtx { editing: false, brief: false }).unwrap();
-            assert_eq!(std::mem::take(&mut app.pending), [expected], "{label}");
         }
-        assert!(dialog_label(&frame, "Alt+F4 Exit").x > dialog_label(&frame, "Ctrl+F8 Tree").x);
+        let frame = render_function_bar(&mut app, &ctx, screen, vec![Event::ModifiersChanged(Modifiers::NONE)]);
+        assert_eq!(function_bar_labels(&frame, screen), base.into_iter().chain(["Alt+F4 Exit"]).collect::<Vec<_>>());
 
-        let shortcuts = crate::ini::Ini::parse("[Shortcuts]\nCtrl+F1=cm_RereadSource\n");
-        app.cfg.shortcuts = crate::shortcuts::read(&shortcuts);
-        let frame = render(&mut app, vec![]);
-        let pos = dialog_label(&frame, "Brief");
-        assert!(!painted_text(&frame, screen).any(|(text, _)| text.galley.text() == "Ctrl+F1 Brief"));
-        for pressed in [true, false] {
-            render(&mut app, pointer_button(pos, pressed, Modifiers::CTRL));
+        // Changing modifiers during a mouse click must not run a different button.
+        let pos = dialog_label(&frame, "F8 Delete");
+        render_function_bar(&mut app, &ctx, screen, pointer_button(pos, true, Modifiers::NONE));
+        render_function_bar(&mut app, &ctx, screen, vec![Event::ModifiersChanged(Modifiers::SHIFT)]);
+        render_function_bar(&mut app, &ctx, screen, pointer_button(pos, false, Modifiers::SHIFT));
+        assert!(app.pending.is_empty());
+
+        let narrow = Rect::from_min_size(Pos2::ZERO, vec2(460.0, 24.0));
+        let frame = render_function_bar(&mut app, &ctx, narrow, vec![Event::ModifiersChanged(Modifiers::CTRL)]);
+        assert_eq!(function_bar_labels(&frame, narrow), ["Brief", "Full", "Name", "Ext", "Date", "Size", "Unsorted", "Tree", "Exit"]);
+    }
+
+    #[test]
+    fn function_bar_keeps_its_actions_when_hotkeys_are_reassigned() {
+        use egui::{Event, Modifiers};
+
+        let dir = tempfile::tempdir().unwrap();
+        let (mut app, ctx) = test_app(dir.path(), ViewMode::Brief);
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1400.0, 24.0));
+        app.cfg.shortcuts = crate::shortcuts::read(&crate::ini::Ini::parse(
+            "[Shortcuts]\nCtrl+F1=cm_RereadSource\nShift+F8=cm_RereadSource\nAlt+F3=cm_RereadSource\n",
+        ));
+        for (held, caption, original) in [
+            (Modifiers::CTRL, "Brief", Cmd::Brief),
+            (Modifiers::SHIFT, "Delete!", Cmd::DeleteNow),
+            (Modifiers::ALT, "Other viewer", Cmd::ViewOtherViewer),
+        ] {
+            let frame = render_function_bar(&mut app, &ctx, screen, vec![Event::ModifiersChanged(held)]);
+            let pos = dialog_label(&frame, caption);
+            assert!(!function_bar_labels(&frame, screen).iter().any(|label| *label != caption && label.ends_with(caption)));
+            for pressed in [true, false] {
+                render_function_bar(&mut app, &ctx, screen, pointer_button(pos, pressed, held));
+            }
+            assert_eq!(std::mem::take(&mut app.pending), [original]);
         }
-        assert_eq!(std::mem::take(&mut app.pending), [Cmd::Brief]);
+    }
 
-        let frame = render(&mut app, vec![Event::ModifiersChanged(Modifiers::NONE)]);
+    #[test]
+    fn function_bar_preserves_the_three_drop_targets_in_all_modifier_states() {
+        use egui::{Event, Modifiers, PointerButton};
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("file.txt");
+        std::fs::write(&path, "text").unwrap();
+        let (mut app, ctx) = test_app(dir.path(), ViewMode::Brief);
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1080.0, 24.0));
+        let frame = render_function_bar(&mut app, &ctx, screen, vec![]);
+        let view = dialog_label(&frame, "F3 View");
+        let edit = dialog_label(&frame, "F4 Edit");
         let delete = dialog_label(&frame, "F8 Delete");
-        assert!(!painted_text(&frame, screen).any(|(text, _)| text.galley.text().starts_with("Ctrl+F")));
-        app.drag = Some(DragState {
-            side: Side::Left, names: vec!["file.txt".into()], file: None,
-            start: delete, active: true, button: PointerButton::Primary, paths: vec![],
-        });
-        let frame = render(&mut app, vec![Event::ModifiersChanged(Modifiers::CTRL), Event::PointerMoved(delete)]);
-        assert_eq!(dialog_label(&frame, "F8 Delete"), delete);
-        assert!(matches!(app.drop_target, Some(DropTarget::Key(Cmd::Delete))));
+        for bits in 0..8 {
+            let held = Modifiers { ctrl: bits & 1 != 0, alt: bits & 2 != 0, shift: bits & 4 != 0, ..Modifiers::NONE };
+            let (delete_label, delete_command) = if held.shift { ("Shift+F8 Delete!", Cmd::DeleteNow) } else { ("F8 Delete", Cmd::Delete) };
+            for (pos, expected_label, cmd) in [(view, "F3 View", Cmd::View), (edit, "F4 Edit", Cmd::Edit), (delete, delete_label, delete_command)] {
+                app.drop_target = None;
+                app.drag = Some(DragState {
+                    side: Side::Left, names: vec!["file.txt".into()], file: Some(crate::ops::Source::Fs(path.clone())),
+                    start: Pos2::ZERO, active: true, button: PointerButton::Primary, paths: vec![],
+                });
+                let frame = render_function_bar(&mut app, &ctx, screen, vec![
+                    Event::ModifiersChanged(held), Event::PointerMoved(pos),
+                ]);
+                assert!((dialog_label(&frame, expected_label).x - pos.x).abs() < 1.);
+                assert!(matches!(&app.drop_target, Some(DropTarget::Key(action)) if *action == cmd));
+                assert!(app.pending.is_empty());
+            }
+        }
+        // Shift released in the same frame as the drop is still recorded on the mouse event.
+        render_function_bar(&mut app, &ctx, screen, pointer_button(delete, true, Modifiers::SHIFT));
+        let mut release = pointer_button(delete, false, Modifiers::SHIFT);
+        release.push(Event::ModifiersChanged(Modifiers::NONE));
+        render_function_bar(&mut app, &ctx, screen, release);
+        assert!(matches!(app.drop_target, Some(DropTarget::Key(Cmd::DeleteNow))));
+    }
+
+    fn function_bar_labels(frame: &egui::FullOutput, screen: Rect) -> Vec<&str> {
+        painted_text(frame, screen).map(|(text, _)| text.galley.text()).collect()
+    }
+
+    fn render_function_bar(app: &mut App, ctx: &egui::Context, screen: Rect, events: Vec<egui::Event>) -> egui::FullOutput {
+        let mut output = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), events, ..Default::default() }, |ui| fkey_bar(app, ui));
+        output.textures_delta.clear();
+        output
     }
 
     #[test]
@@ -8389,8 +8514,9 @@ pub(crate) mod tests {
             assert!(clip.intersect(ctx.content_rect()).expand(1.0).contains_rect(bounds), "{label} is clipped at 140%");
         }
         let (text, clip) = painted_text(&frame, ctx.content_rect())
-            .find(|(text, _)| text.galley.text() == "F7 NewFolder").unwrap();
-        assert!(text.galley.elided);
+            .find(|(text, _)| text.galley.text() == "NewFolder")
+            .expect("A narrow F7 cell should still display the full action caption");
+        assert!(!text.galley.elided);
         assert!(clip.expand(1.0).contains_rect(Rect::from_min_size(text.pos, text.galley.size())));
         click(&mut app, "140%");
         expect_scale(100);
