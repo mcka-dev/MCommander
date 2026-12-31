@@ -10990,7 +10990,11 @@ mod tests {
         std::fs::write(dir.path().join("previous-share-file.txt"), b"fixture").unwrap();
         let (mut app, _) = test_app(dir.path(), ViewMode::Brief);
         let peer = app.tab(Side::Left).loc.clone();
+        let fallback = dir.path().join("other");
+        std::fs::create_dir(&fallback).unwrap();
         let disconnected = Location::fs(r"Z:\previous");
+        app.tab_mut(Side::Right).history = vec![Location::fs(&fallback), disconnected.clone()];
+        app.tab_mut(Side::Right).hist_pos = 1;
         app.tab_mut(Side::Right).loc = disconnected.clone();
         app.tab_mut(Side::Right).locked_name = Some("Share".into());
         let locked_id = app.tab(Side::Right).id;
@@ -11000,18 +11004,73 @@ mod tests {
         let active = app.active;
         let current = app.drives.iter().filter(|drive| drive.letter != 'Z').cloned().collect();
 
-        app.apply_network_drive_change(current);
+        app.apply_drive_snapshot(current, 0);
 
         assert_eq!(app.active, active);
         assert_eq!(app.tab(Side::Left).loc, peer);
         assert!(app.tab(Side::Left).index_of("previous-share-file.txt").is_some());
-        assert_ne!(app.tab(Side::Right).loc, disconnected);
+        assert_eq!(app.tab(Side::Right).loc, Location::fs(fallback));
         assert!(app.tab(Side::Right).index_of("previous-share-file.txt").is_none());
         let locked = app.panels[Side::Right.index()].tabs.iter().find(|tab| tab.id == locked_id).unwrap();
         assert_eq!(locked.loc, disconnected);
         assert_eq!(locked.locked_name.as_deref(), Some("Share"));
         assert!(locked.entries.is_empty());
         assert!(!app.panels[Side::Right.index()].drive_dirs.contains_key(&'Z'));
+    }
+
+    #[test]
+    fn disconnected_usb_drive_restores_the_last_local_folder_and_keeps_the_other_panel() {
+        use crate::app::{BgMsg, ListingTarget};
+        use crate::win::{DriveInfo, DriveKind};
+        use std::{path::PathBuf, sync::{Arc, atomic::{AtomicBool, Ordering}}};
+
+        for (kind, same_letter) in [(DriveKind::Removable, false), (DriveKind::Fixed, true)] {
+            let dir = tempfile::tempdir().unwrap();
+            let usb = tempfile::tempdir().unwrap();
+            std::fs::write(dir.path().join("keep.txt"), b"local").unwrap();
+            std::fs::write(usb.path().join("old-usb.txt"), b"old media").unwrap();
+            let (mut app, ctx) = test_app(dir.path(), ViewMode::Brief);
+            let local = app.tab(Side::Right).loc.clone();
+            app.tab_mut(Side::Left).entries.iter_mut().find(|row| row.name == "keep.txt").unwrap().selected = true;
+            let disconnected = Location::fs(r"Z:\old folder");
+            let opts = app.list_opts();
+            let tab = app.tab_mut(Side::Right);
+            tab.loc = disconnected.clone();
+            tab.history.push(disconnected.clone());
+            tab.hist_pos = tab.history.len() - 1;
+            tab.entries = crate::vfs::list_fs(usb.path(), opts).unwrap();
+            tab.loading = Some(disconnected.clone());
+            let cancelled = Arc::new(AtomicBool::new(false));
+            tab.listing_cancel = Some(cancelled.clone());
+            let (tab_id, generation) = (tab.id, tab.listing_generation);
+            let mut background = tab.with_layout(Location::Archive {
+                archive: PathBuf::from(r"Z:\old folder\archive.zip"), inner: String::new(),
+            });
+            background.entries.clone_from(&tab.entries);
+            app.panels[Side::Right.index()].tabs.push(background);
+            app.drives.retain(|drive| drive.letter != 'Z');
+            app.drives.push(DriveInfo { letter: 'Z', kind });
+            app.sync_change_dir = true;
+            let drives = app.drives.iter().filter(|drive| same_letter || drive.letter != 'Z').cloned().collect();
+            app.bg_tx.send(BgMsg::Listed {
+                tab_id, generation, loc: disconnected, resolved: None, target: ListingTarget::Watch, opts,
+                focus: None, listing: Ok((crate::vfs::list_fs(usb.path(), opts).unwrap(), None)),
+            }).unwrap();
+
+            app.apply_drive_snapshot(drives, if same_letter { 1 << 25 } else { 0 });
+            draw_frame(&mut app, &ctx, vec![]);
+
+            assert!(cancelled.load(Ordering::Relaxed));
+            assert_eq!(app.active, Side::Right);
+            assert_eq!(app.tab(Side::Right).loc, local);
+            assert!(app.tab(Side::Right).index_of("old-usb.txt").is_none());
+            let background = app.panels[Side::Right.index()].tabs.last().unwrap();
+            assert!(background.entries.is_empty() && background.zip.is_none());
+            assert_eq!(background.error.as_deref(), Some("Drive Z: disconnected."));
+            assert_eq!(app.tab(Side::Left).loc, local);
+            assert!(app.tab(Side::Left).entries.iter().any(|row| row.name == "keep.txt" && row.selected));
+            assert!(app.dialog.is_none());
+        }
     }
 
     #[test]

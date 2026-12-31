@@ -49,7 +49,8 @@ use windows::Win32::UI::Shell::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     DestroyIcon, FAPPCOMMAND_MASK, GetIconInfo, HICON, HMENU, HTCAPTION, ICONINFO, SW_SHOWNORMAL, TPM_BOTTOMALIGN, TPM_TOPALIGN, TRACK_POPUP_MENU_FLAGS,
-    WM_APPCOMMAND, WM_CHAR, WM_DRAWITEM, WM_INITMENUPOPUP, WM_KEYDOWN, WM_KEYUP, WM_KILLFOCUS, WM_LBUTTONDOWN, WM_MBUTTONDOWN,
+    DBT_DEVICEARRIVAL, DBT_DEVICEREMOVECOMPLETE, DBT_DEVNODES_CHANGED, DBT_DEVTYP_VOLUME, DEV_BROADCAST_HDR, DEV_BROADCAST_VOLUME,
+    WM_APPCOMMAND, WM_CHAR, WM_DEVICECHANGE, WM_DRAWITEM, WM_INITMENUPOPUP, WM_KEYDOWN, WM_KEYUP, WM_KILLFOCUS, WM_LBUTTONDOWN, WM_MBUTTONDOWN,
     WM_MEASUREITEM, WM_MENUCHAR, WM_NCLBUTTONDOWN, WM_RBUTTONDOWN, WM_SYSCHAR, WM_SYSCOMMAND, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_XBUTTONDOWN,
 };
 use windows::core::PCWSTR;
@@ -104,15 +105,20 @@ pub enum DriveKind {
     Unknown,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DriveInfo {
     pub letter: char,
     pub kind: DriveKind,
 }
 
 pub fn drives() -> Vec<DriveInfo> {
+    drive_snapshot().unwrap_or_default()
+}
+
+pub(crate) fn drive_snapshot() -> Option<Vec<DriveInfo>> {
     let mask = unsafe { GetLogicalDrives() };
-    (0..26)
+    if mask == 0 { return None; }
+    Some((0..26)
         .filter(|i| mask & (1 << i) != 0)
         .map(|i| {
             let letter = (b'A' + i as u8) as char;
@@ -127,7 +133,7 @@ pub fn drives() -> Vec<DriveInfo> {
             };
             DriveInfo { letter, kind }
         })
-        .collect()
+        .collect())
 }
 
 /// Windows compatibility junctions deny enumeration at the old name.
@@ -983,6 +989,48 @@ static EGUI_CTX: OnceLock<egui::Context> = OnceLock::new();
 
 thread_local! {
     static TITLE_BAR_PRESS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static DRIVE_CHANGE: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
+}
+
+pub(crate) fn take_drive_change() -> Option<u32> {
+    DRIVE_CHANGE.take()
+}
+
+unsafe fn drive_change(event: u32, data: LPARAM) -> Option<u32> {
+    match event {
+        DBT_DEVNODES_CHANGED | DBT_DEVICEARRIVAL => Some(0),
+        DBT_DEVICEREMOVECOMPLETE => {
+            // This pointer belongs to the message and must not escape the callback.
+            let header = unsafe { (data.0 as *const DEV_BROADCAST_HDR).as_ref() };
+            let removed = header.filter(|header| header.dbch_devicetype == DBT_DEVTYP_VOLUME
+                && header.dbch_size as usize >= size_of::<DEV_BROADCAST_VOLUME>())
+                .map_or(0, |_| unsafe { (*(data.0 as *const DEV_BROADCAST_VOLUME)).dbcv_unitmask });
+            Some(removed)
+        }
+        _ => None,
+    }
+}
+
+#[test]
+fn drive_change_uses_only_completed_volume_removals_to_invalidate_letters() {
+    use windows::Win32::UI::WindowsAndMessaging::DBT_DEVICEQUERYREMOVE;
+
+    let mut volume = DEV_BROADCAST_VOLUME {
+        dbcv_size: size_of::<DEV_BROADCAST_VOLUME>() as u32,
+        dbcv_devicetype: DBT_DEVTYP_VOLUME.0,
+        dbcv_unitmask: (1 << 5) | (1 << 25),
+        ..Default::default()
+    };
+    let data = LPARAM((&mut volume as *mut DEV_BROADCAST_VOLUME) as isize);
+    unsafe {
+        assert_eq!(drive_change(DBT_DEVICEQUERYREMOVE, data), None);
+        assert_eq!(drive_change(DBT_DEVICEARRIVAL, data), Some(0));
+        assert_eq!(drive_change(DBT_DEVICEREMOVECOMPLETE, data), Some(volume.dbcv_unitmask));
+        assert_eq!(drive_change(DBT_DEVNODES_CHANGED, LPARAM(0)), Some(0));
+    }
+    volume.dbcv_size = size_of::<DEV_BROADCAST_HDR>() as u32;
+    let data = LPARAM((&volume as *const DEV_BROADCAST_VOLUME) as isize);
+    assert_eq!(unsafe { drive_change(DBT_DEVICEREMOVECOMPLETE, data) }, Some(0));
 }
 
 pub(crate) fn take_title_bar_press() -> bool {
@@ -1037,6 +1085,12 @@ unsafe extern "system" fn subclass_proc(
         return unsafe { DefSubclassProc(hwnd, msg, wparam, lparam) };
     }
     match msg {
+        WM_DEVICECHANGE => {
+            if let Some(removed) = unsafe { drive_change(wparam.0 as u32, lparam) } {
+                DRIVE_CHANGE.set(Some(DRIVE_CHANGE.get().unwrap_or_default() | removed));
+                if let Some(ctx) = EGUI_CTX.get() { ctx.request_repaint(); }
+            }
+        }
         WM_NCLBUTTONDOWN if wparam.0 == HTCAPTION as usize => {
             BARE_ALT.store(false, Ordering::Relaxed);
             TITLE_BAR_PRESS.set(true);

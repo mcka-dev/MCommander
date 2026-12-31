@@ -693,6 +693,18 @@ impl Tab {
         true
     }
 
+    pub(crate) fn drive_disconnected(&mut self, letter: char) {
+        self.branch = false;
+        self.branch_selection = None;
+        self.branch_incomplete = false;
+        self.search_text.clear();
+        self.only_selected = false;
+        self.comparison_hidden = None;
+        self.saved_selection.clear();
+        let _ = self.finish_go(self.loc.clone(), Ok((Vec::new(), None)), None, None);
+        self.error = Some(format!("Drive {letter}: disconnected."));
+    }
+
     /// Applies a re-read of the current location.
     pub fn finish_refresh(&mut self, listing: Listing, opts: ListOptions, zips: &mut ArchiveCache) -> Option<ListingError> {
         self.finish_refresh_with(listing, opts, zips, false, false)

@@ -191,7 +191,7 @@ pub enum BgMsg {
     PathCompletion { field: Option<Side>, tab: u64, base: PathBuf, draft: String, automatic: bool, choices: Vec<(String, String)> },
     DirSize { scan: Arc<DirSizeScan>, index: usize, name: String, size: Option<u64> },
     DirSizesDone { scan: Arc<DirSizeScan>, error: Option<String> },
-    DriveInfo { letter: char, label: Option<String>, space: Option<(u64, u64)> },
+    DriveInfo { letter: char, requested: Instant, label: Option<String>, space: Option<(u64, u64)> },
     Occupied { cancel: Arc<AtomicBool>, space: vfs::OccupiedSpace },
     ArchivesTested { text: String, passed: u64, errors: usize },
     NestedPanel(Side, bool, PathBuf, std::io::Result<Option<crate::search::StagedArchive>>),
@@ -1418,32 +1418,88 @@ impl App {
         self.refresh(Side::Right);
     }
 
-    pub(crate) fn apply_network_drive_change(&mut self, drives: Vec<win::DriveInfo>) {
-        let disconnected: Vec<_> = self.drives.iter()
-            .filter(|old| old.kind == win::DriveKind::Network
-                && !drives.iter().any(|new| new.letter == old.letter && new.kind == win::DriveKind::Network))
+    fn poll_drives(&mut self, ctx: &egui::Context, activated: bool) {
+        const INTERVAL: Duration = Duration::from_secs(2);
+        let changed = win::take_drive_change();
+        if changed.is_some() {
+            // Some device notifications arrive before the drive table has settled.
+            ctx.request_repaint_after(INTERVAL);
+        }
+        if changed.is_some() || activated || self.drives_at.elapsed() >= INTERVAL {
+            self.drives_at = Instant::now();
+            if let Some(drives) = win::drive_snapshot() {
+                self.apply_drive_snapshot(drives, changed.unwrap_or_default());
+            } else if let Some(removed) = changed.filter(|mask| *mask != 0) {
+                self.apply_drive_snapshot(self.drives.clone(), removed);
+            }
+        }
+    }
+
+    pub(crate) fn apply_drive_snapshot(&mut self, drives: Vec<win::DriveInfo>, removed: u32) {
+        if self.drives == drives && removed == 0 { return; }
+        let disconnected: Vec<char> = self.drives.iter()
+            .filter(|old| !drives.iter().any(|new| new.letter == old.letter
+                && (old.kind != win::DriveKind::Network || new.kind == win::DriveKind::Network)))
             .map(|drive| drive.letter)
+            .chain((0..26).filter(|index| removed & (1 << index) != 0).map(|index| char::from(b'A' + index)))
             .collect();
         self.drives = drives;
-        self.drive_requested.clear();
-        let lost = |location: &Location| location.drive_letter().is_some_and(|letter| disconnected.contains(&letter));
+        self.drive_requested.retain(|letter, _| !disconnected.contains(letter));
+        self.drive_extra.retain(|letter, _| !disconnected.contains(letter));
+        let lost = |location: &Location| disconnected_location_drive(location, &disconnected);
         for side in [Side::Left, Side::Right] {
             let panel = &mut self.panels[side.index()];
             for tab in &mut panel.tabs {
-                if lost(&tab.loc) {
-                    tab.cancel_listing();
-                    let _ = tab.finish_go(tab.loc.clone(), Ok((Vec::new(), None)), None, None);
-                } else if tab.loading.as_ref().is_some_and(lost) {
+                if tab.loading.as_ref().and_then(lost).is_some() {
                     tab.cancel_listing();
                 }
+                if let Some(letter) = lost(&tab.loc) { tab.drive_disconnected(letter); }
             }
             panel.drive_dirs.retain(|letter, _| !disconnected.contains(letter));
-            if lost(&panel.tab().loc) {
-                self.go_filtered_inner(side, startup_folder(), None, None);
-            } else {
-                self.refresh(side);
+            let Some(letter) = lost(&panel.tab().loc) else { continue };
+            if self.rename.as_ref().is_some_and(|rename| rename.side == side) { self.rename = None; }
+            if self.path_edit.as_ref().is_some_and(|edit| edit.side == side) { self.path_edit = None; }
+            if self.right_sel.as_ref().is_some_and(|gesture| gesture.side == side) { self.right_sel = None; }
+            if self.drag.as_ref().is_some_and(|drag| drag.side == side) { self.drag = None; }
+            if self.refresh_focus.as_ref().is_some_and(|(focus_side, _)| *focus_side == side) { self.refresh_focus = None; }
+            // A navigation already in progress to a connected drive takes priority.
+            if self.tab(side).loading.is_none() && let Some(fallback) = self.drive_fallback(side, &disconnected) {
+                if self.tab(side).locked_name.is_some() || self.tab(side).locked_root.is_some() {
+                    self.open_new_tab(side, fallback, None, true, None);
+                } else {
+                    self.go_filtered_inner(side, fallback, None, None);
+                }
+            }
+            self.toast(format!("Drive {letter}: disconnected."));
+        }
+        self.update_watches();
+        if let Some(side) = self.popup.as_ref().and_then(|popup| match popup.placement {
+            PopupPlacement::Drive(side) => Some(side),
+            _ => None,
+        }) {
+            let items = self.drive_menu_items(side);
+            if let Some(popup) = &mut self.popup {
+                let selected = popup.items.get(popup.sel).and_then(|item| item.cmd.as_ref());
+                popup.sel = items.iter().position(|item| item.cmd.as_ref() == selected).unwrap_or(0);
+                popup.items = items;
             }
         }
+    }
+
+    fn drive_fallback(&self, side: Side, disconnected: &[char]) -> Option<Location> {
+        let fixed = |letter| !disconnected.contains(&letter)
+            && self.drives.iter().any(|drive| drive.letter == letter && drive.kind == win::DriveKind::Fixed);
+        let accessible = |location: &Location| disconnected_location_drive(location, disconnected).is_none()
+            && location.drive_letter().is_some_and(fixed)
+            && location.fs_path().is_some_and(Path::is_dir);
+        let tab = self.tab(side);
+        if let Some(folder) = tab.history.iter().take(tab.hist_pos + 1).rev().find(|location| accessible(location)) {
+            return Some(folder.clone());
+        }
+        let home = startup_folder();
+        if accessible(&home) { return Some(home); }
+        self.drives.iter().find(|drive| fixed(drive.letter))
+            .map(|drive| Location::fs(format!("{}:\\", drive.letter)))
     }
 
     pub fn refresh_visibility(&mut self) {
@@ -2128,18 +2184,20 @@ impl App {
     }
 
     pub fn request_drive_info(&mut self, letter: char) {
+        if !self.drives.iter().any(|drive| drive.letter == letter) { return; }
         let due = self.drive_requested.get(&letter).is_none_or(|t| t.elapsed() > Duration::from_secs(5));
         if !due {
             return;
         }
-        self.drive_requested.insert(letter, Instant::now());
+        let requested = Instant::now();
+        self.drive_requested.insert(letter, requested);
         let tx = self.bg_tx.clone();
         let ctx = self.ctx_clone();
         std::thread::spawn(move || {
             let root = PathBuf::from(format!("{letter}:\\"));
             let label = win::volume_label(&root);
             let space = win::disk_space(&root);
-            let _ = tx.send(BgMsg::DriveInfo { letter, label, space });
+            let _ = tx.send(BgMsg::DriveInfo { letter, requested, label, space });
             ctx.request_repaint();
         });
     }
@@ -2276,7 +2334,8 @@ impl App {
                         }
                     }
                 }
-                BgMsg::DriveInfo { letter, label, space } => {
+                BgMsg::DriveInfo { letter, requested, label, space } => {
+                    if self.drive_requested.get(&letter) != Some(&requested) { continue; }
                     let extra = DriveExtra { label, space };
                     if let Some(popup) = &mut self.popup
                         && let PopupPlacement::Drive(side) = popup.placement
@@ -2418,10 +2477,6 @@ impl App {
                     self.tab_mut(side).set_cursor(i);
                 }
             }
-        }
-        if self.drives_at.elapsed() > Duration::from_secs(2) {
-            self.drives = win::drives();
-            self.drives_at = Instant::now();
         }
         let sides = [Side::Left, Side::Right];
         let can_refresh = !self.cfg.refresh.foreground_only || ctx.input(|input| input.focused);
@@ -4200,7 +4255,7 @@ impl App {
                     tab.branch = false;
                     tab.branch_selection = None;
                 }
-                self.drives = win::drives();
+                if let Some(drives) = win::drive_snapshot() { self.apply_drive_snapshot(drives, 0); }
                 self.drive_requested.clear();
                 self.refresh_panel(side, ListingTarget::Reread);
             }
@@ -4387,7 +4442,10 @@ impl App {
             MapNetworkDrive | DisconnectNetworkDrive => {
                 let disconnect = cmd == DisconnectNetworkDrive;
                 match win::network_drive_dialog(self.hwnd, disconnect) {
-                    Ok(true) => self.apply_network_drive_change(win::drives()),
+                    Ok(true) => {
+                        if let Some(drives) = win::drive_snapshot() { self.apply_drive_snapshot(drives, 0); }
+                        self.refresh_all();
+                    }
                     Ok(false) => {}
                     Err(error) => {
                         let action = if disconnect { "disconnect" } else { "map" };
@@ -8679,7 +8737,9 @@ impl eframe::App for App {
                 self.maximized = m;
             }
         });
-        if self.frame_no > 1 && ctx.input(|input| input.events.contains(&egui::Event::WindowFocused(true))) {
+        let activated = self.frame_no > 1 && ctx.input(|input| input.events.contains(&egui::Event::WindowFocused(true)));
+        self.poll_drives(&ctx, activated);
+        if activated {
             self.refresh_on_activation();
         }
         self.poll_background(&ctx);
@@ -8901,6 +8961,15 @@ impl eframe::App for App {
 
 fn startup_folder() -> Location {
     Location::fs(std::env::var_os("USERPROFILE").map_or_else(|| PathBuf::from("C:\\"), PathBuf::from))
+}
+
+fn disconnected_location_drive(location: &Location, disconnected: &[char]) -> Option<char> {
+    let location = match location {
+        Location::Results { origin: Some(origin), .. } => origin,
+        _ => location,
+    };
+    location.drive_letter().filter(|letter| disconnected.contains(letter)).or_else(||
+        location.logical_fs_path().and_then(vfs::path_drive_letter).filter(|letter| disconnected.contains(letter)))
 }
 
 pub(crate) fn shell_location(input: &str) -> Option<Location> {
@@ -9436,14 +9505,15 @@ mod tests {
         app.drives = ['D', 'E'].map(|letter| win::DriveInfo { letter, kind: win::DriveKind::Fixed }).to_vec();
         app.tab_mut(Side::Left).loc = Location::Fs(r"D:\folder".into());
         // Simulate requests still in flight at the moment the popup opens.
-        app.drive_requested.extend(['D', 'E'].map(|letter| (letter, Instant::now())));
+        let requested = Instant::now();
+        app.drive_requested.extend(['D', 'E'].map(|letter| (letter, requested)));
         app.open_drive_menu(Side::Left);
         let popup = app.popup.as_ref().unwrap();
         let opened = popup.opened;
         assert_eq!(popup.sel, 0);
         assert_eq!(popup.items[1].label.trim_end(), "e:");
 
-        app.bg_tx.send(BgMsg::DriveInfo { letter: 'E', label: Some("Works".into()), space: Some((1024, 4096)) }).unwrap();
+        app.bg_tx.send(BgMsg::DriveInfo { letter: 'E', requested, label: Some("Works".into()), space: Some((1024, 4096)) }).unwrap();
         app.poll_background(&ctx);
 
         let popup = app.popup.as_ref().unwrap();
@@ -9453,6 +9523,61 @@ mod tests {
         assert_eq!(popup.items[1].detail, "1 k free");
         assert_eq!(popup.items[1].cmd, Some(Cmd::GotoDrive(Side::Left, 'E')));
         assert_eq!(app.atab().loc.drive_letter(), Some('D'));
+    }
+
+    #[test]
+    #[ignore = "temporarily assigns a free Windows drive letter to a test folder"]
+    fn disconnected_drive_is_removed_from_the_live_windows_snapshot() {
+        use windows::Win32::Storage::FileSystem::{
+            DefineDosDeviceW, DDD_EXACT_MATCH_ON_REMOVE, DDD_NO_BROADCAST_SYSTEM, DDD_REMOVE_DEFINITION,
+        };
+        use windows::core::PCWSTR;
+
+        struct TestDrive {
+            name: Vec<u16>,
+            path: Vec<u16>,
+        }
+        impl Drop for TestDrive {
+            fn drop(&mut self) {
+                let _ = unsafe { DefineDosDeviceW(
+                    DDD_EXACT_MATCH_ON_REMOVE | DDD_NO_BROADCAST_SYSTEM | DDD_REMOVE_DEFINITION,
+                    PCWSTR(self.name.as_ptr()), PCWSTR(self.path.as_ptr()),
+                ) };
+            }
+        }
+
+        let mounted = tempfile::tempdir().unwrap();
+        let local = tempfile::tempdir().unwrap();
+        let letter = ('U'..='Z').rev().find(|letter| !win::drives().iter().any(|drive| drive.letter == *letter))
+            .expect("A free test drive letter is required");
+        let name = format!("{letter}:");
+        std::fs::write(mounted.path().join("on-the-test-drive.txt"), b"fixture").unwrap();
+        let drive = TestDrive { name: win::wide(&name), path: win::wide_path(mounted.path()) };
+        unsafe {
+            DefineDosDeviceW(DDD_NO_BROADCAST_SYSTEM, PCWSTR(drive.name.as_ptr()), PCWSTR(drive.path.as_ptr())).unwrap();
+        }
+        let location = Location::fs(format!("{name}\\"));
+        assert!(win::drives().iter().any(|drive| drive.letter == letter));
+        assert!(location.fs_path().unwrap().join("on-the-test-drive.txt").exists());
+        let mut cfg = Config { file: local.path().join("mcommander.ini"), ..Default::default() };
+        cfg.left.tabs = vec![local.path().to_string_lossy().into_owned()];
+        cfg.right.tabs = cfg.left.tabs.clone();
+        let opts = Options { config: cfg.file.clone(), left: None, right: None, steps: Default::default() };
+        let ctx = egui::Context::default();
+        let mut app = App::new(&eframe::CreationContext::_new_kittest(ctx.clone()), cfg, opts);
+        app.go(Side::Right, location, None);
+        assert!(app.tab(Side::Right).index_of("on-the-test-drive.txt").is_some());
+
+        drop(drive);
+        assert!(win::drives().iter().all(|drive| drive.letter != letter));
+        app.drives_at = Instant::now() - Duration::from_secs(3);
+        app.poll_drives(&ctx, false);
+
+        assert_eq!(app.tab(Side::Right).loc, Location::fs(local.path()));
+        assert!(app.tab(Side::Right).index_of("on-the-test-drive.txt").is_none());
+        assert_eq!(app.tab(Side::Left).loc, Location::fs(local.path()));
+        assert!(app.drives.iter().all(|drive| drive.letter != letter));
+        assert_eq!(std::fs::read(mounted.path().join("on-the-test-drive.txt")).unwrap(), b"fixture");
     }
 
     #[test]

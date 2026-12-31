@@ -203,14 +203,7 @@ impl Location {
             Location::Archive { archive, .. } => archive.as_path(),
             _ => return None,
         };
-        use std::path::{Component, Prefix};
-        match p.components().next()? {
-            Component::Prefix(prefix) => match prefix.kind() {
-                Prefix::Disk(letter) | Prefix::VerbatimDisk(letter) => Some(letter.to_ascii_uppercase() as char),
-                _ => None,
-            },
-            _ => None,
-        }
+        path_drive_letter(p)
     }
 
     /// The parent location and the name of the child we came from (to place
@@ -364,6 +357,17 @@ impl Location {
             Location::Archive { inner, .. } => Some(format!("{inner}/{name}")),
             _ => None,
         }
+    }
+}
+
+pub(crate) fn path_drive_letter(path: &Path) -> Option<char> {
+    use std::path::{Component, Prefix};
+    match path.components().next()? {
+        Component::Prefix(prefix) => match prefix.kind() {
+            Prefix::Disk(letter) | Prefix::VerbatimDisk(letter) => Some(letter.to_ascii_uppercase() as char),
+            _ => None,
+        },
+        _ => None,
     }
 }
 
