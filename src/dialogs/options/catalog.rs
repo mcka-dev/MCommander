@@ -70,7 +70,7 @@ impl Field {
         match self.edit {
             Control::Check(get, watch) => {
                 let enabled = !watch || cfg.refresh.changes;
-                let response = ui.add_enabled(enabled, egui::Checkbox::new(get(cfg), self.title));
+                let response = ui.add_enabled(enabled, |ui: &mut Ui| switch(ui, self.title, get(cfg)));
                 if !enabled {
                     response
                         .clone()
@@ -119,42 +119,104 @@ impl Field {
         }
     }
 }
+fn switch(ui: &mut Ui, title: &str, value: &mut bool) -> egui::Response {
+    let width = ui.available_width();
+    let text = ui.painter().layout(
+        title.into(),
+        egui::TextStyle::Body.resolve(ui.style()),
+        ui.visuals().text_color(),
+        (width - 52.).max(40.),
+    );
+    let (rect, mut response) =
+        ui.allocate_exact_size(egui::vec2(width, (text.size().y + 8.).max(28.)), egui::Sense::click());
+    if response.clicked() {
+        *value = !*value;
+        response.mark_changed();
+    }
+    response.widget_info(|| egui::WidgetInfo::selected(egui::Role::CheckBox, ui.is_enabled(), *value, title));
+    let track = egui::Rect::from_center_size(rect.right_center() - egui::vec2(18., 0.), egui::vec2(32., 18.));
+    let visuals = ui.visuals();
+    let fill = if *value {
+        visuals.hyperlink_color
+    } else {
+        visuals.widgets.inactive.bg_fill
+    };
+    let knob = if *value {
+        visuals.panel_fill
+    } else {
+        visuals.weak_text_color()
+    };
+    let border = if response.hovered() {
+        visuals.text_color()
+    } else {
+        visuals.weak_text_color()
+    };
+    ui.painter().galley(
+        rect.left_center() - egui::vec2(0., text.size().y * 0.5),
+        text,
+        visuals.text_color(),
+    );
+    ui.painter().rect(
+        track,
+        9.,
+        fill,
+        egui::Stroke::new(1., if *value && !response.hovered() { fill } else { border }),
+        egui::StrokeKind::Inside,
+    );
+    ui.painter().circle_filled(
+        track.center() + egui::vec2(if *value { 7. } else { -7. }, 0.),
+        if response.hovered() { 6.5 } else { 5.5 },
+        knob,
+    );
+    if response.has_focus() {
+        ui.painter().rect_stroke(
+            rect.expand(3.),
+            4.,
+            visuals.widgets.active.bg_stroke,
+            egui::StrokeKind::Inside,
+        );
+    }
+    response.on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
 fn appearance(
     ui: &mut Ui,
     title: &str,
     hint: &str,
+    control_width: f32,
     draw: impl FnOnce(&mut Ui) -> egui::Response,
 ) -> Option<egui::Response> {
-    let wide = ui.available_width() >= 520.;
-    if wide {
-        ui.add_space(8.);
-        let width = ui.available_width();
-        let response = ui
-            .horizontal(|ui| {
-                ui.vertical(|ui| {
-                    ui.set_width(width - 280.);
-                    ui.strong(title);
-                    ui.weak(hint);
-                });
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    ui.allocate_ui_with_layout(egui::vec2(260., 28.), Layout::left_to_right(Align::Center), draw)
-                        .inner
-                })
-                .inner
-            })
-            .inner;
-        ui.add_space(8.);
-        ui.separator();
-        Some(response)
+    let width = ui.available_width();
+    let label = |ui: &mut Ui| {
+        ui.strong(title);
+        ui.weak(hint);
+    };
+    let response = if width >= control_width + 212. {
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 16.;
+            ui.vertical(|ui| {
+                ui.set_width(width - control_width - 16.);
+                label(ui);
+            });
+            ui.allocate_ui_with_layout(
+                egui::vec2(control_width, 28.),
+                Layout::left_to_right(Align::Center),
+                draw,
+            )
+            .inner
+        })
+        .inner
     } else {
-        Some(
-            ui.horizontal_wrapped(|ui| {
-                ui.label(title);
-                draw(ui)
-            })
-            .inner,
-        )
-    }
+        label(ui);
+        ui.horizontal(draw).inner
+    };
+    ui.add_space(8.);
+    ui.painter().hline(
+        ui.available_rect_before_wrap().x_range(),
+        ui.next_widget_position().y,
+        divider(ui),
+    );
+    Some(response)
 }
 
 pub(super) static PAGES: &[Page] = &[
@@ -171,7 +233,9 @@ pub(super) static PAGES: &[Page] = &[
                         ui,
                         "Interface scale",
                         "Adjust from 90% to 140%. Select the percentage to reset to 100%.",
+                        128.,
                         |ui| {
+                            ui.spacing_mut().item_spacing.x = 8.;
                             let scale = cfg.interface_scale;
                             let smaller = scale.stepped(-1);
                             let larger = scale.stepped(1);
@@ -207,19 +271,37 @@ pub(super) static PAGES: &[Page] = &[
                 title: "Theme",
                 tags: "тема dark light system windows",
                 edit: Control::Widget(|ui, cfg, _| {
-                    appearance(ui, "Theme", "Choose a color scheme or use the Windows setting.", |ui| {
-                        let light = ui.radio_value(&mut cfg.theme, ThemeMode::Light, "Light");
-                        ui.radio_value(&mut cfg.theme, ThemeMode::Dark, "Dark");
-                        ui.radio_value(&mut cfg.theme, ThemeMode::System, "Follow Windows");
-                        light
-                    })
+                    appearance(
+                        ui,
+                        "Theme",
+                        "Choose a color scheme or use the Windows setting.",
+                        156.,
+                        |ui| {
+                            let label = |theme| match theme {
+                                ThemeMode::Light => "Light",
+                                ThemeMode::Dark => "Dark",
+                                ThemeMode::System => "Follow Windows",
+                            };
+                            egui::ComboBox::from_id_salt("theme")
+                                .width(156.)
+                                .selected_text(label(cfg.theme))
+                                .show_ui(ui, |ui| {
+                                    for mode in [ThemeMode::Light, ThemeMode::Dark, ThemeMode::System] {
+                                        ui.selectable_value(&mut cfg.theme, mode, label(mode));
+                                    }
+                                })
+                                .response
+                        },
+                    )
                 }),
             },
             Field {
                 title: "Font size",
                 tags: "FontSize шрифт размер",
                 edit: Control::Widget(|ui, cfg, _| {
-                    appearance(ui, "Font size", "Adjust the interface text size.", |ui| {
+                    appearance(ui, "Font size", "Adjust the interface text size.", 176., |ui| {
+                        ui.spacing_mut().item_spacing.x = 8.;
+                        ui.spacing_mut().slider_width = 128.;
                         ui.add(egui::Slider::new(&mut cfg.font_size, 10.0..=18.0).step_by(0.5))
                     })
                 }),
@@ -232,10 +314,12 @@ pub(super) static PAGES: &[Page] = &[
                         ui,
                         "Font family",
                         "Choose an installed interface font. Lister has separate font settings.",
+                        200.,
                         |ui| {
                             let family = cfg.font_family.as_str();
                             let selected = egui::ComboBox::from_id_salt("font-family")
-                                .width(248.0)
+                                .width(200.0)
+                                .truncate()
                                 .height(280.0)
                                 .selected_text(family)
                                 .show_ui(ui, |ui| {
@@ -956,19 +1040,23 @@ pub(super) static PAGES: &[Page] = &[
                 edit: Control::Widget(|ui, cfg, _| {
                     use crate::operation_log::Rotation;
                     let settings = &mut cfg.operation_log;
-                    ui.add_enabled_ui(settings.enabled, |ui| {
-                        let size = if let Rotation::Size(kib) = settings.rotation {
-                            kib
-                        } else {
-                            1024
-                        };
-                        ui.horizontal_wrapped(|ui| {
-                            ui.radio_value(&mut settings.rotation, Rotation::Never, "Never rotate");
-                            ui.radio_value(&mut settings.rotation, Rotation::Daily, "Daily");
-                            ui.radio_value(&mut settings.rotation, Rotation::Size(size), "By size");
-                        });
-                    });
-                    None
+                    Some(
+                        ui.add_enabled_ui(settings.enabled, |ui| {
+                            let size = if let Rotation::Size(kib) = settings.rotation {
+                                kib
+                            } else {
+                                1024
+                            };
+                            ui.horizontal_wrapped(|ui| {
+                                let first = ui.radio_value(&mut settings.rotation, Rotation::Never, "Never rotate");
+                                ui.radio_value(&mut settings.rotation, Rotation::Daily, "Daily");
+                                ui.radio_value(&mut settings.rotation, Rotation::Size(size), "By size");
+                                first
+                            })
+                            .inner
+                        })
+                        .inner,
+                    )
                 }),
             },
             Field {

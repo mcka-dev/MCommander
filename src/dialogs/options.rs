@@ -2,6 +2,20 @@
 use super::*;
 use crate::{commands::Cmd, navigation::Results, start_menu::snapshot};
 mod catalog;
+mod sidebar;
+
+fn page_index(page: OptionsPage) -> usize {
+    let route = if page == OptionsPage::MainMenu {
+        OptionsPage::Language
+    } else {
+        page
+    };
+    PAGES.iter().position(|p| p.route == route).unwrap_or(0)
+}
+
+fn divider(ui: &Ui) -> egui::Stroke {
+    egui::Stroke::new(1., ui.visuals().text_color().gamma_multiply(0.14))
+}
 #[cfg(test)]
 mod tests;
 use catalog::PAGES;
@@ -38,6 +52,7 @@ pub(crate) struct State {
     mark: Option<Setting>,
     jump: bool,
     reveal_page: bool,
+    expanded: Vec<&'static str>,
     previous: Option<String>,
     disk: std::io::Result<Vec<u8>>,
     pending: Option<Action>,
@@ -53,6 +68,7 @@ pub(crate) fn open(cfg: &Config, mut page: OptionsPage, mut mark: Option<Setting
         mark,
         jump: mark.is_some(),
         reveal_page: true,
+        expanded: Vec::new(),
         previous: None,
         disk: snapshot(&cfg.file),
         pending: None,
@@ -75,7 +91,9 @@ impl State {
         if *route == OptionsPage::GeneralAt(GeneralSection::Log) {
             if !cfg.operation_log.enabled {
                 target.row = 0
-            } else if target.row == 4 && !matches!(cfg.operation_log.rotation, crate::operation_log::Rotation::Size(_))
+            } else if (target.row == 4
+                && !matches!(cfg.operation_log.rotation, crate::operation_log::Rotation::Size(_)))
+                || (target.row == 5 && cfg.operation_log.rotation == crate::operation_log::Rotation::Never)
             {
                 target.row = 3
             }
@@ -88,8 +106,12 @@ impl State {
                 target.row = 0;
             }
         }
-        if *route == OptionsPage::Thumbnails && target.row == 4 && cfg.thumbnails.cache_directory.trim().is_empty() {
-            target.row = 3;
+        if *route == OptionsPage::Thumbnails {
+            match target.row {
+                2 if !cfg.thumbnails.labels_enabled => target.row = 1,
+                4 if cfg.thumbnails.cache_directory.trim().is_empty() => target.row = 3,
+                _ => {}
+            }
         }
         self.mark = Some(target);
         self.jump = true;
@@ -115,112 +137,86 @@ impl State {
     ) -> Option<Action> {
         let mut action = None;
         let dedicated = *page == OptionsPage::MainMenu;
-        let narrow = ui.available_width() < 720.;
-        let idx = PAGES
-            .iter()
-            .position(|p| p.route == if dedicated { OptionsPage::Language } else { *page })
-            .unwrap_or(0);
         let width = ui.available_width();
+        let narrow = width < 720.;
         let search = ui.scope_id().with("options-find");
-        let mut enter = false;
         let popup = egui::Popup::is_any_open(ui.ctx());
         let search_focused = ui.memory(|m| m.has_focus(search));
+        let button_h = ACTION_HEIGHT.max(ui.text_style_height(&egui::TextStyle::Button) + 4.);
+        let gap = ui.spacing().item_spacing.y;
+        let error_h = if error.is_some() {
+            ui.text_style_height(&egui::TextStyle::Body) + gap
+        } else {
+            0.
+        };
+        let h =
+            (ui.available_height() - button_h - gap - 12. - error_h).clamp(28., if dedicated { 124. } else { 568. });
+        let (rect, _) = ui.allocate_exact_size(egui::vec2(width, h), egui::Sense::hover());
+        let mut content = rect;
+        let mut enter = false;
+        let mut show_content = true;
         if !dedicated {
-            ui.horizontal(|ui| {
+            let mut nav = rect;
+            if !narrow {
+                nav.max.x = rect.left() + 224.;
+                content.min.x = nav.right() + 24.;
+                content.max.x -= 8.;
+                ui.painter().rect_filled(nav, 4., ui.visuals().faint_bg_color);
+                ui.painter().vline(nav.right(), nav.y_range(), divider(ui));
+                nav = nav.shrink(8.);
+            }
+            let mut side = ui.new_child(egui::UiBuilder::new().id_salt("sidebar").max_rect(nav));
+            side.set_clip_rect(nav.intersect(ui.clip_rect()));
+            side.horizontal(|ui| {
                 let typing = ui.memory(|m| m.focused().is_none())
                     && ui.input(|i| i.events.iter().any(|e| matches!(e, egui::Event::Text(_))));
                 if !popup && (ui.input_mut(|i| i.consume_key(egui::Modifiers::CTRL, Key::F)) || typing) {
                     focus_select(ui, search, 0, self.query.chars().count());
                 }
-                if !egui::Popup::is_any_open(ui.ctx()) && ui.memory(|m| m.has_focus(search)) {
+                if !popup && ui.memory(|m| m.has_focus(search)) {
                     self.results.navigate(ui, 6);
                     enter = ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::Enter));
                 }
-                let w = if narrow { (width - 178.).max(60.) } else { 232. };
-                let edit = ui.add(
-                    crate::text_edit::field(&mut self.query, w)
-                        .id(search)
-                        .hint_text("Search settings…   Ctrl+F"),
-                );
-                if !self.query.is_empty() {
-                    if ui.small_button("×").on_hover_text("Clear search").clicked() {
-                        self.query.clear();
-                        edit.request_focus();
-                    }
-                } else if !narrow
-                    && self.previous.is_some()
-                    && ui
-                        .small_button("Results")
-                        .on_hover_text("Back to search results")
-                        .clicked()
-                {
-                    self.query = self.previous.take().unwrap();
-                    self.results.reveal = true;
-                    edit.request_focus();
-                }
-                if narrow
-                    && self.query.is_empty()
-                    && self.previous.is_some()
-                    && ui.small_button("↩").on_hover_text("Back to search results").clicked()
-                {
-                    self.query = self.previous.take().unwrap();
-                    self.results.reveal = true;
-                    edit.request_focus();
-                }
-                if narrow && self.query.is_empty() {
+                let w = if narrow { (width * 0.55).max(64.) } else { nav.width() };
+                self.search_field(ui, search, w);
+                if narrow && self.query.trim().is_empty() {
+                    let current = page_index(*page);
                     egui::ComboBox::from_id_salt("pages")
                         .width(ui.available_width().max(60.))
                         .truncate()
-                        .selected_text(PAGES[idx].name)
+                        .selected_text(PAGES[current].name)
                         .show_ui(ui, |ui| {
                             for p in PAGES {
                                 if ui.selectable_label(*page == p.route, p.name).clicked() {
                                     *page = p.route;
                                     self.mark = None;
+                                    self.previous = None;
+                                    self.reveal_page = true;
                                 }
                             }
                         });
-                } else if !narrow {
-                    ui.add(
-                        egui::Label::new(
-                            RichText::new(format!("{}  /  {}", PAGES[idx].group, PAGES[idx].name)).strong(),
-                        )
-                        .truncate(),
-                    );
                 }
             });
-        }
-        let searching = !self.query.trim().is_empty();
-        if searching {
-            self.results.update(&SETTINGS, &self.query, |_| true, |_| 0);
-        }
-        let mut pick = if enter && searching {
-            self.results.current()
-        } else {
-            None
-        };
-        let h = (ui.available_height() - action_footer_height(ui) - if error.is_some() { 34. } else { 0. })
-            .clamp(28., if dedicated { 124. } else { 568. });
-        let (rect, _) = ui.allocate_exact_size(egui::vec2(width, h), egui::Sense::hover());
-        let mut content = rect;
-        if !dedicated && (!narrow || searching) {
-            let mut nav = rect;
-            if !narrow {
-                nav.max.x = rect.left() + 232.;
-                content.min.x = nav.right() + 16.;
-                ui.painter().vline(
-                    nav.right() + 8.,
-                    nav.y_range(),
-                    ui.visuals().widgets.noninteractive.bg_stroke,
-                );
+            side.add_space(4.);
+            let searching = !self.query.trim().is_empty();
+            if narrow {
+                content.min.y = side.next_widget_position().y;
+                show_content = !searching;
             }
-            ui.scope_builder(egui::UiBuilder::new().max_rect(nav), |ui| {
-                ui.set_clip_rect(nav.intersect(ui.clip_rect()));
+            if searching {
+                self.results.update(&SETTINGS, &self.query, |_| true, |_| 0);
+            }
+            if !narrow || searching {
+                let mut pick = if enter && searching {
+                    self.results.current()
+                } else {
+                    None
+                };
                 egui::ScrollArea::vertical()
                     .id_salt(("options-nav", searching))
                     .auto_shrink([false, false])
                     .min_scrolled_height(0.)
-                    .show(ui, |ui| {
+                    .show(&mut side, |ui| {
                         if searching {
                             ui.weak(format!("{} results", self.results.hits.len()));
                             if self.results.hits.is_empty() {
@@ -229,11 +225,13 @@ impl State {
                             for (pos, &n) in self.results.hits.iter().enumerate() {
                                 let e = &SETTINGS[n];
                                 let selected = pos == self.results.selected;
-                                let response = ui.add(
-                                    egui::Button::selectable(selected, format!("{}\n{}", e.title, e.target.path()))
-                                        .wrap()
-                                        .min_size(egui::vec2(ui.available_width(), 40.)),
-                                );
+                                let response = ui
+                                    .add(
+                                        egui::Button::selectable(selected, format!("{}\n{}", e.title, e.target.path()))
+                                            .wrap()
+                                            .min_size(egui::vec2(ui.available_width(), 40.)),
+                                    )
+                                    .on_hover_cursor(egui::CursorIcon::PointingHand);
                                 if selected && self.results.reveal && !ui.is_sizing_pass() {
                                     response.scroll_to_me(None);
                                     self.results.reveal = false;
@@ -244,104 +242,98 @@ impl State {
                                 }
                             }
                         } else {
-                            let mut group = "";
-                            for p in PAGES {
-                                if p.group != group {
-                                    if !group.is_empty() {
-                                        ui.add_space(8.);
-                                    }
-                                    group = p.group;
-                                    ui.strong(group);
-                                }
-                                let response = ui.add(
-                                    egui::Button::selectable(*page == p.route, p.name)
-                                        .min_size(egui::vec2(ui.available_width(), 24.)),
-                                );
-                                if self.reveal_page && p.route == *page && !ui.is_sizing_pass() {
-                                    self.reveal_page = false;
-                                    response.scroll_to_me(None);
-                                }
-                                if response.clicked() {
-                                    *page = p.route;
-                                    self.mark = None;
-                                    self.previous = None;
-                                }
-                            }
+                            self.tree(ui, page);
                         }
                     });
-            });
+                if let Some(i) = pick {
+                    self.choose(page, SETTINGS[i].target, cfg);
+                }
+            }
         }
-        if let Some(i) = pick {
-            self.choose(page, SETTINGS[i].target, cfg);
-        }
-        if !narrow || !searching {
-            ui.scope_builder(egui::UiBuilder::new().max_rect(content), |ui| {
-                ui.set_clip_rect(content.intersect(ui.clip_rect()));
-                let current = PAGES.iter().position(|p| p.route == *page).unwrap_or(idx);
-                egui::ScrollArea::vertical()
-                    .auto_shrink([false, false])
-                    .min_scrolled_height(0.)
-                    .id_salt(("options-page", current))
-                    .show(ui, |ui| {
+        if show_content {
+            let mut pane = ui.new_child(egui::UiBuilder::new().id_salt("content").max_rect(content));
+            pane.set_clip_rect(content.intersect(ui.clip_rect()));
+            let current = page_index(*page);
+            egui::ScrollArea::vertical()
+                .auto_shrink([false, false])
+                .min_scrolled_height(0.)
+                .id_salt(("options-page", current))
+                .content_margin(egui::Margin::symmetric(4, 4))
+                .show(&mut pane, |ui| {
+                    let section = &PAGES[current];
+                    if !dedicated && !narrow {
+                        ui.heading(section.group);
                         ui.add_space(4.);
-                        for (row, f) in PAGES[current].fields.iter().enumerate() {
-                            if dedicated && row != 1 {
-                                continue;
-                            }
-                            let id = Setting { page: current, row };
-                            let r = ui.push_id((current, row), |ui| {
-                                ui.set_min_width(ui.available_width());
-                                f.draw(ui, cfg, error, &mut action)
-                            });
-                            if self.mark == Some(id) {
-                                ui.painter().rect_stroke(
-                                    r.response.rect.expand(3.),
-                                    4.,
-                                    egui::Stroke::new(1.5, ui.visuals().selection.stroke.color),
-                                    egui::StrokeKind::Inside,
-                                );
-                                if self.jump && !ui.is_sizing_pass() {
-                                    let focus = r.inner.as_ref().unwrap_or(&r.response);
-                                    if focus.enabled() {
-                                        focus.request_focus();
-                                    }
-                                    r.response.scroll_to_me(Some(Align::Center));
-                                    self.jump = false;
-                                }
-                            }
-                            ui.add_space(8.);
+                        ui.weak(section.name);
+                        ui.separator();
+                        ui.add_space(4.);
+                    }
+                    for (row, f) in section.fields.iter().enumerate() {
+                        if dedicated && row != 1 {
+                            continue;
                         }
-                    });
-            });
+                        let id = Setting { page: current, row };
+                        let r = ui.push_id((current, row), |ui| {
+                            ui.set_min_width(ui.available_width());
+                            f.draw(ui, cfg, error, &mut action)
+                        });
+                        if self.mark == Some(id) {
+                            ui.painter().rect_stroke(
+                                r.response.rect.expand(3.),
+                                4.,
+                                egui::Stroke::new(1.5, ui.visuals().hyperlink_color),
+                                egui::StrokeKind::Inside,
+                            );
+                            if self.jump && !ui.is_sizing_pass() {
+                                let focus = r.inner.as_ref().unwrap_or(&r.response);
+                                if focus.enabled() {
+                                    focus.request_focus();
+                                }
+                                r.response.scroll_to_me(Some(Align::Center));
+                                self.jump = false;
+                            }
+                        }
+                        ui.add_space(8.);
+                    }
+                });
         }
         if let Some(e) = error {
             ui.add(egui::Label::new(RichText::new(e.as_str()).color(ui.visuals().error_fg_color)).truncate())
                 .on_hover_text(e.as_str());
         }
-        ui.add_space(6.);
-        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            if ui.add(action_button(ui, "Cancel", 84., false)).clicked() {
-                action = Some(Action::Cancel);
-            }
-            if ui.add(action_button(ui, "OK", 84., true)).clicked()
-                || (!enter && !search_focused && !popup && default_enter(ui))
-            {
-                action = Some(Action::Save);
-            }
-            if !narrow {
-                ui.add(
-                    egui::Label::new(
-                        RichText::new(format!(
-                            "Profile   {}",
-                            cfg.file.file_name().unwrap_or_default().to_string_lossy()
-                        ))
-                        .weak(),
-                    )
-                    .truncate(),
-                )
-                .on_hover_text(cfg.file.display().to_string());
-            }
-        });
+        ui.painter()
+            .hline(rect.x_range(), ui.next_widget_position().y + 4., divider(ui));
+        ui.add_space(12.);
+        ui.allocate_ui_with_layout(
+            egui::vec2(width, button_h),
+            Layout::right_to_left(Align::Center),
+            |ui| {
+                ui.spacing_mut().item_spacing.x = 8.;
+                if ui.add(action_button(ui, "Cancel", 84., false)).clicked() {
+                    action = Some(Action::Cancel);
+                }
+                if ui.add(action_button(ui, "OK", 84., true)).clicked()
+                    || (!enter && !search_focused && !popup && default_enter(ui))
+                {
+                    action = Some(Action::Save);
+                }
+                if !narrow {
+                    ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(format!(
+                                    "Profile   {}",
+                                    cfg.file.file_name().unwrap_or_default().to_string_lossy()
+                                ))
+                                .weak(),
+                            )
+                            .truncate(),
+                        )
+                        .on_hover_text(cfg.file.display().to_string());
+                    });
+                }
+            },
+        );
         action
     }
 }

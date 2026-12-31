@@ -8978,6 +8978,63 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn options_sidebar_rows_have_hand_cursor_and_expand_without_changing_the_page() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut app, ctx) = test_app(dir.path(), ViewMode::Brief);
+        ctx.all_styles_mut(|style| style.animation_time = 0.0);
+        app.exec(&ctx, Cmd::Options);
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1200., 960.));
+        let render = |app: &mut App, events| render_frame(app, &ctx, egui::RawInput {
+            screen_rect: Some(screen), events, ..Default::default()
+        });
+        let click = |app: &mut App, pos| {
+            let frame = render(app, vec![egui::Event::PointerMoved(pos)]);
+            assert_eq!(frame.platform_output.cursor_icon, egui::CursorIcon::PointingHand, "at {pos:?}");
+            for pressed in [true, false] {
+                render(app, pointer_button(pos, pressed, egui::Modifiers::NONE));
+            }
+            render(app, vec![])
+        };
+        render(&mut app, vec![]);
+        let frame = render(&mut app, vec![]);
+        let group = dialog_label(&frame, "Appearance");
+        let child = dialog_label(&frame, "Language and menu");
+        let search = dialog_label(&frame, "Search settings…");
+        let edit = render(&mut app, vec![egui::Event::PointerMoved(search)]);
+        assert_eq!(edit.platform_output.cursor_icon, egui::CursorIcon::Text);
+        let frame = click(&mut app, group + vec2(92., 0.));
+        assert!(!painted_text(&frame, screen).any(|(t, _)| t.galley.text() == "Language and menu"));
+        assert!(dialog_label(&frame, "Interface scale").x > child.x);
+        let frame = click(&mut app, group);
+        assert_eq!(dialog_label(&frame, "Language and menu"), child);
+        let frame = click(&mut app, child);
+        assert!(dialog_label(&frame, "Main menu file (.mnu)").x > child.x);
+        let ok = dialog_label(&frame, "OK");
+        let cancel = dialog_label(&frame, "Cancel");
+        assert!((ok.y - cancel.y).abs() < 1.);
+        let window = ctx.memory(|memory| memory.area_rect(egui::Id::unique("dlg-options"))).unwrap();
+        assert!((window.bottom() - ok.y - 27.).abs() <= 4., "{window:?} {ok:?}");
+
+        render(&mut app, modified_key(Key::F, egui::Modifiers::CTRL));
+        render(&mut app, vec![egui::Event::Text("VerifyCopy".into())]);
+        render(&mut app, dialog_key(Key::Enter));
+        let frame = render(&mut app, vec![]);
+        let leaf = dialog_label(&frame, "Copy and sound");
+        let field = dialog_label(&frame, "Verify after copying");
+        assert!(leaf.x < field.x && leaf.x < window.left() + 240.);
+        let focus = ctx.memory(|m| m.focused()).and_then(|id| ctx.read_response(id)).unwrap();
+        assert!(focus.rect.contains(field));
+        let original = app.cfg.verify_copy;
+        click(&mut app, focus.rect.right_center() - vec2(12., 0.));
+        assert!(matches!(&app.dialog, Some(crate::dialogs::Dialog::Options {config, ..}) if config.verify_copy != original));
+        for pressed in [true, false] {
+            render(&mut app, pointer_button(cancel, pressed, egui::Modifiers::NONE));
+        }
+        assert!(app.dialog.is_none());
+        assert_eq!(app.cfg.verify_copy, original);
+    }
+
+    #[test]
     fn options_scroll_in_a_short_window_and_expand_after_resize() {
         let dir = tempfile::tempdir().unwrap();
         let (mut app, ctx) = test_app(dir.path(), ViewMode::Brief);
@@ -9021,6 +9078,12 @@ pub(crate) mod tests {
         let frame = render(&mut app, tall, vec![]);
         assert!(label_rect(&frame, tall, "Theme").is_some());
         assert!(label_rect(&frame, tall, "Interface scale").is_some());
+        assert!(label_rect(&frame, tall, "Viewer and editor").is_none());
+        let (group, _) = label_rect(&frame, tall, "Programs and plugins").unwrap();
+        for pressed in [true, false] {
+            render(&mut app, tall, pointer_button(group, pressed, egui::Modifiers::NONE));
+        }
+        let frame = render(&mut app, tall, vec![]);
         let (programs, _) = label_rect(&frame, tall, "Viewer and editor").unwrap();
         for pressed in [true, false] {
             render(&mut app, tall, pointer_button(programs, pressed, egui::Modifiers::NONE));
@@ -9028,6 +9091,12 @@ pub(crate) mod tests {
         let frame = render(&mut app, tall, vec![]);
         assert!(label_rect(&frame, tall, "Viewer (F3)").is_some());
         assert!(label_rect(&frame, tall, "Command prompt").is_some());
+        assert!(label_rect(&frame, tall, "Archive tools").is_none());
+        let (network, _) = label_rect(&frame, tall, "Network and archives").unwrap();
+        for pressed in [true, false] {
+            render(&mut app, tall, pointer_button(network, pressed, egui::Modifiers::NONE));
+        }
+        let frame = render(&mut app, tall, vec![]);
         assert!(label_rect(&frame, tall, "Archive tools").is_some());
         let (profile, _) = painted_text(&frame, tall).find(|(t, _)| t.galley.text().starts_with("Profile   ")).unwrap();
         let (ok, _) = label_rect(&frame, tall, "OK").unwrap();

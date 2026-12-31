@@ -1,5 +1,31 @@
 use super::*;
 use crate::{config::ViewMode, ui::tests::test_app};
+
+#[test]
+fn options_search_reveals_required_controls_without_changing_their_values() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (mut app, _) = test_app(tmp.path(), ViewMode::Brief);
+    app.cfg.operation_log.enabled = true;
+    app.cfg.operation_log.rotation = crate::operation_log::Rotation::Never;
+    app.cfg.thumbnails.labels_enabled = false;
+    let target = |title: &str| SETTINGS.iter().find(|e| e.title == title).unwrap().target;
+    for (query, expected) in [
+        ("Thumbnail labels", "Show details under file names"),
+        ("Keep copies", "Rotation"),
+    ] {
+        let found = target(query);
+        let Dialog::Options {
+            config, state, page, ..
+        } = open(&app.cfg, found.route(), Some(found))
+        else {
+            panic!()
+        };
+        assert_eq!(page, found.route());
+        assert_eq!(state.mark, Some(target(expected)));
+        assert!(!config.thumbnails.labels_enabled);
+        assert_eq!(config.operation_log.rotation, crate::operation_log::Rotation::Never);
+    }
+}
 #[test]
 fn options_all_search_targets_and_command_routes() {
     let tmp = tempfile::tempdir().unwrap();

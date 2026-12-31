@@ -751,7 +751,7 @@ pub fn draw(app: &mut App, ui: &mut Ui, rect: Rect, t: usize, side: Side) {
 }
 
 /// The ">" / "v" sign in front of folders with subfolders.
-fn chevron(painter: &egui::Painter, c: Pos2, open: bool, color: Color32) {
+pub(crate) fn chevron(painter: &egui::Painter, c: Pos2, open: bool, color: Color32) {
     let s = 3.0;
     let pts = if open {
         vec![pos2(c.x - s, c.y - s / 2.0), pos2(c.x, c.y + s / 2.0), pos2(c.x + s, c.y - s / 2.0)]
