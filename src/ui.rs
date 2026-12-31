@@ -8741,6 +8741,52 @@ mod tests {
     }
 
     #[test]
+    fn saved_connections_actions_align_with_the_dialog_footer_at_each_width() {
+        use crate::remote::{ConnParams, Protocol, sites::Site};
+
+        for (size, zoom) in [(vec2(900.0, 500.0), 1.0), (vec2(640.0, 420.0), 1.4)] {
+            let dir = tempfile::tempdir().unwrap();
+            let (mut app, ctx) = test_app(dir.path(), ViewMode::Brief);
+            app.cfg.sites = vec![Site::new(&"Long connection name ".repeat(8), ConnParams::new(Protocol::Sftp, "localhost"))];
+            app.exec(&ctx, Cmd::FtpConnect);
+            ctx.set_zoom_factor(zoom);
+            ctx.all_styles_mut(|style| style.animation_time = 0.0);
+            let screen = Rect::from_min_size(Pos2::ZERO, size / zoom);
+            let draw = |app: &mut App, events| {
+                let mut input = egui::RawInput { screen_rect: Some(screen), events, ..Default::default() };
+                input.viewports.get_mut(&egui::ViewportId::ROOT).unwrap().native_pixels_per_point = Some(1.75);
+                render_frame(app, &ctx, input)
+            };
+            for _ in 0..3 {
+                draw(&mut app, vec![]);
+            }
+            let frame = draw(&mut app, vec![]);
+            let button = |label, width: f32| {
+                let point = dialog_label(&frame, label);
+                frame.shapes.iter().find_map(|clipped| match &clipped.shape {
+                    egui::Shape::Rect(shape) if (22.0..=26.0).contains(&shape.rect.height())
+                        && (shape.rect.width() - width).abs() <= 1.0 && shape.rect.contains(point) && clipped.clip_rect.contains(point) => Some(shape.rect),
+                    _ => None,
+                }).unwrap_or_else(|| panic!("Missing visible button {label} at {zoom}"))
+            };
+            let close = button("Close", 84.0);
+            let connect = button("Connect", 140.0);
+            let dialog = ctx.memory(|memory| memory.area_rect(egui::Id::unique("dlg-sites"))).unwrap();
+            assert!(screen.contains_rect(dialog), "{dialog:?} does not fit in {screen:?}");
+            assert!((12.0..=16.0).contains(&(dialog.right() - close.right())), "{dialog:?}, {close:?}");
+            for label in ["Connect", "New connection...", "Duplicate", "Edit...", "Delete", "Import from TC"] {
+                let action = button(label, 140.0);
+                assert!((action.right() - close.right()).abs() <= 1.0, "{label}: {action:?} vs {close:?}");
+                assert!((action.left() - connect.left()).abs() <= 1.0, "{label}: {action:?} vs {connect:?}");
+            }
+            for pressed in [true, false] {
+                draw(&mut app, pointer_button(close.center(), pressed, egui::Modifiers::NONE));
+            }
+            assert!(app.dialog.is_none());
+        }
+    }
+
+    #[test]
     fn dialogs_keep_actions_visible_at_the_minimum_window_height() {
         use crate::dialogs::{ConfirmAction, Dialog};
         use crate::remote::{ConnParams, Protocol, sites::Site};

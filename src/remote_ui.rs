@@ -4,7 +4,7 @@
 //! files that were edited after downloading them.
 
 use crate::app::{App, BgMsg};
-use crate::dialogs::{ConfirmAction, Dialog, action_button, buttons, default_enter, enter, modal};
+use crate::dialogs::{ConfirmAction, Dialog, action_button, buttons, default_enter, enter, modal, modal_layout};
 use crate::ops::{Dest, OpKind, OpRequest, Source};
 use crate::panel::{FileFilter, Panel, Side};
 use crate::remote::sites::{self, Site};
@@ -549,11 +549,14 @@ pub fn draw_dialog(app: &mut App, ctx: &Context, dialog: &mut Dialog) -> bool {
                 *sel += 1;
             }
             let mut action = None;
-            let (r, esc) = modal(ctx, "dlg-sites", "Connect to server", &pal, 620.0, |ui| {
+            let width = (ctx.content_rect().width() - 48.0).clamp(0.0, 620.0);
+            let (r, esc) = modal_layout(ctx, "dlg-sites", "Connect to server", &pal, width, |ui| {
+                let action_width = 140.0;
                 let height = crate::dialogs::list_height(ui, 260.0, 88.0);
-                ui.horizontal(|ui| {
+                let list_width = (ui.available_width() - action_width - ui.spacing().item_spacing.x).max(0.0);
+                ui.horizontal_top(|ui| {
                     ui.vertical(|ui| {
-                        ui.set_width(440.0);
+                        ui.set_width(list_width);
                         egui::Frame::NONE.fill(pal.input_bg).stroke(egui::Stroke::new(1.0, pal.border)).show(ui, |ui| {
                             ui.set_min_height(height);
                             crate::dialogs::scroll_panel_with(ui, &pal, "sites", height, |area, ui| area.auto_shrink([false, false]).show(ui, |ui| {
@@ -563,7 +566,7 @@ pub fn draw_dialog(app: &mut App, ctx: &Context, dialog: &mut Dialog) -> bool {
                                 ui.with_layout(egui::Layout::top_down_justified(egui::Align::LEFT), |ui| {
                                     for (i, s) in app.cfg.sites.iter().enumerate() {
                                         let text = format!("{}   ({})", s.name, s.params.url_prefix());
-                                        let r = ui.selectable_label(*sel == i, text);
+                                        let r = ui.add(egui::Button::selectable(*sel == i, text).truncate());
                                         if r.clicked() {
                                             *sel = i;
                                         }
@@ -585,7 +588,7 @@ pub fn draw_dialog(app: &mut App, ctx: &Context, dialog: &mut Dialog) -> bool {
                             ("Delete", "delete", n > 0),
                             ("Import from TC", "import", true),
                         ] {
-                            let button = action_button(ui, label, 140.0, enabled && act == "connect");
+                            let button = action_button(ui, label, action_width, enabled && act == "connect");
                             if ui.add_enabled(enabled, button).clicked() {
                                 action = Some(act);
                             }
