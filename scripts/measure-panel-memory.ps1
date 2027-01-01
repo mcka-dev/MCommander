@@ -2,7 +2,9 @@
 [CmdletBinding()]
 param(
     [string] $TestBinary,
-    [long] $CpuMask = 0
+    [long] $CpuMask = 0,
+    [ValidateSet('large_panel_timings', 'million_directory_timings')]
+    [string] $Benchmark = 'large_panel_timings'
 )
 
 $ErrorActionPreference = 'Stop'
@@ -19,7 +21,7 @@ $log = [IO.Path]::GetTempFileName()
 $err = [IO.Path]::GetTempFileName()
 try {
     $process = Start-Process -FilePath (Resolve-Path -LiteralPath $TestBinary).Path -WindowStyle Hidden -PassThru `
-        -ArgumentList 'large_panel_timings --ignored --nocapture --test-threads=1' `
+        -ArgumentList "$Benchmark --ignored --nocapture --test-threads=1" `
         -RedirectStandardOutput $log -RedirectStandardError $err
     if ($CpuMask) { $process.ProcessorAffinity = [IntPtr] $CpuMask }
     $peak = $privateBytes = 0L

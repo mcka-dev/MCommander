@@ -472,12 +472,21 @@ impl Tab {
         (loc, listing)
     }
 
-    fn apply(&mut self, entries: Vec<FileEntry>) {
-        self.watched_totals = None;
-        self.apply_ordered(entries, None);
+    pub(crate) fn sort_order(&self, new_tab: bool) -> vfs::SortOrder {
+        let (primary, secondary) = if new_tab {
+            let (sort, _, secondary) = self.saved_layout();
+            (sort, secondary)
+        } else {
+            (self.sort, self.secondary.as_slice())
+        };
+        vfs::SortOrder {
+            primary,
+            secondary: secondary.to_vec(),
+            directories: self.directory_sort,
+        }
     }
 
-    fn apply_ordered(&mut self, mut entries: Vec<FileEntry>, previous: Option<&HashMap<EntryKey, usize>>) {
+    fn apply_ordered(&mut self, mut entries: Vec<FileEntry>, previous: Option<&HashMap<EntryKeyRef<'_>, usize>>, presorted: bool) {
         if !self.ignored.is_empty() {
             entries.retain(|entry| entry.is_parent || match self.loc.remote() {
                 Some((conn, directory)) => !self.ignored.hides_remote_below(conn, &crate::remote::join(directory, &entry.name), entry.is_dir, Some(directory)),
@@ -492,12 +501,15 @@ impl Tab {
             let filter = MaskSet::parse(self.filter.mask());
             entries.retain(|e| e.is_parent || e.is_dir || filter.matches(&e.name, false));
         }
-        vfs::sort_with_secondary(&mut entries, self.sort, &self.secondary, self.directory_sort);
+        if !presorted {
+            vfs::sort_with_secondary(&mut entries, self.sort, &self.secondary, self.directory_sort);
+        }
         if let Some(previous) = previous {
-            entries.sort_by_cached_key(|entry| previous.get(&key_of(entry)).copied().unwrap_or(usize::MAX));
+            entries.sort_by_cached_key(|entry| previous.get(&EntryKeyRef::of(entry)).copied().unwrap_or(usize::MAX));
         }
         self.plugin_sort=None;
-        self.entries = entries.into();
+        let old = std::mem::replace(&mut self.entries, entries.into());
+        old.retire(presorted);
         self.partition_search();
     }
 
@@ -621,6 +633,10 @@ impl Tab {
 
     /// Applies the result of reading `loc` for a navigation.
     pub fn finish_go(&mut self, loc: Location, listing: Listing, focus: Option<&str>, filter: Option<&FileFilter>) -> Result<(), ListingError> {
+        self.finish_go_ordered(loc, listing, focus, filter, false)
+    }
+
+    pub(crate) fn finish_go_ordered(&mut self, loc: Location, listing: Listing, focus: Option<&str>, filter: Option<&FileFilter>, presorted: bool) -> Result<(), ListingError> {
         match listing {
             Ok((entries, zip)) => {
                 if loc != self.loc {
@@ -650,7 +666,8 @@ impl Tab {
                 if let Some(filter) = filter {
                     self.filter.clone_from(filter);
                 }
-                self.apply(entries);
+                self.watched_totals = None;
+                self.apply_ordered(entries, None, presorted);
                 self.cursor = focus.and_then(|f| self.index_of(f)).unwrap_or(0);
                 self.top = 0;
                 self.anchor = None;
@@ -697,7 +714,7 @@ impl Tab {
 
     /// Applies a re-read of the current location.
     pub fn finish_refresh(&mut self, listing: Listing, opts: ListOptions, zips: &mut ArchiveCache) -> Option<ListingError> {
-        self.finish_refresh_with(listing, opts, zips, false, false)
+        self.finish_refresh_ordered(listing, opts, zips, None, false)
     }
 
     pub(crate) fn refresh_watched(&mut self, opts: ListOptions, zips: &mut ArchiveCache, settings: &crate::watch::Settings) {
@@ -706,35 +723,58 @@ impl Tab {
     }
 
     pub(crate) fn finish_refresh_watched(&mut self, listing: Listing, opts: ListOptions, zips: &mut ArchiveCache, settings: &crate::watch::Settings) {
-        self.finish_refresh_with(listing, opts, zips, settings.append_new, !settings.update_footer);
+        self.finish_refresh_ordered(listing, opts, zips, Some(settings), false);
     }
 
-    fn finish_refresh_with(&mut self, listing: Listing, opts: ListOptions, zips: &mut ArchiveCache, append_new: bool, keep_totals: bool) -> Option<ListingError> {
+    pub(crate) fn finish_refresh_ordered(&mut self, listing: Listing, opts: ListOptions, zips: &mut ArchiveCache, watch: Option<&crate::watch::Settings>, presorted: bool) -> Option<ListingError> {
         // A protected directory still exists. Keep the last listing on automatic refresh.
         if matches!(&listing, Err(e) if e.denied.is_some() && !self.entries.all().is_empty()) {
             return listing.err();
         }
         let cursor_key = self.cursor_entry().map(key_of);
-        let all = self.all_entries();
-        let selected: HashSet<_> = all.clone().filter(|e| e.selected).map(key_of).collect();
-        let sizes: HashMap<_, u64> =
-            all.filter_map(|e| e.dir_size.map(|s| (key_of(e), s))).collect();
         let old_cursor = self.cursor;
         match listing {
             Ok((mut entries, zip)) => {
+                let append_new = watch.is_some_and(|settings| settings.append_new);
+                let keep_totals = watch.is_some_and(|settings| !settings.update_footer);
                 self.watched_totals = keep_totals.then(|| self.watched_totals.unwrap_or_else(|| self.stats()));
-                let previous = append_new.then(|| {
-                    self.restore_search_rows();
-                    self.entries.iter().enumerate().map(|(index, entry)| (key_of(entry), index)).collect()
-                });
-                for e in &mut entries {
-                    let key = (!selected.is_empty() || e.is_dir && !sizes.is_empty()).then(|| key_of(e));
-                    e.selected = key.as_ref().is_some_and(|k| selected.contains(k));
-                    if e.is_dir { e.dir_size = key.as_ref().and_then(|k| sizes.get(k)).copied(); }
+                let mut old = std::mem::take(&mut self.entries);
+                if append_new {
+                    old.restore();
+                }
+                let previous = append_new.then(|| old.iter().enumerate()
+                    .map(|(index, entry)| (EntryKeyRef::of(entry), index)).collect());
+                let mut saved: HashMap<_, (bool, Option<u64>)> = HashMap::new();
+                let mut has_sizes = false;
+                for entry in old.all() {
+                    if entry.selected || entry.dir_size.is_some() {
+                        let (selected, size) = saved.entry(EntryKeyRef::of(entry)).or_default();
+                        *selected |= entry.selected;
+                        if let Some(value) = entry.dir_size {
+                            *size = Some(value);
+                            has_sizes = true;
+                        }
+                    }
+                }
+                for entry in &mut entries {
+                    let (selected, size) = if saved.is_empty() {
+                        (false, None)
+                    } else {
+                        saved.get(&EntryKeyRef::of(entry)).copied().unwrap_or_default()
+                    };
+                    entry.selected = selected;
+                    if entry.is_dir {
+                        entry.dir_size = size;
+                    }
                 }
                 self.zip = zip;
                 self.error = None;
-                self.apply_ordered(entries, previous.as_ref());
+                let sizes_change_order = has_sizes && std::iter::once(&self.sort).chain(&self.secondary)
+                    .any(|sort| sort.column == vfs::SortColumn::Size);
+                self.apply_ordered(entries, previous.as_ref(), presorted && !sizes_change_order);
+                drop(previous);
+                drop(saved);
+                old.retire(presorted);
                 self.cursor = cursor_key
                     .and_then(|key| self.index_of_key(&key))
                     .unwrap_or_else(|| old_cursor.min(self.entries.len().saturating_sub(1)));
@@ -984,13 +1024,13 @@ impl Tab {
         let focus = self.loc.parent().filter(|(p, _)| *p == loc).map(|(_, n)| n);
         let (loc, listing) = self.read_navigation(loc, opts, zips);
         self.loading = None;
-        self.finish_history(pos, loc, listing, focus.as_deref())
+        self.finish_history(pos, loc, listing, focus.as_deref(), false)
     }
 
-    pub fn finish_history(&mut self, pos: usize, loc: Location, listing: Listing, focus: Option<&str>) -> Result<(), ListingError> {
+    pub fn finish_history(&mut self, pos: usize, loc: Location, listing: Listing, focus: Option<&str>, presorted: bool) -> Result<(), ListingError> {
         if listing.is_ok() && loc != self.loc { self.finish_visit(); }
         let hist = std::mem::take(&mut self.history);
-        let result = self.finish_go(loc, listing, focus, None);
+        let result = self.finish_go_ordered(loc, listing, focus, None, presorted);
         self.history = hist;
         result?;
         self.history[pos].clone_from(&self.loc);
@@ -1067,8 +1107,7 @@ pub fn quick_matcher(text: &str, m: QuickMatch) -> impl Fn(&str) -> bool + use<>
         pattern.push(c);
     }
     pattern.push('*');
-    let pattern = pattern.to_lowercase();
-    move |name| crate::mask::wildcard_lowered(&pattern, name)
+    crate::mask::quick_pattern(pattern)
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Hash)]
@@ -1078,13 +1117,30 @@ enum EntryKey {
     Shell(crate::win::places::ShellId),
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum EntryKeyRef<'a> {
+    Name(&'a str),
+    Path(&'a std::path::Path),
+    Shell(&'a crate::win::places::ShellId),
+}
+
+impl<'a> EntryKeyRef<'a> {
+    fn of(entry: &'a FileEntry) -> Self {
+        if let Some(id) = entry.shell_id() {
+            Self::Shell(id)
+        } else if let Some(path) = entry.full_path.as_deref() {
+            Self::Path(path)
+        } else {
+            Self::Name(&entry.name)
+        }
+    }
+}
+
 fn key_of(e: &FileEntry) -> EntryKey {
-    if let Some(id) = e.shell_id() {
-        EntryKey::Shell(id.clone())
-    } else if let Some(p) = &e.full_path {
-        EntryKey::Path(p.clone())
-    } else {
-        EntryKey::Name(e.name.clone())
+    match EntryKeyRef::of(e) {
+        EntryKeyRef::Name(name) => EntryKey::Name(name.to_owned()),
+        EntryKeyRef::Path(path) => EntryKey::Path(path.to_owned()),
+        EntryKeyRef::Shell(id) => EntryKey::Shell(id.clone()),
     }
 }
 
@@ -1300,7 +1356,7 @@ mod tests {
         let denied = || ListingError::filesystem(dir.path(), std::io::Error::from_raw_os_error(5));
         let err = tab.finish_refresh(Err(denied()), opts, &mut zips).unwrap();
         assert_eq!(err.denied.as_deref(), Some(dir.path()));
-        assert!(tab.finish_history(1, sub, Err(denied()), None).is_err());
+        assert!(tab.finish_history(1, sub, Err(denied()), None, false).is_err());
         assert_eq!(tab.loc, original);
         assert!(tab.can_go_forward());
         assert_eq!(tab.cursor_entry().unwrap().name, "zdir");

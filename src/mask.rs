@@ -1,5 +1,11 @@
 //! Wildcard masks (`*.txt *.doc | *.bak`) and TC-style rename masks.
 
+mod quick;
+
+pub(crate) fn quick_pattern(pattern: String) -> impl Fn(&str) -> bool {
+    quick::matcher(pattern.to_lowercase())
+}
+
 /// Case-insensitive DOS-style wildcard match with `*` and `?`.
 /// As in Windows, `*.*` matches every name and `name.*` also matches `name`.
 pub fn wildcard(pattern: &str, name: &str) -> bool {
@@ -7,15 +13,17 @@ pub fn wildcard(pattern: &str, name: &str) -> bool {
     wildcard_lowered(lower.as_deref().unwrap_or(pattern), name)
 }
 
-/// Quick search can fold the pattern just once for the whole panel.
-pub(crate) fn wildcard_lowered(p: &str, name: &str) -> bool {
+fn wildcard_lowered(p: &str, name: &str) -> bool {
     if p == "*" || p == "*.*" {
         return true;
     }
     // Fold ASCII while comparing. Keep Rust's full Unicode lowercase semantics
     // (including expansions and contextual Greek sigma) for other names.
     let name_lower = (!name.is_ascii()).then(|| name.to_lowercase());
-    let n = name_lower.as_deref().unwrap_or(name);
+    wildcard_folded(p, name_lower.as_deref().unwrap_or(name))
+}
+
+fn wildcard_folded(p: &str, n: &str) -> bool {
     if matches(p, n) {
         return true;
     }

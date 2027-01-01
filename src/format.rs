@@ -88,7 +88,8 @@ pub fn natural_cmp(a: &str, b: &str) -> std::cmp::Ordering {
         run.trim_start_matches('0')
     }
 
-    let (mut left, mut right) = (a, b);
+    let start = common_name_prefix(a, b);
+    let (mut left, mut right) = (&a[start..], &b[start..]);
     while let (Some(x), Some(y)) = (left.chars().next(), right.chars().next()) {
         let ord = if x.is_ascii_digit() && y.is_ascii_digit() {
             let x = digits(&mut left);
@@ -103,6 +104,29 @@ pub fn natural_cmp(a: &str, b: &str) -> std::cmp::Ordering {
         if ord != Ordering::Equal { return ord; }
     }
     left.len().cmp(&right.len()).then_with(|| a.cmp(b))
+}
+
+fn common_name_prefix(a: &str, b: &str) -> usize {
+    let left = a.as_bytes();
+    let right = b.as_bytes();
+    // Skip equal blocks in long filenames and leave short extensions alone.
+    let mut end = 0;
+    for (x, y) in left.chunks_exact(8).zip(right.chunks_exact(8)) {
+        if x != y {
+            break;
+        }
+        end += 8;
+    }
+    if end == 0 {
+        return 0;
+    }
+    while !a.is_char_boundary(end) || left[end - 1].is_ascii_digit() {
+        end -= 1;
+        if end == 0 {
+            break;
+        }
+    }
+    end
 }
 
 #[cfg(test)]
@@ -147,5 +171,10 @@ mod tests {
         assert_eq!(natural_cmp("Фото0002_9", "фото2_10"), Ordering::Less);
         assert_eq!(natural_cmp("a000", "a0"), "a000".cmp("a0"));
         assert_eq!(natural_cmp("file99999999999999999999", "file100000000000000000000"), Ordering::Less);
+        assert_eq!(natural_cmp("prefix00002", "prefix000010"), Ordering::Less);
+        assert_eq!(natural_cmp("abcdefgh2", "abcdefgh10"), Ordering::Less);
+        assert_eq!(natural_cmp("prefix0000000", "prefix0"), "prefix0000000".cmp("prefix0"));
+        assert_eq!(natural_cmp("xОтчетА9", "xОтчетБ1"), Ordering::Less);
+        assert_eq!(natural_cmp("😀😀😀2", "😀😀😀11"), Ordering::Less);
     }
 }

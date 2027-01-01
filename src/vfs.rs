@@ -641,6 +641,23 @@ pub(crate) enum DirectorySort {
     PanelWithExtension,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct SortOrder {
+    pub primary: SortSpec,
+    pub secondary: Vec<SortSpec>,
+    pub directories: DirectorySort,
+}
+
+impl SortOrder {
+    pub(crate) fn sort(&self, entries: &mut [FileEntry]) {
+        sort_with_secondary(entries, self.primary, &self.secondary, self.directories);
+    }
+
+    pub(crate) fn keeps_file_order(&self) -> bool {
+        self.primary.column == SortColumn::Unsorted
+    }
+}
+
 impl DirectorySort {
     pub fn read(ini: &crate::ini::Ini, current: Self) -> Self {
         let section = "Configuration";
@@ -665,7 +682,7 @@ pub(crate) fn sort_with_secondary(entries: &mut [FileEntry], spec: SortSpec, sec
         return;
     }
     let by_name = |a: &FileEntry, b: &FileEntry| format::natural_cmp(a.name_shown(), b.name_shown());
-    entries.sort_by(|a, b| {
+    let compare = |a: &FileEntry, b: &FileEntry| {
         if a.is_parent != b.is_parent {
             return if a.is_parent { Ordering::Less } else { Ordering::Greater };
         }
@@ -696,7 +713,31 @@ pub(crate) fn sort_with_secondary(entries: &mut [FileEntry], spec: SortSpec, sec
         }
         let ord = by_name(a, b);
         if spec.reverse { ord.reverse() } else { ord }
-    });
+    };
+    if entries.len() < 32_768 || entries.len() > u32::MAX as usize {
+        entries.sort_by(compare);
+    } else if !entries.is_sorted_by(|left, right| compare(left, right) != Ordering::Greater) {
+        sort_large_listing(entries, compare);
+    }
+}
+
+fn sort_large_listing<T>(entries: &mut [T], compare: impl Fn(&T, &T) -> std::cmp::Ordering) {
+    // Move indices through the comparison sort, then move each record at most
+    // once into its final place. The original index preserves stable ties.
+    let mut order: Vec<_> = (0..entries.len() as u32).collect();
+    order.sort_unstable_by(|&a, &b| compare(&entries[a as usize], &entries[b as usize]).then_with(|| a.cmp(&b)));
+    for start in 0..order.len() {
+        let mut current = start;
+        loop {
+            let next = order[current] as usize;
+            order[current] = current as u32;
+            if next == start {
+                break;
+            }
+            entries.swap(current, next);
+            current = next;
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -1351,6 +1392,15 @@ mod tests {
             display: None,
             mode: None,
         }
+    }
+
+    #[test]
+    fn indexed_listing_sort_preserves_ties_and_permutations() {
+        let mut rows: Vec<_> = (0..4096).map(|id| ((id * 7919) % 31, id)).collect();
+        let mut expected = rows.clone();
+        expected.sort_by_key(|row| row.0);
+        sort_large_listing(&mut rows, |left, right| left.0.cmp(&right.0));
+        assert_eq!(rows, expected);
     }
 
     #[test]

@@ -60,6 +60,13 @@ impl<'a> IntoIterator for &'a mut Entries {
 }
 
 impl Entries {
+    pub(super) fn retire(self, background_listing: bool) {
+        if background_listing && self.rows.len() >= 65_536 {
+            // Releasing many filenames can stall the UI after a refresh.
+            std::thread::spawn(move || drop(self));
+        }
+    }
+
     pub(super) fn all(&self) -> &[FileEntry] {
         &self.rows
     }

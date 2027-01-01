@@ -209,7 +209,7 @@ pub struct DirSizeScan {
 pub enum BgMsg {
     LocalListed {
         tab_id: u64, generation: u64, loc: Location, focus: Option<String>,
-        target: ListingTarget, opts: ListOptions, entries: Vec<FileEntry>, sort: SortSpec,
+        target: ListingTarget, opts: ListOptions, entries: Vec<FileEntry>, order: vfs::SortOrder,
     },
     WfxRequest(crate::plugins::filesystem::Request),
     WfxDone { side: Side, tab: u64, location: Location, cancel: Arc<AtomicBool>, action: std::io::Result<crate::plugins::filesystem::Execution> },
@@ -923,18 +923,16 @@ impl App {
         let (tab_id, generation) = tab.begin_listing(loc);
         let cancel = Arc::new(AtomicBool::new(false));
         tab.listing_cancel = Some(cancel.clone());
-        let (sort, secondary, directories) = (tab.sort, tab.secondary.clone(), tab.directory_sort);
+        let order = tab.sort_order(matches!(target, ListingTarget::NewTab { .. }));
         let loc = loc.clone();
         let focus = focus.map(str::to_owned);
         std::thread::spawn(move || {
             while !cancel.load(Ordering::Relaxed) && !scan.read_batch(LOCAL_BATCH) {}
             if cancel.load(Ordering::Relaxed) { return; }
             let mut entries = scan.finish(loc.fs_path().unwrap());
-            // The final stable sort also checks any changed keys and restored
-            // directory sizes. An already sorted slice takes a linear pass.
-            vfs::sort_with_secondary(&mut entries, sort, &secondary, directories);
+            order.sort(&mut entries);
             if cancel.load(Ordering::Relaxed) { return; }
-            let _ = tx.send(BgMsg::LocalListed { tab_id, generation, loc, focus, target, opts, entries, sort });
+            let _ = tx.send(BgMsg::LocalListed { tab_id, generation, loc, focus, target, opts, entries, order });
             ctx.request_repaint();
         });
         LocalRead::Pending
@@ -1034,7 +1032,7 @@ impl App {
         });
     }
 
-    fn finish_listing(&mut self, request: (u64, u64), loc: Location, result: (crate::panel::Listing, Option<Location>), focus: Option<String>, target: ListingTarget, opts: ListOptions) {
+    fn finish_listing(&mut self, request: (u64, u64), loc: Location, result: (crate::panel::Listing, Option<Location>), focus: Option<String>, target: ListingTarget, opts: ListOptions, presorted: bool) {
         let (tab_id, generation) = request;
         let (listing, resolved) = result;
         let lo = self.list_opts();
@@ -1077,10 +1075,10 @@ impl App {
             };
             let failed = if matches!(target, ListingTarget::Refresh | ListingTarget::Reread | ListingTarget::Watch) {
                 let error = if target == ListingTarget::Watch {
-                    tab.finish_refresh_watched(listing, lo, &mut self.zips, &self.cfg.refresh);
+                    tab.finish_refresh_ordered(listing, lo, &mut self.zips, Some(&self.cfg.refresh), presorted);
                     None
                 } else {
-                    tab.finish_refresh(listing, lo, &mut self.zips)
+                    tab.finish_refresh_ordered(listing, lo, &mut self.zips, None, presorted)
                 };
                 if matches!(tab.loc, Location::Network(_)) && tab.cursor == 0
                     && let Some(i) = focus.as_deref().and_then(|name| tab.index_of(name))
@@ -1091,7 +1089,7 @@ impl App {
             } else if let ListingTarget::NewTab { activate, ref filter } = target {
                 let mut new_tab = tab.with_layout(loc.clone());
                 new_tab.ignored = self.ignored.clone();
-                match new_tab.finish_go(loc, listing, focus.as_deref(), filter.as_ref()) {
+                match new_tab.finish_go_ordered(loc, listing, focus.as_deref(), filter.as_ref(), presorted) {
                     Ok(()) => {
                         panel.insert_tab_after(index, new_tab, activate);
                         None
@@ -1100,9 +1098,9 @@ impl App {
                 }
             } else {
                 let result = match &target {
-                    ListingTarget::History(pos) => tab.finish_history(*pos, loc, listing, focus.as_deref()),
-                    ListingTarget::Navigate(filter) => tab.finish_go(loc, listing, focus.as_deref(), filter.as_ref()),
-                    ListingTarget::Paired { .. } => tab.finish_go(loc, listing, focus.as_deref(), None),
+                    ListingTarget::History(pos) => tab.finish_history(*pos, loc, listing, focus.as_deref(), presorted),
+                    ListingTarget::Navigate(filter) => tab.finish_go_ordered(loc, listing, focus.as_deref(), filter.as_ref(), presorted),
+                    ListingTarget::Paired { .. } => tab.finish_go_ordered(loc, listing, focus.as_deref(), None, presorted),
                     _ => unreachable!(),
                 };
                 match result {
@@ -1176,7 +1174,7 @@ impl App {
         };
         let loc = Location::Fs(retry.path.clone());
         tab.loading = Some(loc.clone());
-        self.finish_listing((retry.tab_id, retry.generation), loc, (Ok((entries, None)), None), retry.focus.clone(), retry.target.clone(), self.list_opts());
+        self.finish_listing((retry.tab_id, retry.generation), loc, (Ok((entries, None)), None), retry.focus.clone(), retry.target.clone(), self.list_opts(), false);
     }
 
     pub(crate) fn open_new_tab(&mut self, side: Side, loc: Location, focus: Option<&str>, activate: bool, filter: Option<FileFilter>) {
@@ -1917,7 +1915,7 @@ impl App {
             LocalRead::Ready(entries) => {
                 tab.cancel_listing();
                 tab.loading = None;
-                tab.finish_history(target.0, target.1, Ok((entries, None)), focus.as_deref())
+                tab.finish_history(target.0, target.1, Ok((entries, None)), focus.as_deref(), false)
             }
             LocalRead::Regular => tab.history_jump(target.0, lo, &mut self.zips),
         };
@@ -2502,20 +2500,36 @@ impl App {
                     });
                     self.dialog = Some(Dialog::Message { title: title.into(), text, error: errors != 0 });
                 }
-                BgMsg::LocalListed { tab_id, generation, loc, focus, target, opts, entries, sort } => {
-                    // A change to Unsorted requires the original filesystem order.
-                    let retry = self.panels.iter().enumerate().find_map(|(side, panel)| {
-                        panel.tabs.iter().position(|tab| tab.id == tab_id && tab.listing_generation == generation
-                            && tab.loading.as_ref() == Some(&loc) && tab.sort != sort && tab.sort.column == SortColumn::Unsorted)
-                            .map(|index| ([Side::Left, Side::Right][side], index))
+                BgMsg::LocalListed { tab_id, generation, loc, focus, target, opts, mut entries, order } => {
+                    let current = [Side::Left, Side::Right].into_iter().find_map(|side| {
+                        self.panels[side.index()].tabs.iter().enumerate()
+                            .find(|(_, tab)| tab.id == tab_id && tab.listing_generation == generation && tab.loading.as_ref() == Some(&loc))
+                            .map(|(index, tab)| (side, index, tab))
                     });
-                    if let Some((side, index)) = retry {
+                    let Some((side, index, tab)) = current else {
+                        if entries.len() >= 65_536 { std::thread::spawn(move || drop(entries)); }
+                        continue;
+                    };
+                    let current_order = tab.sort_order(matches!(target, ListingTarget::NewTab { .. }));
+                    if order == current_order || opts != self.list_opts() {
+                        self.finish_listing((tab_id, generation), loc, (Ok((entries, None)), None), focus, target, opts, true);
+                    } else if current_order.keeps_file_order() {
+                        // Previous sorting can destroy the original file order.
                         self.spawn_listing(side, index, loc, focus, target);
                     } else {
-                        self.finish_listing((tab_id, generation), loc, (Ok((entries, None)), None), focus, target, opts);
+                        let tx = self.bg_tx.clone();
+                        let ctx = ctx.clone();
+                        let cancel = tab.listing_cancel.clone();
+                        std::thread::spawn(move || {
+                            current_order.sort(&mut entries);
+                            if !cancel.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
+                                let _ = tx.send(BgMsg::LocalListed { tab_id, generation, loc, focus, target, opts, entries, order: current_order });
+                                ctx.request_repaint();
+                            }
+                        });
                     }
                 }
-                BgMsg::Listed { tab_id, generation, loc, resolved, listing, focus, target, opts } => self.finish_listing((tab_id, generation), loc, (listing, resolved), focus, target, opts),
+                BgMsg::Listed { tab_id, generation, loc, resolved, listing, focus, target, opts } => self.finish_listing((tab_id, generation), loc, (listing, resolved), focus, target, opts, false),
                 BgMsg::NetworkSeed { tab_id, generation, entries, focus } => {
                     let opts = self.list_opts();
                     if let Some(tab) = self.panels.iter_mut().flat_map(|panel| &mut panel.tabs).find(|tab| tab.id == tab_id)
@@ -2533,7 +2547,7 @@ impl App {
                         && tab.listing_generation == generation && tab.branch && tab.listing_cancel.take().is_some()
                     {
                         tab.branch_incomplete = incomplete;
-                        self.finish_listing((tab_id, generation), loc, (Ok((entries, None)), None), None, ListingTarget::Refresh, opts);
+                        self.finish_listing((tab_id, generation), loc, (Ok((entries, None)), None), None, ListingTarget::Refresh, opts, false);
                     }
                 }
                 BgMsg::Connected { attempt, req, result } => self.finish_connect(attempt, *req, result),
@@ -9499,6 +9513,7 @@ pub fn setup_font_style(ctx: &egui::Context, size: f32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    mod large_directory_performance;
 
     #[test]
     fn local_batches_survive_navigation_history_and_filtered_refresh() {
@@ -9524,14 +9539,14 @@ mod tests {
         let tab = app.atab();
         assert_eq!(tab.loading.as_ref(), Some(&location));
         let cancel = tab.listing_cancel.clone().unwrap();
-        let (tab_id, generation, sort) = (tab.id, tab.listing_generation, tab.sort);
+        let (tab_id, generation, order) = (tab.id, tab.listing_generation, tab.sort_order(false));
         app.go(side, root.clone(), None);
         assert!(cancel.load(Ordering::Relaxed));
         app.go(side, location.clone(), Some("файл10.txt"));
         // Even a result queued just before cancellation must lose to the new request.
         app.bg_tx.send(BgMsg::LocalListed {
             tab_id, generation, loc: location.clone(), focus: None, target: ListingTarget::Navigate(None),
-            opts: app.list_opts(), entries: Vec::new(), sort,
+            opts: app.list_opts(), entries: Vec::new(), order,
         }).unwrap();
         wait(&mut app);
         assert_eq!(app.atab().entries.len(), LOCAL_BATCH + 2);
