@@ -899,7 +899,11 @@ fn execute_moves(plan: Vec<(&Path, PathBuf)>) -> RenameResult {
             };
             steps.push(RenameStep { from, temp, to });
         }
-        apply_steps(&steps, move_new)
+        let comments = match crate::comments::RenameComments::prepare(steps.iter().map(|step| (step.from, step.to.as_path()))) {
+            Ok(comments) => comments,
+            Err(error) => return RenameResult::Error(format!("Could not prepare comments: {error}")),
+        };
+        apply_steps(&steps, move_new, || comments.commit())
 }
 
 struct RenameStep<'a> {
@@ -917,14 +921,19 @@ fn move_new(from: &Path, to: &Path) -> std::io::Result<()> {
     crate::safe_output::move_new(from, to)
 }
 
-fn apply_steps(steps: &[RenameStep<'_>], mut rename: impl FnMut(&Path, &Path) -> std::io::Result<()>) -> RenameResult {
+fn apply_steps(steps: &[RenameStep<'_>], mut rename: impl FnMut(&Path, &Path) -> std::io::Result<()>,
+    commit: impl FnOnce() -> std::io::Result<()>,
+) -> RenameResult {
     // Undo successful moves in reverse order, including completed swaps.
     let mut undo = Vec::with_capacity(steps.len() * 2);
-    for (from, to) in steps.iter().map(|s| (s.from, s.temp.as_path()))
+    let result = steps.iter().map(|s| (s.from, s.temp.as_path()))
         .chain(steps.iter().map(|s| (s.temp.as_path(), s.to.as_path())))
-    {
-        if let Err(error) = rename(from, to) {
-            let mut message = format!("Could not rename {} to {}: {error}", from.display(), to.display());
+        .try_for_each(|(from, to)| {
+            rename(from, to).map_err(|error| format!("Could not rename {} to {}: {error}", from.display(), to.display()))?;
+            undo.push((to, from));
+            Ok(())
+        }).and_then(|()| commit().map_err(|error| format!("Could not update comments: {error}")));
+    if let Err(mut message) = result {
             let mut blocked = HashSet::new();
             for (current, original) in undo.into_iter().rev() {
                 if blocked.contains(current) {
@@ -940,8 +949,6 @@ fn apply_steps(steps: &[RenameStep<'_>], mut rename: impl FnMut(&Path, &Path) ->
                 message.push_str("\nNo names were changed.");
             }
             return RenameResult::Error(message);
-        }
-        undo.push((to, from));
     }
     RenameResult::Done { message: format!("Renamed {} file(s)", steps.len()), changed: steps.len() }
 }
@@ -1141,7 +1148,7 @@ mod tests {
                 calls += 1;
                 if calls == failure { return Err(std::io::ErrorKind::PermissionDenied.into()); }
                 move_new(from, to)
-            });
+            }, || Ok(()));
             assert!(matches!(result, RenameResult::Error(_)));
             assert_eq!(std::fs::read(&a).unwrap(), b"A");
             assert_eq!(std::fs::read(&b).unwrap(), b"B");
@@ -1161,7 +1168,7 @@ mod tests {
                 std::fs::write(&target, b"new").unwrap();
             }
             move_new(from, to)
-        });
+        }, || Ok(()));
         assert!(matches!(result, RenameResult::Error(msg) if msg.contains(&*tmp.to_string_lossy())));
         assert_eq!(std::fs::read(&a).unwrap(), b"external");
         assert_eq!(std::fs::read(&target).unwrap(), b"new");
@@ -1183,5 +1190,40 @@ mod tests {
         assert_eq!(std::fs::read(conflict).unwrap(), b"keep");
         assert_eq!(std::fs::read(&a).unwrap(), b"B");
         assert_eq!(std::fs::read(&b).unwrap(), b"A");
+    }
+
+    #[test]
+    fn batch_rename_swaps_unicode_comments_and_undo_restores_the_original_association() {
+        let dir = tempfile::tempdir().unwrap();
+        let (a, b) = (dir.path().join("a.txt"), dir.path().join("данные.txt"));
+        let sidecar = dir.path().join("descript.ion");
+        std::fs::write(&a, b"A").unwrap();
+        std::fs::write(&b, b"B").unwrap();
+        std::fs::write(&sidecar, "\u{feff}a.txt первый\r\nданные.txt второй\r\nkeep.txt untouched\r\n").unwrap();
+        let tool = RenameTool::new(vec![(a.clone(), entry("a.txt")), (b.clone(), entry("данные.txt"))]);
+        let mut undo = None;
+        assert!(matches!(tool.execute(&[Ok("данные.txt".into()), Ok("a.txt".into())], &mut undo), RenameResult::Done { changed: 2, .. }));
+        let comments = crate::comments::list(dir.path()).unwrap();
+        assert_eq!((&comments["a.txt"][..], &comments["данные.txt"][..], &comments["keep.txt"][..]), ("второй", "первый", "untouched"));
+        assert_eq!(std::fs::read(&a).unwrap(), b"B");
+        assert_eq!(std::fs::read(&b).unwrap(), b"A");
+        assert!(matches!(undo.unwrap().restore(), RenameResult::Done { changed: 2, .. }));
+        let comments = crate::comments::list(dir.path()).unwrap();
+        assert_eq!((&comments["a.txt"][..], &comments["данные.txt"][..]), ("первый", "второй"));
+    }
+
+    #[test]
+    fn batch_rename_rolls_back_names_if_comment_destination_conflicts() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("a.txt");
+        let sidecar = dir.path().join("files.bbs");
+        let original = b"a.txt first\r\nb.txt existing comment\r\n";
+        std::fs::write(&source, b"A").unwrap();
+        std::fs::write(&sidecar, original).unwrap();
+        let tool = RenameTool::new(vec![(source.clone(), entry("a.txt"))]);
+        assert!(matches!(tool.execute(&[Ok("b.txt".into())], &mut None), RenameResult::Error(message) if message.contains("Comment destination")));
+        assert_eq!(std::fs::read(&source).unwrap(), b"A");
+        assert!(!dir.path().join("b.txt").exists());
+        assert_eq!(std::fs::read(&sidecar).unwrap(), original);
     }
 }

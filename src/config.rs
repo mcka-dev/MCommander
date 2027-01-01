@@ -783,8 +783,12 @@ impl Config {
             viewer: s("Viewer", &d.viewer),
             view_external_by_default: b("ViewExternalByDefault", d.view_external_by_default),
             view_selected: b("ViewSelected", false),
-            language: ini.get("Configuration", "LanguageFile").filter(|p| !p.is_empty())
-                .and_then(|p| crate::language::Language::read(Path::new(p)).ok()).unwrap_or_default(),
+            language: if b("BuiltinRussian", false) {
+                crate::language::Language::russian()
+            } else {
+                ini.get("Configuration", "LanguageFile").filter(|p| !p.is_empty())
+                    .and_then(|p| crate::language::Language::read(Path::new(p)).ok()).unwrap_or_default()
+            },
             main_menu_file: s("Mainmenu", ""),
             associations: crate::associations::read(ini, &search_presets, &plugins),
             association_extra_actions: ini.get("Configuration", "AssociationExtraActions") == Some("1"),
@@ -1036,6 +1040,7 @@ impl Config {
             crate::remote::sites::to_ini(&mut ini, &self.sites);
         }
         ini.set("Configuration", "LanguageFile", self.language.file.as_deref().map(Path::to_string_lossy).unwrap_or_default());
+        ini.set("Configuration", "BuiltinRussian", u8::from(self.language.builtin_russian));
         ini.set("Configuration", "Mainmenu", &self.main_menu_file);
         ini.set("Configuration", "UseEverythingInstance", &self.everything_instance);
         let history = &self.history_settings;

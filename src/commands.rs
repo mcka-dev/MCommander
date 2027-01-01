@@ -222,6 +222,8 @@ pub enum Cmd {
     DecodeMime,
     PrintDirectory { recursive: bool },
     PrintFileContents,
+    PrintCursorFile,
+    PrintMenu,
     SystemInformation,
     CheckForUpdates,
     CombineFiles,
@@ -680,6 +682,7 @@ pub fn tc_commands() -> &'static [TcCommand] {
             c("cm_PrintDir", 2027, PrintDirectory { recursive: false }, "Print the selected file list"),
             c("cm_PrintDirSub", 2028, PrintDirectory { recursive: true }, "Print the selected file list with subfolders"),
             c("cm_PrintFile", 504, PrintFileContents, "Print file contents"),
+            c("cm_PrintCursorFile", 0, PrintCursorFile, "Print the file under the cursor"),
             c("cm_Encode", 562, EncodeMime, "Encode a MIME Base64 file"),
             c("cm_Decode", 563, DecodeMime, "Decode a MIME Base64 file"),
             c("cm_CheckForUpdates", 650, CheckForUpdates, "Check for MCommander updates"),
@@ -1036,6 +1039,7 @@ pub fn map_key(key: Key, m: Modifiers, kc: KeyCtx) -> Option<Cmd> {
         Key::Delete if none => Delete,
         Key::Delete if shift => DeleteNow,
         Key::F1 if none => HelpIndex,
+        Key::F1 if shift => CustomViewMenu(PanelRef::Source),
         Key::F2 if none => RenameSelected,
         Key::F3 if none => View,
         Key::F3 if shift => ViewAlternate,
@@ -1048,6 +1052,7 @@ pub fn map_key(key: Key, m: Modifiers, kc: KeyCtx) -> Option<Cmd> {
         Key::F7 if shift => MkDirOther,
         Key::F8 if none => Delete,
         Key::F8 if ctrl => PanelTree(PanelRef::Source),
+        Key::F9 if ctrl => PrintCursorFile,
         Key::F2 if shift => CompareDirs,
         Key::F4 if shift => EditNew,
         Key::F5 if shift => CopySame,
@@ -1123,6 +1128,15 @@ const fn item(label: &'static str, shortcut: &'static str, cmd: Cmd) -> MenuItem
 
 const SEP: MenuItem = MenuItem { label: "", shortcut: "", cmd: None };
 
+pub(crate) fn print_menu() -> [MenuItem; 3] {
+    use Cmd::*;
+    [
+        item("Print File List...", "", PrintDirectory { recursive: false }),
+        item("Print File List With Subfolders...", "", PrintDirectory { recursive: true }),
+        item("Print File Contents...", "", PrintFileContents),
+    ]
+}
+
 pub fn main_menu() -> Vec<(&'static str, Vec<MenuItem>)> {
     use Cmd::*;
     vec![
@@ -1150,9 +1164,7 @@ pub fn main_menu() -> Vec<(&'static str, Vec<MenuItem>)> {
                 item("Create Checksum File(s)...", "", Checksum),
                 item("Verify Checksums (from checksum files)", "", VerifyChecksums),
                 SEP,
-                item("Print File List...", "", PrintDirectory { recursive: false }),
-                item("Print File List With Subfolders...", "", PrintDirectory { recursive: true }),
-                item("Print File Contents...", "", PrintFileContents),
+                item("Print", "", PrintMenu),
                 SEP,
                 item("Quit", "Alt+F4", Exit),
             ],
@@ -1202,7 +1214,6 @@ pub fn main_menu() -> Vec<(&'static str, Vec<MenuItem>)> {
                 item("System Information...", "", SystemInformation),
                 SEP,
                 item("Branch View (With Subdirs)", "Ctrl+B", BranchView),
-                item("Only Selected", "", ShowOnlySelected),
                 item("Open Desktop Folder", "", OpenDesktop),
                 SEP,
                 item("Source <-> Target", "Ctrl+U", Exchange),
@@ -1234,6 +1245,7 @@ pub fn main_menu() -> Vec<(&'static str, Vec<MenuItem>)> {
                 item("Brief", "Ctrl+F1", Brief),
                 item("Full", "Ctrl+F2", Full),
                 item("Comments", "Ctrl+Shift+F2", Comments(PanelRef::Source)),
+                item("Custom Columns", "Shift+F1", CustomViewMenu(PanelRef::Source)),
                 item("Tree", "Ctrl+F8", PanelTree(PanelRef::Source)),
                 item("Thumbnails", "Ctrl+Shift+F1", Thumbnails),
                 item("Quick View Panel", "Ctrl+Q", QuickView),
@@ -1247,6 +1259,8 @@ pub fn main_menu() -> Vec<(&'static str, Vec<MenuItem>)> {
                 item("All Files", "Ctrl+F10", ShowAll),
                 item("Programs", "Ctrl+F11", ShowPrograms),
                 item("Custom...", "Ctrl+F12", ShowCustom),
+                item("Last Custom Filter", "", LastCustomFilter(PanelRef::Source)),
+                item("Only Selected", "", ShowOnlySelected),
                 item("Quick Filter", "Ctrl+S", QuickFilter),
                 item("Last Quick Filter", "Ctrl+Shift+S", QuickFilterLast),
                 item("Hidden/System Files", "Ctrl+H", ToggleHidden),
@@ -1302,6 +1316,7 @@ pub(crate) fn non_menu_shortcut(cmd: &Cmd) -> Option<&'static str> {
         Rename => "Shift+F6",
         CopySame => "Shift+F5",
         EditNew => "Shift+F4",
+        PrintCursorFile => "Ctrl+F9",
         ContextMenu { extended: false } => "Menu",
         ContextMenu { extended: true } => "Shift+Menu / Shift+F10",
         NewTab => "Ctrl+T",
@@ -1377,6 +1392,8 @@ pub const KEYBOARD_HELP: &[(&str, &str)] = &[
     ("Ctrl+Left / Ctrl+Right", "Open directory in left / right panel"),
     ("Ctrl+F1 / Ctrl+F2", "Brief / full view"),
     ("Ctrl+Shift+F1", "Thumbnails view"),
+    ("Shift+F1", "Custom columns menu"),
+    ("Ctrl+F9", "Print the file under the cursor"),
     ("Ctrl+F8", "Directory tree"),
     ("Ctrl+F3..F7", "Sort by name / extension / time / size / unsorted"),
     ("Ctrl+F10 / F11 / F12", "All files / programs / custom filter"),

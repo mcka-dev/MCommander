@@ -298,6 +298,12 @@ impl RemoteFs for FtpFs {
         self.list_lines(dir)
     }
 
+    fn list_for_sync(&mut self, dir: &str) -> io::Result<(Vec<RemoteEntry>, std::time::Duration)> {
+        let entries = self.list_lines(dir)?;
+        let seconds = if self.mlsd && !self.show_hidden { 2 } else { 60 };
+        Ok((entries, std::time::Duration::from_secs(seconds)))
+    }
+
     fn ftp_show_hidden(&mut self, enabled: bool) {
         self.show_hidden = enabled;
     }

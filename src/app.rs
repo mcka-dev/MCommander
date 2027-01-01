@@ -141,6 +141,7 @@ pub struct PopupMenu {
     pub menu: Option<usize>,
     pub(crate) menu_route: Vec<usize>,
     pub(crate) start_route: Option<Vec<usize>>,
+    pub(crate) back_to_menu: Option<usize>,
 }
 
 pub struct Toast {
@@ -188,6 +189,7 @@ pub enum BgMsg {
     ShortcutDropped(std::io::Result<PathBuf>),
     FtpReply { connection: u64, reply: std::io::Result<(u32, String)> },
     FtpListPrepared(Result<Vec<crate::remote::download_list::PreparedJob>, String>),
+    FtpListConnect(Box<crate::remote_ui::ConnectRequest>),
     PathCompletion { field: Option<Side>, tab: u64, base: PathBuf, draft: String, automatic: bool, choices: Vec<(String, String)> },
     DirSize { scan: Arc<DirSizeScan>, index: usize, name: String, size: Option<u64> },
     DirSizesDone { scan: Arc<DirSizeScan>, error: Option<String> },
@@ -250,6 +252,7 @@ pub enum Step {
 }
 
 pub enum JobAfter {
+    Sync(Box<crate::sync::SyncTool>),
     Download(crate::remote_ui::After),
     Focus(Side, PathBuf),
     OpenCreatedFolder { side: Side, tab: u64, directory: Location, path: PathBuf },
@@ -326,6 +329,7 @@ pub struct App {
     pub(crate) wfx_jobs: Vec<(u64, Arc<AtomicBool>, Option<crate::ops::OverwriteMode>)>,
     ftp_commands: HashMap<u64, Arc<crate::remote::Cancellation>>,
     ftp_list_review: VecDeque<Vec<crate::remote::download_list::PreparedJob>>,
+    ftp_list_connections: VecDeque<crate::remote_ui::ConnectRequest>,
     share_session: Option<win::shares::ShareSession>,
     pub(crate) wfx_requests: std::collections::VecDeque<crate::plugins::filesystem::Request>,
     bg_rx: Receiver<BgMsg>,
@@ -576,6 +580,7 @@ impl App {
             wfx_jobs: Vec::new(),
             ftp_commands: HashMap::new(),
             ftp_list_review: VecDeque::new(),
+            ftp_list_connections: VecDeque::new(),
             share_session: None,
             wfx_requests: Default::default(),
             bg_rx,
@@ -2030,6 +2035,14 @@ impl App {
             let after = self.job_after.remove(&job.id);
             if let (Some(after), true) = (after, p.errors.is_empty() && !p.cancelled) {
                 match after {
+                    JobAfter::Sync(mut tool) => {
+                        if self.dialog.is_none() {
+                            tool.start(&self.ctx_clone());
+                            self.dialog = Some(Dialog::Sync(tool));
+                        }
+                        self.refresh_all();
+                        self.reload_trees();
+                    }
                     JobAfter::Download(action) => self.run_after(action),
                     JobAfter::TreeCreated(parent, path) => self.tree_created(&parent, &path),
                     JobAfter::TreeRenamed(from, to) => self.tree_renamed(&from, &to),
@@ -2284,6 +2297,7 @@ impl App {
                     }
                     Err(error) => self.error(error),
                 },
+                BgMsg::FtpListConnect(request) => self.ftp_list_connections.push_back(*request),
                 BgMsg::ShortcutDropped(result) => match result {
                     Ok(path) => {
                         self.refresh_all();
@@ -2510,6 +2524,9 @@ impl App {
         }
         self.poll_jobs();
         self.content_cache.poll();
+        if self.dialog.is_none() && let Some(request) = self.ftp_list_connections.pop_front() {
+            self.start_connect(request);
+        }
         if self.dialog.is_none() && let Some(requests) = self.ftp_list_review.pop_front() {
             let mut text = requests.iter().take(12).map(|(request, _)| crate::transfer_queue::description(request))
                 .collect::<Vec<_>>().join("\n");
@@ -3387,18 +3404,37 @@ impl App {
         }
     }
 
-    fn queue_ftp_download_list(&self, list: PathBuf, base: PathBuf) {
+    pub(crate) fn queue_ftp_download_list(&self, list: PathBuf, base: PathBuf) {
         let connections = self.panels.iter().flat_map(|panel| &panel.tabs)
             .filter_map(|tab| tab.loc.remote().map(|(conn, _)| conn.clone())).collect::<Vec<_>>();
+        self.prepare_ftp_download_list(move || crate::remote::download_list::ListWork::new(&list, base, connections));
+    }
+
+    pub(crate) fn resume_ftp_download_list(&self, work: crate::remote::download_list::ListWork) {
+        self.prepare_ftp_download_list(move || Ok(work));
+    }
+
+    fn prepare_ftp_download_list(&self, load: impl FnOnce() -> Result<crate::remote::download_list::ListWork, String> + Send + 'static) {
+        use crate::remote::download_list::PrepareError;
+        use crate::remote_ui::ConnectRequest;
         let tx = self.bg_tx.clone();
         let ctx = self.ctx_clone();
         let sites = self.cfg.sites.clone();
         let defaults = self.cfg.ftp_defaults.clone();
-        let trust = crate::remote::Trust { store: self.trust_store(), accepted: Vec::new() };
+        let side = self.active;
         std::thread::spawn(move || {
-            let result = crate::remote::download_list::prepare(&list, &base, &connections,
-                Some(crate::remote::download_list::SiteOptions { sites: &sites, defaults: &defaults, trust }));
-            let _ = tx.send(BgMsg::FtpListPrepared(result));
+            let message = match load() {
+                Err(error) => BgMsg::FtpListPrepared(Err(error)),
+                Ok(work) => match work.prepare(&sites, &defaults) {
+                    Ok(jobs) => BgMsg::FtpListPrepared(Ok(jobs)),
+                    Err(PrepareError::Message(error)) => BgMsg::FtpListPrepared(Err(error)),
+                    Err(PrepareError::Connect { params, name, site }) => BgMsg::FtpListConnect(Box::new(ConnectRequest {
+                        side, name, params: *params, site, store_password: false, accepted: Vec::new(),
+                        adhoc: false, filter: None, startup: None, download_list: Some(Box::new(work)),
+                    })),
+                },
+            };
+            let _ = tx.send(message);
             ctx.request_repaint();
         });
     }
@@ -4619,7 +4655,7 @@ impl App {
                 let target = panel.side(side);
                 let tab = self.tab_mut(target);
                 let filter = match cmd {
-                    LastCustomFilter(_) => tab.last_custom_filter.clone(),
+                    LastCustomFilter(_) => Some(tab.last_custom_filter.clone().unwrap_or(FileFilter::All)),
                     StoreFilter { restore: true, .. } => tab.stored_filter.clone(),
                     _ => {
                         tab.stored_filter = Some(tab.filter.clone());
@@ -4934,23 +4970,21 @@ impl App {
             CompareDirectoryOptions { recursive: false, mode } => self.compare_dirs(false, mode),
             CompareDirectoryOptions { recursive: true, mode } => self.compare_directory_trees(mode),
             MarkNewerHideSame => self.compare_dirs(true, 0),
-            SyncDirs => match (self.tab(Side::Left).loc.fs_path(), self.tab(Side::Right).loc.fs_path()) {
-                (Some(l), Some(r)) => {
-                    let mut sync = crate::sync::SyncTool::new(l, r);
+            SyncDirs => match crate::sync::SyncTool::from_panels(&self.tab(Side::Left).loc, &self.tab(Side::Right).loc) {
+                Some(mut sync) => {
                     sync.ignored = self.ignored.clone();
                     sync.plugins = self.cfg.plugins.clone();
                     sync.presets = self.cfg.search_presets.clone();
                     self.dialog = Some(Dialog::Sync(Box::new(sync)));
                 }
-                _ => self.error("Synchronize needs a normal directory in both panels."),
+                None => self.error("Choose two Windows folders, or a Windows folder and a ZIP or FTP folder."),
             },
             SyncOpen(args) => {
                 let (immediate, name) = args.strip_prefix('=').map_or((false, args.as_str()), |tail| (true, tail.trim()));
-                let (Some(left), Some(right)) = (self.tab(Side::Left).loc.fs_path(), self.tab(Side::Right).loc.fs_path()) else {
-                    self.error("Synchronize needs a normal directory in both panels.");
+                let Some(mut sync) = crate::sync::SyncTool::from_panels(&self.tab(Side::Left).loc, &self.tab(Side::Right).loc) else {
+                    self.error("Choose two Windows folders, or a Windows folder and a ZIP or FTP folder.");
                     return;
                 };
-                let mut sync = crate::sync::SyncTool::new(left, right);
                 sync.ignored = self.ignored.clone();
                     sync.plugins = self.cfg.plugins.clone();
                 sync.presets = self.cfg.search_presets.clone();
@@ -5076,8 +5110,27 @@ impl App {
                     self.dialog = Some(Dialog::Print(Box::new(crate::printing::State::text(document))));
                 }
             }
-            PrintFileContents => {
-                let paths: Vec<_> = self.sources(side).into_iter().filter_map(|source| match source {
+            PrintMenu => {
+                let mut items = vec![PopupItem::new(self.cfg.language.text("menu.back", "Back"), "←", Cmd::MenuOpen(0))];
+                items.push(PopupItem::separator());
+                for item in crate::commands::print_menu() {
+                    let cmd = item.cmd.unwrap();
+                    let shortcut = if cmd == PrintFileContents {
+                        crate::shortcuts::effective(self, &PrintCursorFile, "Ctrl+F9")
+                    } else { String::new() };
+                    items.push(PopupItem::new(self.cfg.language.command(&cmd, item.label), shortcut, cmd));
+                }
+                let pos = self.menu_rects.first().map(|rect| rect.left_bottom()).unwrap_or(egui::pos2(4.0, 22.0));
+                self.open_popup_with_placement(items, PopupPlacement::Point(pos), 2);
+                self.popup.as_mut().unwrap().back_to_menu = Some(0);
+            }
+            PrintFileContents | PrintCursorFile => {
+                let sources = if cmd == PrintCursorFile {
+                    self.source_at(side, self.tab(side).cursor).into_iter().collect()
+                } else {
+                    self.sources(side)
+                };
+                let paths: Vec<_> = sources.into_iter().filter_map(|source| match source {
                     Source::Fs(path) if path.is_file() => Some(path),
                     _ => None,
                 }).collect();
@@ -5744,7 +5797,7 @@ impl App {
             CustomViewMenu(panel) => {
                 let target = panel.side(side);
                 let anchor = self.list_rects[target.index()].left_top();
-                self.open_view_mode_menu(target, anchor);
+                self.open_view_menu(target, anchor, true);
             }
             SetAllTabsLock { locked, resets } => {
                 for panel in [Side::Left, Side::Right] {
@@ -7654,18 +7707,24 @@ impl App {
     }
 
     pub(crate) fn open_view_mode_menu(&mut self, side: Side, pos: Pos2) {
+        self.open_view_menu(side, pos, false);
+    }
+
+    fn open_view_menu(&mut self, side: Side, pos: Pos2, custom_only: bool) {
         self.active = side;
         let mut selected = 0;
-        let mut items: Vec<_> = [("Brief", Cmd::Brief), ("Full", Cmd::Full), ("Thumbnail View", Cmd::Thumbnails),
+        let standard = [("Brief", Cmd::Brief), ("Full", Cmd::Full), ("Thumbnail View", Cmd::Thumbnails),
             ("Comments", Cmd::Comments(crate::commands::PanelRef::Source))]
-            .into_iter()
+            ;
+        let mut items: Vec<_> = standard.into_iter()
+            .filter(|_| !custom_only)
             .enumerate()
             .map(|(i, (name, cmd))| {
                 let checked = crate::ui::checked(self, &cmd) == Some(true);
                 if checked {
                     selected = i;
                 }
-                PopupItem { checked, ..PopupItem::new(name, crate::commands::shortcut_of(&cmd).unwrap_or_default(), cmd) }
+                    PopupItem { checked, ..PopupItem::new(self.cfg.language.command(&cmd, name), crate::commands::shortcut_of(&cmd).unwrap_or_default(), cmd) }
             })
             .collect();
         for (index, set) in self.cfg.column_sets.iter().enumerate().filter(|(_, set)| !set.name.trim().is_empty()) {
@@ -7674,9 +7733,9 @@ impl App {
             if checked { selected = items.len(); }
             items.push(PopupItem { checked, ..PopupItem::new(&set.name, "", Cmd::ColumnSet(index)) });
         }
-        self.add_named_view_items(side, &mut items);
-        items.push(PopupItem::separator());
-        items.push(PopupItem::new("Configure custom columns…", "", Cmd::ConfigureColumns));
+        if !custom_only { self.add_named_view_items(side, &mut items); }
+        if !items.is_empty() { items.push(PopupItem::separator()); }
+        items.push(PopupItem::new(self.cfg.language.command(&Cmd::ConfigureColumns, "Configure custom columns…"), "", Cmd::ConfigureColumns));
         if let Some(index) = items.iter().rposition(|item| item.checked) { selected = index; }
         self.open_popup_with_placement(items, PopupPlacement::Point(pos), selected);
     }
@@ -7698,7 +7757,7 @@ impl App {
             return;
         }
         self.quick = None;
-        self.popup = Some(PopupMenu { placement, items, sel, reveal_selection: true, opened: Instant::now(), menu: None, menu_route: Vec::new(), start_route: None });
+        self.popup = Some(PopupMenu { placement, items, sel, reveal_selection: true, opened: Instant::now(), menu: None, menu_route: Vec::new(), start_route: None, back_to_menu: None });
     }
 
     /// Shows a main menu as a keyboard-navigable popup under its title.
@@ -7803,17 +7862,18 @@ impl App {
                 None => PopupItem::separator(),
                 Some(cmd) => PopupItem {
                     checked: crate::ui::checked(self, &cmd) == Some(true),
-                    ..PopupItem::new(self.cfg.language.command(&cmd, it.label), crate::shortcuts::effective(self, &cmd, it.shortcut), cmd)
+                    ..{
+                        let label = self.cfg.language.command(&cmd, it.label);
+                        let shortcut = match cmd {
+                            Cmd::LastCustomFilter(_) => self.atab().last_custom_filter.as_ref().map_or("*.*", FileFilter::mask).into(),
+                            Cmd::PrintMenu => "›".into(),
+                            _ => crate::shortcuts::effective(self, &cmd, it.shortcut),
+                        };
+                        PopupItem::new(label, shortcut, cmd)
+                    }
                 },
             })
             .collect();
-        if index == 4 && !self.cfg.column_sets.is_empty() {
-            items.push(PopupItem::separator());
-            items.extend(self.cfg.column_sets.iter().enumerate().filter(|(_, set)| !set.name.trim().is_empty()).map(|(index, set)| {
-                let checked = self.atab().view == ViewMode::Custom(index);
-                PopupItem { checked, ..PopupItem::new(&set.name, "", Cmd::ColumnSet(index)) }
-            }));
-        }
         if index == 4 { self.add_named_view_items(self.active, &mut items); }
         let pos = self.menu_rects.get(index).map(|r| r.left_bottom()).unwrap_or(egui::pos2(4.0, 22.0));
         self.open_popup_at(items, pos);

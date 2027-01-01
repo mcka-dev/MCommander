@@ -1222,7 +1222,7 @@ impl Worker {
             return Err("Verification requires files and folders accessible through the file system.".into());
         }
         if matches!(dest, Dest::Remote { .. }) || req.sources.iter().any(|s| matches!(s, Source::Remote { .. })) {
-            return self.run_remote_transfer(req, dest, is_move);
+            return self.run_remote_transfer(req, dest, is_move, false);
         }
         let fs_sources: Vec<PathBuf> =
             req.sources.iter().filter_map(|s| if let Source::Fs(p) = s { Some(p.clone()) } else { None }).collect();
@@ -2447,6 +2447,9 @@ impl Worker {
     }
 
     fn run_pairs(&mut self, plan: &crate::sync::SyncPlan) -> R<()> {
+        if !plan.virtual_copies.is_empty() {
+            return self.run_virtual_pairs(plan);
+        }
         for copy in &plan.copies {
             if self.cancelled() { return Err(CANCELLED.into()); }
             copy.validate()?;
@@ -2486,6 +2489,59 @@ impl Worker {
             if self.item_done(result)? {
                 self.update(|p| p.files_done += 1);
             }
+        }
+        Ok(())
+    }
+
+    fn run_virtual_pairs(&mut self, plan: &crate::sync::SyncPlan) -> R<()> {
+        let mut stamp = plan.virtual_copies[0].archive_stamp();
+        let count = plan.virtual_copies.len() as u64;
+        let bytes = plan.virtual_copies.iter().map(crate::sync::VirtualCopy::size).fold(0u64, u64::saturating_add);
+        let mut archive_entries = Vec::new();
+        let mut archive_target = None;
+        for copy in &plan.virtual_copies {
+            if self.cancelled() { return Err(CANCELLED.into()); }
+            let request = copy.request(stamp)?;
+            if let Some(Dest::Archive { archive, inner }) = request.dest {
+                let [Source::Fs(source)] = request.sources.as_slice() else { unreachable!() };
+                let name = if inner.is_empty() { request.mask } else { format!("{inner}/{}", request.mask) };
+                archive_entries.push(AddItem { source: source.clone(), name });
+                archive_target = Some(archive);
+            }
+        }
+        if !plan.ask_overwrites {
+            self.overwrite_mode = OverwriteMode::Replace;
+        }
+        self.update(|p| {
+            p.counting = false;
+            p.files_total = count;
+            p.bytes_total = bytes;
+        });
+        if let Some(archive) = archive_target {
+            let settings = self.destination_pack_settings(&archive);
+            if !settings.external { self.require_writable(&archive)?; }
+            self.write_zip_entries(&archive, archive_entries, &settings, stamp, &mut HashSet::new())?;
+            stamp = Some(crate::archive_edit::Stamp::read(&archive).map_err(|error| error.to_string())?);
+        }
+        for copy in plan.virtual_copies.iter().filter(|copy| copy.archive_target().is_none()) {
+            if self.cancelled() { return Err(CANCELLED.into()); }
+            let req = copy.request(stamp)?;
+            let dest = req.dest.clone().unwrap();
+            if let Dest::Dir(dir) = &dest {
+                self.create_dir(dir)?;
+            }
+            let remote = matches!(dest, Dest::Remote { .. }) || matches!(req.sources[0], Source::Remote { .. });
+            if remote {
+                self.run_remote_transfer(&req, dest, false, true)?;
+            } else {
+                self.run_transfer(&req, false)?;
+            }
+            let failed = self.sh.progress.lock().unwrap().errors.len() != 0;
+            self.update(|p| {
+                p.files_total = count;
+                p.bytes_total = bytes;
+            });
+            if failed || self.cancelled() { break; }
         }
         Ok(())
     }

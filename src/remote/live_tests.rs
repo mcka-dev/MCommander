@@ -102,6 +102,43 @@ fn ftp_end_to_end() {
 }
 
 #[test]
+#[ignore = "requires access to the public read-only Rebex test server"]
+fn external_rebex_ftp_and_ftps() {
+    let state = tempfile::tempdir().unwrap();
+    let trust = trust_in(state.path());
+    for protocol in [Protocol::Ftp, Protocol::Ftps, Protocol::FtpsImplicit] {
+        let mut params = ConnParams::new(protocol, "test.rebex.net");
+        params.user = "demo".into();
+        params.password = Some(Secret("password".into()));
+
+        let mut session = connect(&params, &trust)
+            .unwrap_or_else(|error| panic!("{protocol:?}: {error}"));
+        let home = session.home().unwrap();
+        let files = session.list(&home).unwrap();
+        let readme = files.iter().find(|entry| entry.name == "readme.txt").unwrap();
+        assert!(!readme.is_dir);
+        assert!(readme.size > 0);
+        let destination = tempfile::tempdir().unwrap();
+        let connection = Connection::new(params, "Rebex read-only test".into(), trust.clone(), session);
+        let url = download_list::item_url(&connection, &join(&home, &readme.name)).unwrap();
+        let work = download_list::ListWork { text: url.into(), base: destination.path().into(), connections: vec![connection] };
+        let (request, _) = work.prepare(&[], &FtpDefaults::default()).ok().unwrap().pop().unwrap();
+        let job = crate::ops::Job::start(1, request, egui::Context::default(), None);
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            let progress = job.progress();
+            if progress.finished {
+                assert!(progress.errors.is_empty(), "{:?}", progress.errors);
+                break;
+            }
+            assert!(std::time::Instant::now() < deadline, "{protocol:?}: {}", progress.current);
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(std::fs::metadata(destination.path().join(&readme.name)).unwrap().len(), readme.size);
+    }
+}
+
+#[test]
 fn ftp_list_timezone_is_applied_only_to_list() {
     let root = fixture();
     let port = servers::ftp(root.path(), None);

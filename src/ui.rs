@@ -2925,6 +2925,11 @@ pub fn draw_popup(app: &mut App, ctx: &egui::Context) {
             i.consume_key(egui::Modifiers::NONE, Key::ArrowRight),
         )
     });
+    if let Some(menu) = popup.back_to_menu && (left || esc) {
+        app.popup = None;
+        app.pending.push(Cmd::MenuOpen(menu));
+        return;
+    }
     if let Some(route) = &popup.start_route {
         let next = if (left || esc) && !route.is_empty() {
             Some(route[..route.len() - 1].to_vec())
@@ -2944,7 +2949,7 @@ pub fn draw_popup(app: &mut App, ctx: &egui::Context) {
             let mut up = popup.menu_route.clone();
             up.pop();
             Cmd::CustomMenuBranch(m, up)
-        } else if right && let Some(command @ Cmd::CustomMenuBranch(..)) = popup.items.get(popup.sel).and_then(|row| row.cmd.clone()) {
+        } else if right && let Some(command @ (Cmd::CustomMenuBranch(..) | Cmd::PrintMenu | Cmd::CustomViewMenu(_))) = popup.items.get(popup.sel).and_then(|row| row.cmd.clone()) {
             command
         } else {
             let next = if right { (m + 1) % menu_count } else { (m + menu_count - 1) % menu_count };
@@ -6363,7 +6368,7 @@ pub(crate) mod tests {
         let frame = draw(&mut app, 210.0, vec![]);
         assert!(popup_label_visible(&frame, "Thumbnails"));
         assert!(!popup_label_visible(&frame, "Reread Source"));
-        let frame = draw(&mut app, 720.0, vec![]);
+        let frame = draw(&mut app, 900.0, vec![]);
         assert!(popup_label_visible(&frame, "Thumbnails"));
         assert!(popup_label_visible(&frame, "Reread Source"));
     }
@@ -7946,7 +7951,7 @@ pub(crate) mod tests {
             }
             app.start_connect(ConnectRequest {
                 side: Side::Left, name: name.into(), params, site: None, store_password: false,
-                accepted: Vec::new(), adhoc: false, filter: None, startup: None,
+                accepted: Vec::new(), adhoc: false, filter: None, startup: None, download_list: None,
             });
         };
         let wait_for = |app: &mut App, action, ready: &dyn Fn(&App) -> bool| {

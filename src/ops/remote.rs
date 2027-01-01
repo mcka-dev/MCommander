@@ -374,13 +374,13 @@ impl Worker {
         });
     }
 
-    pub(super) fn run_remote_transfer(&mut self, req: &OpRequest, dest: Dest, is_move: bool) -> R<()> {
+    pub(super) fn run_remote_transfer(&mut self, req: &OpRequest, dest: Dest, is_move: bool, force_binary: bool) -> R<()> {
         if req.sources.iter().any(|s| matches!(s, Source::Archive { .. })) {
             return Err("Copying between archives and servers is not supported; unpack first.".into());
         }
         let local: Vec<PathBuf> = req.sources.iter().filter_map(|s| if let Source::Fs(p) = s { Some(p.clone()) } else { None }).collect();
         let remote_src = remote_sources(&req.sources);
-        let use_mode = !self.verify && !matches!(req.kind, OpKind::CopyReplace);
+        let use_mode = !force_binary && !self.verify && !matches!(req.kind, OpKind::CopyReplace);
         match dest {
             Dest::Dir(dir) => self.download(&req.sources, &dir, &req.mask, is_move, None, use_mode),
             Dest::Archive { .. } => Err("Files on a server cannot be copied into an archive directly; download them first.".into()),

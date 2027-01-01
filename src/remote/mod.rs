@@ -445,6 +445,9 @@ pub trait RemoteFs: Send {
     /// The directory the server put us in after login.
     fn home(&mut self) -> io::Result<String>;
     fn list(&mut self, dir: &str) -> io::Result<Vec<RemoteEntry>>;
+    fn list_for_sync(&mut self, dir: &str) -> io::Result<(Vec<RemoteEntry>, std::time::Duration)> {
+        self.list(dir).map(|entries| (entries, std::time::Duration::from_secs(2)))
+    }
     fn ftp_show_hidden(&mut self, _enabled: bool) {}
     fn properties(&mut self, path: &str) -> io::Result<RemoteProperties>;
     fn permission_entries(&mut self, dir: &str) -> io::Result<Vec<RemoteEntry>> {

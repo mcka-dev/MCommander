@@ -399,6 +399,10 @@ fn check_secure_ftp_move_chain(case: &str) -> io::Result<()> {
 }
 
 fn answer_sftp_prompt(app: &mut App) {
+    answer_sftp_prompt_with(app, "fixture-password");
+}
+
+fn answer_sftp_prompt_with(app: &mut App, password: &str) {
     if matches!(app.dialog, Some(Dialog::WfxRequest { .. })) {
         let Some(Dialog::WfxRequest {
             request, resume, ..
@@ -407,11 +411,147 @@ fn answer_sftp_prompt(app: &mut App) {
             unreachable!()
         };
         let reply = match request.kind {
-            2 => "fixture-password",
+            2 => password,
             8..=10 => "",
             kind => panic!("Unexpected WFX request {kind}: {}", request.message),
         };
         let _ = request.reply.send(Some(reply.into()));
         app.dialog = resume.map(|dialog| *dialog);
     }
+}
+
+#[test]
+#[ignore = "requires installed Secure FTP WFX and the public read-only Rebex test server"]
+fn external_rebex_secure_ftp_wfx_lists_and_downloads() -> io::Result<()> {
+    use crate::plugins::{Kind, Plugin};
+    use crate::plugins::filesystem::Execution;
+    use crate::remote::{self, ConnParams, Protocol, Secret};
+
+    let local = tempfile::tempdir()?;
+    let module = PathBuf::from(std::env::var_os("ProgramFiles").unwrap())
+        .join(r"totalcmd\plugins\wfx\sftpplug\sftpplug.wfx64");
+    let host = crate::plugins::lister::tests::Parent::new();
+    let (mut app, ctx) = test_app(local.path(), ViewMode::Brief);
+    app.wfx = crate::plugins::filesystem::Runtime::new(Some(host.0));
+    let plugin = Plugin::new(module.clone(), Kind::FileSystem, true);
+    app.cfg.plugins.push(plugin.clone());
+    fs::write(local.path().join("sftpplug.ini"), "[1]\r\nserver=test.rebex.net:22\r\nuser=demo\r\nutf8=1\r\nunixlinebreaks=1\r\n")?;
+    let opened = app.wfx.run(plugin.clone(), app.cfg.file.clone(), None, |session| session.execute(0, "\\1", "open"))?;
+    let Execution::Navigate(dir) = opened else { panic!("Secure FTP did not navigate") };
+    let dir = format!("{}\\", dir.trim_end_matches('\\'));
+    app.go(Side::Left, Location::Wfx { module: Arc::new(module), title: "Secure FTP".into(), dir: dir.clone() }, None);
+    let name = "readme.txt";
+    pump_until(&mut app, &ctx, |app| {
+        answer_sftp_prompt_with(app, "password");
+        let panel = app.tab(Side::Left);
+        assert!(panel.error.is_none(), "{:?}", panel.error);
+        panel.loading.is_none() && panel.index_of(name).is_some()
+    });
+    let output = local.path().join(name);
+    app.active = Side::Left;
+    app.run_command_line("SELECTFILES readme.txt,cm_Copy /O2G", false);
+    pump_until(&mut app, &ctx, |app| {
+        answer_sftp_prompt_with(app, "password");
+        app.button_chains.is_empty() && app.jobs.is_empty() && output.is_file()
+    });
+
+    let mut params = ConnParams::new(Protocol::Ftps, "test.rebex.net");
+    params.user = "demo".into();
+    params.password = Some(Secret("password".into()));
+    let trust = remote::live_tests::trust_in(local.path());
+    let mut session = remote::connect(&params, &trust).map_err(io::Error::from)?;
+    let mut expected = Vec::new();
+    session.download("/readme.txt", &mut expected, &mut |_| true)?;
+    assert!(!expected.is_empty());
+    assert_eq!(fs::read(output)?, expected);
+    app.wfx.run(plugin, app.cfg.file.clone(), None, move |session| session.disconnect(&dir))?;
+    Ok(())
+}
+
+#[test]
+fn download_list_reuses_password_and_certificate_dialogs_and_can_cancel() -> io::Result<()> {
+    use crate::remote::live_tests::{fixture, servers};
+    use super::{dialog_label, pointer_button};
+
+    let remote = fixture();
+    let test = tempfile::tempdir()?;
+    let (mut app, ctx) = test_app(test.path(), ViewMode::Brief);
+    let tls = servers::self_signed(test.path());
+    let port = servers::ftp(remote.path(), Some(&tls));
+    let list = test.path().join("download-list.txt");
+    let output = test.path().join("downloaded.txt");
+    let content = format!("ftps://test@127.0.0.1:{port}/hello.txt -> downloaded.txt\n");
+    fs::write(&list, &content)?;
+    let select = |app: &mut App, label: &str| {
+        let frame = draw_frame(app, &ctx, vec![]);
+        let point = dialog_label(&frame, label);
+        for pressed in [true, false] {
+            draw_frame(app, &ctx, pointer_button(point, pressed, egui::Modifiers::NONE));
+        }
+    };
+    for accept in [false, true] {
+        app.queue_ftp_download_list(list.clone(), test.path().to_path_buf());
+        pump_until(&mut app, &ctx, |app| matches!(app.dialog, Some(Dialog::Password(_))));
+        let Some(Dialog::Password(state)) = &mut app.dialog else { unreachable!() };
+        state.text = "test".into();
+        select(&mut app, "OK");
+        pump_until(&mut app, &ctx, |app| matches!(app.dialog, Some(Dialog::Certificate { .. })));
+        assert!(!output.exists() && app.jobs.is_empty());
+        if accept {
+            fs::write(&list, "unrelated edit to the source list")?;
+            select(&mut app, "Connect once");
+            pump_until(&mut app, &ctx, |app| app.jobs.is_empty() && output.is_file());
+            assert_eq!(fs::read(&output)?, b"hello world");
+        } else {
+            select(&mut app, "Cancel");
+            assert!(app.dialog.is_none() && app.jobs.is_empty());
+            assert!(!output.exists());
+        }
+        assert!(app.atab().loc.remote().is_none());
+    }
+    Ok(())
+}
+
+#[test]
+fn show_and_print_menus_use_their_own_filter_and_printing_scope() -> io::Result<()> {
+    use crate::commands::{Cmd, PanelRef};
+    use crate::panel::FileFilter;
+    use super::modified_key;
+
+    let local = tempfile::tempdir()?;
+    let cursor = local.path().join("cursor.txt");
+    let marked = local.path().join("marked.txt");
+    fs::write(&cursor, b"cursor")?;
+    fs::write(&marked, b"marked")?;
+    let (mut app, ctx) = test_app(local.path(), ViewMode::Brief);
+    let tab = app.atab_mut();
+    tab.set_cursor(tab.index_of("cursor.txt").unwrap());
+    let index = tab.index_of("marked.txt").unwrap();
+    tab.entries[index].selected = true;
+    tab.last_custom_filter = Some(FileFilter::Custom("*.txt".into()));
+
+    app.open_main_menu(4);
+    let items = &app.popup.as_ref().unwrap().items;
+    let mask = items.iter().find(|row| row.cmd == Some(Cmd::LastCustomFilter(PanelRef::Source))).unwrap();
+    assert_eq!(mask.detail, "*.txt");
+    assert!(items.iter().any(|row| row.cmd == Some(Cmd::ShowOnlySelected)));
+    app.popup = None;
+    draw_frame(&mut app, &ctx, modified_key(Key::F1, egui::Modifiers::SHIFT));
+    assert!(app.popup.as_ref().unwrap().items.iter().any(|item| item.cmd == Some(Cmd::ConfigureColumns)));
+    app.popup = None;
+
+    draw_frame(&mut app, &ctx, modified_key(Key::F9, egui::Modifiers::CTRL));
+    assert!(matches!(app.dialog.take(), Some(Dialog::PrintFiles(paths)) if paths == [cursor]));
+    app.open_main_menu(0);
+    assert!(app.popup.as_ref().unwrap().items.iter().any(|item| item.cmd == Some(Cmd::PrintMenu)));
+    app.exec(&ctx, Cmd::PrintMenu);
+    let items = &app.popup.as_ref().unwrap().items;
+    assert!(items.iter().any(|item| item.cmd == Some(Cmd::PrintDirectory { recursive: false })));
+    assert!(items.iter().any(|item| item.cmd == Some(Cmd::PrintDirectory { recursive: true })));
+    app.exec(&ctx, Cmd::PrintFileContents);
+    assert!(matches!(app.dialog.take(), Some(Dialog::PrintFiles(paths)) if paths == [marked]));
+    let unregistered = local.path().join(format!("file.mcommander-print-test-{}", std::process::id()));
+    fs::write(&unregistered, b"unregistered extension")?;
+    assert!(crate::printing::print_file(&unregistered).is_err());
+    Ok(())
 }

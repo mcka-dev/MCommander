@@ -840,6 +840,7 @@ pub fn draw(app: &mut App, ctx: &Context) {
     let work = confirmation.as_ref().map(|_| app.chain_work());
     let mut accepted = false;
     let mut completed = false;
+    let mut sync_job = None;
     let keep = match &mut dialog {
         Dialog::ChainStep { .. } => unreachable!("nested command confirmation"),
         Dialog::WfxAttributes{side,module,dir,entries,state}=>{
@@ -1126,11 +1127,13 @@ pub fn draw(app: &mut App, ctx: &Context) {
         Dialog::SystemInformation(state) => state.draw(ctx, &pal),
         Dialog::Print(state) => state.draw(ctx, &pal, app.hwnd),
         Dialog::PrintFiles(paths) => {
-            let (action, escape) = modal(ctx, "print-file-contents", "Print file contents", &pal, 510.0, |ui| {
-                ui.label("Use the registered Windows print action for these files.");
+            let language = &app.cfg.language;
+            let title = language.text("print.title", "Print file contents");
+            let (action, escape) = modal(ctx, "print-file-contents", title, &pal, 510.0, |ui| {
+                ui.label(language.text("print.description", "Use the registered Windows print action for these files."));
                 for path in paths.iter().take(6) { ui.label(path.display().to_string()); }
                 if paths.len() > 6 { ui.label(format!("{} more file(s)", paths.len() - 6)); }
-                buttons(ui, &["Print", "Cancel"], Some(1))
+                buttons(ui, &[language.text("menu.print", "Print"), language.text("button.cancel", "Cancel")], Some(1))
             });
             if action == Some(0) && !escape {
                 let paths = std::mem::take(paths);
@@ -2146,10 +2149,14 @@ pub fn draw(app: &mut App, ctx: &Context) {
         }
         Dialog::Compare(compare) => !compare.show(ctx, &pal),
         Dialog::Sync(tool) => {
-            let (r, esc) = modal(ctx, "dlg-sync", "Synchronize directories", &pal, 940.0, |ui| tool.ui(ui, &pal, &mut app.cfg.tool_profiles));
+            let language = &app.cfg.language;
+            let title = language.text("sync.title", "Synchronize directories");
+            let (r, esc) = modal(ctx, "dlg-sync", title, &pal, 940.0, |ui| tool.ui(ui, &pal, &mut app.cfg.tool_profiles, language));
             match r {
                 crate::sync::SyncResult::Start(pairs) => {
-                    app.start_job(OpRequest { kind: OpKind::CopyPairs(pairs), sources: Vec::new(), dest: None, mask: String::new() });
+                    tool.recheck_after_transfer();
+                    sync_job = Some(app.start_job(OpRequest { kind: OpKind::CopyPairs(pairs), sources: Vec::new(), dest: None, mask: String::new() }));
+                    accepted = true;
                     false
                 }
                 crate::sync::SyncResult::Close => false,
@@ -2270,11 +2277,16 @@ pub fn draw(app: &mut App, ctx: &Context) {
         | Dialog::Certificate { .. }
         | Dialog::Connecting { .. } => crate::remote_ui::draw_dialog(app, ctx, &mut dialog),
     };
-    if keep && app.dialog.is_none() {
+    if let Some(id) = sync_job {
+        let Dialog::Sync(tool) = dialog else { unreachable!() };
+        app.job_after.insert(id, crate::app::JobAfter::Sync(tool));
+    } else if keep && app.dialog.is_none() {
         app.dialog = Some(if let Some(confirmation) = confirmation {
             Dialog::ChainStep { dialog: Box::new(dialog), confirmation }
         } else { dialog });
-    } else if accepted && let Some(confirmation) = confirmation {
+        return;
+    }
+    if accepted && let Some(confirmation) = confirmation {
         app.finish_chain_confirmation(*confirmation, work.unwrap(), completed);
     }
 }

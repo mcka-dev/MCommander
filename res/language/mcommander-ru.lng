@@ -1,0 +1,31 @@
+MCommander Russian
+codepage=65001
+[MCommander]
+menu.back=Назад
+menu.print=Печать
+menu.print_cursor=Печать файла под курсором
+menu.print_contents=Печать содержимого файлов...
+menu.print_list=Печать списка файлов...
+menu.print_list_recursive=Печать списка файлов с подкаталогами...
+menu.custom_columns=Пользовательские колонки
+menu.last_custom_filter=Последняя маска
+menu.only_selected=Только выделенные
+button.ok=ОК
+button.cancel=Отмена
+button.close=Закрыть
+print.title=Печать содержимого файлов
+print.description=Windows передаст файлы зарегистрированному обработчику печати.
+sync.title=Синхронизация каталогов
+sync.left=Слева
+sync.right=Справа
+sync.files=Файлы
+sync.subdirs=Подкаталоги
+sync.ignore_date=Только размер, без даты
+sync.by_content=По содержимому
+sync.asymmetric=Зеркальная синхронизация
+sync.asymmetric_hint=Привести правый каталог в соответствие с левым
+sync.compare=Сравнить
+sync.cancel_compare=Отменить сравнение
+sync.run=Синхронизировать
+sync.confirm_overwrite=Подтверждать замену
+sync.include_deletions=Удалить перечисленные файлы

@@ -81,7 +81,7 @@ fn needs_confirmation(app: &App, cmd: &Cmd) -> bool {
         | SaveSettings
         | SaveWindowPosition
         | SaveDirectoryHistory
-        | PrintFileContents => true,
+        | PrintFileContents | PrintCursorFile => true,
         Delete | DeleteNow => !app.cfg.confirm_delete,
         PanelCommand(_, inner) => needs_confirmation(app, inner),
         _ => false,
@@ -218,6 +218,12 @@ fn catalog(app: &App) -> Index {
                 }
             }
         }
+    }
+    let print = app.cfg.language.command(&Cmd::PrintMenu, "Print");
+    for item in commands::print_menu() {
+        let cmd = item.cmd.unwrap();
+        let title = app.cfg.language.command(&cmd, item.label);
+        add(app, &mut index, cmd, title, print, item.shortcut, "");
     }
     let show = if app.custom_menu.is_none() {
         app.cfg.language.heading(4, "Show")

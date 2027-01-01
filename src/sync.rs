@@ -4,13 +4,18 @@
 use crate::mask::MaskSet;
 use crate::theme::Palette;
 use egui::{Align2, FontId, Rect, RichText, Sense, Stroke, Ui, pos2, vec2};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, channel};
 use std::time::SystemTime;
+use crate::vfs::Location;
+
+mod virtual_dirs;
+pub(crate) use virtual_dirs::VirtualCopy;
+use virtual_dirs::VirtualRoots;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum State {
@@ -53,8 +58,11 @@ fn default_action(s: State) -> Action {
 pub(crate) fn compare_dates(
     left: Option<SystemTime>, right: Option<SystemTime>,
 ) -> std::cmp::Ordering {
+    compare_dates_with(left, right, std::time::Duration::from_secs(2))
+}
+
+fn compare_dates_with(left: Option<SystemTime>, right: Option<SystemTime>, tolerance: std::time::Duration) -> std::cmp::Ordering {
     let (Some(left), Some(right)) = (left, right) else { return std::cmp::Ordering::Equal };
-    let tolerance = std::time::Duration::from_secs(2);
     if left.duration_since(right).is_ok_and(|delta| delta > tolerance) {
         std::cmp::Ordering::Greater
     } else if right.duration_since(left).is_ok_and(|delta| delta > tolerance) {
@@ -100,12 +108,17 @@ impl SyncCopy {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct SyncPlan {
     pub copies: Vec<SyncCopy>,
+    pub virtual_copies: Vec<VirtualCopy>,
     pub ask_overwrites: bool,
     directions: [(usize, u64); 2],
     pub deletions: Vec<SyncDeletion>,
 }
 
 impl SyncPlan {
+    fn is_empty(&self) -> bool {
+        self.copies.is_empty() && self.virtual_copies.is_empty() && self.deletions.is_empty()
+    }
+
     pub fn summary(&self) -> String {
         let [(lr, lb), (rl, rb)] = self.directions;
         let mut text = format!("Left to right: {lr} file(s), {}\nRight to left: {rl} file(s), {}", crate::format::human(lb), crate::format::human(rb));
@@ -418,7 +431,10 @@ pub struct SyncTool {
     show: [bool; 4],
     items: Vec<Item>,
     path_width: Option<f32>,
-    running: Option<Receiver<Result<Vec<Item>, String>>>,
+    panel_locations: [Option<Location>; 2],
+    virtual_roots: Option<VirtualRoots>,
+    recheck: HashSet<String>,
+    running: Option<Receiver<Result<(Vec<Item>, Option<VirtualRoots>), String>>>,
     status: String,
     confirm: Option<SyncPlan>,
     confirm_deletions: bool,
@@ -444,12 +460,34 @@ impl SyncTool {
             show: [false, true, true, true],
             items: Vec::new(),
             path_width: None,
+            panel_locations: [None, None],
+            virtual_roots: None,
+            recheck: HashSet::new(),
             running: None,
             status: "Press Compare to start.".into(),
             confirm: None,
             confirm_deletions: false,
             ignored: Arc::default(),
         }
+    }
+
+    pub(crate) fn from_panels(left: &Location, right: &Location) -> Option<Self> {
+        let supported = |loc: &Location| loc.fs_path().is_some() || match loc {
+            Location::Archive { archive, .. } => crate::archive::format_of(&archive.to_string_lossy()) == Some(crate::archive::Format::Zip),
+            Location::Remote { conn, .. } => conn.params.protocol.is_ftp(),
+            _ => false,
+        };
+        if !supported(left) || !supported(right) || (left.fs_path().is_none() && right.fs_path().is_none()) {
+            return None;
+        }
+        let mut tool = Self::new(left.fs_path().unwrap_or(Path::new("")), right.fs_path().unwrap_or(Path::new("")));
+        for ((text, loc), binding) in [(&mut tool.left, left), (&mut tool.right, right)].into_iter().zip(&mut tool.panel_locations) {
+            if loc.fs_path().is_none() {
+                *text = loc.display();
+                *binding = Some(loc.clone());
+            }
+        }
+        Some(tool)
     }
 
     pub(crate) fn load_profile(&mut self, profiles: &crate::ini::Ini, section: &str, paths: bool) -> bool {
@@ -490,11 +528,8 @@ impl SyncTool {
     pub(crate) fn start(&mut self, ctx: &egui::Context) {
         let (l, r) = (PathBuf::from(self.left.trim()), PathBuf::from(self.right.trim()));
         self.items.clear();
+        self.virtual_roots = None;
         self.stop();
-        if !l.is_dir() || !r.is_dir() {
-            self.status = "Both directories must exist.".into();
-            return;
-        }
         let filter = if self.mask.trim_start().starts_with(['>', '<']) {
             match crate::search::EntryFilter::parse(&self.mask, &self.presets, &self.plugins) {
                 Ok(rule) => Some(rule),
@@ -517,14 +552,28 @@ impl SyncTool {
         let invert = self.invert_filter;
         let mask = MaskSet::parse(if filter.is_some() { "*.*" } else { &self.mask });
         let (subdirs, ignore, asymmetric, ctx) = (self.subdirs, self.ignore_date, self.asymmetric, ctx.clone());
+        let bindings = self.panel_locations.clone();
+        let texts = [self.left.clone(), self.right.clone()];
+        let recheck = self.recheck.clone();
         std::thread::spawn(move || {
             let result = (|| {
-                if asymmetric { validate_mirror_roots(&l, &r)?; }
                 let filter = if let Some(rule) = filter {
                     let matcher = rule.content_matcher().map_err(|error| error.to_string())?;
                     Some(SyncFilter { rule, matcher, scope, invert })
                 } else { None };
                 let state = CompareState { methods, any, cache, cancel, ignored, filter };
+                let [left_text, right_text] = texts;
+                let left = virtual_dirs::resolve(l.clone(), &bindings, &left_text)?;
+                let right = virtual_dirs::resolve(r.clone(), &bindings, &right_text)?;
+                if left.fs_path().is_none() || right.fs_path().is_none() {
+                    if asymmetric || state.cache.is_some() || state.filter.is_some() {
+                        return Err("ZIP and FTP synchronization supports size, date and file masks. Clear Asymmetric, By content and saved search filters.".into());
+                    }
+                    return virtual_dirs::compare([left, right], subdirs, &mask, ignore, &state, &recheck)
+                        .map(|(items, roots)| (items, Some(roots)));
+                }
+                if !l.is_dir() || !r.is_dir() { return Err("Both directories must exist.".into()); }
+                if asymmetric { validate_mirror_roots(&l, &r)?; }
                 let mut items = compare_with(&l, &r, subdirs, &mask, ignore, &state)?;
                 if asymmetric {
                     for item in &mut items {
@@ -535,13 +584,18 @@ impl SyncTool {
                         };
                     }
                 }
-                Ok(items)
+                Ok((items, None))
             })();
             let _ = tx.send(result);
             ctx.request_repaint();
         });
         self.running = Some(rx);
         self.status = "Comparing...".into();
+    }
+
+    pub(crate) fn recheck_after_transfer(&mut self) {
+        self.recheck.extend(self.items.iter().filter(|item| item.action != Action::None && self.visible(item))
+            .map(|item| item.rel.to_lowercase()).collect::<Vec<_>>());
     }
 
     fn stop(&mut self) {
@@ -573,6 +627,7 @@ impl SyncTool {
         let (left, right) = (Path::new(self.left.trim()), Path::new(self.right.trim()));
         let mut directions = [(0, 0u64); 2];
         let mut deletions = Vec::new();
+        let mut virtual_copies = Vec::new();
         let copies = self.transfers(rows).filter_map(|item| {
             let l = left.join(item.left_rel.as_deref().unwrap_or(&item.rel));
             let r = right.join(item.right_rel.as_deref().unwrap_or(&item.rel));
@@ -587,9 +642,13 @@ impl SyncTool {
             };
             directions[index].0 += 1;
             directions[index].1 = directions[index].1.saturating_add(source.0);
+            if let Some(roots) = &self.virtual_roots {
+                virtual_copies.push(roots.copy(item, index));
+                return None;
+            }
             Some(SyncCopy { from, to, source, target, size: source.0, from_root: from_root.into(), to_root: to_root.into() })
         }).collect();
-        SyncPlan { copies, directions, ask_overwrites: true, deletions }
+        SyncPlan { copies, virtual_copies, directions, ask_overwrites: true, deletions }
     }
 
     fn results(&mut self, ui: &mut Ui, pal: &Palette, rows: &[usize]) {
@@ -698,18 +757,19 @@ impl SyncTool {
         });
     }
 
-    pub fn ui(&mut self, ui: &mut Ui, pal: &Palette, profiles: &mut crate::ini::Ini) -> SyncResult {
+    pub fn ui(&mut self, ui: &mut Ui, pal: &Palette, profiles: &mut crate::ini::Ini, language: &crate::language::Language) -> SyncResult {
+        let t = |key: &str, fallback: &'static str| language.text(key, fallback);
         if let Some(plan) = &mut self.confirm {
             ui.label(plan.summary());
-            ui.checkbox(&mut plan.ask_overwrites, "Confirm overwrites");
+            ui.checkbox(&mut plan.ask_overwrites, t("sync.confirm_overwrite", "Confirm overwrites"));
             if !plan.deletions.is_empty() {
-                ui.checkbox(&mut self.confirm_deletions, "Include the listed deletions");
+                ui.checkbox(&mut self.confirm_deletions, t("sync.include_deletions", "Include the listed deletions"));
             }
-            match crate::dialogs::buttons(ui, &["OK", "Cancel"], Some(1)) {
+            match crate::dialogs::buttons(ui, &[t("button.ok", "OK"), t("button.cancel", "Cancel")], Some(1)) {
                 Some(0) => {
                     let mut plan = self.confirm.take().unwrap();
                     if !self.confirm_deletions { plan.deletions.clear(); }
-                    if !plan.copies.is_empty() || !plan.deletions.is_empty() { return SyncResult::Start(plan); }
+                    if !plan.is_empty() { return SyncResult::Start(plan); }
                 }
                 Some(1) => self.confirm = None,
                 _ => {}
@@ -718,7 +778,7 @@ impl SyncTool {
         }
         if let Some(rx) = &self.running {
             match rx.try_recv() {
-                Ok(Ok(items)) => {
+                Ok(Ok((items, roots))) => {
                     let count = |s: State| items.iter().filter(|i| i.state == s).count();
                     self.status = format!(
                         "{} files: {} equal, {} newer left, {} newer right, {} different, {} left only, {} right only",
@@ -731,6 +791,7 @@ impl SyncTool {
                         count(State::RightOnly)
                     );
                     self.items = items;
+                    self.virtual_roots = roots;
                     self.running = None;
                 }
                 Ok(Err(error)) => {
@@ -753,7 +814,7 @@ impl SyncTool {
             None => {}
         }
         egui::Grid::new("sync-grid").num_columns(2).spacing([10.0, 6.0]).show(ui, |ui| {
-            ui.label("Left:");
+            ui.label(t("sync.left", "Left:"));
             changed |= ui.add(crate::text_edit::field(&mut self.left, f32::INFINITY)).changed();
             ui.end_row();
             if self.mask.trim_start().starts_with(['>', '<']) {
@@ -768,18 +829,18 @@ impl SyncTool {
                 });
                 ui.end_row();
             }
-            ui.label("Right:");
+            ui.label(t("sync.right", "Right:"));
             changed |= ui.add(crate::text_edit::field(&mut self.right, f32::INFINITY)).changed();
             ui.end_row();
-            ui.label("Files:");
+            ui.label(t("sync.files", "Files:"));
             ui.horizontal(|ui| {
                 changed |= ui.add(crate::text_edit::field(&mut self.mask, 160.0)).changed();
                 if !self.presets.is_empty() {
                     changed |= crate::dialogs::search_filter_choices(ui, "sync-filter-presets", &mut self.mask, &self.presets);
                 }
-                changed |= ui.checkbox(&mut self.subdirs, "Subdirectories").changed();
-                changed |= ui.checkbox(&mut self.ignore_date, "Ignore date (size only)").changed();
-                changed |= ui.checkbox(&mut self.by_content, "By content").changed();
+                changed |= ui.checkbox(&mut self.subdirs, t("sync.subdirs", "Subdirectories")).changed();
+                changed |= ui.checkbox(&mut self.ignore_date, t("sync.ignore_date", "Ignore date (size only)")).changed();
+                changed |= ui.checkbox(&mut self.by_content, t("sync.by_content", "By content")).changed();
                 if self.by_content && self.plugins.iter().any(|p|p.enabled && p.kind==crate::plugins::Kind::Content) {
                     ui.menu_button(if self.methods.is_empty() { "WDX…" } else { "WDX ✓" }, |ui| {
                         let choices=self.choices.get_or_insert_with(|| self.plugins.iter().filter(|p|p.enabled && p.kind==crate::plugins::Kind::Content)
@@ -795,7 +856,8 @@ impl SyncTool {
                         if self.methods.len()>1 {changed |= ui.checkbox(&mut self.any_method,"Any method matches").changed();}
                     });
                 }
-                changed |= ui.checkbox(&mut self.asymmetric, "Asymmetric").on_hover_text("Mirror the left folder to the right folder").changed();
+                changed |= ui.checkbox(&mut self.asymmetric, t("sync.asymmetric", "Asymmetric"))
+                    .on_hover_text(t("sync.asymmetric_hint", "Mirror the left folder to the right folder")).changed();
             });
             ui.end_row();
         });
@@ -803,11 +865,12 @@ impl SyncTool {
             // Drop the receiver too: a late comparison belongs to the old paths.
             self.stop();
             self.items.clear();
+            self.recheck.clear();
             self.status = "Press Compare to start.".into();
         }
         ui.horizontal(|ui| {
             let busy = self.running.is_some();
-            let compare = crate::dialogs::action_button(ui, "Compare", 96.0, !busy);
+            let compare = crate::dialogs::action_button(ui, t("sync.compare", "Compare"), 96.0, !busy);
             if ui.add_enabled(!busy, compare).clicked() {
                 let ctx = ui.ctx().clone();
                 self.save_profile(profiles, "SyncProfile:<Last>");
@@ -815,7 +878,7 @@ impl SyncTool {
             }
             if busy {
                 ui.spinner();
-                if ui.button("Cancel comparison").clicked() {
+                if ui.button(t("sync.cancel_compare", "Cancel comparison")).clicked() {
                     self.stop();
                     self.status = "Comparison cancelled.".into();
                 }
@@ -845,10 +908,11 @@ impl SyncTool {
             ui.label(if self.asymmetric { format!("{to_right} file(s) to copy right, {deletes} to delete on right") }
                 else { format!("{to_right} file(s) to copy right, {to_left} to copy left") });
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if ui.add(egui::Button::new("Close").min_size(egui::vec2(84.0, 24.0))).clicked() {
+                if ui.add(egui::Button::new(t("button.close", "Close")).min_size(egui::vec2(84.0, 24.0))).clicked() {
                     result = SyncResult::Close;
                 }
-                let go = ui.add_enabled(to_left + to_right + deletes > 0 && self.running.is_none(), egui::Button::new("Synchronize").min_size(egui::vec2(110.0, 24.0)));
+                let go = ui.add_enabled(to_left + to_right + deletes > 0 && self.running.is_none(),
+                    egui::Button::new(t("sync.run", "Synchronize")).min_size(egui::vec2(110.0, 24.0)));
                 if go.clicked() {
                     self.confirm_deletions = false;
                     self.confirm = Some(self.plan(&rows));
@@ -959,14 +1023,14 @@ fn p1_sync_preset_keeps_both_files_when_the_search_matches_only_one_side() {
     sync.presets = config.search_presets;
     assert!(sync.load_profile(&config.tool_profiles, "SyncProfile:Work", true));
     sync.start(&egui::Context::default());
-    let items = sync.running.take().unwrap().recv_timeout(std::time::Duration::from_secs(8)).unwrap().unwrap();
+    let (items, _) = sync.running.take().unwrap().recv_timeout(std::time::Duration::from_secs(8)).unwrap().unwrap();
     assert_eq!(items.len(), 1);
     assert_eq!(items[0].rel, "paired.txt");
     assert!(items[0].left.is_some() && items[0].right.is_some());
     assert_eq!(items[0].action, Action::ToRight);
     sync.filter_scope = FilterScope::Both;
     sync.start(&egui::Context::default());
-    let items = sync.running.take().unwrap().recv_timeout(std::time::Duration::from_secs(8)).unwrap().unwrap();
+    let (items, _) = sync.running.take().unwrap().recv_timeout(std::time::Duration::from_secs(8)).unwrap().unwrap();
     assert!(items.is_empty());
     sync.invert_filter = true;
     let mut settings = crate::ini::Ini::default();
@@ -1001,7 +1065,7 @@ mod tests {
         tool.asymmetric = true;
         tool.mask = "*.txt".into();
         tool.start(&egui::Context::default());
-        tool.items = tool.running.take().unwrap().recv_timeout(Duration::from_secs(5)).unwrap().unwrap();
+        (tool.items, tool.virtual_roots) = tool.running.take().unwrap().recv_timeout(Duration::from_secs(5)).unwrap().unwrap();
 
         let plan = tool.plan(&tool.visible_rows());
         assert_eq!(plan.copies.len(), 1);
@@ -1035,7 +1099,9 @@ mod tests {
                 screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(780.0, 530.0))),
                 events, ..Default::default()
             }, |ui| {
-                egui::CentralPanel::default().show(ui, |ui| { tool.ui(ui, &pal, &mut crate::ini::Ini::default()); });
+                egui::CentralPanel::default().show(ui, |ui| {
+                    tool.ui(ui, &pal, &mut crate::ini::Ini::default(), &crate::language::Language::default());
+                });
             });
             output.textures_delta.clear();
             output

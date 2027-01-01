@@ -14,6 +14,8 @@ use std::sync::mpsc::{self, Receiver};
 use unicode_segmentation::UnicodeSegmentation;
 
 mod html;
+mod media;
+mod rich_text;
 
 const TEXT_CAP: u64 = 32 * 1024 * 1024;
 const TEXT_PAGE_BYTES: u64 = 1024 * 1024;
@@ -27,6 +29,8 @@ pub enum Mode {
     Hex,
     Image,
     Html,
+    RichText,
+    Media,
 }
 
 impl Mode {
@@ -75,6 +79,8 @@ impl TextFont {
 pub(crate) struct Preferences {
     pub startup: Option<Mode>,
     pub show_images: bool,
+    pub show_rtf: bool,
+    pub show_media: bool,
     pub wrap: bool,
     pub columns: usize,
     pub binary_columns: usize,
@@ -86,7 +92,7 @@ pub(crate) struct Preferences {
 
 impl Default for Preferences {
     fn default() -> Self {
-        Self { startup: None, show_images: true, wrap: true, columns: 0, binary_columns: DEFAULT_BINARY_COLUMNS,
+        Self { startup: None, show_images: true, show_rtf: true, show_media: true, wrap: true, columns: 0, binary_columns: DEFAULT_BINARY_COLUMNS,
             font: TextFont::Auto, font_size: 13.0, image_scale: 2, center_images: true }
     }
 }
@@ -109,7 +115,9 @@ impl Preferences {
 
     fn detect(self, path: &Path, bytes: &[u8]) -> Mode {
         self.startup.unwrap_or_else(|| {
-            if self.show_images && is_image(path) { Mode::Image }
+            if self.show_rtf && rich_text::looks_like_rtf(bytes) { Mode::RichText }
+            else if self.show_images && is_image(path) { Mode::Image }
+            else if self.show_media && media::supports(path) { Mode::Media }
             else if looks_binary(bytes) { Mode::Hex }
             else { Mode::Text }
         })
@@ -126,7 +134,13 @@ impl Preferences {
                 'S' => { self.font = TextFont::Oem; *code_page = self.font.code_page(); }
                 'V' => self.font = TextFont::Variable,
                 'F' => launch.fullscreen = true,
-                'N' => { self.startup = None; self.show_images = false; launch.preview = false; }
+                'N' => {
+                    self.startup = None;
+                    self.show_images = false;
+                    self.show_rtf = false;
+                    self.show_media = false;
+                    launch.preview = false;
+                }
                 'T' => {
                     let mode = tail.as_bytes().first().copied();
                     launch.preview = mode == Some(b'8');
@@ -171,6 +185,9 @@ impl Preferences {
                 _ => TextFont::Auto,
             };
         }
+        if ini.get_bool("Lister", "MCommanderHtmlStartup", false) {
+            self.startup = Some(Mode::Html);
+        }
         if let Some(wrap) = value("Wrap") { self.wrap = wrap != 0; }
         if let Some(width) = value("TextWidth") {
             self.columns = if width <= 0 { 0 } else { width.clamp(10, 1024) as usize };
@@ -179,6 +196,8 @@ impl Preferences {
             self.binary_columns = width.clamp(1, 1024) as usize;
         }
         if let Some(images) = value("BmpStartup") { self.show_images = images != 0; }
+        if let Some(rtf) = value("MCommanderRtfStartup") { self.show_rtf = rtf != 0; }
+        if let Some(media) = value("MCommanderMediaStartup") { self.show_media = media != 0; }
         if let Some(center) = value("CenterBitmap") { self.center_images = center != 0; }
         if let Some(scale) = value("ShrinkBitmap") { self.image_scale = scale.clamp(0, 2) as u8; }
         if let Some(size) = ini.get("Lister", "MCommanderFontSize").and_then(|v| v.parse::<f32>().ok()).filter(|v| v.is_finite()) {
@@ -195,10 +214,13 @@ impl Preferences {
         };
         let font = match self.font { TextFont::Auto => 0, TextFont::Ansi => 16, TextFont::Oem => 32, TextFont::Variable => 48 };
         ini.set("Lister", "Startup", startup | font);
+        ini.set("Lister", "MCommanderHtmlStartup", u8::from(self.startup == Some(Mode::Html)));
         ini.set("Lister", "Wrap", u8::from(self.wrap));
         ini.set("Lister", "TextWidth", self.columns);
         ini.set("Lister", "BinWidth", self.binary_columns);
         ini.set("Lister", "BmpStartup", u8::from(self.show_images));
+        ini.set("Lister", "MCommanderRtfStartup", u8::from(self.show_rtf));
+        ini.set("Lister", "MCommanderMediaStartup", u8::from(self.show_media));
         ini.set("Lister", "MCommanderFontSize", self.font_size);
         ini.set("Lister", "ShrinkBitmap", self.image_scale);
         ini.set("Lister", "CenterBitmap", u8::from(self.center_images));
@@ -240,6 +262,11 @@ fn lister_preferences_restore_display_and_apply_standalone_overrides() {
     restored.apply_arguments("N", &mut code).unwrap();
     assert_eq!(restored.detect(Path::new("example.png"), b"a text sample"), Mode::Text);
     assert!(restored.apply_arguments("Ю", &mut code).is_err());
+    restored.startup = Some(Mode::Html);
+    restored.write_ini(&mut ini);
+    let mut html = Preferences::default();
+    html.apply_ini(&ini);
+    assert_eq!(html.startup, Some(Mode::Html));
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -792,7 +819,8 @@ impl ViewerWindow {
         let mut v = self.state.lock().unwrap();
         v.preferences.show_images = false;
         v.wlx.configure(&[], Path::new(""));
-        v.mode = v.preferences.detect(&v.path, &v.head);
+        let mode = v.preferences.detect(&v.path, &v.head);
+        v.set_mode(mode);
     }
 
     pub fn open(id: u64, path: PathBuf, file: ViewerFile, pal: &Palette, code_page: Option<u32>) -> ViewerWindow {
@@ -923,6 +951,7 @@ pub struct Viewer {
     auto_encoding: &'static str,
     last_rows: usize,
     lines: Vec<String>,
+    links: Vec<(Range<TextPosition>, html::Target)>,
     encoding: String,
     code_page: Option<u32>,
     input: Option<ViewerInput>,
@@ -938,6 +967,8 @@ pub struct Viewer {
     sel: Option<(TextPosition, TextPosition)>,
     hex_sel: Option<(u64, u64)>,
     image: Option<Result<(egui::TextureHandle, [usize; 2]), String>>,
+    rich_text: Option<Result<rich_text::Surface, String>>,
+    media: Option<Result<media::Player, String>>,
     fit: bool,
     find: String,
     find_open: bool,
@@ -979,6 +1010,7 @@ impl Viewer {
             auto_encoding: "UTF-8",
             last_rows: 1,
             lines: Vec::new(),
+            links: Vec::new(),
             encoding: String::new(),
             code_page: None,
             input: None,
@@ -993,6 +1025,8 @@ impl Viewer {
             sel: None,
             hex_sel: None,
             image: None,
+            rich_text: None,
+            media: None,
             fit: true,
             find: String::new(),
             find_open: false,
@@ -1046,6 +1080,8 @@ impl Viewer {
         };
         self.hex_cache = (u64::MAX, Vec::new());
         self.image = None;
+        self.rich_text = None;
+        self.media = None;
         self.top = 0;
         self.top_source = None;
         self.sel = None;
@@ -1054,22 +1090,32 @@ impl Viewer {
         self.hex_found = None;
         self.message.clear();
         self.mode = self.preferences.detect(&self.path, &self.head);
-        let large_html = self.mode == Mode::Html && self.paged;
-        if large_html {
+        if self.mode == Mode::Image && let Some((mode, _, _)) = self.picture_mode() {
+            self.mode = mode;
+        }
+        let exceeds_view_limit = self.paged && matches!(self.mode, Mode::Html | Mode::RichText);
+        if exceeds_view_limit {
             self.mode = Mode::Text;
         }
-        if self.paged { self.load_page(0); } else { self.decode_text(); }
-        if large_html {
-            self.message = "This file exceeds the 32 MiB HTML view limit. Showing paged text.".into();
+        if self.paged && self.mode != Mode::Media { self.load_page(0); } else { self.decode_text(); }
+        if exceeds_view_limit {
+            self.message = "This file exceeds the 32 MiB formatted view limit. Showing paged text.".into();
         }
     }
 
     fn set_mode(&mut self, mode: Mode) {
-        if mode == Mode::Html && self.paged {
-            self.message = "The HTML view supports files up to 32 MiB.".into();
+        let mode = if mode == Mode::Image { self.picture_mode().map_or(mode, |(mode, _, _)| mode) } else { mode };
+        if matches!(mode, Mode::Html | Mode::RichText) && self.paged {
+            self.message = "Formatted views support files up to 32 MiB.".into();
             return;
         }
-        let rebuild = self.mode != mode && (self.mode == Mode::Html || mode == Mode::Html);
+        let rebuild = self.mode != mode && [self.mode, mode].iter().any(|mode| matches!(mode, Mode::Html | Mode::RichText | Mode::Media));
+        if mode != Mode::RichText {
+            self.rich_text = None;
+        }
+        if mode != Mode::Media {
+            self.media = None;
+        }
         let offset = self.byte_row_width().map(|width| self.top as u64 * width);
         self.mode = mode;
         if rebuild {
@@ -1090,6 +1136,13 @@ impl Viewer {
     }
 
     fn decode_text_at_bookmark(&mut self, bookmark: Option<&str>) {
+        if matches!(self.mode, Mode::RichText | Mode::Media) {
+            self.lines.clear();
+            self.links.clear();
+            self.visual.clear();
+            self.encoding = if self.mode == Mode::RichText { "RTF" } else { "Media" }.into();
+            return;
+        }
         let text = if let Some(cp) = self.code_page {
             self.encoding = CODE_PAGES.iter().find(|(code, _)| *code == Some(cp)).map_or_else(|| format!("CP {cp}"), |(_, name)| (*name).into());
             let bom = if self.page_offset == 0 { matching_bom(&self.head, cp) } else { 0 };
@@ -1103,8 +1156,24 @@ impl Viewer {
             self.encoding = encoding_name(&self.head).into();
             decode(&self.head)
         };
+        self.links.clear();
         let text = if self.mode == Mode::Html {
-            let (text, position) = html::text(&text, bookmark);
+            let (text, position, links) = html::text(&text, bookmark);
+            if !links.is_empty() {
+                let starts: Vec<_> = std::iter::once(0).chain(text.match_indices('\n').map(|(byte, _)| byte + 1)).collect();
+                let position = |byte: usize| {
+                    let line = starts.partition_point(|start| *start <= byte) - 1;
+                    TextPosition { line, byte: byte - starts[line] }
+                };
+                self.links.extend(links.into_iter().filter_map(|link| {
+                    let raw = text.get(link.range.start..link.range.end.min(text.len()))?;
+                    let trimmed = raw.trim();
+                    if trimmed.is_empty() { return None; }
+                    let start = link.range.start + raw.len() - raw.trim_start().len();
+                    let target = html::target(&self.path, &link.href)?;
+                    Some((position(start)..position(start + trimmed.len()), target))
+                }));
+            }
             if bookmark.is_some() {
                 self.top_source = position;
                 if position.is_none() { self.message = "HTML bookmark not found.".into(); }
@@ -1198,7 +1267,7 @@ impl Viewer {
                 self.top_source = Some((line, column));
             }
             Mode::Text | Mode::Html => self.top = (self.visual.len().saturating_sub(1) as f64 * fraction) as usize,
-            Mode::Image => return false,
+            Mode::Image | Mode::RichText | Mode::Media => return false,
         }
         true
     }
@@ -1440,7 +1509,7 @@ impl Viewer {
                 self.found = Some(selection);
                 self.sel = Some(selection);
                 if self.mode != Mode::Html {
-                    self.mode = Mode::Text;
+                    self.set_mode(Mode::Text);
                 }
                 if let Some(v) = self.visual.iter().position(|&(li, s, e)| li == selection.0.line && (s..e).contains(&selection.0.byte)) {
                     self.top = v.saturating_sub(5);
@@ -1667,6 +1736,12 @@ impl Viewer {
     fn copy_selection(&mut self, ctx: &egui::Context, format: CopyFormat) {
         match (self.mode, format) {
             (Mode::Hex | Mode::Binary, format) => self.copy_hex_selection(ctx, format),
+            (Mode::RichText, CopyFormat::Text) => {
+                if let Some(Ok(surface)) = &self.rich_text {
+                    surface.copy();
+                }
+            }
+            (Mode::Media, _) => {}
             (_, CopyFormat::Text) => {
                 if let Some(text) = self.selected_text() {
                     ctx.copy_text(text);
@@ -1677,7 +1752,7 @@ impl Viewer {
                     ctx.copy_text(hex_values(bytes));
                 }
             }
-            (Mode::Image | Mode::Html, CopyFormat::Hex) => {}
+            (Mode::Image | Mode::Html | Mode::RichText, CopyFormat::Hex) => {}
         }
     }
 
@@ -1824,8 +1899,16 @@ impl Viewer {
                         self.sel = Some((TextPosition { line: 0, byte: 0 }, TextPosition { line: self.lines.len() - 1, byte: last.len() }));
                     }
                 }
-                Mode::Image => {}
+                Mode::Image | Mode::Media => {}
+                Mode::RichText => {
+                    if let Some(Ok(surface)) = &self.rich_text {
+                        surface.select_all();
+                    }
+                }
             },
+            Action::Find | Action::FindNext { .. } if matches!(self.mode, Mode::RichText | Mode::Media) => {
+                self.message = "Switch to Text to search the file contents.".into();
+            }
             Action::Find => {
                 self.find_open = true;
                 self.find_focus = true;
@@ -1833,6 +1916,10 @@ impl Viewer {
             Action::FindNext { backwards } => self.search_next(backwards, Some(ctx)),
             Action::Mode(mode) => {
                 self.wlx.internal();
+                if matches!(mode, Mode::RichText | Mode::Media) {
+                    self.find_open = false;
+                    self.find_focus = false;
+                }
                 self.set_mode(mode);
             }
             Action::Font(font) => {
@@ -2056,11 +2143,20 @@ impl Viewer {
             egui::CentralPanel::no_frame().show(ui, |ui| {
                 let rect = ui.max_rect();
                 ui.painter().rect_filled(rect, 0.0, pal.list_bg);
-                if self.draw_wlx(ui, rect, popup) { return; }
+                let showing_plugin = self.draw_wlx(ui, rect, popup);
+                if showing_plugin || self.mode != Mode::RichText {
+                    self.rich_text = None;
+                }
+                if showing_plugin || self.mode != Mode::Media {
+                    self.media = None;
+                }
+                if showing_plugin { return; }
                 match self.mode {
                     Mode::Text | Mode::Html => self.draw_text(ui, rect, pal),
                     Mode::Hex | Mode::Binary => self.draw_bytes(ui, rect, pal),
                     Mode::Image => self.draw_image(ui, rect, pal),
+                    Mode::RichText => self.draw_rich_text(ui, rect, popup.is_none() && menu_enabled),
+                    Mode::Media => self.draw_media(ui, rect, popup.is_none() && menu_enabled),
                 }
             });
             if let Some(window) = window
@@ -2120,7 +2216,42 @@ impl Viewer {
             if next < count { Some(Action::Plugin(next)) }
             else { Some(Action::Internal) }
         } else {
-            is_image(&self.path).then_some(Action::Mode(Mode::Image))
+            self.picture_mode().map(|(mode, _, _)| Action::Mode(mode))
+        }
+    }
+
+    fn picture_mode(&self) -> Option<(Mode, &'static str, &'static str)> {
+        if !self.paged && rich_text::looks_like_rtf(&self.head) {
+            Some((Mode::RichText, "Rich text (RTF)", "4 RTF"))
+        } else if media::supports(&self.path) {
+            Some((Mode::Media, "Multimedia", "4 Media"))
+        } else {
+            is_image(&self.path).then_some((Mode::Image, "Image", "4 Image"))
+        }
+    }
+
+    fn draw_media(&mut self, ui: &mut egui::Ui, rect: Rect, visible: bool) {
+        if ui.ctx().will_discard() && self.media.is_none() { return; }
+        let parent = self.native_parent.map(|raw| windows::Win32::Foundation::HWND(raw as _));
+        let player = self.media.get_or_insert_with(|| media::Player::open(&self.path, ui.ctx()).map_err(|error| error.message()));
+        match player {
+            Ok(player) => player.ui(ui, rect, parent, visible),
+            Err(error) => { ui.centered_and_justified(|ui| ui.label(error.as_str())); }
+        }
+    }
+
+    fn draw_rich_text(&mut self, ui: &mut egui::Ui, rect: Rect, visible: bool) {
+        if ui.ctx().will_discard() { return; }
+        let Some(parent) = self.native_parent else { return; };
+        let surface = self.rich_text.get_or_insert_with(|| {
+            rich_text::Surface::open(windows::Win32::Foundation::HWND(parent as _), &self.head)
+                .map_err(|error| error.to_string())
+        });
+        match surface {
+            Ok(surface) => surface.layout(rect, ui.ctx().pixels_per_point(), self.wrap, visible),
+            Err(error) => {
+                ui.centered_and_justified(|ui| ui.label(error.as_str()));
+            }
         }
     }
 
@@ -2146,6 +2277,12 @@ impl Viewer {
         }
         let plain = !mods.any();
         let ctrl = mods.ctrl && !mods.alt && !mods.shift;
+        if plain && pressed(Key::Space) && self.mode == Mode::Media {
+            if let Some(Ok(player)) = &mut self.media && let Err(error) = player.toggle() {
+                self.message = error.message();
+            }
+            return;
+        }
         let action = if plain && pressed(Key::F2) {
             Action::Reload
         } else if plain && pressed(Key::Q) {
@@ -2295,12 +2432,13 @@ impl Viewer {
                 let selected = match self.mode {
                     Mode::Text | Mode::Html => self.selected_text_range().is_some(),
                     Mode::Hex | Mode::Binary => self.selected_hex_range().is_some(),
-                    Mode::Image => false,
+                    Mode::Image | Mode::Media => false,
+                    Mode::RichText => self.rich_text.as_ref().is_some_and(Result::is_ok),
                 };
                 let select = if self.paged && self.mode == Mode::Text { "Select page" } else { "Select all" };
                 action = command(ui, "Copy as text", "Ctrl+C", !internal || selected, Action::Copy(CopyFormat::Text))
-                    .or(command(ui, "Copy as hexadecimal", "Ctrl+Shift+C", internal && selected && self.mode != Mode::Html, Action::Copy(CopyFormat::Hex)))
-                    .or(command(ui, select, "Ctrl+A", !internal || self.mode != Mode::Image, Action::SelectAll));
+                    .or(command(ui, "Copy as hexadecimal", "Ctrl+Shift+C", internal && selected && !matches!(self.mode, Mode::Html | Mode::RichText), Action::Copy(CopyFormat::Hex)))
+                    .or(command(ui, select, "Ctrl+A", !internal || !matches!(self.mode, Mode::Image | Mode::Media), Action::SelectAll));
                 ui.separator();
                 let has_query = !self.find.is_empty();
                 action = action.or(command(ui, "Find…", "F7", true, Action::Find))
@@ -2308,8 +2446,9 @@ impl Viewer {
                     .or(command(ui, "Find previous", "Shift+F3", !internal || has_query, Action::FindNext { backwards: true }));
             }
             ListerMenu::Options => {
+                let (mode_four, label_four, _) = self.picture_mode().unwrap_or((Mode::Image, "Image", "4 Image"));
                 for (mode, label, key) in [(Mode::Text, "Text", "1"), (Mode::Binary, "Binary (fixed width)", "2"),
-                    (Mode::Hex, "Hex", "3"), (Mode::Image, "Image", "4"), (Mode::Html, "HTML text", "5")] {
+                    (Mode::Hex, "Hex", "3"), (mode_four, label_four, "4"), (Mode::Html, "HTML text", "5")] {
                     let enabled = match mode { Mode::Image => is_image(&self.path), Mode::Html => !self.paged, _ => true };
                     action = action.or(item(ui, label, key, enabled, internal && self.mode == mode, Action::Mode(mode)));
                 }
@@ -2319,9 +2458,9 @@ impl Viewer {
                     action = action.or(item(ui, label, key, true, self.preferences.font == font, Action::Font(font)));
                 }
                 ui.separator();
-                action = action.or(item(ui, "Wrap text", "W", !internal || self.mode.is_text(), self.wrap, Action::Wrap))
+                action = action.or(item(ui, "Wrap text", "W", !internal || self.mode.is_text() || self.mode == Mode::RichText, self.wrap, Action::Wrap))
                     .or(item(ui, "Fit image to window", "F", !internal || self.mode == Mode::Image, self.fit, Action::Fit))
-                    .or(command(ui, "Go to position…", "", !internal || self.mode != Mode::Image, Action::Position));
+                    .or(command(ui, "Go to position…", "", !internal || !matches!(self.mode, Mode::Image | Mode::RichText | Mode::Media), Action::Position));
             }
             ListerMenu::Plugins => {
                 action = item(ui, "Internal viewer", "", true, internal, Action::Internal);
@@ -2347,7 +2486,8 @@ impl Viewer {
     fn top_bar(&mut self, ui: &mut egui::Ui) {
         ui.horizontal(|ui| {
             let internal = self.wlx.active().is_none();
-            for (mode, label) in [(Mode::Text, "1 Text"), (Mode::Binary, "2 Binary"), (Mode::Hex, "3 Hex"), (Mode::Image, "4 Image")] {
+            let (mode_four, _, label_four) = self.picture_mode().unwrap_or((Mode::Image, "Image", "4 Image"));
+            for (mode, label) in [(Mode::Text, "1 Text"), (Mode::Binary, "2 Binary"), (Mode::Hex, "3 Hex"), (mode_four, label_four)] {
                 if (mode != Mode::Image || is_image(&self.path)) && ui.selectable_label(internal && self.mode == mode, label).clicked() {
                     self.action(ui.ctx(), Action::Mode(mode));
                 }
@@ -2388,7 +2528,7 @@ impl Viewer {
             if !internal && let Some(percent) = self.wlx.percent && ui.button(format!("{percent}%")).clicked() {
                 self.action(ui.ctx(), Action::Position);
             }
-            if internal && self.mode != Mode::Image {
+            if internal && !matches!(self.mode, Mode::Image | Mode::RichText | Mode::Media) {
                 let last = self.top.saturating_add(self.last_rows);
                 let size = self.size.max(1);
                 let total = self.visual.len().max(1);
@@ -2499,6 +2639,8 @@ impl Viewer {
         self.copy_context_menu(&resp);
         let painter = ui.painter().with_clip_rect(inner);
         let sel = self.sel.map(|(a, b)| (a.min(b), a.max(b)));
+        let pointer = resp.hover_pos();
+        let mut follow = None;
         for r in 0..=rows {
             let vi = self.top + r;
             let Some(&(line, start, end)) = self.visual.get(vi) else { break };
@@ -2518,7 +2660,43 @@ impl Viewer {
                     }
                 }
             }
+            let x = |byte| inner.left() + galley.pos_from_cursor(egui::text::CCursor::new(text[..byte - start].chars().count())).left();
+            let first_link = self.links.partition_point(|(range, _)| range.end <= row_start);
+            for (range, target) in self.links[first_link..].iter().take_while(|(range, _)| range.start < row_end) {
+                let link_rect = Rect::from_min_max(pos2(x(range.start.max(row_start).byte), y),
+                    pos2(x(range.end.min(row_end).byte), y + lh)).intersect(inner);
+                painter.line_segment([link_rect.left_bottom(), link_rect.right_bottom()], egui::Stroke::new(1.0, pal.accent));
+                if pointer.is_some_and(|point| link_rect.contains(point)) {
+                    ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                    if resp.clicked_by(PointerButton::Primary) && ui.input(|input| input.modifiers.is_none()) {
+                        follow = Some(target.clone());
+                    }
+                }
+            }
             painter.galley(pos2(inner.left(), y), galley, pal.text);
+        }
+        match follow {
+            Some(html::Target::Browser(url)) => ui.ctx().open_url(egui::OpenUrl::new_tab(url)),
+            Some(html::Target::Bookmark(bookmark)) => {
+                self.message.clear();
+                self.decode_text_at_bookmark(Some(&bookmark));
+            }
+            Some(html::Target::File(path, bookmark)) => match ViewerFile::open(&path) {
+                Ok(file) => {
+                    self.sequence = None;
+                    self.provider_sequence = None;
+                    let html = path.extension().and_then(|ext| ext.to_str()).is_some_and(|ext|
+                        ["htm", "html", "xhtml"].iter().any(|name| ext.eq_ignore_ascii_case(name)));
+                    self.load(path, file);
+                    if html && !self.paged {
+                        self.mode = Mode::Html;
+                        self.decode_text_at_bookmark(bookmark.as_deref());
+                    }
+                    ui.ctx().request_repaint_of(ViewportId::ROOT);
+                }
+                Err(error) => self.message = format!("Could not open {}: {error}", path.display()),
+            },
+            None => {}
         }
     }
 
@@ -2871,6 +3049,32 @@ mod tests {
 
     fn mouse_button(pos: egui::Pos2, pressed: bool) -> Event {
         Event::PointerButton { pos, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE }
+    }
+
+    #[test]
+    fn lister_clicks_html_links_and_opens_local_documents_at_the_anchor() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("first.html");
+        let next = dir.path().join("next file.html");
+        std::fs::write(&path, r#"<a href="next%20file.html#target">Open next</a>"#).unwrap();
+        std::fs::write(&next, r#"<h1>Title</h1><p id="target">Destination</p>"#).unwrap();
+        let source = ViewerFile::open(&path).unwrap();
+        let mut viewer = Viewer::new(ViewportId::ROOT, path, source, Palette::light());
+        viewer.set_mode(Mode::Html);
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(egui::Pos2::ZERO, vec2(640.0, 420.0));
+        let draw = |viewer: &mut Viewer, events| frame(viewer, &ctx, screen, 1.0, events);
+        draw(&mut viewer, vec![]);
+        let first = draw(&mut viewer, vec![]);
+        let point = char_position(&first, "Open next", 4);
+        let hover = draw(&mut viewer, vec![Event::PointerMoved(point)]);
+        assert_eq!(hover.platform_output.cursor_icon, egui::CursorIcon::PointingHand);
+        draw(&mut viewer, vec![mouse_button(point, true)]);
+        draw(&mut viewer, vec![mouse_button(point, false)]);
+        assert_eq!(viewer.path, next);
+        assert_eq!(viewer.mode, Mode::Html);
+        assert_eq!(viewer.top_source, Some((1, 0)));
+        assert_eq!(viewer.lines, ["Title", "Destination"]);
     }
 
     fn key_press(key: Key, modifiers: Modifiers) -> Vec<Event> {

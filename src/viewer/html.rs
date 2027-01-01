@@ -1,6 +1,57 @@
 //! Plain-text HTML extraction. The viewer never executes markup or loads resources.
 
-use std::path::{Path, PathBuf};
+use std::{ops::Range, path::{Path, PathBuf}};
+
+#[derive(Debug)]
+pub(super) struct Link {
+    pub range: Range<usize>,
+    pub href: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum Target {
+    Browser(String),
+    Bookmark(String),
+    File(PathBuf, Option<String>),
+}
+
+pub(super) fn target(path: &Path, href: &str) -> Option<Target> {
+    let href = href.trim();
+    if href.is_empty() || href.chars().any(char::is_control) { return None; }
+    if let Some((scheme, rest)) = href.split_once("://")
+        && (scheme.eq_ignore_ascii_case("https") || scheme.eq_ignore_ascii_case("http"))
+        && !rest.is_empty() && !rest.starts_with(['/', '\\']) && !href.contains('\\')
+    {
+        return Some(Target::Browser(href.to_owned()));
+    }
+    if href.contains(':') || href.starts_with(['/', '\\']) { return None; }
+    let (relative, fragment) = href.split_once('#').map_or((href, None), |(path, name)| (path, Some(name)));
+    let bookmark = match fragment.filter(|value| !value.is_empty()) {
+        Some(fragment) => Some(unescape_url(fragment)?),
+        None => None,
+    };
+    if relative.is_empty() { return bookmark.map(Target::Bookmark); }
+    let relative = unescape_url(relative)?;
+    if relative.starts_with(['/', '\\']) || relative.contains([':', '?']) || relative.chars().any(char::is_control) {
+        return None;
+    }
+    Some(Target::File(path.parent()?.join(relative), bookmark))
+}
+
+fn unescape_url(text: &str) -> Option<String> {
+    let mut result = Vec::with_capacity(text.len());
+    let mut bytes = text.bytes();
+    while let Some(value) = bytes.next() {
+        if value == b'%' {
+            let high = (bytes.next()? as char).to_digit(16)?;
+            let low = (bytes.next()? as char).to_digit(16)?;
+            result.push((16 * high + low) as u8);
+        } else {
+            result.push(value);
+        }
+    }
+    String::from_utf8(result).ok()
+}
 
 pub(crate) fn split_bookmark(path: &Path) -> Option<(PathBuf, String)> {
     let (name, bookmark) = path.file_name()?.to_str()?.rsplit_once('#')?;
@@ -11,11 +62,13 @@ pub(crate) fn split_bookmark(path: &Path) -> Option<(PathBuf, String)> {
     Some((path.with_file_name(name), bookmark.to_owned()))
 }
 
-pub(super) fn text(mut input: &str, bookmark: Option<&str>) -> (String, Option<(usize, usize)>) {
+pub(super) fn text(mut input: &str, bookmark: Option<&str>) -> (String, Option<(usize, usize)>, Vec<Link>) {
     let mut output = String::new();
     let mut position = None;
     let mut space = false;
     let mut preformatted = false;
+    let mut links = Vec::new();
+    let mut anchor: Option<(usize, String)> = None;
     while !input.is_empty() {
         let boundary = input.find(['<', '&']).unwrap_or(input.len());
         append(&mut output, &input[..boundary], &mut space, preformatted);
@@ -27,6 +80,14 @@ pub(super) fn text(mut input: &str, bookmark: Option<&str>) -> (String, Option<(
             let closing = tag.starts_with('/');
             let name = tag.trim_start_matches('/').split([' ', '\t', '\r', '\n', '/']).next().unwrap_or("");
             let named = |expected| name.eq_ignore_ascii_case(expected);
+            if named("a") {
+                if let Some((start, href)) = anchor.take() && start < output.len() {
+                    links.push(Link { range: start..output.len(), href });
+                }
+                if !closing && let Some(href) = attribute(tag, "href") {
+                    anchor = Some((output.len(), decode_attribute(href)));
+                }
+            }
             if !closing && ["script", "style", "head", "template"].into_iter().any(named) {
                 input = skip_element(input, name);
                 continue;
@@ -41,7 +102,7 @@ pub(super) fn text(mut input: &str, bookmark: Option<&str>) -> (String, Option<(
                 space = true;
             }
             if position.is_none() && !closing && let Some(bookmark) = bookmark
-                && has_bookmark(tag, named("a"), bookmark)
+                && (attribute(tag, "id") == Some(bookmark) || named("a") && attribute(tag, "name") == Some(bookmark))
             {
                 let (line, column) = output.rsplit_once('\n').map_or((0, output.len()), |(before, after)|
                     (before.bytes().filter(|&b| b == b'\n').count() + 1, after.len()));
@@ -57,32 +118,50 @@ pub(super) fn text(mut input: &str, bookmark: Option<&str>) -> (String, Option<(
         }
     }
     output.truncate(output.trim_end().len());
-    (output, position)
+    if let Some((start, href)) = anchor && start < output.len() {
+        links.push(Link { range: start..output.len(), href });
+    }
+    (output, position, links)
 }
 
-fn has_bookmark(tag: &str, named_anchor: bool, bookmark: &str) -> bool {
-    let Some((_, mut attrs)) = tag.split_once(|c: char| c.is_ascii_whitespace()) else { return false; };
+fn attribute<'a>(tag: &'a str, expected: &str) -> Option<&'a str> {
+    let (_, mut attrs) = tag.split_once(|c: char| c.is_ascii_whitespace())?;
     while !attrs.is_empty() {
         attrs = attrs.trim_start();
+        if attrs.is_empty() { break; }
         let end = attrs.find(|c: char| c.is_ascii_whitespace() || c == '=').unwrap_or(attrs.len());
         let (key, tail) = attrs.split_at(end);
         let Some(value) = tail.trim_start().strip_prefix('=') else {
-            attrs = tail.trim_start();
+            attrs = if end == 0 { &attrs[1..] } else { tail.trim_start() };
             continue;
         };
         let value = value.trim_start();
         let (value, rest) = if let Some(quote) = value.chars().next().filter(|c| matches!(c, '\'' | '"')) {
-            let Some(fields) = value[1..].split_once(quote) else { return false; };
-            fields
+            value[1..].split_once(quote)?
         } else {
             value.split_at(value.find(|c: char| c.is_ascii_whitespace()).unwrap_or(value.len()))
         };
-        if (key.eq_ignore_ascii_case("id") || named_anchor && key.eq_ignore_ascii_case("name")) && value == bookmark {
-            return true;
-        }
+        if key.eq_ignore_ascii_case(expected) { return Some(value); }
         attrs = rest;
     }
-    false
+    None
+}
+
+fn decode_attribute(mut input: &str) -> String {
+    let mut value = String::new();
+    while let Some(offset) = input.find('&') {
+        value.push_str(&input[..offset]);
+        input = &input[offset..];
+        if let Some((character, rest)) = entity(input) {
+            value.push(character);
+            input = rest;
+        } else {
+            value.push('&');
+            input = &input[1..];
+        }
+    }
+    value.push_str(input);
+    value
 }
 
 fn newline(output: &mut String, space: &mut bool) {
@@ -180,8 +259,22 @@ fn html_text_hides_markup_and_raw_elements_and_keeps_unicode() {
 #[test]
 fn html_bookmark_matches_id_and_named_anchors_in_visible_text() {
     let source = r#"<h1>Старт</h1><p title="id='unrelated'"><a name='old'>Привет</a> <span id=next>мир</span></p>"#;
-    assert_eq!(text(source, Some("old")), ("Старт\nПривет мир".into(), Some((1, 0))));
+    let (rendered, bookmark, _) = text(source, Some("old"));
+    assert_eq!((rendered, bookmark), ("Старт\nПривет мир".into(), Some((1, 0))));
     assert_eq!(text(source, Some("next")).1, Some((1, "Привет".len())));
     assert_eq!(text(source, Some("unrelated")).1, None);
     assert_eq!(text(source, Some("Next")).1, None);
+}
+
+#[test]
+fn html_links_keep_visible_ranges_and_resolve_only_local_paths_and_web_urls() {
+    let (rendered, _, links) = text(r#"before <a href="next%20page.html#one">Привет</a><a href='https://example.test/?x=1&amp;y=2'>web</a>"#, None);
+    assert_eq!(rendered[links[0].range.clone()].trim(), "Привет");
+    let source = Path::new(r"C:\docs\index.html");
+    assert_eq!(target(source, &links[0].href), Some(Target::File(source.with_file_name("next page.html"), Some("one".into()))));
+    assert_eq!(target(source, &links[1].href), Some(Target::Browser("https://example.test/?x=1&y=2".into())));
+    assert_eq!(target(source, "#top"), Some(Target::Bookmark("top".into())));
+    for rejected in ["javascript:alert(1)", "file:///C:/Users", "//server/share", "%5c%5cserver%5cshare", "C%3a/file"] {
+        assert_eq!(target(source, rejected), None, "{rejected}");
+    }
 }

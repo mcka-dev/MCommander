@@ -349,14 +349,16 @@ pub(super) static PAGES: &[Page] = &[
         fields: &[
             Field {
                 title: "Menu language",
-                tags: "язык lng English",
+                tags: "язык русский lng English Russian",
                 edit: Control::Widget(|ui, cfg, font_error| {
                     let current = cfg
                         .language
                         .file
                         .as_deref()
                         .and_then(std::path::Path::file_name)
-                        .map_or_else(|| "English".into(), |name| name.to_string_lossy());
+                        .map_or_else(|| {
+                            if cfg.language.builtin_russian { "Русский (частично)".into() } else { "English".into() }
+                        }, |name| name.to_string_lossy());
                     ui.label(format!("Menu language  ·  {current}"));
                     ui.horizontal_wrapped(|ui| {
                         if ui.button("Choose language file...").clicked() {
@@ -376,10 +378,14 @@ pub(super) static PAGES: &[Page] = &[
                             }
                         }
                         if ui
-                            .add_enabled(cfg.language.file.is_some(), egui::Button::new("Use English"))
+                            .add_enabled(cfg.language.file.is_some() || cfg.language.builtin_russian, egui::Button::new("Use English"))
                             .clicked()
                         {
                             cfg.language = Default::default();
+                            *font_error = None;
+                        }
+                        if ui.add_enabled(!cfg.language.builtin_russian, egui::Button::new("Русский")).clicked() {
+                            cfg.language = crate::language::Language::russian();
                             *font_error = None;
                         }
                     });
@@ -1141,7 +1147,7 @@ pub(super) static PAGES: &[Page] = &[
         fields: &[
             Field {
                 title: "Startup mode",
-                tags: "binary hex text просмотр",
+                tags: "binary hex text html просмотр",
                 edit: Control::Widget(|ui, cfg, _| {
                     use crate::viewer::Mode;
                     ui.horizontal_wrapped(|ui| {
@@ -1150,6 +1156,7 @@ pub(super) static PAGES: &[Page] = &[
                         ui.radio_value(&mut cfg.lister.startup, Some(Mode::Text), "Text");
                         ui.radio_value(&mut cfg.lister.startup, Some(Mode::Binary), "Binary");
                         ui.radio_value(&mut cfg.lister.startup, Some(Mode::Hex), "Hex");
+                        ui.radio_value(&mut cfg.lister.startup, Some(Mode::Html), "HTML text");
                     });
                     None
                 }),
@@ -1226,6 +1233,8 @@ pub(super) static PAGES: &[Page] = &[
             check("Display images automatically", "lister.showimages", |c| {
                 &mut c.lister.show_images
             }),
+            check("Display formatted RTF automatically", "lister.showrtf", |c| &mut c.lister.show_rtf),
+            check("Open multimedia controls automatically", "lister.showmedia", |c| &mut c.lister.show_media),
             check("Center images", "lister.centerimages", |c| &mut c.lister.center_images),
             Field {
                 title: "Image scaling",

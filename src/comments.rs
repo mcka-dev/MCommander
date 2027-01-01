@@ -1,5 +1,5 @@
 use crate::safe_output::{is_reparse, move_new};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
@@ -650,15 +650,24 @@ impl Transfer {
 fn replace_record(original: &str, name: &str, value: &str, format: Format) -> String {
     let key = name.to_lowercase();
     let mut output = String::with_capacity(original.len() + value.len() + name.len() + 12);
+    keep_records(original, format, &mut output, |name| name.to_lowercase() != key);
+    append_record(&mut output, name, value, format);
+    output
+}
+
+fn keep_records(original: &str, format: Format, output: &mut String, keep: impl Fn(&str) -> bool) {
     let mut remove = false;
     for line in original.split_inclusive('\n') {
         if format != Format::Bbs || !line.starts_with([' ', '\t']) {
-            remove = record(line).is_some_and(|(name, _)| name.to_lowercase() == key);
+            remove = record(line).is_some_and(|(name, _)| !keep(name));
         }
         if !remove {
             output.push_str(line);
         }
     }
+}
+
+fn append_record(output: &mut String, name: &str, value: &str, format: Format) {
     if !value.is_empty() {
         if !output.is_empty() && !output.ends_with('\n') {
             output.push_str("\r\n");
@@ -681,7 +690,122 @@ fn replace_record(original: &str, name: &str, value: &str, format: Format) -> St
         }
         output.push_str("\r\n");
     }
-    output
+}
+
+pub(crate) struct RenameComments {
+    _lock: std::sync::MutexGuard<'static, ()>,
+    updates: Vec<RenamedRecords>,
+}
+
+struct RenamedRecords {
+    sidecar: PathBuf,
+    format: Format,
+    original: Vec<u8>,
+    text: String,
+    encoding: Encoding,
+    sources: HashSet<String>,
+    moves: Vec<(PathBuf, String)>,
+}
+
+impl RenameComments {
+    pub(crate) fn prepare<'a>(moves: impl IntoIterator<Item = (&'a Path, &'a Path)>) -> io::Result<Self> {
+        let lock = WRITE.lock().unwrap();
+        let mut directories = BTreeMap::<_, Vec<_>>::new();
+        for (from, to) in moves {
+            directories.entry(from.parent().unwrap()).or_default().push((from, to));
+        }
+        let mut updates = Vec::new();
+        for (dir, moves) in directories {
+            let mut active = None;
+            for format in [Format::Description, Format::Bbs] {
+                let path = dir.join(format.file_name());
+                if let Some(bytes) = read_bytes(&path)? {
+                    active = Some((format, path, bytes));
+                    break;
+                }
+            }
+            let Some((format, sidecar, original)) = active else { continue; };
+            let (text, encoding) = decode(&original, format)?;
+            let values: HashMap<_, _> = items(&text, format)
+                .map(|(name, value)| (name.to_lowercase(), value)).collect();
+            let mut sources = HashSet::new();
+            let mut entries = Vec::new();
+            for (from, to) in &moves {
+                let meta = from.symlink_metadata()?;
+                if !meta.is_file() || is_reparse(&meta) || is_sidecar(from) { continue; }
+                let Ok(name) = name_for(from, format) else { continue; };
+                let key = name.to_lowercase();
+                if let Some(value) = values.get(&key) {
+                    sources.insert(key);
+                    entries.push((to.to_path_buf(), value.clone()));
+                }
+            }
+            if entries.is_empty() { continue; }
+            if moves.iter().any(|(from, to)| is_sidecar(from) || is_sidecar(to)) {
+                return Err(io::Error::other("Rename the comment file separately from files with comments."));
+            }
+            updates.push(RenamedRecords { sidecar, format, original, text, encoding, sources, moves: entries });
+        }
+        Ok(Self { _lock: lock, updates })
+    }
+
+    pub(crate) fn commit(self) -> io::Result<()> {
+        let mut staged = Vec::with_capacity(self.updates.len());
+        for update in &self.updates {
+            let existing: HashSet<_> = items(&update.text, update.format)
+                .map(|(name, _)| name.to_lowercase()).collect();
+            let mut destinations = HashSet::with_capacity(update.moves.len());
+            let mut output = String::with_capacity(update.text.len());
+            keep_records(&update.text, update.format, &mut output, |name| !update.sources.contains(&name.to_lowercase()));
+            for (path, value) in &update.moves {
+                let name = name_for(path, update.format)?;
+                let key = name.to_lowercase();
+                if (existing.contains(&key) && !update.sources.contains(&key)) || !destinations.insert(key) {
+                    return Err(io::Error::other(format!("Comment destination already exists: {}", path.display())));
+                }
+                append_record(&mut output, &name, value, update.format);
+            }
+            let bytes = encode(&output, update.encoding, update.format)?;
+            if bytes.len() as u64 > LIMIT {
+                return Err(io::Error::other("The comment file would exceed 8 MiB."));
+            }
+            let file = stage_renamed_comments(&update.sidecar, &bytes)?;
+            let backup = stage_renamed_comments(&update.sidecar, &update.original)?;
+            staged.push((update, file, Some(backup), bytes));
+        }
+        for index in 0..staged.len() {
+            let (done_updates, current) = staged.split_at_mut(index);
+            let (update, file, _, _) = &current[0];
+            if let Err(error) = publish_renamed_comments(&update.sidecar, &update.original, file) {
+                let mut message = format!("{}: {error}", update.sidecar.display());
+                for (done, _, backup, output) in done_updates.iter_mut().rev() {
+                    let backup = backup.take().unwrap();
+                    if let Err(error) = publish_renamed_comments(&done.sidecar, output, &backup) {
+                        message.push_str(&format!("\nCould not restore comments in {}: {error}", done.sidecar.display()));
+                        if let Ok(path) = backup.keep() {
+                            message.push_str(&format!("\nPrevious comments were kept at {}", path.display()));
+                        }
+                    }
+                }
+                return Err(io::Error::other(message));
+            }
+        }
+        Ok(())
+    }
+}
+
+fn stage_renamed_comments(sidecar: &Path, bytes: &[u8]) -> io::Result<tempfile::TempPath> {
+    let mut temporary = tempfile::NamedTempFile::new_in(sidecar.parent().unwrap())?;
+    temporary.write_all(bytes)?;
+    temporary.as_file().sync_all()?;
+    Ok(temporary.into_temp_path())
+}
+
+fn publish_renamed_comments(sidecar: &Path, expected: &[u8], stage: &Path) -> io::Result<()> {
+    if read_bytes(sidecar)?.as_deref() != Some(expected) {
+        return Err(io::Error::other("The comments changed during the rename."));
+    }
+    fs::rename(stage, sidecar)
 }
 
 #[cfg(test)]

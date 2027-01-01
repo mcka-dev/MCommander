@@ -44,6 +44,7 @@ russh = { version = "0.65", default-features = false, features = ["ring", "rsa",
 russh-sftp = "3"
 tokio = { version = "1", features = ["rt-multi-thread", "net", "io-util", "sync", "time"] }
 windows-core = "0.62"
+windows-numerics = "0.3"
 blake3 = "1"
 fancy-regex = { version = "0.22", default-features = false, features = ["std", "unicode", "perf"] }
 
@@ -52,8 +53,12 @@ version = "0.62"
 features = [
     "ApplicationModel_DataTransfer",
     "Foundation_Collections",
+    "Media_Core",
+    "Media_Playback",
     "Storage",
     "Storage_Streams",
+    "System",
+    "UI_Composition_Desktop",
     "Win32_Foundation",
     "Win32_Globalization",
     "Win32_Graphics_DirectWrite",
@@ -79,6 +84,7 @@ features = [
     "Win32_UI_Shell_Common",
     "Win32_UI_WindowsAndMessaging",
     "Win32_UI_Controls",
+    "Win32_UI_Controls_RichEdit",
     "Win32_NetworkManagement_WNet",
     "Win32_NetworkManagement_NetManagement",
     "Win32_NetworkManagement_IpHelper",
@@ -95,6 +101,7 @@ features = [
     "Win32_Security_Authentication_Identity",
     "Win32_System_Registry",
     "Win32_System_WinRT",
+    "Win32_System_WinRT_Composition",
 ]
 
 [build-dependencies]

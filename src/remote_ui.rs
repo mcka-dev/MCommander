@@ -32,6 +32,7 @@ pub struct ConnectRequest {
     pub adhoc: bool,
     pub filter: Option<FileFilter>,
     pub(crate) startup: Option<TabOpen>,
+    pub(crate) download_list: Option<Box<remote::download_list::ListWork>>,
 }
 
 /// What to do once a server file has been downloaded to a temporary folder.
@@ -226,6 +227,11 @@ impl App {
                 let trust = Trust { store: self.trust_store(), accepted: req.accepted.clone() };
                 let conn = Connection::new(req.params, req.name, trust, session);
                 if conn.params.protocol.is_ftp() && self.cfg.ftp_defaults.hidden { conn.set_ftp_hidden(true); }
+                if let Some(mut work) = req.download_list {
+                    work.connections.push(conn);
+                    self.resume_ftp_download_list(*work);
+                    return;
+                }
                 let number = self.remote_drives.last().map_or(1, |drive| drive.number + 1);
                 self.remote_drives.push(RemoteDrive {
                     conn: conn.clone(),
@@ -270,6 +276,7 @@ impl App {
             adhoc: false,
             filter: None,
             startup,
+            download_list: None,
         };
         self.start_connect(req);
     }
@@ -306,7 +313,7 @@ impl App {
         } else {
             crate::config::Config::push_history(&mut self.cfg.ftp_history, text);
         }
-        let req = ConnectRequest { side, name: params.host.clone(), params, site: None, store_password: false, accepted: Vec::new(), adhoc: true, filter, startup };
+        let req = ConnectRequest { side, name: params.host.clone(), params, site: None, store_password: false, accepted: Vec::new(), adhoc: true, filter, startup, download_list: None };
         self.start_connect(req);
         Ok(())
     }

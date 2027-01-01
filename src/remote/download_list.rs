@@ -164,18 +164,30 @@ pub(crate) fn prepare_file(
 
 pub(crate) type PreparedJob = (OpRequest, TransferBehavior);
 
+#[cfg(test)]
 pub(crate) struct SiteOptions<'a> {
     pub sites: &'a [super::sites::Site],
     pub defaults: &'a super::FtpDefaults,
     pub trust: super::Trust,
 }
 
+#[cfg(test)]
 pub(crate) fn prepare(
     list: &Path,
     base: &Path,
     connections: &[Arc<Connection>],
     sites: Option<SiteOptions<'_>>,
 ) -> Result<Vec<PreparedJob>, String> {
+    let text = list_text(list)?;
+    let mut connections = connections.to_vec();
+    prepare_entries(&text, base, |params| resolve_endpoint(params, &mut connections, sites.as_ref())
+        .map_err(PrepareError::Message)).map_err(|error| match error {
+            PrepareError::Message(error) => error,
+            PrepareError::Connect { .. } => unreachable!(),
+        })
+}
+
+fn list_text(list: &Path) -> Result<String, String> {
     let mut bytes = Vec::new();
     std::fs::File::open(list)
         .and_then(|file| file.take(MAX_BYTES + 1).read_to_end(&mut bytes))
@@ -183,15 +195,53 @@ pub(crate) fn prepare(
     if bytes.len() as u64 > MAX_BYTES {
         return Err("The download list exceeds 1 MiB.".into());
     }
-    let text = crate::ini::decode_tc_text(&bytes, windows::Win32::Globalization::CP_ACP);
-    let lines = parse_entries(&text, base)?;
-    let mut connections = connections.to_vec();
+    Ok(crate::ini::decode_tc_text(&bytes, windows::Win32::Globalization::CP_ACP))
+}
+
+#[derive(Clone)]
+pub(crate) struct ListWork {
+    pub(crate) text: Arc<str>,
+    pub(crate) base: PathBuf,
+    pub(crate) connections: Vec<Arc<Connection>>,
+}
+
+impl std::fmt::Debug for ListWork {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ListWork").field("connections", &self.connections.len()).finish_non_exhaustive()
+    }
+}
+
+pub(crate) enum PrepareError {
+    Message(String),
+    Connect { params: Box<super::ConnParams>, name: String, site: Option<usize> },
+}
+
+impl ListWork {
+    pub(crate) fn new(list: &Path, base: PathBuf, connections: Vec<Arc<Connection>>) -> Result<Self, String> {
+        Ok(Self { text: list_text(list)?.into(), base, connections })
+    }
+
+    pub(crate) fn prepare(&self, sites: &[super::sites::Site], defaults: &super::FtpDefaults) -> Result<Vec<PreparedJob>, PrepareError> {
+        prepare_entries(&self.text, &self.base, |params| {
+            if let Some(conn) = self.connections.iter().find(|conn| same_endpoint(&conn.params, params)) {
+                return Ok(conn.clone());
+            }
+            let (mut params, name, site) = find_site(params, sites, defaults);
+            params.remote_dir.clear();
+            Err(PrepareError::Connect { params: Box::new(params), name, site })
+        })
+    }
+}
+
+fn prepare_entries(text: &str, base: &Path, mut resolve: impl FnMut(&super::ConnParams) -> Result<Arc<Connection>, PrepareError>)
+    -> Result<Vec<PreparedJob>, PrepareError> {
+    let lines = parse_entries(text, base).map_err(PrepareError::Message)?;
     lines
         .into_iter()
         .map(|entry| {
             let result = match entry.operation {
-                Operation::Ftp { params, path, target } => resolve_endpoint(&params, &mut connections, sites.as_ref())
-                    .and_then(|conn| request(conn, path, Some(target))),
+                Operation::Ftp { params, path, target } => resolve(&params)
+                    .and_then(|conn| request(conn, path, Some(target)).map_err(PrepareError::Message)),
                 Operation::Web(download) => Ok(OpRequest {
                     kind: OpKind::WebDownload(download), sources: Vec::new(), dest: None, mask: String::new(),
                 }),
@@ -203,12 +253,15 @@ pub(crate) fn prepare(
                     Ok(OpRequest { kind: if moving { OpKind::Move } else { OpKind::Copy },
                         sources: vec![Source::Fs(source)], dest: Some(Dest::Dir(dir)), mask })
                 }
-                Operation::Upload { source, params, dir, mask } => resolve_endpoint(&params, &mut connections, sites.as_ref())
+                Operation::Upload { source, params, dir, mask } => resolve(&params)
                     .map(|conn| OpRequest { kind: OpKind::Copy, sources: vec![Source::Fs(source)],
                         dest: Some(Dest::Remote { conn, dir }), mask }),
             };
             result.map(|request| (request, TransferBehavior { overwrite: entry.overwrite, ..Default::default() }))
-                .map_err(|error| format!("Download list, line {} · {error}", entry.index))
+                .map_err(|error| match error {
+                    PrepareError::Message(error) => PrepareError::Message(format!("Download list, line {} · {error}", entry.index)),
+                    challenge => challenge,
+                })
         })
         .collect()
 }
@@ -343,22 +396,29 @@ fn local_destination(target: PathBuf) -> (PathBuf, String) {
     }
 }
 
+fn same_endpoint(existing: &super::ConnParams, params: &super::ConnParams) -> bool {
+    existing.protocol == params.protocol && existing.host.eq_ignore_ascii_case(&params.host)
+        && existing.port == params.port && existing.user == params.user
+}
+
+fn find_site(params: &super::ConnParams, sites: &[super::sites::Site], defaults: &super::FtpDefaults) -> (super::ConnParams, String, Option<usize>) {
+    if let Some((index, site)) = sites.iter().enumerate().find(|(_, site)| same_endpoint(&site.params, params)) {
+        (site.resolved(), site.name.clone(), Some(index))
+    } else {
+        let mut params = params.clone();
+        defaults.apply(&mut params);
+        let name = params.host.clone();
+        (params, name, None)
+    }
+}
+
+#[cfg(test)]
 fn resolve_endpoint(params: &super::ConnParams, connections: &mut Vec<Arc<Connection>>,
     sites: Option<&SiteOptions<'_>>,
 ) -> Result<Arc<Connection>, String> {
-    let matches = |existing: &super::ConnParams| existing.protocol == params.protocol
-        && existing.host.eq_ignore_ascii_case(&params.host) && existing.port == params.port
-        && existing.user == params.user;
-    if let Some(conn) = connections.iter().find(|conn| matches(&conn.params)) { return Ok(conn.clone()); }
+    if let Some(conn) = connections.iter().find(|conn| same_endpoint(&conn.params, params)) { return Ok(conn.clone()); }
     let sites = sites.ok_or("Connect to the server before importing this list.")?;
-    let (mut params, name) = if let Some(site) = sites.sites.iter().find(|site| matches(&site.params)) {
-        (site.resolved(), site.name.clone())
-    } else {
-        let mut params = params.clone();
-        sites.defaults.apply(&mut params);
-        let name = params.host.clone();
-        (params, name)
-    };
+    let (mut params, name, _) = find_site(params, sites.sites, sites.defaults);
     if params.needs_password() { return Err("Connect first to enter a password or save this site.".into()); }
     params.remote_dir.clear();
     let session = super::connect(&params, &sites.trust).map_err(|error| error.to_string())?;
