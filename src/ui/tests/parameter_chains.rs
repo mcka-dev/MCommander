@@ -545,7 +545,7 @@ fn show_and_print_menus_use_their_own_filter_and_printing_scope() -> io::Result<
     app.open_main_menu(0);
     assert!(app.popup.as_ref().unwrap().items.iter().any(|item| item.cmd == Some(Cmd::PrintMenu)));
     app.exec(&ctx, Cmd::PrintMenu);
-    let items = &app.popup.as_ref().unwrap().items;
+    let items = &app.popup.as_ref().unwrap().print_submenu.as_ref().unwrap().items;
     assert!(items.iter().any(|item| item.cmd == Some(Cmd::PrintDirectory { recursive: false })));
     assert!(items.iter().any(|item| item.cmd == Some(Cmd::PrintDirectory { recursive: true })));
     app.exec(&ctx, Cmd::PrintFileContents);
@@ -554,4 +554,92 @@ fn show_and_print_menus_use_their_own_filter_and_printing_scope() -> io::Result<
     fs::write(&unregistered, b"unregistered extension")?;
     assert!(crate::printing::print_file(&unregistered).is_err());
     Ok(())
+}
+
+#[test]
+fn print_submenu_cascades_on_hover_and_keeps_the_files_menu_open() {
+    use super::{dialog_label, pointer_button, render_frame};
+    use egui::{Event, Modifiers, Pos2, RawInput, Rect, vec2};
+
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(dir.path().join("report.txt"), "test").unwrap();
+    let (mut app, ctx) = test_app(dir.path(), ViewMode::Brief);
+    ctx.all_styles_mut(|style| style.animation_time = 0.0);
+    app.atab_mut().set_cursor(1);
+    let draw = |app: &mut App, events| render_frame(app, &ctx, RawInput {
+        screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1320.0, 760.0))),
+        events,
+        ..Default::default()
+    });
+    let files = dialog_label(&draw(&mut app, vec![]), "Files");
+    for pressed in [true, false] {
+        draw(&mut app, pointer_button(files, pressed, Modifiers::NONE));
+    }
+    let frame = draw(&mut app, vec![]);
+    let print = dialog_label(&frame, "Print");
+    let quit = dialog_label(&frame, "Quit");
+    let hover = |app: &mut App, pos| {
+        draw(app, vec![Event::PointerMoved(pos)]);
+        draw(app, vec![]);
+        draw(app, vec![])
+    };
+    let frame = hover(&mut app, print);
+    let list = dialog_label(&frame, "Print File List...");
+    let contents = dialog_label(&frame, "Print File Contents...");
+    assert!(list.x > print.x && (list.y - print.y).abs() <= 2.0);
+    assert_eq!(dialog_label(&frame, "Quit"), quit);
+    hover(&mut app, contents);
+    let popup = app.popup.as_ref().unwrap();
+    assert_eq!(popup.menu, Some(0));
+    assert_eq!(popup.print_submenu.as_ref().unwrap().sel, 2);
+    assert!(app.dialog.is_none());
+
+    hover(&mut app, quit);
+    assert!(app.popup.as_ref().unwrap().print_submenu.is_none());
+    hover(&mut app, print);
+    app.popup.as_mut().unwrap().opened = Instant::now() - Duration::from_secs(1);
+    draw(&mut app, pointer_button(Pos2::new(1200.0, 700.0), true, Modifiers::NONE));
+    draw(&mut app, pointer_button(Pos2::new(1200.0, 700.0), false, Modifiers::NONE));
+    assert!(app.popup.is_none() && app.dialog.is_none());
+
+    for pressed in [true, false] {
+        draw(&mut app, pointer_button(files, pressed, Modifiers::NONE));
+    }
+    draw(&mut app, vec![]);
+    hover(&mut app, print);
+    app.popup.as_mut().unwrap().opened = Instant::now() - Duration::from_secs(1);
+    for pressed in [true, false] {
+        draw(&mut app, pointer_button(list, pressed, Modifiers::NONE));
+    }
+    assert!(app.popup.is_none());
+    assert!(matches!(app.dialog, Some(Dialog::Print(_))));
+}
+
+#[test]
+fn print_submenu_keyboard_returns_to_print_and_runs_the_selected_command() {
+    use crate::commands::Cmd;
+
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("report.txt");
+    fs::write(&file, "test").unwrap();
+    let (mut app, ctx) = test_app(dir.path(), ViewMode::Brief);
+    app.atab_mut().set_cursor(1);
+    app.open_main_menu(0);
+    let popup = app.popup.as_mut().unwrap();
+    let print = popup.items.iter().position(|item| item.cmd == Some(Cmd::PrintMenu)).unwrap();
+    popup.sel = print;
+    for (open, dismiss) in [(Key::ArrowRight, Key::ArrowLeft), (Key::Enter, Key::Escape)] {
+        draw_frame(&mut app, &ctx, dialog_key(open));
+        assert!(app.popup.as_ref().unwrap().print_submenu.is_some());
+        draw_frame(&mut app, &ctx, dialog_key(dismiss));
+        let popup = app.popup.as_ref().unwrap();
+        assert_eq!((popup.menu, popup.sel), (Some(0), print));
+        assert!(popup.print_submenu.is_none());
+        assert!(app.dialog.is_none());
+    }
+    draw_frame(&mut app, &ctx, dialog_key(Key::ArrowRight));
+    draw_frame(&mut app, &ctx, dialog_key(Key::ArrowUp));
+    draw_frame(&mut app, &ctx, dialog_key(Key::Enter));
+    assert!(app.popup.is_none());
+    assert!(matches!(&app.dialog, Some(Dialog::PrintFiles(paths)) if *paths == [file]));
 }

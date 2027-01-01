@@ -151,7 +151,12 @@ pub struct PopupMenu {
     pub menu: Option<usize>,
     pub(crate) menu_route: Vec<usize>,
     pub(crate) start_route: Option<Vec<usize>>,
-    pub(crate) back_to_menu: Option<usize>,
+    pub(crate) print_submenu: Option<PrintSubmenu>,
+}
+
+pub(crate) struct PrintSubmenu {
+    pub items: Vec<PopupItem>,
+    pub sel: usize,
 }
 
 pub struct Toast {
@@ -5126,20 +5131,7 @@ impl App {
                     self.dialog = Some(Dialog::Print(Box::new(crate::printing::State::text(document))));
                 }
             }
-            PrintMenu => {
-                let mut items = vec![PopupItem::new(self.cfg.language.text("menu.back", "Back"), "←", Cmd::MenuOpen(0))];
-                items.push(PopupItem::separator());
-                for item in crate::commands::print_menu() {
-                    let cmd = item.cmd.unwrap();
-                    let shortcut = if cmd == PrintFileContents {
-                        crate::shortcuts::effective(self, &PrintCursorFile, "Ctrl+F9")
-                    } else { String::new() };
-                    items.push(PopupItem::new(self.cfg.language.command(&cmd, item.label), shortcut, cmd));
-                }
-                let pos = self.menu_rects.first().map(|rect| rect.left_bottom()).unwrap_or(egui::pos2(4.0, 22.0));
-                self.open_popup_with_placement(items, PopupPlacement::Point(pos), 2);
-                self.popup.as_mut().unwrap().back_to_menu = Some(0);
-            }
+            PrintMenu => self.open_print_submenu(),
             PrintFileContents | PrintCursorFile => {
                 let sources = if cmd == PrintCursorFile {
                     self.source_at(side, self.tab(side).cursor).into_iter().collect()
@@ -7780,7 +7772,30 @@ impl App {
             return;
         }
         self.quick = None;
-        self.popup = Some(PopupMenu { placement, items, sel, reveal_selection: true, opened: Instant::now(), menu: None, menu_route: Vec::new(), start_route: None, back_to_menu: None });
+        self.popup = Some(PopupMenu { placement, items, sel, reveal_selection: true, opened: Instant::now(), menu: None, menu_route: Vec::new(), start_route: None, print_submenu: None });
+    }
+
+    fn open_print_submenu(&mut self) {
+        let print_row = |menu: &PopupMenu| menu.items.iter().position(|row| row.cmd == Some(Cmd::PrintMenu));
+        if self.popup.as_ref().and_then(print_row).is_none() {
+            self.open_main_menu(0);
+        }
+        let items = crate::commands::print_menu().into_iter().filter_map(|item| {
+            let cmd = item.cmd?;
+            let shortcut = if cmd == Cmd::PrintFileContents {
+                crate::shortcuts::effective(self, &Cmd::PrintCursorFile, "Ctrl+F9")
+            } else {
+                String::new()
+            };
+            Some(PopupItem::new(self.cfg.language.command(&cmd, item.label), shortcut, cmd))
+        }).collect();
+        if let Some(popup) = &mut self.popup && let Some(row) = print_row(popup) {
+            popup.sel = row;
+            popup.print_submenu = Some(PrintSubmenu { items, sel: 0 });
+        } else {
+            // A custom main menu may omit Print. The palette still opens the commands.
+            self.open_popup(items);
+        }
     }
 
     /// Shows a main menu as a keyboard-navigable popup under its title.

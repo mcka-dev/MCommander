@@ -2955,6 +2955,8 @@ fn handle_dropped_files(app: &mut App, ctx: &egui::Context, dropped: Vec<std::pa
 
 // ---- popup menu (hotlist, history, drives, context) --------------------------------------
 
+const PRINT_SUBMENU_AREA: &str = "mc-print-submenu";
+
 pub fn draw_popup(app: &mut App, ctx: &egui::Context) {
     if app.popup.as_ref().is_some_and(|popup| popup.start_route.is_some() || app.custom_menu.is_some() && popup.menu.is_some()) {
         let command = ctx.input(|input| input.events.iter().find_map(|event| match event {
@@ -2989,11 +2991,13 @@ pub fn draw_popup(app: &mut App, ctx: &egui::Context) {
             i.consume_key(egui::Modifiers::NONE, Key::ArrowRight),
         )
     });
-    if let Some(menu) = popup.back_to_menu && (left || esc) {
-        app.popup = None;
-        app.pending.push(Cmd::MenuOpen(menu));
-        return;
+    let print_was_open = popup.print_submenu.is_some();
+    let dismiss_print = print_was_open && (left || esc);
+    if dismiss_print {
+        popup.print_submenu = None;
     }
+    let mut open_print = !print_was_open && (right || enter)
+        && popup.items.get(popup.sel).is_some_and(|item| item.cmd == Some(Cmd::PrintMenu));
     if let Some(route) = &popup.start_route {
         let next = if (left || esc) && !route.is_empty() {
             Some(route[..route.len() - 1].to_vec())
@@ -3008,12 +3012,14 @@ pub fn draw_popup(app: &mut App, ctx: &egui::Context) {
         }
     }
     // Main menus: Left/Right move to the neighbouring menu.
-    if let (Some(m), true) = (popup.menu, left || right) && popup.start_route.as_ref().is_none_or(Vec::is_empty) {
+    if let (Some(m), true) = (popup.menu, left || right)
+        && !print_was_open && !open_print && popup.start_route.as_ref().is_none_or(Vec::is_empty)
+    {
         let command = if left && !popup.menu_route.is_empty() {
             let mut up = popup.menu_route.clone();
             up.pop();
             Cmd::CustomMenuBranch(m, up)
-        } else if right && let Some(command @ (Cmd::CustomMenuBranch(..) | Cmd::PrintMenu | Cmd::CustomViewMenu(_))) = popup.items.get(popup.sel).and_then(|row| row.cmd.clone()) {
+        } else if right && let Some(command @ (Cmd::CustomMenuBranch(..) | Cmd::CustomViewMenu(_))) = popup.items.get(popup.sel).and_then(|row| row.cmd.clone()) {
             command
         } else {
             let next = if right { (m + 1) % menu_count } else { (m + menu_count - 1) % menu_count };
@@ -3024,7 +3030,14 @@ pub fn draw_popup(app: &mut App, ctx: &egui::Context) {
         return;
     }
     let selectable = |i: usize, items: &[crate::app::PopupItem]| items[i].cmd.is_some();
-    if up || down {
+    if let Some(submenu) = &mut popup.print_submenu {
+        let count = submenu.items.len();
+        if up {
+            submenu.sel = (submenu.sel + count - 1) % count;
+        } else if down {
+            submenu.sel = (submenu.sel + 1) % count;
+        }
+    } else if up || down {
         for _ in 0..n {
             popup.sel = if up { (popup.sel + n - 1) % n } else { (popup.sel + 1) % n };
             if selectable(popup.sel, &popup.items) {
@@ -3039,7 +3052,8 @@ pub fn draw_popup(app: &mut App, ctx: &egui::Context) {
         popup.sel = i;
     }
     let mut chosen: Option<Cmd> = None;
-    let mut close = esc;
+    let mut close = esc && !dismiss_print;
+    let mut print_row = None;
     let screen = ctx.content_rect();
     let style = ctx.global_style();
     let frame = layout.frame(ctx);
@@ -3086,6 +3100,10 @@ pub fn draw_popup(app: &mut App, ctx: &egui::Context) {
             .clamp(if places_menu { 112.0 } else { 200.0 }, (screen.width() - 20.0).max(200.0))
     }.min((screen.width() - margin.x).max(1.0));
 
+    // Let diagonal pointer movement reach the child before selecting another parent row.
+    let towards_print = popup.print_submenu.is_some()
+        && ctx.memory(|m| m.area_rect(egui::Id::unique(PRINT_SUBMENU_AREA)))
+            .is_some_and(|rect| ctx.input(|i| i.pointer.is_moving_towards_rect(&rect)));
     let mut render_items = |ui: &mut Ui, max_h: f32| {
         let previous_height = ui.available_height();
         // An Area uses its last measured size as the starting layout bound.
@@ -3099,7 +3117,8 @@ pub fn draw_popup(app: &mut App, ctx: &egui::Context) {
         }
         egui::ScrollArea::vertical().id_salt(scroll_id).min_scrolled_height(0.0).animated(false).show(ui, |ui| {
             let row_width = ui.available_width();
-            let tracking = !popup.reveal_selection && !up && !down && ui.input(|i| i.pointer.delta() != egui::Vec2::ZERO);
+            let tracking = !popup.reveal_selection && !up && !down && !left && !right && !enter && !esc && !towards_print
+                && ui.input(|i| i.pointer.delta() != egui::Vec2::ZERO);
             // Reserve one background behind all rows. A later hover can supersede an earlier row.
             let background = ui.painter().add(egui::Shape::Noop);
             let mut highlight = None;
@@ -3107,13 +3126,23 @@ pub fn draw_popup(app: &mut App, ctx: &egui::Context) {
                 if item.cmd.is_none() && item.label.is_empty() {
                     if ui.separator().hovered() && tracking {
                         popup.sel = i;
+                        popup.print_submenu = None;
                     }
                     continue;
                 }
                 let sense = if item.cmd.is_some() { Sense::click() } else { Sense::hover() };
                 let (r, resp) = ui.allocate_exact_size(vec2(row_width, row_h), sense);
+                let is_print = item.cmd == Some(Cmd::PrintMenu);
+                if is_print && r.intersects(ui.clip_rect()) {
+                    print_row = Some(r);
+                }
                 if tracking && resp.hovered() {
                     popup.sel = i;
+                    if is_print {
+                        open_print = popup.print_submenu.is_none();
+                    } else {
+                        popup.print_submenu = None;
+                    }
                 }
                 if i == popup.sel && item.cmd.is_some() {
                     highlight = Some((i, r));
@@ -3179,7 +3208,9 @@ pub fn draw_popup(app: &mut App, ctx: &egui::Context) {
                         _ => {}
                     }
                 }
-                if resp.clicked() && item.cmd.is_some() {
+                if is_print && resp.clicked() {
+                    open_print = popup.print_submenu.is_none();
+                } else if resp.clicked() && item.cmd.is_some() {
                     chosen = item.cmd.clone();
                     close = true;
                 }
@@ -3224,7 +3255,19 @@ pub fn draw_popup(app: &mut App, ctx: &egui::Context) {
             .constrain_to(bounds)
             .show(ctx, |ui| frame.show(ui, |ui| render_items(ui, (bounds.height() - margin.y).max(1.0))).inner))
     };
-    if !close && (enter || was_history && (left || right)) {
+    let submenu_area = if !close
+        && let (Some(submenu), Some(row), Some(parent)) = (&mut popup.print_submenu, print_row, area.as_ref())
+    {
+        let child = draw_print_submenu(ctx, &layout, submenu, row, parent.response.rect, enter);
+        if let Some(cmd) = child.inner {
+            chosen = Some(cmd);
+            close = true;
+        }
+        Some(child.response.rect)
+    } else {
+        None
+    };
+    if !close && !open_print && !print_was_open && (enter || was_history && (left || right)) {
         chosen = popup.items[popup.sel].cmd.clone();
         close = chosen.is_some();
     }
@@ -3233,6 +3276,7 @@ pub fn draw_popup(app: &mut App, ctx: &egui::Context) {
         && popup.opened.elapsed() > std::time::Duration::from_millis(150)
         && ctx.pointer_interact_pos().is_some_and(|p| {
             area.as_ref().is_some_and(|a| !a.response.rect.contains(p))
+                && submenu_area.is_none_or(|rect| !rect.contains(p))
                 && !(places_menu && anchor.as_ref().is_some_and(|button| button.rect.contains(p)))
                 && !(main_menu && app.menu_rects.iter().any(|rect| rect.contains(p)))
         });
@@ -3259,6 +3303,10 @@ pub fn draw_popup(app: &mut App, ctx: &egui::Context) {
         // The command field was drawn before the popup changed its selection.
         ctx.request_repaint();
     }
+    if !close && open_print {
+        app.pending.push(Cmd::PrintMenu);
+        ctx.request_repaint();
+    }
     if let Some(c) = chosen {
         // Command history entries go back to the command line for editing.
         if was_history && let Cmd::Run(line) = c {
@@ -3267,6 +3315,60 @@ pub fn draw_popup(app: &mut App, ctx: &egui::Context) {
         }
         app.pending.push(c);
     }
+}
+
+fn draw_print_submenu(
+    ctx: &egui::Context, layout: &crate::menu::Layout, submenu: &mut crate::app::PrintSubmenu,
+    row: Rect, parent: Rect, enter: bool,
+) -> egui::InnerResponse<Option<Cmd>> {
+    let screen = ctx.content_rect();
+    let frame = layout.frame(ctx);
+    let margin = frame.total_margin().sum();
+    let width = layout.width(ctx, submenu.items.iter().map(|item| (item.label.as_str(), item.detail.as_str())))
+        .min((screen.width() - margin.x).max(1.0));
+    let total_width = width + margin.x;
+    let right_space = screen.right() - parent.right();
+    let left_space = parent.left() - screen.left();
+    let x = if total_width <= right_space || right_space >= left_space {
+        parent.right()
+    } else {
+        parent.left() - total_width
+    };
+    let pos = pos2(x, row.top() - margin.y * 0.5);
+    egui::Area::new(egui::Id::unique(PRINT_SUBMENU_AREA))
+        .order(egui::Order::Foreground)
+        .fixed_pos(pos)
+        .constrain_to(screen)
+        .show(ctx, |ui| frame.show(ui, |ui| {
+            ui.set_width(width);
+            let tracking = ui.input(|i| i.pointer.delta() != egui::Vec2::ZERO) && !enter;
+            let mut selected = None;
+            let background = ui.painter().add(egui::Shape::Noop);
+            let mut highlight = None;
+            for (i, item) in submenu.items.iter().enumerate() {
+                let (rect, response) = ui.allocate_exact_size(vec2(width, layout.height()), Sense::click());
+                response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::MenuItem, true, &item.label));
+                if tracking && response.hovered() {
+                    submenu.sel = i;
+                }
+                if response.clicked() {
+                    selected = item.cmd.clone();
+                }
+                if i == submenu.sel {
+                    highlight = Some(rect);
+                }
+                layout.paint(ui, rect, &crate::menu::Row {
+                    label: &item.label, detail: &item.detail, enabled: true, checked: false,
+                });
+            }
+            if let Some(rect) = highlight {
+                ui.painter().set(background, layout.highlight(rect));
+            }
+            if enter {
+                selected = submenu.items[submenu.sel].cmd.clone();
+            }
+            selected
+        }).inner)
 }
 
 /// Mouse wheel movement this frame in list rows (positive = up), using the
