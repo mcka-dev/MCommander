@@ -2020,9 +2020,12 @@ fn file_list(app: &mut App, ui: &mut Ui, body: Rect, side: Side) {
             };
             let id = egui::Id::unique("inline-rename");
             if std::mem::take(&mut r.init) {
-                // Select the name without its extension, like TC.
-                let stem = crate::format::split_ext(&r.text, r.is_dir).0.chars().count();
-                crate::dialogs::focus_select(ui, id, 0, stem);
+                let selected = if app.cfg.rename_select_only_name {
+                    format::split_ext(&r.text, r.is_dir).0
+                } else {
+                    &r.text
+                };
+                crate::dialogs::focus_select(ui, id, 0, selected.chars().count());
             }
             let edit = egui::TextEdit::singleline(&mut r.text)
                 .font(fnt.clone())
@@ -5051,6 +5054,44 @@ pub(crate) mod tests {
         fresh.exec(&fresh_ctx, Cmd::CommandPalette);
         draw_frame(&mut fresh, &fresh_ctx, vec![]);
         assert_eq!(recent_count(&draw_frame(&mut fresh, &fresh_ctx, vec![])), 0);
+    }
+
+    #[test]
+    fn command_palette_opens_and_saves_the_rename_selection_setting() {
+        use crate::dialogs::{Dialog, GeneralSection, OptionsPage};
+
+        let dir = tempfile::tempdir().unwrap();
+        let (mut app, ctx) = test_app(dir.path(), ViewMode::Brief);
+        ctx.all_styles_mut(|style| style.animation_time = 0.0);
+        let render = |app: &mut App, events| render_frame(app, &ctx, egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1200., 960.))),
+            events,
+            ..Default::default()
+        });
+        let title = "Select only the name when renaming";
+        render(&mut app, modified_key(Key::P, egui::Modifiers::CTRL | egui::Modifiers::SHIFT));
+        render(&mut app, vec![]);
+        let result = render(&mut app, vec![egui::Event::Text(title.into())]);
+        assert!(painted_text(&result, Rect::EVERYTHING).any(|(text, _)| text.galley.text().contains(title)));
+        render(&mut app, dialog_key(Key::Enter));
+        assert!(matches!(&app.dialog, Some(Dialog::Options {
+            page: OptionsPage::GeneralAt(GeneralSection::Operation), config, ..
+        }) if !config.rename_select_only_name));
+        render(&mut app, vec![]);
+        let frame = render(&mut app, vec![]);
+        let field = dialog_label(&frame, title);
+        for pressed in [true, false] {
+            render(&mut app, pointer_button(field, pressed, egui::Modifiers::NONE));
+        }
+        assert!(matches!(&app.dialog, Some(Dialog::Options { config, .. }) if config.rename_select_only_name));
+        assert!(!app.cfg.rename_select_only_name);
+        let frame = render(&mut app, vec![]);
+        let ok = dialog_label(&frame, "OK");
+        for pressed in [true, false] {
+            render(&mut app, pointer_button(ok, pressed, egui::Modifiers::NONE));
+        }
+        assert!(app.cfg.rename_select_only_name && app.dialog.is_none());
+        assert!(crate::config::Config::load(app.cfg.file.clone()).rename_select_only_name);
     }
 
     #[test]
@@ -9888,6 +9929,7 @@ pub(crate) mod tests {
             let (mut app, ctx) = test_app(dir.path(), ViewMode::Brief);
             ctx.all_styles_mut(|style| style.animation_time = 0.0);
             app.cfg.right_button_select = right_button_select;
+            app.cfg.rename_select_only_name = true;
             app.active = Side::Left;
             app.atab_mut().set_cursor(1);
             let render = |app: &mut App, events| draw_frame(app, &ctx, events);
@@ -10640,6 +10682,34 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn inline_rename_selects_the_configured_part_for_f2_and_shift_f6() {
+        let dir = tempfile::tempdir().unwrap();
+        let cases = [("отчет.tar.gz", "отчет.tar"), (".env", ".env"), ("README", "README"), ("Work.folder", "Work.folder")];
+        for (name, _) in &cases[..3] {
+            std::fs::write(dir.path().join(name), b"").unwrap();
+        }
+        std::fs::create_dir(dir.path().join("Work.folder")).unwrap();
+        let (mut app, ctx) = test_app(dir.path(), ViewMode::Full);
+        let edit = egui::Id::unique("inline-rename");
+        for only_name in [false, true] {
+            app.cfg.rename_select_only_name = only_name;
+            for (name, stem) in cases {
+                let index = app.atab().index_of(name).unwrap();
+                app.atab_mut().set_cursor(index);
+                for (key, modifiers) in [(Key::F2, egui::Modifiers::NONE), (Key::F6, egui::Modifiers::SHIFT)] {
+                    draw_frame(&mut app, &ctx, modified_key(key, modifiers));
+                    draw_frame(&mut app, &ctx, vec![]);
+                    assert_eq!(app.rename.as_ref().unwrap().text, name);
+                    let selection = egui::TextEdit::load_state(&ctx, edit).unwrap().cursor.char_range().unwrap();
+                    assert_eq!(selection.slice_str(name), if only_name { stem } else { name });
+                    draw_frame(&mut app, &ctx, dialog_key(Key::Escape));
+                    assert!(app.rename.is_none());
+                }
+            }
+        }
+    }
+
+    #[test]
     fn f2_renames_the_marked_file_and_focused_folder_and_escape_cancels() {
         let temp = tempfile::tempdir().unwrap();
         let file = "한글 Ⅳ.txt";
@@ -10648,6 +10718,7 @@ pub(crate) mod tests {
         std::fs::write(temp.path().join(file), b"original").unwrap();
         std::fs::create_dir(temp.path().join(folder)).unwrap();
         let (mut app, ctx) = test_app(temp.path(), ViewMode::Full);
+        app.cfg.rename_select_only_name = true;
         let folder_row = app.atab().index_of(folder).unwrap();
         let file_row = app.atab().index_of(file).unwrap();
         app.atab_mut().entries[file_row].selected = true;
@@ -10732,8 +10803,8 @@ pub(crate) mod tests {
             assert_eq!(app.atab().cursor, 1);
 
             let edit_time = second_click + 0.1 + delay;
-            timed_frame(&mut app, &ctx, edit_time, vec![Event::Text("beta".into())]);
-            assert_eq!(app.rename.as_ref().unwrap().text, "beta.txt");
+            timed_frame(&mut app, &ctx, edit_time, vec![Event::Text("beta.log".into())]);
+            assert_eq!(app.rename.as_ref().unwrap().text, "beta.log");
             let enter = Event::Key { key: Key::Enter, physical_key: Some(Key::Enter), pressed: true, repeat: false, modifiers: Modifiers::NONE };
             timed_frame(&mut app, &ctx, edit_time + 0.05, vec![enter]);
             assert!(app.rename.is_none());
@@ -10741,7 +10812,7 @@ pub(crate) mod tests {
                 wait_for_job(job, |p| p.finished);
             }
             assert!(!original.exists());
-            assert_eq!(std::fs::read(dir.path().join("beta.txt")).unwrap(), b"a");
+            assert_eq!(std::fs::read(dir.path().join("beta.log")).unwrap(), b"a");
         }
     }
 

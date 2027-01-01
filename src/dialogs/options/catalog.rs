@@ -800,6 +800,11 @@ pub(super) static PAGES: &[Page] = &[
             check("Open files and folders with a single click", "SingleClickOpen", |c| {
                 &mut c.single_click_open
             }),
+            check(
+                "Select only the name when renaming",
+                "RenameSelOnlyName filename extension F2 Shift+F6 переименование расширение",
+                |c| &mut c.rename_select_only_name,
+            ),
             link("Keyboard shortcuts…", || Cmd::ConfigureShortcuts),
             link("Start menu…", || Cmd::ConfigureStartMenu),
             link("Directory hotlist…", || Cmd::ConfigureHotlist),

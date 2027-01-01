@@ -286,6 +286,7 @@ pub struct Config {
     pub(crate) copy_file_comments: bool,
     pub(crate) confirm_drag_transfer: bool,
     pub(crate) single_click_open: bool,
+    pub(crate) rename_select_only_name: bool,
     pub(crate) operation_sound: String,
     pub(crate) operation_sound_seconds: u64,
     pub check_for_updates: bool,
@@ -417,6 +418,7 @@ impl Default for Config {
             copy_file_comments: false,
             confirm_drag_transfer: true,
             single_click_open: false,
+            rename_select_only_name: false,
             operation_sound: String::new(),
             operation_sound_seconds: 10,
             check_for_updates: false,
@@ -736,6 +738,7 @@ impl Config {
             copy_file_comments: b("CopyFileComments", d.copy_file_comments),
             confirm_drag_transfer: b("ConfirmDragTransfer", d.confirm_drag_transfer),
             single_click_open: b("SingleClickOpen", d.single_click_open),
+            rename_select_only_name: b("RenameSelOnlyName", d.rename_select_only_name),
             operation_sound: s("OperationSound", ""),
             operation_sound_seconds: ini.get_i64("Configuration", "OperationSoundSeconds").unwrap_or(10).clamp(0, 3600) as u64,
             check_for_updates: b("MCommanderCheckForUpdates", false),
@@ -913,6 +916,7 @@ impl Config {
             ("CopyFileComments", self.copy_file_comments),
             ("ConfirmDragTransfer", self.confirm_drag_transfer),
             ("SingleClickOpen", self.single_click_open),
+            ("RenameSelOnlyName", self.rename_select_only_name),
             ("MCommanderCheckForUpdates", self.check_for_updates),
             ("RefreshOnActivate", self.refresh.on_activate),
             ("RefreshSlowPaths", self.refresh.slow_paths),
@@ -1326,6 +1330,9 @@ impl Config {
         if let Some(v) = audit.integer(cfg, "MarkDirectories") {
             self.num_plus_selects_dirs = v != 0;
         }
+        if let Some(v) = audit.integer(cfg, "RenameSelOnlyName") {
+            self.rename_select_only_name = v != 0;
+        }
         // TC's default is the right button; the key is only written when changed.
         self.right_button_select = audit.integer(cfg, "UseRightButton").is_none_or(|v| v != 0);
         if let Some(v) = audit.integer(cfg, "PopupDelay") {
@@ -1735,6 +1742,21 @@ PopupDelay=800
         assert!(read.single_click_open && read.unbuffered_large_copy);
         assert_eq!(read.operation_sound, cfg.operation_sound);
         assert_eq!(read.operation_sound_seconds, 42);
+    }
+
+    #[test]
+    fn rename_selection_defaults_to_the_full_name_and_preserves_saved_and_imported_settings() {
+        let empty = Ini::parse("[Configuration]\n");
+        assert!(!Config::from_ini(&empty).rename_select_only_name);
+        let mut cfg = Config::default();
+        for value in [true, false] {
+            let source = Ini::parse(&format!("[Configuration]\nRenameSelOnlyName={}\n", u8::from(value)));
+            cfg.import_tc(&source);
+            assert_eq!(cfg.rename_select_only_name, value);
+            cfg.import_tc(&empty);
+            assert_eq!(cfg.rename_select_only_name, value);
+            assert_eq!(Config::from_ini(&cfg.to_ini()).rename_select_only_name, value);
+        }
     }
 
     #[test]

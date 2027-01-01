@@ -380,6 +380,7 @@ fn candidate(live: &Config, draft: &Config) -> Config {
         space_calculates_dirs,
         num_plus_selects_dirs,
         single_click_open,
+        rename_select_only_name,
         quick_search,
         filter_while_searching,
         quick_search_beginning,
