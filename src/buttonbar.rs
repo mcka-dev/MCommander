@@ -39,6 +39,13 @@ impl BarKind {
             BarKind::Vertical => "vertical button bar",
         }
     }
+
+    pub(crate) fn default_button_size(self) -> u16 {
+        match self {
+            BarKind::Main => 30,
+            BarKind::Vertical => 28,
+        }
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -984,12 +991,20 @@ pub fn wcm_icons() -> Vec<(i32, Icon)> {
     out
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct ButtonBar {
     pub buttons: Vec<BarButton>,
+    pub(crate) button_size: Option<u16>,
 }
 
 impl ButtonBar {
+    pub(crate) const BUTTON_SIZES: std::ops::RangeInclusive<u16> = 16..=64;
+    pub(crate) const BUTTON_SIZE_STEP: u16 = 2;
+
+    pub(crate) fn button_size(&self, kind: BarKind) -> f32 {
+        f32::from(self.button_size.unwrap_or_else(|| kind.default_button_size()))
+    }
+
     pub fn from_ini(ini: &Ini) -> ButtonBar {
         let sec = "Buttonbar";
         let count = ini.get_i64(sec, "Buttoncount").unwrap_or(0).clamp(0, MAX_BUTTONS as i64) as usize;
@@ -1004,13 +1019,19 @@ impl ButtonBar {
                 iconic: get("iconic", i).trim().parse().unwrap_or(0),
             })
             .collect();
-        ButtonBar { buttons }
+        let button_size = ini.get_i64(sec, "MCommanderButtonSize")
+            .and_then(|value| u16::try_from(value).ok())
+            .filter(|value| Self::BUTTON_SIZES.contains(value));
+        ButtonBar { buttons, button_size }
     }
 
     pub fn to_ini(&self) -> Ini {
         let mut ini = Ini::default();
         let sec = "Buttonbar";
         ini.set(sec, "Buttoncount", self.buttons.len());
+        if let Some(size) = self.button_size {
+            ini.set(sec, "MCommanderButtonSize", size);
+        }
         for (n, b) in self.buttons.iter().enumerate() {
             let i = n + 1;
             ini.set(sec, &format!("button{i}"), &b.icon);
@@ -1081,7 +1102,7 @@ impl ButtonBar {
             sep(),
             c("cm_SwitchDarkMode"),
         ];
-        ButtonBar { buttons }
+        ButtonBar { buttons, ..Default::default() }
     }
 
     /// The bar between the panels when none has been configured.
@@ -1099,7 +1120,7 @@ impl ButtonBar {
             c("cm_MkDir"),
             c("cm_Delete"),
         ];
-        ButtonBar { buttons }
+        ButtonBar { buttons, ..Default::default() }
     }
 
     pub fn default_for(kind: BarKind) -> ButtonBar {
@@ -1173,6 +1194,8 @@ mod tests {
     #[test]
     fn reads_total_commander_bars() {
         let bar = ButtonBar::from_ini(&Ini::parse(TC_BAR));
+        assert_eq!(bar.button_size(BarKind::Main), 30.0);
+        assert_eq!(bar.button_size(BarKind::Vertical), 28.0);
         assert_eq!(bar.buttons.len(), 6);
         assert_eq!(bar.buttons[0].action(), Action::Internal(vec![Step::Cmd(Cmd::Reread)]));
         assert!(bar.buttons[1].is_separator());
@@ -1186,6 +1209,26 @@ mod tests {
             bar.buttons[5].action(),
             Action::Internal(vec![Step::Cd(r"c:\a,b".into()), Step::Cmd(Cmd::SelectAll), Step::Wait(200), Step::Unknown("cm_NoSuchThing".into())])
         );
+    }
+
+    #[test]
+    fn button_size_round_trips_without_changing_the_bar_commands() {
+        let mut ini = Ini::parse(TC_BAR);
+        let original = ButtonBar::from_ini(&ini);
+        for invalid in ["-1", "15", "65", "65584", "invalid"] {
+            ini.set("Buttonbar", "MCommanderButtonSize", invalid);
+            assert_eq!(ButtonBar::from_ini(&ini), original);
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("custom.bar");
+        for size in [16_u16, 33, 48, 64] {
+            ini.set("Buttonbar", "MCommanderButtonSize", size);
+            let bar = ButtonBar::from_ini(&ini);
+            assert_eq!(bar.button_size(BarKind::Main), f32::from(size));
+            assert_eq!(bar.buttons, original.buttons);
+            bar.save(&file).unwrap();
+            assert_eq!(ButtonBar::load(&file).unwrap(), bar);
+        }
     }
 
     #[test]

@@ -13,12 +13,6 @@ use std::collections::VecDeque;
 use std::sync::{Arc, atomic::{AtomicBool, Ordering}};
 use std::time::{Duration, Instant};
 
-/// Size of a button in the bar under the menu.
-const MAIN_BUTTON: f32 = 30.0;
-/// Size of a button and its row in the vertical bar.
-const VERT_BUTTON: f32 = 28.0;
-pub const VERT_STEP: f32 = 32.0;
-
 /// A program waiting to be started (after "?" parameters were edited).
 pub struct PendingRun {
     pub program: String,
@@ -837,7 +831,7 @@ fn button_state(app: &App, b: &BarButton) -> (bool, bool) {
 }
 
 /// One button: hover look, click, right-click menu and tooltip.
-fn bar_button(app: &mut App, ui: &mut Ui, rect: Rect, kind: BarKind, index: usize, inset: f32) {
+fn bar_button(app: &mut App, ui: &mut Ui, rect: Rect, kind: BarKind, index: usize) {
     let b = app.bars[kind.index()].buttons[index].clone();
     let id = egui::Id::unique(("bar-button", kind.index(), index));
     let resp = ui.interact(rect, id, Sense::click());
@@ -854,7 +848,7 @@ fn bar_button(app: &mut App, ui: &mut Ui, rect: Rect, kind: BarKind, index: usiz
     if !enabled {
         painter.multiply_opacity(0.35);
     }
-    paint_button_icon(app, &painter, rect.shrink(inset), &b);
+    paint_button_icon(app, &painter, button_icon_rect(kind, rect), &b);
     if matches!(b.action(), Action::SubBar(_)) {
         // Small arrow: this button opens a menu.
         let c = rect.right_bottom() + vec2(-5.0, -5.0);
@@ -876,10 +870,32 @@ fn bar_button(app: &mut App, ui: &mut Ui, rect: Rect, kind: BarKind, index: usiz
     }
 }
 
+fn button_icon_rect(kind: BarKind, button: Rect) -> Rect {
+    let preferred: f32 = match kind {
+        BarKind::Main => 22.,
+        BarKind::Vertical => 18.,
+    };
+    let size = preferred.min(button.width().min(button.height()) - 4.);
+    Rect::from_center_size(button.center(), vec2(size, size))
+}
+
+#[cfg(test)]
+#[test]
+fn toolbar_icon_fits_inside_the_smallest_button() {
+    let min = f32::from(*ButtonBar::BUTTON_SIZES.start());
+    let button = Rect::from_center_size(pos2(40., 40.), vec2(min, min));
+    for kind in [BarKind::Main, BarKind::Vertical] {
+        let icon = button_icon_rect(kind, button);
+        assert_eq!(icon.center(), button.center());
+        assert_eq!(icon, button.shrink(2.));
+    }
+}
+
 /// The bar under the main menu; rows break at TC's "-2" entries and wrap
 /// when the window is narrow.
 pub fn draw_main(app: &mut App, ui: &mut Ui) {
     let pal = app.pal.clone();
+    let size = app.bars[0].button_size(BarKind::Main);
     let area = ui.max_rect();
     app.bar_areas[BarKind::Main.index()] = area;
     let bg = ui.interact(area, egui::Id::unique("main-bar-bg"), Sense::click());
@@ -899,15 +915,15 @@ pub fn draw_main(app: &mut App, ui: &mut Ui) {
     ui.vertical(|ui| {
         for row in rows {
             ui.horizontal_wrapped(|ui| {
-                ui.set_min_height(MAIN_BUTTON);
+                ui.set_min_height(size);
                 for i in row {
                     if app.bars[0].buttons[i].is_separator() {
-                        let (r, _) = ui.allocate_exact_size(vec2(9.0, MAIN_BUTTON), Sense::hover());
+                        let (r, _) = ui.allocate_exact_size(vec2(9.0, size), Sense::hover());
                         ui.painter().vline(r.center().x, r.y_range().shrink(3.0), Stroke::new(1.0, pal.col_sep));
                         continue;
                     }
-                    let (r, _) = ui.allocate_exact_size(vec2(MAIN_BUTTON, MAIN_BUTTON), Sense::hover());
-                    bar_button(app, ui, r, BarKind::Main, i, 4.0);
+                    let (r, _) = ui.allocate_exact_size(vec2(size, size), Sense::hover());
+                    bar_button(app, ui, r, BarKind::Main, i);
                 }
             });
         }
@@ -917,29 +933,33 @@ pub fn draw_main(app: &mut App, ui: &mut Ui) {
 /// The bar between the panels, from `top` down.
 pub fn draw_vertical(app: &mut App, ui: &mut Ui, rect: Rect, top: f32) {
     app.bar_areas[BarKind::Vertical.index()] = rect;
+    let size = app.bars[1].button_size(BarKind::Vertical);
+    let step = size + 4.0;
     let mut y = top;
     for i in 0..app.bars[1].buttons.len() {
         if app.bars[1].buttons[i].is_spacer() {
-            y += VERT_STEP;
+            y += step;
             continue;
         }
-        let r = Rect::from_center_size(pos2(rect.center().x, y + VERT_STEP / 2.0 - 4.0), vec2(VERT_BUTTON, VERT_BUTTON));
+        let r = Rect::from_center_size(pos2(rect.center().x, y + step / 2.0 - 4.0), vec2(size, size));
         if r.bottom() > rect.bottom() {
             break;
         }
-        bar_button(app, ui, r, BarKind::Vertical, i, 5.0);
-        y += VERT_STEP;
+        bar_button(app, ui, r, BarKind::Vertical, i);
+        y += step;
     }
 }
 
 pub fn draw_middle_horizontal(app: &mut App, ui: &mut Ui, rect: Rect) {
     app.bar_areas[BarKind::Vertical.index()] = rect;
+    let size = app.bars[1].button_size(BarKind::Vertical);
+    let step = size + 4.0;
     for i in 0..app.bars[1].buttons.len() {
-        let x = rect.left() + VERT_STEP * (i as f32 + 0.5);
-        let button = Rect::from_center_size(pos2(x, rect.center().y), vec2(VERT_BUTTON, VERT_BUTTON));
+        let x = rect.left() + step * (i as f32 + 0.5);
+        let button = Rect::from_center_size(pos2(x, rect.center().y), vec2(size, size));
         if button.right() > rect.right() { break; }
         if !app.bars[1].buttons[i].is_spacer() {
-            bar_button(app, ui, button, BarKind::Vertical, i, 5.0);
+            bar_button(app, ui, button, BarKind::Vertical, i);
         }
     }
 }
@@ -971,6 +991,47 @@ impl BarEditor {
     }
 }
 
+fn edit_button_size(ui: &mut Ui, ed: &mut BarEditor) {
+    let range = ButtonBar::BUTTON_SIZES;
+    let step = ButtonBar::BUTTON_SIZE_STEP;
+    let default = ed.kind.default_button_size();
+    let current = ed.bar.button_size.unwrap_or(default);
+    let mut size = current;
+    ui.horizontal(|ui| {
+        let label = ui.label("Button size").on_hover_text("Clickable area of every button in this bar.");
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 0.;
+            ui.add(egui::DragValue::new(&mut size).range(range.clone()).speed(step).min_size(vec2(56., 24.)))
+                .labelled_by(label.id);
+            ui.vertical(|ui| {
+                let spacing = ui.spacing_mut();
+                spacing.item_spacing.y = 0.;
+                spacing.interact_size.y = 12.;
+                spacing.button_padding.y = 0.;
+                for (symbol, hint, next) in [
+                    ("▴", "Increase button size", size.saturating_add(step).min(*range.end())),
+                    ("▾", "Decrease button size", size.saturating_sub(step).max(*range.start())),
+                ] {
+                    let arrow = egui::Button::new(RichText::new(symbol).size(10.)).min_size(vec2(24., 12.));
+                    if ui.add_enabled(size != next, arrow).on_hover_text(hint).clicked() {
+                        size = next;
+                    }
+                }
+            });
+        });
+        let size = size.clamp(*range.start(), *range.end());
+        if size != current {
+            ed.bar.button_size = Some(size);
+        }
+        if ui.add_enabled(ed.bar.button_size.is_some(), egui::Button::new("Default"))
+            .on_hover_text(format!("Reset button size to {default}"))
+            .clicked()
+        {
+            ed.bar.button_size = None;
+        }
+    });
+}
+
 /// Draws the dialog; returns false when it is closed.
 pub fn draw_editor(app: &mut App, ctx: &egui::Context, ed: &mut BarEditor) -> bool {
     let pal = app.pal.clone();
@@ -979,6 +1040,9 @@ pub fn draw_editor(app: &mut App, ctx: &egui::Context, ed: &mut BarEditor) -> bo
     let (r, esc) = crate::dialogs::modal(ctx, "dlg-bar", &title, &pal, 700.0, |ui| {
         ui.label(RichText::new(format!("File: {}", file.display())).weak().small());
         ui.add_space(4.0);
+        edit_button_size(ui, ed);
+        ui.add_space(4.0);
+        let size = ed.bar.button_size(ed.kind);
         // The bar in raw form: click to select, Shift+Left/Right moves.
         egui::Frame::new().fill(pal.bar).stroke(Stroke::new(1.0, pal.border)).inner_margin(4.0).show(ui, |ui| {
             ui.set_width(ui.available_width());
@@ -986,8 +1050,8 @@ pub fn draw_editor(app: &mut App, ctx: &egui::Context, ed: &mut BarEditor) -> bo
             ui.horizontal_wrapped(|ui| {
                 for i in 0..ed.bar.buttons.len() {
                     let b = ed.bar.buttons[i].clone();
-                    let w = if b.is_spacer() { 10.0 } else { 28.0 };
-                    let (r, resp) = ui.allocate_exact_size(vec2(w, 28.0), Sense::click());
+                    let w = if b.is_spacer() { 10.0 } else { size };
+                    let (r, resp) = ui.allocate_exact_size(vec2(w, size), Sense::click());
                     if ed.sel == Some(i) {
                         ui.painter().rect(r, 2.0, pal.cursor_fill, Stroke::new(1.0, pal.accent), StrokeKind::Inside);
                     } else if resp.hovered() {
@@ -998,7 +1062,7 @@ pub fn draw_editor(app: &mut App, ctx: &egui::Context, ed: &mut BarEditor) -> bo
                     } else if b.is_separator() {
                         ui.painter().vline(r.center().x, r.y_range().shrink(4.0), Stroke::new(1.0, pal.col_sep));
                     } else {
-                        paint_button_icon(app, ui.painter(), r.shrink(4.0), &b);
+                        paint_button_icon(app, ui.painter(), button_icon_rect(ed.kind, r), &b);
                     }
                     if resp.clicked() {
                         ed.sel = Some(i);

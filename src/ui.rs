@@ -17,7 +17,6 @@ const TABS_H: f32 = 21.0;
 const HEADER_H: f32 = 18.0;
 const COLHDR_H: f32 = 19.0;
 const STATUS_H: f32 = 19.0;
-const MIDBAR_W: f32 = 36.0;
 const SCROLL_W: f32 = 16.0;
 pub(crate) const COMPACT_SCROLL_W: f32 = 12.0;
 const BRIEF_MIN_COLUMN_W: f32 = 190.0;
@@ -141,7 +140,11 @@ pub fn draw(app: &mut App, ui: &mut Ui) {
         let full = if app.cfg.show_drive_buttons && !app.cfg.two_drive_bars {
             Rect::from_min_max(full.min + vec2(0.0, DRIVEBAR_H), full.max)
         } else { full };
-        let thickness = if app.cfg.show_middle_bar { MIDBAR_W } else { 6.0 };
+        let thickness = if app.cfg.show_middle_bar {
+            app.bars[1].button_size(crate::buttonbar::BarKind::Vertical) + 8.0
+        } else {
+            6.0
+        };
         let (left, mid, right) = if app.cfg.stacked_panels {
             let avail = (full.height() - thickness).max(0.0);
             let edge = (avail * app.cfg.stacked_divider).round();
@@ -11920,7 +11923,7 @@ pub(crate) mod tests {
             ..Default::default()
         };
         for kind in [BarKind::Main, BarKind::Vertical] {
-            assert!(app.set_bar(kind, ButtonBar { buttons: vec![button.clone()] }));
+            assert!(app.set_bar(kind, ButtonBar { buttons: vec![button.clone()], ..Default::default() }));
             draw_frame(&mut app, &ctx, vec![]);
             let pos = app.bar_hits.iter().find(|(bar, _, _)| *bar == kind).unwrap().2.center();
             for pressed in [true, false] {
@@ -11949,7 +11952,7 @@ pub(crate) mod tests {
             assert_eq!(app.atab().loc.fs_path(), Some(working.as_path()));
         }
         let internal = BarButton::command("cm_RereadSource");
-        assert!(app.set_bar(BarKind::Main, ButtonBar { buttons: vec![internal] }));
+        assert!(app.set_bar(BarKind::Main, ButtonBar { buttons: vec![internal], ..Default::default() }));
         let items = app.bar_menu_items(BarKind::Main, Some(0), None);
         assert!(items.iter().all(|item| item.label != "As Administrator" && !item.label.starts_with("cd ")));
     }
@@ -11963,8 +11966,8 @@ pub(crate) mod tests {
         let target = BarButton::command("cm_SrcLong");
         let main = BarKind::Main;
         let vertical = BarKind::Vertical;
-        assert!(app.set_bar(main, ButtonBar { buttons: vec![source.clone()] }));
-        assert!(app.set_bar(vertical, ButtonBar { buttons: vec![target.clone()] }));
+        assert!(app.set_bar(main, ButtonBar { buttons: vec![source.clone()], ..Default::default() }));
+        assert!(app.set_bar(vertical, ButtonBar { buttons: vec![target.clone()], ..Default::default() }));
         app.copy_bar_button(main, 0, true, |_| Err("Clipboard is busy".into()));
         assert!(app.dialog.take().is_some());
         assert_eq!(ButtonBar::load(&app.bar_file(main)).unwrap().buttons, [source.clone()]);
@@ -11989,21 +11992,89 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn toolbar_button_size_is_searchable_and_applies_only_after_saving() {
+        use crate::buttonbar::{BarKind, ButtonBar};
+        use crate::dialogs::Dialog;
+
+        let dir = tempfile::tempdir().unwrap();
+        let (mut app, ctx) = test_app(dir.path(), ViewMode::Brief);
+        app.cfg.show_toolbar = true;
+        ctx.all_styles_mut(|style| style.animation_time = 0.0);
+        let render = |app: &mut App, events| render_frame(app, &ctx, egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1200., 960.))),
+            events,
+            ..Default::default()
+        });
+        let click = |app: &mut App, label| {
+            let frame = render(app, vec![]);
+            let pos = dialog_label(&frame, label);
+            for pressed in [true, false] {
+                render(app, pointer_button(pos, pressed, egui::Modifiers::NONE));
+            }
+        };
+        for (confirm, expected) in [("Cancel", None), ("OK", Some(48))] {
+            render(&mut app, modified_key(Key::P, egui::Modifiers::CTRL | egui::Modifiers::SHIFT));
+            render(&mut app, vec![]);
+            render(&mut app, vec![egui::Event::Text("top button size".into())]);
+            render(&mut app, dialog_key(Key::Enter));
+            assert!(matches!(&app.dialog, Some(Dialog::BarEditor(ed)) if ed.kind == BarKind::Main && ed.bar.button_size.is_none()));
+            render(&mut app, vec![]);
+            click(&mut app, "▾");
+            assert!(matches!(&app.dialog, Some(Dialog::BarEditor(ed)) if ed.bar.button_size == Some(28)));
+            click(&mut app, "28");
+            render(&mut app, vec![egui::Event::Text("5".into())]);
+            assert!(matches!(&app.dialog, Some(Dialog::BarEditor(ed)) if ed.bar.button_size == Some(16)));
+            click(&mut app, "▾");
+            assert!(matches!(&app.dialog, Some(Dialog::BarEditor(ed)) if ed.bar.button_size == Some(16)));
+            click(&mut app, "▴");
+            assert!(matches!(&app.dialog, Some(Dialog::BarEditor(ed)) if ed.bar.button_size == Some(18)));
+            click(&mut app, "Default");
+            assert!(matches!(&app.dialog, Some(Dialog::BarEditor(ed)) if ed.bar.button_size.is_none()));
+            click(&mut app, "30");
+            render(&mut app, vec![egui::Event::Text("48".into())]);
+            assert!(matches!(&app.dialog, Some(Dialog::BarEditor(ed)) if ed.bar.button_size == Some(48)));
+            assert_eq!(app.bars[0].button_size, None);
+            click(&mut app, confirm);
+            assert!(app.dialog.is_none());
+            assert_eq!(app.bars[0].button_size, expected);
+        }
+        let file = app.bar_file(BarKind::Main);
+        assert_eq!(ButtonBar::load(&file).unwrap(), app.bars[0]);
+        assert_eq!(app.bars[1].button_size, None);
+        for dpi in [1.0, 1.5] {
+            let screen = Rect::from_min_size(Pos2::ZERO, vec2(440., 680.));
+            let mut input = egui::RawInput { screen_rect: Some(screen), ..Default::default() };
+            input.viewports.get_mut(&egui::ViewportId::ROOT).unwrap().native_pixels_per_point = Some(dpi);
+            render_frame(&mut app, &ctx, input.clone());
+            let frame = render_frame(&mut app, &ctx, input);
+            let mut buttons = app.bar_hits.iter().filter(|(kind, _, _)| *kind == BarKind::Main);
+            let first = buttons.next().unwrap().2;
+            assert_eq!(first.size() * frame.pixels_per_point, vec2(48. * dpi, 48. * dpi));
+            assert!(buttons.any(|(_, _, rect)| rect.top() > first.top() && screen.contains_rect(*rect)));
+        }
+    }
+
+    #[test]
     fn divider_cursor_only_appears_away_from_toolbar_buttons() {
         use crate::buttonbar::{BarButton, BarKind};
         use crate::dialogs::{Dialog, InputKind};
         use egui::{Event, Modifiers};
 
         let dir = tempfile::tempdir().unwrap();
-        for stacked in [false, true] {
+        for (stacked, size) in [(false, None), (true, None), (false, Some(16)), (true, Some(48))] {
             let (mut app, ctx) = test_app(dir.path(), ViewMode::Brief);
             app.cfg.stacked_panels = stacked;
             app.cfg.show_middle_bar = true;
             let bar = BarKind::Vertical;
+            app.bars[bar.index()].button_size = size;
             app.bars[bar.index()].buttons = vec![BarButton { cmd: "cm_MkDir".into(), ..Default::default() }];
             draw_frame(&mut app, &ctx, vec![]);
-            let button = app.bar_hits.iter().find(|(kind, _, _)| *kind == bar).unwrap().2.center();
+            let button_rect = app.bar_hits.iter().find(|(kind, _, _)| *kind == bar).unwrap().2;
             let area = app.bar_areas[bar.index()];
+            let expected = f32::from(size.unwrap_or(28));
+            assert_eq!(button_rect.size(), vec2(expected, expected));
+            assert_eq!(if stacked { area.height() } else { area.width() }, expected + 8.0);
+            let button = button_rect.right_center() - vec2(1., 0.);
             let (free, resize_cursor) = if stacked {
                 (pos2(area.right() - 24.0, area.center().y), CursorIcon::ResizeVertical)
             } else {

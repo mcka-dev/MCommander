@@ -210,6 +210,8 @@ pub fn command_alias(cmd: &crate::commands::Cmd) -> &'static str {
         ConfigureShortcuts => "клавиатура клавиши горячие сочетания shortcuts keymap",
         ConfigurePlugins => "плагины wcx wdx wlx wfx plugins",
         ConfigureColumns => "колонки столбцы wdx",
+        ConfigureBar(crate::buttonbar::BarKind::Main) => "top toolbar button size размер кнопок верхней панели",
+        ConfigureBar(crate::buttonbar::BarKind::Vertical) => "middle toolbar button size размер кнопок вертикальной средней панели",
         FtpConnect => "подключение сервер соединение ftp ftps sftp",
         FtpDisconnect => "отключить сервер ftp",
         Copy => "копировать копирование",
