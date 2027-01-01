@@ -11992,6 +11992,150 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn toolbar_editor_previews_insertion_and_saves_only_on_ok() {
+        use crate::buttonbar::{BarButton, BarKind, ButtonBar};
+        use crate::dialogs::Dialog;
+        use egui::{Event, Modifiers};
+
+        let dir = tempfile::tempdir().unwrap();
+        let (mut app, ctx) = test_app(dir.path(), ViewMode::Brief);
+        ctx.all_styles_mut(|style| style.animation_time = 0.0);
+        let render = |app: &mut App, events| render_frame(app, &ctx, egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1200., 960.))),
+            events,
+            ..Default::default()
+        });
+        let button_rect = |index: usize| ctx.read_response(egui::Id::unique(("bar-preview-button", index))).unwrap().rect;
+        let begin_drag = |app: &mut App, from, to| {
+            render(app, pointer_button(from, true, Modifiers::NONE));
+            render(app, vec![Event::PointerMoved(to)])
+        };
+        let click = |app: &mut App, label| {
+            let pos = dialog_label(&render(app, vec![]), label);
+            for pressed in [true, false] {
+                render(app, pointer_button(pos, pressed, Modifiers::NONE));
+            }
+        };
+        let mut original = ButtonBar {
+            buttons: vec![
+                BarButton { params: "source args".into(), ..BarButton::command("cm_RereadSource") },
+                BarButton::default(),
+                BarButton::command("-2"),
+            ],
+            button_size: None,
+        };
+        original.buttons.extend((0..22).map(|i| BarButton { tip: format!("Item {i}"), ..BarButton::command("cm_SrcShort") }));
+        original.buttons.push(BarButton { tip: "Destination".into(), ..BarButton::command("cm_SrcLong") });
+        let last = original.buttons.len() - 1;
+
+        for (kind, query, confirm, size) in [
+            (BarKind::Main, "reorder top toolbar buttons", "Cancel", 32),
+            (BarKind::Vertical, "reorder middle toolbar buttons", "OK", 64),
+        ] {
+            original.button_size = Some(size);
+            let mut inserted = original.clone();
+            inserted.buttons.swap(0, 3);
+            inserted.buttons[3..].rotate_left(1);
+            let expected = if confirm == "OK" { &inserted } else { &original };
+            assert!(app.set_bar(kind, original.clone()));
+            render(&mut app, modified_key(Key::P, Modifiers::CTRL | Modifiers::SHIFT));
+            render(&mut app, vec![]);
+            render(&mut app, vec![Event::Text(query.into())]);
+            render(&mut app, dialog_key(Key::Enter));
+            assert!(matches!(&app.dialog, Some(Dialog::BarEditor(ed)) if ed.kind == kind && ed.bar == original));
+            for _ in 0..5 {
+                render(&mut app, vec![]);
+            }
+            let source = button_rect(0).center();
+            let target = button_rect(last).center();
+            assert!(target.y > source.y);
+            let hover = render(&mut app, vec![Event::PointerMoved(source)]);
+            assert_eq!(hover.platform_output.cursor_icon, CursorIcon::PointingHand);
+
+            // Track the long horizontal strokes of the Full icon as its neighbor moves past it.
+            let previous = button_rect(last - 1);
+            let full_x = |frame: &egui::FullOutput| {
+                frame.shapes.iter().find_map(|s| match &s.shape {
+                    egui::Shape::LineSegment { points: [a, b], .. }
+                        if previous.union(button_rect(last)).contains(*a) && b.x - a.x > 9. => Some(a.x),
+                    _ => None,
+                }).expect("Full icon in last two slots")
+            };
+            let initial_x = full_x(&hover);
+            ctx.all_styles_mut(|style| style.animation_time = 0.12);
+            let adjacent = begin_drag(&mut app, previous.center(), target);
+            assert_eq!(adjacent.platform_output.cursor_icon, CursorIcon::PointingHand);
+            let moving_x = full_x(&render(&mut app, vec![]));
+            for _ in 0..10 {
+                render(&mut app, vec![]);
+            }
+            let settled_x = full_x(&render(&mut app, vec![]));
+            assert!(settled_x < moving_x && moving_x < initial_x);
+            assert!(previous.x_range().contains(settled_x));
+            ctx.all_styles_mut(|style| style.animation_time = 0.);
+            assert!(!adjacent.shapes.iter().any(|clip| matches!(&clip.shape, egui::Shape::Rect(shape)
+                if shape.rect == button_rect(0) && shape.stroke.color == app.pal.accent)));
+            render(&mut app, dialog_key(Key::Escape));
+            render(&mut app, pointer_button(target, false, Modifiers::NONE));
+
+            for invalid in [button_rect(1).center(), button_rect(2).center(), pos2(source.x, source.y - 44.)] {
+                let frame = begin_drag(&mut app, source, invalid);
+                assert_eq!(frame.platform_output.cursor_icon, CursorIcon::NotAllowed);
+                render(&mut app, pointer_button(invalid, false, Modifiers::NONE));
+                let Some(Dialog::BarEditor(editor)) = &app.dialog else { panic!("Editor closed at {invalid:?}") };
+                assert_eq!(editor.bar, original, "{kind:?}: {source:?} to {invalid:?}, preview now {:?}", button_rect(0));
+            }
+            let reverse = begin_drag(&mut app, target, source);
+            assert_eq!(reverse.platform_output.cursor_icon, CursorIcon::PointingHand);
+            assert!(reverse.shapes.iter().any(|clip| matches!(&clip.shape, egui::Shape::Rect(shape)
+                if shape.rect == button_rect(0) && shape.stroke.color == app.pal.accent)));
+            let cancelled = render(&mut app, dialog_key(Key::Escape));
+            assert_eq!(full_x(&cancelled), initial_x);
+            render(&mut app, pointer_button(source, false, Modifiers::NONE));
+            assert!(matches!(&app.dialog, Some(Dialog::BarEditor(ed)) if ed.bar == original));
+
+            // Reverse direction mid-drag and insert between two neighbors.
+            let between = button_rect(4).right_center() + vec2(1., 0.);
+            begin_drag(&mut app, target, source);
+            let middle = render(&mut app, vec![Event::PointerMoved(between)]);
+            assert!(middle.shapes.iter().any(|clip| matches!(&clip.shape, egui::Shape::Rect(shape)
+                if shape.rect == button_rect(5) && shape.stroke.color == app.pal.accent)));
+            render(&mut app, pointer_button(between, false, Modifiers::NONE));
+            let mut placed = original.clone();
+            placed.buttons[5..].rotate_right(1);
+            assert!(matches!(&app.dialog, Some(Dialog::BarEditor(ed)) if ed.bar == placed && ed.sel == Some(5)));
+            begin_drag(&mut app, button_rect(5).center(), target);
+            render(&mut app, pointer_button(target, false, Modifiers::NONE));
+            assert!(matches!(&app.dialog, Some(Dialog::BarEditor(ed)) if ed.bar == original));
+
+            let frame = begin_drag(&mut app, source, target);
+            assert_eq!(frame.platform_output.cursor_icon, CursorIcon::PointingHand);
+            assert!(previous.x_range().contains(full_x(&frame)));
+            assert!(frame.shapes.iter().any(|clip| matches!(&clip.shape, egui::Shape::Rect(shape)
+                if shape.rect == button_rect(last) && shape.stroke.color == app.pal.accent)));
+            assert!(!frame.shapes.iter().any(|clip| matches!(&clip.shape, egui::Shape::Rect(shape)
+                if shape.rect == button_rect(0) && shape.stroke.color == app.pal.accent)));
+            assert!(matches!(&app.dialog, Some(Dialog::BarEditor(ed)) if ed.bar == original));
+            let tail = button_rect(last).right_center() + vec2(12., 0.);
+            render(&mut app, pointer_button(tail, false, Modifiers::NONE));
+            assert!(matches!(&app.dialog, Some(Dialog::BarEditor(ed)) if ed.bar == inserted && ed.sel == Some(last)));
+            begin_drag(&mut app, target, source);
+            render(&mut app, pointer_button(source, false, Modifiers::NONE));
+            assert!(matches!(&app.dialog, Some(Dialog::BarEditor(ed)) if ed.bar == original && ed.sel == Some(0)));
+            begin_drag(&mut app, source, target);
+            render(&mut app, pointer_button(target, false, Modifiers::NONE));
+            assert!(matches!(&app.dialog, Some(Dialog::BarEditor(ed)) if ed.bar == inserted && ed.sel == Some(last)));
+            let file = app.bar_file(kind);
+            assert_eq!(app.bars[kind.index()], original);
+            assert_eq!(ButtonBar::load(&file).unwrap(), original);
+            click(&mut app, confirm);
+            assert!(app.dialog.is_none());
+            assert_eq!(&app.bars[kind.index()], expected);
+            assert_eq!(&ButtonBar::load(&file).unwrap(), expected);
+        }
+    }
+
+    #[test]
     fn toolbar_button_size_is_searchable_and_applies_only_after_saving() {
         use crate::buttonbar::{BarKind, ButtonBar};
         use crate::dialogs::Dialog;

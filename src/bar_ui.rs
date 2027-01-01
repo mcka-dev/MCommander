@@ -7,7 +7,7 @@ use crate::commands::Cmd;
 use crate::paint_icons::{self, Icon};
 use crate::panel::Side;
 use crate::vfs::Location;
-use egui::{Color32, Pos2, Rect, RichText, Sense, Stroke, StrokeKind, Ui, pos2, vec2};
+use egui::{Color32, CursorIcon, Pos2, Rect, RichText, Sense, Stroke, StrokeKind, Ui, pos2, vec2};
 use std::path::{Path, PathBuf};
 use std::collections::VecDeque;
 use std::sync::{Arc, atomic::{AtomicBool, Ordering}};
@@ -982,12 +982,78 @@ pub struct BarEditor {
     focus_choose: u8,
     /// Icon picker for the icon file is open.
     pub pick_icon: bool,
+    preview: Vec<PreviewSlot>,
+}
+
+// Keep hit testing fixed while icons slide into their preview positions.
+struct PreviewSlot {
+    rect: Rect,
+    destination: usize,
+}
+
+impl PreviewSlot {
+    fn sliding_rect(&self, ui: &Ui, index: usize, dest: Rect, started: bool) -> Rect {
+        let id = ui.scope_id().with(("bar-slide", index));
+        if started {
+            ui.ctx().animate_value_with_time(id, 0., 0.);
+        }
+        // A button crossing a row boundary must not sweep across all other icons.
+        if dest.top() != self.rect.top() {
+            return dest;
+        }
+        let dx = dest.left() - self.rect.left();
+        let offset = ui.ctx().animate_value_with_time(id, dx, ui.style().animation_time.min(0.12));
+        self.rect.translate(vec2(offset, 0.))
+    }
 }
 
 impl BarEditor {
     pub fn new(kind: BarKind, bar: ButtonBar, sel: Option<usize>) -> BarEditor {
         let sel = sel.or((!bar.buttons.is_empty()).then_some(0));
-        BarEditor { kind, bar, sel, choose: None, focus_choose: 0, pick_icon: false }
+        BarEditor { kind, bar, sel, choose: None, focus_choose: 0, pick_icon: false, preview: Vec::new() }
+    }
+
+    fn insertion_slot(&self, from: usize, at: Pos2) -> Option<usize> {
+        // In the gap between icons, use the slot on the source side.
+        for (i, slot) in self.preview.iter().enumerate() {
+            let mut hit = slot.rect.expand2(vec2(0., 1.));
+            if i <= from { hit.min.x -= 2.; }
+            if i >= from { hit.max.x += 2.; }
+            if hit.contains(at) {
+                return (!self.bar.buttons[i].is_spacer()).then_some(i);
+            }
+        }
+        let last = self.preview.last()?.rect;
+        if at.x > last.right() && at.y >= last.top() {
+            return self.bar.buttons.iter().rposition(|b| !b.is_spacer());
+        }
+        None
+    }
+
+    fn insert_icon(&mut self, from: usize, to: usize, commit: bool) {
+        let mut gap = from;
+        let mut next = from;
+        while next != to {
+            next = if next < to { next + 1 } else { next - 1 };
+            if self.bar.buttons[next].is_spacer() {
+                continue;
+            }
+            if commit {
+                self.bar.buttons.swap(gap, next);
+            } else {
+                self.preview[next].destination = gap;
+            }
+            gap = next;
+        }
+        if commit {
+            self.sel = Some(to);
+            self.pick_icon = false;
+        }
+    }
+
+    fn swap_buttons(&mut self, from: usize, to: usize) {
+        self.bar.buttons.swap(from, to);
+        self.sel = Some(to);
     }
 }
 
@@ -1032,6 +1098,107 @@ fn edit_button_size(ui: &mut Ui, ed: &mut BarEditor) {
     });
 }
 
+struct DraggedBarButton(usize);
+
+fn paint_dragged_icon(app: &mut App, ui: &Ui, ed: &BarEditor, from: usize, at: Pos2) {
+    let ctx = ui.ctx();
+    let painter = ctx.layer_painter(egui::LayerId::new(egui::Order::Tooltip, egui::Id::unique("bar-drag-icon")));
+    let size = ed.preview[from].rect.size().min(vec2(32., 32.));
+    let bounds = ctx.content_rect().shrink(4.);
+    let pos = at + vec2(8., -size.y - 4.);
+    let rect = Rect::from_min_size(pos.clamp(bounds.min, (bounds.max - size).max(bounds.min)), size);
+    painter.rect_filled(rect.translate(vec2(0., 2.)), 4., Color32::from_black_alpha(54));
+    painter.rect(rect, 4., app.pal.face, Stroke::new(1., app.pal.border), StrokeKind::Inside);
+    paint_button_icon(app, &painter, button_icon_rect(ed.kind, rect), &ed.bar.buttons[from]);
+}
+
+fn draw_bar_preview(app: &mut App, ui: &mut Ui, ed: &mut BarEditor) {
+    let pal = app.pal.clone();
+    let size = ed.bar.button_size(ed.kind);
+    let primary = egui::PointerButton::Primary;
+    let mut hovered = None;
+    let mut started = false;
+    ed.preview.clear();
+    egui::Frame::new().fill(pal.bar).stroke(Stroke::new(1.0, pal.border)).inner_margin(4.0).show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        ui.spacing_mut().item_spacing = vec2(2.0, 2.0);
+        ui.horizontal_wrapped(|ui| {
+            for (index, button) in ed.bar.buttons.iter().enumerate() {
+                let spacer = button.is_spacer();
+                let width = if spacer { 10.0 } else { size };
+                let (_, rect) = ui.allocate_space(vec2(width, size));
+                ed.preview.push(PreviewSlot { rect, destination: index });
+                let sense = if spacer { Sense::click() } else { Sense::click_and_drag() };
+                let id = egui::Id::unique(("bar-preview-button", index));
+                let response = ui.interact(rect, id, sense);
+                if response.drag_started_by(primary) {
+                    egui::DragAndDrop::set_payload(ui.ctx(), DraggedBarButton(index));
+                    started = true;
+                }
+                if response.contains_pointer() {
+                    hovered = Some(index);
+                }
+                if response.clicked() {
+                    ed.sel = Some(index);
+                    ed.pick_icon = false;
+                }
+            }
+        });
+        let ctx = ui.ctx();
+        let mut source = egui::DragAndDrop::payload::<DraggedBarButton>(ctx)
+            .map(|drag| drag.0).filter(|&i| i < ed.bar.buttons.len());
+        let mut target = None;
+        if let Some(from) = source {
+            if let Some(at) = ctx.pointer_hover_pos().filter(|_| ui.rect_contains_pointer(ui.min_rect().expand(4.))) {
+                target = ed.insertion_slot(from, at);
+            }
+            let released = ui.input(|input| input.pointer.button_released(primary));
+            if let Some(to) = target {
+                ed.insert_icon(from, to, released);
+            }
+            if released {
+                egui::DragAndDrop::clear_payload(ctx);
+                source = None;
+            }
+        }
+
+        let painter = ui.painter();
+        if let Some(from) = source {
+            let gap = ed.preview[target.unwrap_or(from)].rect;
+            painter.rect(gap, 4., pal.cursor_fill, Stroke::new(1., pal.accent), StrokeKind::Inside);
+        }
+        for (index, (slot, button)) in ed.preview.iter().zip(&ed.bar.buttons).enumerate() {
+            if source == Some(index) {
+                continue;
+            }
+            let mut rect = slot.rect;
+            if source.is_some() && !button.is_spacer() {
+                rect = slot.sliding_rect(ui, index, ed.preview[slot.destination].rect, started);
+            } else if source.is_none() && ed.sel == Some(index) {
+                painter.rect(rect, 4., pal.cursor_fill, Stroke::new(1., pal.accent), StrokeKind::Inside);
+            } else if source.is_none() && hovered == Some(index) {
+                painter.rect_filled(rect, 4., pal.hover);
+            }
+            if button.is_break() {
+                painter.text(rect.center(), egui::Align2::CENTER_CENTER, "\u{21B5}", egui::FontId::proportional(11.0), pal.text_dim);
+            } else if button.is_separator() {
+                painter.vline(rect.center().x, rect.y_range().shrink(4.0), Stroke::new(1.0, pal.col_sep));
+            } else {
+                paint_button_icon(app, painter, button_icon_rect(ed.kind, rect), button);
+            }
+        }
+        // On Windows both Grab and Grabbing map to the four-way resize cursor.
+        if let Some(from) = source {
+            ctx.set_cursor_icon(if target.is_some() { CursorIcon::PointingHand } else { CursorIcon::NotAllowed });
+            if let Some(at) = ctx.pointer_hover_pos() {
+                paint_dragged_icon(app, ui, ed, from, at);
+            }
+        } else if hovered.is_some() {
+            ctx.set_cursor_icon(CursorIcon::PointingHand);
+        }
+    });
+}
+
 /// Draws the dialog; returns false when it is closed.
 pub fn draw_editor(app: &mut App, ctx: &egui::Context, ed: &mut BarEditor) -> bool {
     let pal = app.pal.clone();
@@ -1042,38 +1209,10 @@ pub fn draw_editor(app: &mut App, ctx: &egui::Context, ed: &mut BarEditor) -> bo
         ui.add_space(4.0);
         edit_button_size(ui, ed);
         ui.add_space(4.0);
-        let size = ed.bar.button_size(ed.kind);
-        // The bar in raw form: click to select, Shift+Left/Right moves.
-        egui::Frame::new().fill(pal.bar).stroke(Stroke::new(1.0, pal.border)).inner_margin(4.0).show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            ui.spacing_mut().item_spacing = vec2(2.0, 2.0);
-            ui.horizontal_wrapped(|ui| {
-                for i in 0..ed.bar.buttons.len() {
-                    let b = ed.bar.buttons[i].clone();
-                    let w = if b.is_spacer() { 10.0 } else { size };
-                    let (r, resp) = ui.allocate_exact_size(vec2(w, size), Sense::click());
-                    if ed.sel == Some(i) {
-                        ui.painter().rect(r, 2.0, pal.cursor_fill, Stroke::new(1.0, pal.accent), StrokeKind::Inside);
-                    } else if resp.hovered() {
-                        ui.painter().rect_filled(r, 2.0, pal.hover);
-                    }
-                    if b.is_break() {
-                        ui.painter().text(r.center(), egui::Align2::CENTER_CENTER, "\u{21B5}", egui::FontId::proportional(11.0), pal.text_dim);
-                    } else if b.is_separator() {
-                        ui.painter().vline(r.center().x, r.y_range().shrink(4.0), Stroke::new(1.0, pal.col_sep));
-                    } else {
-                        paint_button_icon(app, ui.painter(), button_icon_rect(ed.kind, r), &b);
-                    }
-                    if resp.clicked() {
-                        ed.sel = Some(i);
-                        ed.pick_icon = false;
-                    }
-                }
-            });
-        });
+        draw_bar_preview(app, ui, ed);
         // Shift+arrows move the button, unless a text field has the keyboard.
-        let typing = ui.memory(|m| m.focused().is_some());
-        let (shift_left, shift_right) = if typing {
+        let dragging = egui::DragAndDrop::has_payload_of_type::<DraggedBarButton>(ui.ctx());
+        let (shift_left, shift_right) = if dragging || ui.memory(|m| m.focused().is_some()) {
             (false, false)
         } else {
             ui.input_mut(|i| (i.consume_key(egui::Modifiers::SHIFT, egui::Key::ArrowLeft), i.consume_key(egui::Modifiers::SHIFT, egui::Key::ArrowRight)))
@@ -1104,13 +1243,11 @@ pub fn draw_editor(app: &mut App, ctx: &egui::Context, ed: &mut BarEditor) -> bo
             }
             if (ui.add_enabled(ed.sel.is_some_and(|s| s > 0 && s < n), egui::Button::new("\u{25C0} Move")).clicked() || shift_left) && ed.sel.is_some_and(|s| s > 0 && s < n) {
                 let s = ed.sel.unwrap();
-                ed.bar.buttons.swap(s, s - 1);
-                ed.sel = Some(s - 1);
+                ed.swap_buttons(s, s - 1);
             }
             if (ui.add_enabled(ed.sel.is_some_and(|s| s + 1 < n), egui::Button::new("Move \u{25B6}")).clicked() || shift_right) && ed.sel.is_some_and(|s| s + 1 < n) {
                 let s = ed.sel.unwrap();
-                ed.bar.buttons.swap(s, s + 1);
-                ed.sel = Some(s + 1);
+                ed.swap_buttons(s, s + 1);
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if ui.button("Reset to default").on_hover_text("MCommander's own bar").clicked() {
@@ -1131,6 +1268,9 @@ pub fn draw_editor(app: &mut App, ctx: &egui::Context, ed: &mut BarEditor) -> bo
         }
         crate::dialogs::buttons(ui, &["OK", "Cancel"], Some(0))
     });
+    if (r.is_some() || esc) && egui::DragAndDrop::has_payload_of_type::<DraggedBarButton>(ctx) {
+        egui::DragAndDrop::clear_payload(ctx);
+    }
     match (r, esc) {
         (Some(0), _) => {
             let (kind, bar) = (ed.kind, ed.bar.clone());
