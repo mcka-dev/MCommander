@@ -86,7 +86,7 @@ pub struct RightSelect {
     pub side: Side,
     pub tab_id: u64,
     pub loaded_at: Instant,
-    /// Entry under the press; `None` on ".." or the empty area.
+    /// Entry under the press, including ".."; `None` in the empty area.
     pub start: Option<usize>,
     /// Last entry the selection state was applied to.
     pub last: Option<usize>,
@@ -95,6 +95,16 @@ pub struct RightSelect {
     pub pos: Pos2,
     pub dragged: bool,
     pub extended: bool,
+}
+
+struct HeldContextMenu {
+    frame: u64,
+    side: Side,
+    tab_id: u64,
+    loaded_at: Instant,
+    at: Pos2,
+    item: Option<usize>,
+    extended: bool,
 }
 
 pub struct PopupItem {
@@ -305,6 +315,7 @@ pub struct App {
     pub drag: Option<DragState>,
     pub(crate) drop_target: Option<crate::ui::DropTarget>,
     pub right_sel: Option<RightSelect>,
+    held_context_menu: Option<HeldContextMenu>,
     /// The bar under the menu and the vertical bar.
     pub bars: [crate::buttonbar::ButtonBar; 2],
     pub(crate) active_bar_files: [Option<PathBuf>; 2],
@@ -562,6 +573,7 @@ impl App {
             drag: None,
             drop_target: None,
             right_sel: None,
+            held_context_menu: None,
             bars: [crate::buttonbar::ButtonBar::default_main(), crate::buttonbar::ButtonBar::default_vertical()],
             active_bar_files: [None, None],
             bar_icons: HashMap::new(),
@@ -8660,6 +8672,39 @@ impl App {
         }
     }
 
+    pub(crate) fn defer_held_context_menu(&mut self, ctx: &egui::Context, gesture: &RightSelect, item: Option<usize>, extended: bool) {
+        self.held_context_menu = Some(HeldContextMenu {
+            frame: ctx.cumulative_frame_nr(),
+            side: gesture.side,
+            tab_id: gesture.tab_id,
+            loaded_at: gesture.loaded_at,
+            at: gesture.pos,
+            item,
+            extended,
+        });
+        // Paint without the hold indicator before the shell menu enters its modal loop.
+        ctx.request_repaint();
+    }
+
+    pub(crate) fn take_held_context_menu(&mut self, ctx: &egui::Context) -> Option<Cmd> {
+        if self.held_context_menu.as_ref()?.frame == ctx.cumulative_frame_nr() {
+            return None;
+        }
+        let menu = self.held_context_menu.take()?;
+        let tab = self.tab(menu.side);
+        if self.active != menu.side || self.focus != MainFocus::Panel || !self.main_input_available()
+            || (tab.id, tab.loaded_at) != (menu.tab_id, menu.loaded_at)
+            || menu.item.is_some_and(|item| item != tab.cursor)
+            || !ctx.input(|input| input.focused && !input.viewport().close_requested())
+        {
+            return None;
+        }
+        if ctx.input(|input| input.pointer.secondary_down()) {
+            self.release_pointer = Some(egui::PointerButton::Secondary);
+        }
+        Some(Cmd::PointerContextMenu { at: menu.at, background: menu.item.is_none(), extended: menu.extended })
+    }
+
     fn open_context_menu(&mut self, at: Option<Pos2>, background: bool, extended: bool) {
         use Cmd::*;
         let side = self.active;
@@ -9037,6 +9082,9 @@ impl eframe::App for App {
         }
         let pending = std::mem::take(&mut self.pending);
         for cmd in pending {
+            self.exec(&ctx, cmd);
+        }
+        if let Some(cmd) = self.take_held_context_menu(&ctx) {
             self.exec(&ctx, cmd);
         }
         let scale = self.dialog.as_ref().and_then(Dialog::interface_scale_preview).unwrap_or(self.cfg.interface_scale);

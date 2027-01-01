@@ -2093,7 +2093,7 @@ fn file_list(app: &mut App, ui: &mut Ui, body: Rect, side: Side) {
     }
 }
 
-/// A click toggles the mark, and a hold opens the menu for the group including the pressed entry.
+/// A click toggles an item's mark. A hold opens the selected group or the current folder menu.
 /// Shift-click opens the extended menu.
 fn right_button_select(app: &mut App, ui: &Ui, side: Side, list_rect: Rect, index_at: &impl Fn(Pos2, usize) -> Option<usize>, max_top: usize) {
     use egui::Event;
@@ -2137,10 +2137,10 @@ fn right_button_select(app: &mut App, ui: &Ui, side: Side, list_rect: Rect, inde
             side,
             tab_id: tab.id,
             loaded_at: tab.loaded_at,
-            start,
+            start: hit,
             last: start,
             state: !marked,
-            hold_at: (start.is_some() && !extended).then(|| ui.input(|i| i.time)),
+            hold_at: (!extended).then(|| ui.input(|i| i.time)),
             pos,
             dragged: false,
             extended,
@@ -2151,19 +2151,20 @@ fn right_button_select(app: &mut App, ui: &Ui, side: Side, list_rect: Rect, inde
     }
     let mut rs = app.right_sel.take().unwrap();
     if app.active != side || app.focus != MainFocus::Panel { return }
+    let delay = f64::from(app.cfg.popup_delay_ms) / 1000.0;
     let tab = app.tab_mut(side);
     if (rs.tab_id, rs.loaded_at) != (tab.id, tab.loaded_at) || !ui.input(|i| i.focused) {
         return;
     }
     let click_dist = ui.ctx().options(|options| options.input_options.max_click_dist);
     let mut range = rs.last.map(|last| (last, last, last));
-    let (release, down, pos) = ui.input(|input| {
+    let (released, down, pos) = ui.input(|input| {
         // Movement and release can arrive together. Keep the whole sweep in that frame.
         let first = press.map_or(0, |(index, ..)| index + 1);
         for event in &input.events[first..] {
-            let (pos, release) = match *event {
-                Event::PointerMoved(pos) => (pos, None),
-                Event::PointerButton { pos, button: Secondary, pressed: false, modifiers } => (pos, Some(modifiers)),
+            let (pos, released) = match *event {
+                Event::PointerMoved(pos) => (pos, false),
+                Event::PointerButton { pos, button: Secondary, pressed: false, .. } => (pos, true),
                 _ => continue,
             };
             rs.dragged |= !list_rect.contains(pos) || pos.distance_sq(rs.pos) > click_dist * click_dist;
@@ -2172,11 +2173,11 @@ fn right_button_select(app: &mut App, ui: &Ui, side: Side, list_rect: Rect, inde
                 *high = (*high).max(i);
                 *last = i;
             }
-            if let Some(modifiers) = release {
-                return (Some(modifiers), false, Some(pos));
+            if released {
+                return (true, false, Some(pos));
             }
         }
-        (None, input.pointer.button_down(Secondary), input.pointer.latest_pos())
+        (false, input.pointer.button_down(Secondary), input.pointer.latest_pos())
     });
     let Some(p) = pos else { return };
     if down && !rs.extended && let Some((low, high, last)) = &mut range {
@@ -2214,36 +2215,35 @@ fn right_button_select(app: &mut App, ui: &Ui, side: Side, list_rect: Rect, inde
             rs.last = Some(last);
         }
     }
-    let hit = index_at(p, tab.top).filter(|&i| tab.entries.get(i).is_some_and(|entry| !entry.is_parent));
+    let hit = index_at(p, tab.top);
+    let item = hit.filter(|&i| tab.entries.get(i).is_some_and(|entry| !entry.is_parent));
     let same_target = list_rect.contains(p) && hit == rs.start;
-    if let Some(modifiers) = release {
+    if released {
         if tab.only_selected && !rs.extended {
             ui.ctx().request_repaint();
         }
         if !rs.dragged && same_target {
-            if rs.extended || rs.start.is_none() {
+            if rs.extended {
                 if let Some(i) = hit {
                     tab.cursor = i;
                 }
-                app.pending.push(Cmd::PointerContextMenu { at: p, background: hit.is_none(), extended: rs.extended || modifiers.shift });
-            } else if let Some(i) = hit {
+                app.pending.push(Cmd::PointerContextMenu { at: p, background: item.is_none(), extended: true });
+            } else if let Some(i) = item {
                 tab.entries[i].selected = rs.state;
             }
         }
         return;
     }
     if !down { return }
-    let delay = f64::from(app.cfg.popup_delay_ms) / 1000.0;
     let held = rs.hold_at.filter(|_| !rs.dragged && same_target).map(|start| ui.input(|i| i.time) - start);
-    if let Some(i) = hit && held.is_some_and(|seconds| seconds >= delay) {
-        // A hold keeps the pressed entry in the context menu's selection.
-        let tab = app.tab_mut(side);
-        tab.entries[i].selected = true;
-        tab.cursor = i;
+    if held.is_some_and(|seconds| seconds >= delay) {
+        if let Some(i) = item {
+            // A hold keeps the pressed entry in the context menu's selection.
+            tab.entries[i].selected = true;
+            tab.cursor = i;
+        }
         let extended = ui.input(|i| i.modifiers.shift);
-        app.pending.push(Cmd::PointerContextMenu { at: rs.pos, background: false, extended });
-        // The shell menu's modal loop eats the button release.
-        app.release_pointer = Some(Secondary);
+        app.defer_held_context_menu(ui.ctx(), &rs, item, extended);
         return;
     }
     app.right_sel = Some(rs);
@@ -10983,11 +10983,93 @@ pub(crate) mod tests {
                     "Expected a visible mark on {name} during the hold in {view:?}");
             }
             timed_frame(&mut app, &ctx, 6.0 + delay + 0.01, vec![]);
+            assert!(app.popup.is_none(), "The indicator should clear before the menu opens");
+            timed_frame(&mut app, &ctx, 6.0 + delay + 0.02, vec![]);
             assert!(app.popup.is_some(), "Holding the button should still open the menu in {view:?}");
             assert_eq!(marked(&app), ["folder", "alpha.txt", "gamma.txt"]);
             let tab = app.tab(side);
             let targets = tab.context_targets(true, false);
             assert_eq!(targets.iter().map(|&i| tab.entries[i].name.as_str()).collect::<Vec<_>>(), ["folder", "alpha.txt", "gamma.txt"]);
+        }
+    }
+
+    #[test]
+    fn right_button_hold_opens_the_folder_menu_on_parent_or_empty_space() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("alpha.txt"), b"a").unwrap();
+        for view in [ViewMode::Full, ViewMode::Brief, ViewMode::Thumbs] {
+            let (mut app, ctx) = test_app(dir.path(), view);
+            let frame = |app: &mut App, time, events| {
+                let input = egui::RawInput {
+                    time: Some(time),
+                    events,
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(900.0, 500.0))),
+                    ..Default::default()
+                };
+                let mut output = ctx.run_ui(input, |ui| {
+                    draw(app, ui);
+                    if let Some(cmd) = app.take_held_context_menu(ui.ctx()) {
+                        app.pending.push(cmd);
+                    }
+                });
+                output.textures_delta.clear();
+                output
+            };
+            let initial = frame(&mut app, 0.0, vec![]);
+            let side = Side::Left;
+            let parent = filename_pos(&app, &initial, side, "[..]");
+            let list = app.list_rects[side.index()];
+            let empty = list.left_bottom() + vec2(28.0, -38.0);
+            let alpha = app.tab(side).index_of("alpha.txt").unwrap();
+            app.tab_mut(side).toggle(alpha);
+            let delay = f64::from(app.cfg.popup_delay_ms) / 1000.0;
+            for (index, pos) in [parent, empty].into_iter().enumerate() {
+                let time = (index + 1) as f64 * 4.0;
+                let button = |pressed| secondary_button(pos, pressed, egui::Modifiers::NONE);
+                frame(&mut app, time, vec![button(true), button(false)]);
+                assert!(app.pending.is_empty(), "A short click opened a menu in {view:?}");
+
+                frame(&mut app, time + 1.0, vec![button(true)]);
+                let progress_at = pos + vec2(12.0, 14.0);
+                let accent = app.pal.accent;
+                let indicator_visible = |frame: &egui::FullOutput| {
+                    frame.shapes.iter().any(|shape| matches!(&shape.shape, egui::Shape::Rect(rect)
+                        if rect.fill == accent && rect.rect.min == progress_at && rect.rect.width() > 0.0))
+                };
+                let held = frame(&mut app, time + 1.0 + delay / 2.0, vec![]);
+                assert!(indicator_visible(&held));
+                assert!(app.pending.is_empty());
+
+                let cleared = frame(&mut app, time + 1.0 + delay + 0.01, vec![]);
+                assert!(!indicator_visible(&cleared));
+                assert!(app.pending.is_empty(), "Menu work blocked the frame that clears the indicator");
+                assert!(app.release_pointer.is_none());
+
+                let menu_frame = frame(&mut app, time + 1.0 + delay + 0.02, vec![]);
+                assert!(!indicator_visible(&menu_frame));
+                assert_eq!(std::mem::take(&mut app.pending), [
+                    Cmd::PointerContextMenu { at: pos, background: true, extended: false },
+                ]);
+                assert_eq!(app.release_pointer.take(), Some(egui::PointerButton::Secondary));
+                frame(&mut app, time + 2.0, vec![button(false)]);
+                assert!(app.pending.is_empty(), "Release queued a second menu in {view:?}");
+                assert_eq!(app.tab(side).targets(), [alpha]);
+                assert!(app.tab(side).context_targets(true, true).is_empty());
+            }
+
+            frame(&mut app, 12.0, vec![secondary_button(empty, true, egui::Modifiers::NONE)]);
+            frame(&mut app, 12.1, vec![egui::Event::PointerMoved(parent)]);
+            frame(&mut app, 12.0 + delay + 0.01, vec![]);
+            frame(&mut app, 13.0, vec![secondary_button(parent, false, egui::Modifiers::NONE)]);
+            assert!(app.pending.is_empty(), "Moving between targets opened a menu in {view:?}");
+            assert_eq!(app.tab(side).targets(), [alpha]);
+
+            frame(&mut app, 14.0, vec![secondary_button(empty, true, egui::Modifiers::NONE)]);
+            frame(&mut app, 14.0 + delay + 0.01, vec![]);
+            app.exec(&ctx, Cmd::SwitchPanel);
+            assert_eq!(app.active, Side::Right);
+            frame(&mut app, 14.0 + delay + 0.02, vec![]);
+            assert!(app.pending.is_empty(), "The hold opened a menu in the other panel");
         }
     }
 
@@ -11034,6 +11116,7 @@ pub(crate) mod tests {
 
             timed_frame(&mut app, &ctx, 6.0, vec![secondary_button(end, true, Modifiers::NONE)]);
             timed_frame(&mut app, &ctx, 7.0, vec![]);
+            timed_frame(&mut app, &ctx, 7.01, vec![]);
             assert!(app.popup.is_some());
             assert_eq!(app.tab(side).context_targets(true, false), targets);
         }
