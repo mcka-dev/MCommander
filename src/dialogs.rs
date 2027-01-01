@@ -16,6 +16,7 @@ use std::sync::mpsc::{self, Receiver, TryRecvError};
 
 pub(crate) mod options;
 pub(crate) mod command_palette;
+mod overwrite;
 
 /// Archive formats offered by the pack dialog.
 const PACK_FORMATS: [&str; 10] = [".zip", ".7z", ".tar", ".tar.gz", ".tar.xz", ".tar.bz2", ".tar.zst", ".rar", ".arj", ".lzh"];
@@ -2898,125 +2899,55 @@ fn draw_job(app: &mut App, ctx: &Context) {
     }
     if let Some((change, path)) = &p.confirmation {
         use crate::ops::Change;
-        let (title, message, action) = match change {
-            Change::Replace => ("Replace protected file?", "The destination is read-only, hidden or a system file.", "Replace"),
-            Change::Delete { recycle: true, nonempty: true } => ("Move folder to the Recycle Bin?", "The entire folder and its contents will be moved.", "Move"),
-            Change::Delete { recycle: true, nonempty: false } => ("Move protected item to the Recycle Bin?", "This item is read-only, hidden or a system item.", "Move"),
-            Change::Delete { recycle: false, nonempty: true } => ("Permanently delete folder?", "The entire folder and its contents will be deleted.", "Delete"),
-            Change::Delete { recycle: false, nonempty: false } => ("Permanently delete protected item?", "This item is read-only, hidden or a system item.", "Delete"),
+        let (title, action) = match change {
+            Change::Replace => ("Replace protected file?", "Replace"),
+            Change::Copy => ("Copy protected item?", "Copy"),
+            Change::Move => ("Move protected item?", "Move"),
+            Change::Delete { recycle: true, nonempty: true } => ("Move folder to the Recycle Bin?", "Move"),
+            Change::Delete { recycle: true, nonempty: false } => ("Move protected item to the Recycle Bin?", "Move"),
+            Change::Delete { recycle: false, nonempty: true } => ("Permanently delete folder?", "Delete"),
+            Change::Delete { recycle: false, nonempty: false } => ("Permanently delete protected item?", "Delete"),
         };
         let (choice, esc) = modal(ctx, "dlg-confirm-file-change", title, &pal, 500.0, |ui| {
-            ui.label(message);
+            if p.folder_changed {
+                ui.colored_label(pal.error, "The folder changed. Review its contents before continuing.");
+            }
             ui.add(egui::Label::new(path).wrap());
-            let labels = [action, "Skip", "Cancel"];
-            if matches!(change, Change::Delete { .. }) {
-                delete_buttons(ui, &labels, 1).map(|(choice, _)| choice)
+            if let Change::Delete { recycle, nonempty: true } = change {
+                ui.label(if *recycle {
+                    "This folder is not empty. Move it and all its contents to the Recycle Bin?"
+                } else {
+                    "This folder is not empty. Permanently delete it and all its contents?"
+                });
             } else {
-                buttons(ui, &labels, Some(1))
+                let attrs = [(format::ATTR_HIDDEN, "Hidden"), (format::ATTR_SYSTEM, "System"), (format::ATTR_READONLY, "Read-only")];
+                ui.label(attrs.iter().filter_map(|(bit, name)| (p.confirmation_attrs & bit != 0).then_some(*name)).collect::<Vec<_>>().join(" · "));
+            }
+            let labels: &[&str] = if change.is_protected_delete() {
+                ui.weak("All and Skip all apply only to items with the same protection in this operation.");
+                &[action, "All", "Skip", "Skip all", "Cancel"]
+            } else {
+                ui.weak("All applies only to similar items in this operation.");
+                &[action, "All", "Skip", "Cancel"]
+            };
+            if matches!(change, Change::Delete { .. }) {
+                delete_buttons(ui, labels, 0).map(|(choice, _)| choice)
+            } else {
+                buttons(ui, labels, Some(if *change == Change::Replace { 2 } else { 0 }))
             }
         });
         match (choice, esc) {
-            (_, true) | (Some(2), false) => app.jobs[idx].cancel(),
+            (Some(3), false) if change.is_protected_delete() => app.jobs[idx].decide(Decision::SkipAll),
+            (_, true) | (Some(3 | 4), false) => app.jobs[idx].cancel(),
             (Some(0), false) => app.jobs[idx].decide(Decision::ConfirmChange { change: *change, path: path.clone() }),
-            (Some(1), false) => app.jobs[idx].decide(Decision::Skip),
+            (Some(1), false) => app.jobs[idx].decide(Decision::ConfirmAll { change: *change, path: path.clone() }),
+            (Some(2), false) => app.jobs[idx].decide(Decision::Skip),
             _ => {}
         }
         return;
     }
     if let Some(c) = &p.conflict {
-        enum Action { Decide(Decision), View(PathBuf), Compare([PathBuf; 2]) }
-        let (r, esc) = modal(ctx, "dlg-overwrite", "File exists!", &pal, 560.0, |ui| {
-            ui.label("Overwrite:");
-            ui.label(RichText::new(&c.target).strong());
-            ui.label(format!(
-                "{} bytes   {}",
-                format::thousands(c.dst_size),
-                c.dst_time.map(format::datetime_secs).unwrap_or_default()
-            ));
-            ui.add_space(6.0);
-            ui.label("With:");
-            ui.label(format!(
-                "{} bytes   {}",
-                format::thousands(c.src_size),
-                c.src_time.map(format::datetime_secs).unwrap_or_default()
-            ));
-            ui.add_space(10.0);
-            let choices = [
-                ("Overwrite", Decision::Overwrite),
-                ("Overwrite all", Decision::OverwriteAll),
-                ("Skip", Decision::Skip),
-                ("Skip all", Decision::SkipAll),
-                ("Overwrite all older", Decision::OverwriteOlder),
-                ("Rename copied", Decision::AutoRename),
-                ("Auto-rename all", Decision::AutoRenameAll),
-                ("Cancel", Decision::Cancel),
-            ];
-            let labels = choices.each_ref().map(|(label, _)| *label);
-            let default = choices.iter().position(|(_, decision)| *decision == Decision::Skip);
-            let main = ui.horizontal_wrapped(|ui| button_choices(ui, &labels, 96.0, default)).inner
-                .map(|(i, _)| Action::Decide(choices[i].1.clone()));
-            let mut action = main;
-            if c.allow_resume && ui.button("Resume transfer").clicked() {
-                action = Some(Action::Decide(Decision::Resume));
-            }
-            if let Some(paths) = &c.local_files {
-                ui.horizontal_wrapped(|ui| {
-                    if ui.button("View target (F3)").clicked()
-                        || ui.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::F3)) {
-                        action = Some(Action::View(paths[0].clone()));
-                    }
-                    if ui.button("View source (Shift+F3)").clicked()
-                        || ui.input_mut(|input| input.consume_key(egui::Modifiers::SHIFT, egui::Key::F3)) {
-                        action = Some(Action::View(paths[1].clone()));
-                    }
-                    if ui.button("Compare").clicked()
-                        || ui.input_mut(|input| input.consume_key(egui::Modifiers::CTRL, egui::Key::F3)) {
-                        action = Some(Action::Compare(paths.clone()));
-                    }
-                });
-            }
-            if c.local_files.is_some() {
-                egui::CollapsingHeader::new("More options").show(ui, |ui| {
-                    for (label, decision) in [
-                        ("Overwrite older or equal", Decision::OverwriteOlderOrEqual),
-                        ("Copy larger files", Decision::CopyLarger), ("Copy smaller files", Decision::CopySmaller),
-                    ] {
-                        if ui.button(label).clicked() { action = Some(Action::Decide(decision)); }
-                    }
-                    if c.allow_append && ui.button("Append source to target").clicked() { action = Some(Action::Decide(Decision::Append)); }
-                    let id = egui::Id::unique(("overwrite-new-name", app.jobs[idx].id, c.target.as_str()));
-                    let mut name = ui.data_mut(|data| data.get_temp::<String>(id)).unwrap_or_default();
-                    ui.add(crate::text_edit::field(&mut name, f32::INFINITY).hint_text("New name for the copied file"));
-                    if ui.add_enabled(!name.trim().is_empty(), egui::Button::new("Copy with new name")).clicked() {
-                        action = Some(Action::Decide(Decision::RenameCopied(name.trim().to_owned())));
-                    }
-                    ui.data_mut(|data| data.insert_temp(id, name));
-                    if c.allow_rename_existing {
-                        let id = id.with("existing-target");
-                        let mut name = ui.data_mut(|data| data.get_temp::<String>(id)).unwrap_or_default();
-                        ui.add(crate::text_edit::field(&mut name, f32::INFINITY).hint_text("New name for the existing target"));
-                        if ui.add_enabled(!name.trim().is_empty(), egui::Button::new("Rename existing target")).clicked() {
-                            action = Some(Action::Decide(Decision::RenameExisting(name.trim().to_owned())));
-                        }
-                        ui.data_mut(|data| data.insert_temp(id, name));
-                        if ui.button("Auto-rename existing targets").clicked() {
-                            action = Some(Action::Decide(Decision::AutoRenameExisting));
-                        }
-                        if ui.button("Rename older targets, skip newer").clicked() {
-                            action = Some(Action::Decide(Decision::RenameOlderExisting));
-                        }
-                    }
-                });
-            }
-            action.or_else(|| default_enter(ui).then_some(Action::Decide(Decision::Skip)))
-        });
-        match if esc { Some(Action::Decide(Decision::Cancel)) } else { r } {
-            Some(Action::Decide(Decision::Cancel)) => app.jobs[idx].cancel(),
-            Some(Action::Decide(decision)) => app.jobs[idx].decide(decision),
-            Some(Action::View(path)) => app.open_viewer(path),
-            Some(Action::Compare(paths)) => app.open_comparison(ctx, paths, true),
-            None => {}
-        }
+        overwrite::show(app, ctx, idx, c, p.conflict_entries.as_deref());
         return;
     }
     let (r, esc) = modal(ctx, "dlg-progress", &p.title, &pal, 520.0, |ui| {

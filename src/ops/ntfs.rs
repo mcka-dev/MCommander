@@ -20,6 +20,7 @@ struct Stage {
     temporary: tempfile::TempDir,
     private: security::Descriptor,
     changed: Vec<File>,
+    skipped: bool,
 }
 
 impl Stage {
@@ -33,6 +34,7 @@ impl Stage {
             temporary,
             private,
             changed: Vec::new(),
+            skipped: false,
         })
     }
 
@@ -180,6 +182,7 @@ impl Worker {
                     .filter(|(_, _, top, _, _)| *top)
                     .map(|(path, relative, _, _, _)| (path, relative)),
             );
+        self.deferred = Some(Vec::new());
         for (src, relative) in selected {
             if self.cancelled() {
                 return Err(CANCELLED.into());
@@ -202,18 +205,16 @@ impl Worker {
                     );
                 }
             }
-            if self.copy_secure_item(src, &target, Some(&selection))? {
-                self.update(|p| {
-                    p.done_sources.push(
-                        src.file_name()
-                            .unwrap_or_default()
-                            .to_string_lossy()
-                            .into_owned(),
-                    )
-                });
+            let before = self.deferred.as_ref().map(Vec::len);
+            let complete = self.copy_secure_item(src, &target, Some(&selection))?;
+            let name = src.file_name().unwrap_or_default().to_string_lossy().into_owned();
+            if let Some(queue) = &mut self.deferred && before != Some(queue.len()) {
+                queue.push(super::deferred::Transfer::FinishRoot { name, complete, admin: false });
+            } else if complete {
+                self.update(|p| p.done_sources.push(name));
             }
         }
-        Ok(())
+        self.finish_deferred(false, &mut Vec::new(), Some(&selection))
     }
 
     pub(super) fn copy_secure_item(
@@ -233,6 +234,9 @@ impl Worker {
         let input = self.secure_io(src, security::Source::open(src, self.copy_audit))?;
         self.secure_io(src, security::check_volume(&input.file))?;
         let meta = self.secure_io(src, input.file.metadata())?;
+        if let Some(result) = self.before_transfer(src, target, &meta, false)? {
+            return Ok(result);
+        }
         let mut target = target.to_owned();
         if same_path(src, &target) {
             return Err(format!("Cannot copy {} onto itself", src.display()));
@@ -291,7 +295,7 @@ impl Worker {
         let publish = if meta.is_dir() || existing.is_none() {
             Publication::New
         } else {
-            match self.resolve_local(Some(src), &target, meta.len(), meta.modified().ok(), false) {
+            match self.resolve_local(Some((src, &meta)), &target, meta.len(), meta.modified().ok(), false) {
                 Resolution::Write(expected) => Publication::for_destination(expected),
                 Resolution::Skip => {
                     self.skip_file(meta.len());
@@ -324,15 +328,16 @@ impl Worker {
                 self.check_secure_cancel()?;
                 stage.publish(&staged, &target, meta.is_dir(), publish)
             });
+        let complete = !stage.skipped;
         self.secure_io(&target, stage.finish(result))?;
         self.finish_comment(comment, &target, false);
         self.update(|p| p.files_done += count);
-        Ok(true)
+        Ok(complete)
     }
 
     #[allow(clippy::too_many_arguments)]
     fn stage_secure_item(
-        &self,
+        &mut self,
         source: &Path,
         input: &security::Source,
         staged: &Path,
@@ -353,6 +358,19 @@ impl Worker {
                 }
                 let name = child.file_name().unwrap();
                 let input = security::Source::open(&child, self.copy_audit)?;
+                let info = input.file.metadata()?;
+                if self.source_needs_consent(&info) {
+                    match self.confirm_change(super::Change::Copy, &child, &info) {
+                        Ok(true) => {}
+                        Ok(false) => {
+                            stage.skipped = true;
+                            if info.is_file() { self.skip_file(info.len()); }
+                            continue;
+                        }
+                        Err(error) if error == CANCELLED => return Err(io::ErrorKind::Interrupted.into()),
+                        Err(error) => return Err(io::Error::other(error)),
+                    }
+                }
                 self.stage_secure_item(
                     &child,
                     &input,

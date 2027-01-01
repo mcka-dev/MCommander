@@ -939,8 +939,8 @@ pub(super) static PAGES: &[Page] = &[
                 &mut c.confirm_drag_transfer
             }),
             check(
-                "Confirm overwriting read-only, hidden or system files",
-                "ConfirmProtectedOverwrite",
+                "Confirm protected overwrites and copying or moving hidden or system items",
+                "ConfirmProtectedOverwrite read-only скрытые системные перезапись копирование перемещение",
                 |c| &mut c.confirm_protected_overwrite,
             ),
             check(

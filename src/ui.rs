@@ -5060,6 +5060,24 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn command_palette_finds_protected_transfer_confirmation_without_changing_it() {
+        use crate::dialogs::{Dialog, GeneralSection, OptionsPage};
+        let dir = tempfile::tempdir().unwrap();
+        let (mut app, ctx) = test_app(dir.path(), ViewMode::Brief);
+        ctx.all_styles_mut(|style| style.animation_time = 0.);
+        app.cfg.confirm_protected_overwrite = false;
+        draw_frame(&mut app, &ctx, modified_key(Key::P, egui::Modifiers::CTRL | egui::Modifiers::SHIFT));
+        draw_frame(&mut app, &ctx, vec![]);
+        let frame = draw_frame(&mut app, &ctx, vec![egui::Event::Text("Confirm protected overwrites".into())]);
+        assert!(painted_text(&frame, Rect::EVERYTHING).any(|(t, _)| t.galley.text().contains("Confirm protected overwrites")));
+        draw_frame(&mut app, &ctx, dialog_key(Key::Enter));
+        assert!(matches!(&app.dialog, Some(Dialog::Options {
+            page: OptionsPage::GeneralAt(GeneralSection::Confirmation), config, ..
+        }) if !config.confirm_protected_overwrite));
+        assert!(!app.cfg.confirm_protected_overwrite);
+    }
+
+    #[test]
     fn command_palette_opens_and_saves_the_rename_selection_setting() {
         use crate::dialogs::{Dialog, GeneralSection, OptionsPage};
 
@@ -6774,9 +6792,8 @@ pub(crate) mod tests {
             assert!(path.join("one.txt").is_file());
             let delete = dialog_label(&guard, "Delete");
             if shift_delete && keyboard_confirmation {
-                draw_frame(&mut app, &ctx, dialog_key(Key::ArrowLeft));
-                let focus = ctx.memory(|m| m.focused()).and_then(|id| ctx.read_response(id)).unwrap();
-                assert!(focus.rect.contains(delete));
+                assert!(guard.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Rect(r)
+                    if r.stroke.color == app.pal.accent && r.rect.contains(delete))));
                 draw_frame(&mut app, &ctx, modified_key(Key::Enter, Modifiers::SHIFT));
             } else {
                 for pressed in [true, false] {
@@ -7592,6 +7609,72 @@ pub(crate) mod tests {
             requested.with_extension("exe")
         };
         assert_eq!(app.zips.packers.test(&output).unwrap(), 2);
+    }
+
+    #[test]
+    fn recycle_folder_defaults_to_move_and_escape_keeps_the_tree() {
+        use crate::ops::{Job, OpKind, OpRequest, Source};
+        let dir = tempfile::tempdir().unwrap();
+        let folder = dir.path().join("folder");
+        std::fs::create_dir(&folder).unwrap();
+        std::fs::write(folder.join("file"), b"keep").unwrap();
+        let (mut app, ctx) = test_app(dir.path(), ViewMode::Brief);
+        ctx.all_styles_mut(|style| style.animation_time = 0.);
+        app.jobs.push(Job::start(1, OpRequest {
+            kind: OpKind::Delete { recycle: true },
+            sources: vec![Source::Fs(folder.clone())], dest: None, mask: String::new(),
+        }, ctx.clone(), None));
+        wait_for_job(&app.jobs[0], |p| p.confirmation.is_some());
+        draw_frame(&mut app, &ctx, vec![]);
+        let frame = draw_frame(&mut app, &ctx, vec![]);
+        for label in ["All", "Skip", "Cancel"] { dialog_label(&frame, label); }
+        let primary = dialog_label(&frame, "Move");
+        assert!(frame.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Rect(r)
+            if r.stroke.color == app.pal.accent && r.rect.contains(primary))));
+        draw_frame(&mut app, &ctx, dialog_key(Key::Escape));
+        wait_for_job(&app.jobs[0], |p| p.finished);
+        assert!(app.jobs[0].progress().cancelled);
+        assert_eq!(std::fs::read(folder.join("file")).unwrap(), b"keep");
+    }
+
+    #[test]
+    fn overwrite_dialog_previews_files_and_applies_more_options_by_size() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("source.txt");
+        let destination = dir.path().join("destination.txt");
+        std::fs::write(&source, b"source content").unwrap();
+        std::fs::write(&destination, b"old").unwrap();
+        let (mut app, ctx) = test_app(dir.path(), ViewMode::Brief);
+        ctx.all_styles_mut(|style| style.animation_time = 0.);
+        app.start_transfer(false, vec![crate::ops::Source::Fs(source.clone())], destination.to_str().unwrap(), None, false, Default::default());
+        wait_for_job(&app.jobs[0], |p| p.conflict.is_some());
+        let render = |app: &mut App, events| render_frame(app, &ctx, egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1200., 960.))), events, ..Default::default()
+        });
+        let larger = "Copy all larger files (overwrite smaller)";
+        for label in ["Thumbnails", "Custom fields", "+", "More Options >>", larger] {
+            for _ in 0..3 { render(&mut app, vec![]); }
+            let frame = render(&mut app, vec![]);
+            if label == "More Options >>" {
+                dialog_label(&frame, "Fields");
+                assert_eq!(painted_text(&frame, Rect::EVERYTHING).filter(|(t, _)| {
+                    let text = t.galley.text();
+                    text.starts_with("Attributes ") && !text.contains("[=tc.")
+                }).count(), 2);
+            }
+            if label == larger {
+                for item in ["Compare", "Rename existing target file", "Auto-rename copied", "Auto-rename target files",
+                    "Rename older target files, skip newer", "Overwrite all older and of the same age",
+                    "Copy all smaller files (overwrite larger)"] { dialog_label(&frame, item); }
+            }
+            let pos = dialog_label(&frame, label);
+            for pressed in [true, false] {
+                render(&mut app, pointer_button(pos, pressed, egui::Modifiers::NONE));
+            }
+        }
+        wait_for_job(&app.jobs[0], |p| p.finished);
+        assert_eq!(std::fs::read(destination).unwrap(), b"source content");
+        assert_eq!(std::fs::read(source).unwrap(), b"source content");
     }
 
     #[test]
@@ -12763,6 +12846,43 @@ pub(crate) mod tests {
 
     fn shown(parts: &[(String, Option<String>)]) -> String {
         parts.iter().map(|(s, _)| s.as_str()).collect()
+    }
+
+    #[test]
+    fn recycle_protected_items_skip_all_keeps_files_without_cancelling() {
+        use crate::ops::{Job, OpKind, OpRequest, Source};
+        use windows::Win32::Storage::FileSystem::{FILE_FLAGS_AND_ATTRIBUTES, SetFileAttributesW};
+
+        let dir = tempfile::tempdir().unwrap();
+        let paths = ["first.png", "second.png"].map(|name| dir.path().join(name));
+        for path in &paths {
+            std::fs::write(path, b"keep").unwrap();
+            let wide = crate::win::wide_path(path);
+            unsafe { SetFileAttributesW(windows::core::PCWSTR(wide.as_ptr()), FILE_FLAGS_AND_ATTRIBUTES(crate::format::ATTR_HIDDEN)).unwrap() };
+        }
+        for label in ["Skip all", "Cancel"] {
+            let (mut app, ctx) = test_app(dir.path(), ViewMode::Brief);
+            ctx.all_styles_mut(|style| style.animation_time = 0.);
+            app.jobs.push(Job::start(1, OpRequest {
+                kind: OpKind::Delete { recycle: true },
+                sources: paths.iter().cloned().map(Source::Fs).collect(), dest: None, mask: String::new(),
+            }, ctx.clone(), None));
+            wait_for_job(&app.jobs[0], |p| p.confirmation.is_some());
+            draw_frame(&mut app, &ctx, vec![]);
+            let frame = draw_frame(&mut app, &ctx, vec![]);
+            let pos = dialog_label(&frame, label);
+            for pressed in [true, false] {
+                draw_frame(&mut app, &ctx, pointer_button(pos, pressed, egui::Modifiers::NONE));
+            }
+            wait_for_job(&app.jobs[0], |p| p.finished);
+            let p = app.jobs[0].progress();
+            assert_eq!(p.cancelled, label == "Cancel");
+            assert_eq!(p.transfer_skipped, label == "Skip all");
+            assert!(p.errors.is_empty() && p.done_sources.is_empty());
+            for path in &paths {
+                assert_eq!(std::fs::read(path).unwrap(), b"keep");
+            }
+        }
     }
 
     #[test]

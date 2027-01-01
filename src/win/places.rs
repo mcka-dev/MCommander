@@ -464,6 +464,66 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "Interactive Windows test. Recycle and restore only the temporary ordinary siblings."]
+    fn live_recycle_ordinary_siblings_before_hidden_prompt() {
+        use crate::ops::{Change, Decision, Job, OpKind, OpRequest, Source};
+        use std::{fs, time::{Duration, Instant}};
+        use windows::Win32::Storage::FileSystem::{FILE_ATTRIBUTE_HIDDEN, SetFileAttributesW};
+        let temp = tempfile::tempdir().unwrap();
+        let folder = temp.path().join("2026-12(1)");
+        fs::create_dir(&folder).unwrap();
+        let marker = format!("MCommander-{:?}", unsafe { windows::Win32::System::Com::CoCreateGuid().unwrap() });
+        let ordinary = ["one", "two"].map(|s| folder.join(format!("{marker}-{s}.png")));
+        let hidden = folder.join("hidden.png");
+        fs::write(&hidden, b"protected").unwrap();
+        unsafe { SetFileAttributesW(crate::win::pcwstr(&crate::win::wide_path(&hidden)), FILE_ATTRIBUTE_HIDDEN).unwrap() };
+        for path in &ordinary { fs::write(path, b"plain").unwrap(); }
+        let job = Job::start(1, OpRequest {
+            kind: OpKind::Delete { recycle: true }, sources: vec![Source::Fs(folder.clone())],
+            dest: None, mask: String::new(),
+        }, egui::Context::default(), None);
+        let start = Instant::now();
+        let mut confirmed = false;
+        let mut saw_hidden = false;
+        loop {
+            let p = job.progress();
+            if p.finished {
+                assert!(saw_hidden && p.errors.is_empty() && p.done_sources.is_empty() && p.transfer_skipped, "{p:?}");
+                break;
+            }
+            if let Some((change @ Change::Delete { recycle: true, nonempty }, path)) = p.confirmation {
+                if nonempty && !confirmed {
+                    confirmed = true;
+                    job.decide(Decision::ConfirmChange { change, path });
+                } else if !nonempty && !saw_hidden {
+                    saw_hidden = true;
+                    assert_eq!(path, hidden.display().to_string());
+                    assert!(ordinary.iter().all(|p| !p.exists()));
+                    assert_eq!(p.files_done, 2);
+                    job.decide(Decision::Skip);
+                }
+            }
+            if start.elapsed() > Duration::from_secs(30) {
+                job.cancel();
+                panic!("Recycle job timed out");
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(fs::read(&hidden).unwrap(), b"protected");
+        let mut ids = Vec::new();
+        enumerate(RECYCLE_BIN, true, |item| {
+            if ordinary.iter().any(|p| p.file_name().unwrap() == item.label.as_str()) {
+                ids.push(item.id.unwrap());
+            }
+        }).unwrap();
+        assert_eq!(ids.len(), ordinary.len());
+        unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok().unwrap() };
+        menu_commands(&ids.iter().collect::<Vec<_>>(), true);
+        unsafe { CoUninitialize() };
+        for path in ordinary { assert_eq!(fs::read(path).unwrap(), b"plain"); }
+    }
+
+    #[test]
     #[ignore = "Interactive Windows test. Recycle and restore only temporary test fixtures."]
     fn live_recycle_actions() {
         use crate::win::file_operation::Action;
