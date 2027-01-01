@@ -63,7 +63,7 @@ enum ChainWait {
     Timer { until: Instant, side: Side, tab: u64 },
     Listing { side: Side, active: Side, tab: u64, generation: u64 },
     Connection { side: Side },
-    Selection { token: Arc<AtomicBool>, side: Side, tab: u64, loaded_at: Instant, generation: u64 },
+    Selection { token: Arc<AtomicBool>, side: Side, listings: [(u64, u64, Instant); 2] },
     Jobs { pending: Vec<u64>, tickets: Vec<u64>, side: Side, tabs: [(u64, crate::vfs::Location); 2], failed: bool },
 }
 
@@ -316,10 +316,8 @@ impl App {
                     if self.connecting.is_none() && (self.active != side || self.tab(side).loc.remote().is_none()) { return; }
                     self.connecting.is_some()
                 }
-                ChainWait::Selection { ref token, side, tab, loaded_at, generation } => {
-                    let current = self.tab(side);
-                    if self.active != side || current.id != tab || current.loaded_at != loaded_at
-                        || current.listing_generation != generation || !Arc::ptr_eq(token, &self.selection_cancel)
+                ChainWait::Selection { ref token, side, listings } => {
+                    if self.active != side || self.chain_listings() != listings || !Arc::ptr_eq(token, &self.selection_cancel)
                         || token.load(Ordering::Relaxed) || self.selection_result == Some(false)
                     {
                         return;
@@ -354,6 +352,7 @@ impl App {
             let connecting = self.connecting;
             let work = self.chain_work();
             let selection = Arc::clone(&self.selection_cancel);
+            let requires_rename_dialog = matches!(&step, Step::Cmd(Cmd::MultiRenamePreset(_)));
             let requires_job = matches!(&step,
                 Step::Cmd(Cmd::FolderOptions { switches, .. }) if switches.go
             ) || matches!(&step, Step::Cmd(Cmd::TransferOptions { switches, .. }) if switches.go);
@@ -407,6 +406,7 @@ impl App {
                 }
                 return;
             }
+            if requires_rename_dialog { return; }
             if !chain.has_continuation() { continue; }
             let active = self.active;
             let tab = self.tab(active);
@@ -416,8 +416,7 @@ impl App {
                 chain.wait = wait;
             } else if !Arc::ptr_eq(&selection, &self.selection_cancel) && self.selection_result.is_none() {
                 chain.wait = Some(ChainWait::Selection {
-                    token: self.selection_cancel.clone(), side: active, tab: tab.id,
-                    loaded_at: tab.loaded_at, generation: tab.listing_generation,
+                    token: self.selection_cancel.clone(), side: active, listings: self.chain_listings(),
                 });
             } else if self.connecting.is_some() && self.connecting != connecting {
                 chain.wait = Some(ChainWait::Connection { side: active });
@@ -462,6 +461,13 @@ impl App {
         })
     }
 
+    fn chain_listings(&self) -> [(u64, u64, Instant); 2] {
+        [Side::Left, Side::Right].map(|side| {
+            let tab = self.tab(side);
+            (tab.id, tab.listing_generation, tab.loaded_at)
+        })
+    }
+
     pub(crate) fn chain_work(&self) -> ChainWork {
         ChainWork {
             job: self.jobs.last().map_or(0, |job| job.id)
@@ -488,10 +494,12 @@ impl App {
         }
     }
 
-    pub(crate) fn finish_chain_confirmation(&mut self, mut confirmation: ConfirmationChain, since: ChainWork) {
+    pub(crate) fn finish_chain_confirmation(&mut self, mut confirmation: ConfirmationChain, since: ChainWork, completed: bool) {
         if self.dialog.is_some() && !matches!(self.dialog, Some(crate::dialogs::Dialog::WfxBusy(_))) {
             self.attach_confirmation_chain(confirmation);
-        } else if let Some(wait) = self.chain_job_wait(since) {
+        } else if let Some(wait) = self.chain_job_wait(since).or_else(|| completed.then(|| ChainWait::Jobs {
+            pending: Vec::new(), tickets: Vec::new(), side: self.active, tabs: self.chain_tabs(), failed: false,
+        })) {
             confirmation.chain.wait = Some(wait);
             self.button_chains.push(confirmation.chain);
         }

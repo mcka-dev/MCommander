@@ -448,7 +448,7 @@ impl Dialog {
                     | ConfirmAction::WfxTransfer(..) | ConfirmAction::WfxDelete { .. }, .. }
                 | Self::Input { kind: InputKind::MkDir | InputKind::MkDirOther | InputKind::FolderOptions(..)
                     | InputKind::TreeRename | InputKind::TreeMkDir | InputKind::CreateShortcuts(..), .. }
-        )
+        ) || matches!(self, Self::MultiRename(tool) if tool.closes_after_auto_run())
     }
 
     pub(crate) fn apply_archive_options(&mut self, mut args: &str) -> bool {
@@ -839,6 +839,7 @@ pub fn draw(app: &mut App, ctx: &Context) {
     }
     let work = confirmation.as_ref().map(|_| app.chain_work());
     let mut accepted = false;
+    let mut completed = false;
     let keep = match &mut dialog {
         Dialog::ChainStep { .. } => unreachable!("nested command confirmation"),
         Dialog::WfxAttributes{side,module,dir,entries,state}=>{
@@ -2119,6 +2120,8 @@ pub fn draw(app: &mut App, ctx: &Context) {
                     app.log_summary(crate::operation_log::TRANSFER, crate::operation_log::Summary {
                         title: "Multi-rename", completed: changed as u64, total: changed as u64, bytes: 0, errors: 0, cancelled: false,
                     });
+                    accepted = confirmation.is_some();
+                    completed = accepted && changed != 0;
                     tool.keep_after_run()
                 }
                 crate::rename::RenameResult::Error(msg) => {
@@ -2272,7 +2275,7 @@ pub fn draw(app: &mut App, ctx: &Context) {
             Dialog::ChainStep { dialog: Box::new(dialog), confirmation }
         } else { dialog });
     } else if accepted && let Some(confirmation) = confirmation {
-        app.finish_chain_confirmation(*confirmation, work.unwrap());
+        app.finish_chain_confirmation(*confirmation, work.unwrap(), completed);
     }
 }
 

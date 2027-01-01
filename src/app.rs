@@ -716,18 +716,22 @@ impl App {
                     let Some(path) = left else { return Err("Supply a file to open in Lister.".into()); };
                     if right.is_some() { return Err("Supply only one file to open in Lister.".into()); }
                     let (options, plugin) = self.lister_plugin_option(options, false)?;
-                    if options.eq_ignore_ascii_case("T8") {
+                    let mut display = self.cfg.lister;
+                    let mut code_page = self.cfg.lister_code_page;
+                    let launch = display.apply_arguments(options, &mut code_page)?;
+                    if launch.preview {
+                        if plugin.is_some() { return Err("Explorer Preview cannot use a named Lister plugin.".into()); }
                         if !win::try_preview(&path) { return Err("Windows has no preview action for this file.".into()); }
                         return Ok(());
                     }
-                    let mut display = self.cfg.lister;
-                    let mut code_page = self.cfg.lister_code_page;
-                    let fullscreen = display.apply_arguments(options, &mut code_page)?;
-                    self.open_viewer_with_mode(path, options.bytes().any(|byte| byte.eq_ignore_ascii_case(&b'N')));
-                    if let Some(viewer) = self.viewers.last_mut() {
-                        viewer.set_preferences(display, code_page);
+                    let (path, bookmark) = display.resolve_startup_path(path);
+                    let builtin = options.contains(['N', 'n']) || plugin.is_none() && display.startup == Some(crate::viewer::Mode::Html);
+                    let previous_count = self.viewers.len();
+                    self.open_viewer_with_mode(path, builtin);
+                    if self.viewers.len() > previous_count && let Some(viewer) = self.viewers.last_mut() {
+                        viewer.set_startup_preferences(display, code_page, bookmark.as_deref());
                         if let Some(plugin) = &plugin { viewer.set_named_plugin(plugin, &self.cfg.file); }
-                        if fullscreen { ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(true)); }
+                        if launch.fullscreen { ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(true)); }
                     }
                 }
                 Standalone::Sync => {
@@ -5303,6 +5307,16 @@ impl App {
                 self.calc_dir_sizes(side, indices);
             }
             MultiRename | MultiRenamePreset(_) => {
+                if matches!(&cmd, MultiRenamePreset(args) if args.eq_ignore_ascii_case("<UNDO>")) {
+                    if self.rename_undo.is_none() {
+                        self.error("There is no rename to undo.");
+                    } else {
+                        let mut tool = crate::rename::RenameTool::new(Vec::new());
+                        tool.schedule_undo();
+                        self.dialog = Some(Dialog::MultiRename(Box::new(tool)));
+                    }
+                    return;
+                }
                 let tab = self.atab();
                 let mut items: Vec<(PathBuf, FileEntry)> = Vec::new();
                 if matches!(tab.loc, Location::Fs(_) | Location::FsAlias { .. } | Location::Results { origin: None, .. }) {
@@ -5315,7 +5329,7 @@ impl App {
                 }
                 if !items.is_empty() || self.rename_undo.is_some() {
                     let mut tool = crate::rename::RenameTool::new(items);
-                    if let MultiRenamePreset(args) = cmd && !args.eq_ignore_ascii_case("<UNDO>") {
+                    if let MultiRenamePreset(args) = cmd {
                         let name = args.trim_start_matches('=').trim();
                         if !tool.load_profile(&self.cfg.tool_profiles, name, args.starts_with('='), args.starts_with('=') && !args.starts_with("==")) {
                             self.error(format!("Unknown rename profile: {name}"));
@@ -6109,7 +6123,7 @@ impl App {
         overwrite: Option<crate::ops::OverwriteMode>,
     ) {
         let base = self.tab(self.active.other()).loc.fs_path().or_else(|| self.atab().loc.fs_path());
-        match parse_target(target, base, sources.len()) {
+        match parse_target(target, base, sources.len(), Some(&self.zips.packers)) {
             Ok((Dest::Dir(dir), mask)) => {
                 self.start_job_with_control(OpRequest { kind: OpKind::CreateShortcuts,
                     sources: sources.into_iter().map(Source::Fs).collect(), dest: Some(Dest::Dir(dir)), mask },
@@ -6397,7 +6411,7 @@ impl App {
         }
         if let Some(enabled) = switches.verify {
             let file_system_target = extra.selected_targets.as_ref().map_or_else(
-                || matches!(parse_target(&target, src_dir.as_deref(), sources.len()), Ok((Dest::Dir(_), _))),
+                || matches!(parse_target(&target, src_dir.as_deref(), sources.len(), Some(&self.zips.packers)), Ok((Dest::Dir(_), _))),
                 |targets| targets.iter().all(|target| matches!(target, Dest::Dir(_))),
             );
             if enabled && (!sources.iter().all(|source| matches!(source, Source::Fs(_))) || !file_system_target)
@@ -6451,7 +6465,7 @@ impl App {
                     .ok_or("Enter a valid WFX destination.")?;
                 if !mask.is_empty() { options.mask = Some(mask.into()); }
             } else {
-                let (dest, mask) = parse_target(&target, transfer.source.fs_path(), transfer.entries.len())?;
+                let (dest, mask) = parse_target(&target, transfer.source.fs_path(), transfer.entries.len(), Some(&self.zips.packers))?;
                 let Dest::Dir(path) = dest else { return Err("Choose a local folder or another folder in the same WFX plugin.".into()); };
                 transfer.target = Location::fs(path);
                 options.mask = Some(mask);
@@ -6586,6 +6600,8 @@ impl App {
                 Source::Archive { is_dir, .. } | Source::Remote { is_dir, .. } => *is_dir,
             };
         let target = match &single {
+            // An unqualified component inside an archive is treated as a directory.
+            Some(_) if !same_dir && matches!(self.tab(side.other()).loc, Location::Archive { .. }) => format!("{target_base}*.*"),
             Some(name) if same_dir || !is_dir_single => format!("{target_base}{name}"),
             _ => format!("{target_base}*.*"),
         };
@@ -6625,7 +6641,7 @@ impl App {
             Ok((dest, mask.into()))
         } else { match self.parse_remote_target(target, sources.len()) {
             Some(r) => r,
-            None => parse_target(target, src_dir.as_deref(), sources.len()),
+            None => parse_target(target, src_dir.as_deref(), sources.len(), Some(&self.zips.packers)),
         }};
         match parsed {
             Ok((dest, mask)) => {
@@ -7302,7 +7318,17 @@ impl App {
             Ok(options) => options,
             Err(error) => { self.error(error); return; }
         };
-        if options.eq_ignore_ascii_case("T8") {
+        let mut display = self.cfg.lister;
+        let mut code_page = self.cfg.lister_code_page;
+        let launch = match display.apply_arguments(options, &mut code_page) {
+            Ok(launch) => launch,
+            Err(error) => { self.error(error); return; }
+        };
+        if launch.preview {
+            if plugin.is_some() {
+                self.error("Explorer Preview cannot use a named Lister plugin.");
+                return;
+            }
             let path = if path.is_empty() {
                 self.atab().cursor_entry().and_then(|entry| self.atab().loc.child_path(entry))
             } else {
@@ -7312,17 +7338,26 @@ impl App {
             if !path.is_some_and(|path| win::try_preview(&path)) { self.error("Windows has no preview action for this file."); }
             return;
         }
-        let mut display = self.cfg.lister;
-        let mut code_page = self.cfg.lister_code_page;
-        let fullscreen = match display.apply_arguments(options, &mut code_page) {
-            Ok(fullscreen) => fullscreen,
-            Err(error) => { self.error(error); return; }
+        let explicit = if path.is_empty() {
+            None
+        } else {
+            let base = self.atab().loc.host_dir().unwrap_or_else(|| PathBuf::from("."));
+            let path = vfs::resolve_input_path(&base, path);
+            if mode == Cmd::ViewExternal {
+                self.launch_file_program(&path, true);
+                return;
+            }
+            Some(display.resolve_startup_path(path))
         };
-        let builtin = matches!(mode, Cmd::ViewInternal(_)) || options.bytes().any(|byte| byte.eq_ignore_ascii_case(&b'N'))
+        let builtin = matches!(mode, Cmd::ViewInternal(_)) || options.contains(['N', 'n'])
             || plugin.is_none() && display.startup == Some(crate::viewer::Mode::Html);
         if builtin { display.show_images = false; }
         let previous_count = self.viewers.len();
-        if path.is_empty() {
+        let mut bookmark = None;
+        if let Some((path, anchor)) = explicit {
+            bookmark = anchor;
+            self.open_viewer_with_mode(path, builtin);
+        } else {
             if matches!(mode, Cmd::ViewInternal(true) | Cmd::ViewLister(true)) {
                 self.view_selected(builtin);
             } else {
@@ -7333,19 +7368,11 @@ impl App {
                 }
                 self.view_current(builtin);
             }
-        } else {
-            let base = self.atab().loc.host_dir().unwrap_or_else(|| PathBuf::from("."));
-            let path = vfs::resolve_input_path(&base, path);
-            if mode == Cmd::ViewExternal {
-                self.launch_file_program(&path, true);
-                return;
-            }
-            self.open_viewer_with_mode(path, builtin);
         }
         if self.viewers.len() > previous_count && let Some(viewer) = self.viewers.last_mut() {
-            viewer.set_preferences(display, code_page);
+            viewer.set_startup_preferences(display, code_page, bookmark.as_deref());
             if let Some(plugin) = &plugin { viewer.set_named_plugin(plugin, &self.cfg.file); }
-            if fullscreen { ctx.send_viewport_cmd_to(viewer.viewport_id(), egui::ViewportCommand::Fullscreen(true)); }
+            if launch.fullscreen { ctx.send_viewport_cmd_to(viewer.viewport_id(), egui::ViewportCommand::Fullscreen(true)); }
         }
     }
 
@@ -9133,7 +9160,7 @@ pub fn split_program(line: &str) -> (String, &str) {
 }
 
 /// Interprets the target text of the copy/move dialog.
-pub fn parse_target(text: &str, src_dir: Option<&Path>, n_sources: usize) -> Result<(Dest, String), String> {
+fn parse_target(text: &str, src_dir: Option<&Path>, n_sources: usize, packers: Option<&crate::plugins::packer::Packers>) -> Result<(Dest, String), String> {
     let t = vfs::expand_env(text.trim().trim_matches('"'));
     if t.is_empty() {
         return Err("No target specified.".into());
@@ -9153,7 +9180,9 @@ pub fn parse_target(text: &str, src_dir: Option<&Path>, n_sources: usize) -> Res
     let comps: Vec<_> = full.components().collect();
     for (i, c) in comps.iter().enumerate() {
         acc.push(c.as_os_str());
-        if i + 1 < comps.len() && acc.is_file() && crate::archive::is_archive_name(&acc.to_string_lossy()) {
+        if i + 1 < comps.len() && acc.is_file() && (crate::archive::is_archive_name(&acc.to_string_lossy())
+            || packers.is_some_and(|packers| packers.has_registered_packer(&acc)))
+        {
             let mut rest: Vec<String> = comps[i + 1..].iter().map(|c| c.as_os_str().to_string_lossy().into_owned()).collect();
             let mut mask = "*.*".to_string();
             if rest.last().is_some_and(|l| crate::mask::has_wildcards(l)) {
@@ -9737,21 +9766,21 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let d = dir.path();
         std::fs::create_dir(d.join("sub")).unwrap();
-        let (dest, mask) = parse_target(&format!("{}\\sub\\*.*", d.display()), None, 3).unwrap();
+        let (dest, mask) = parse_target(&format!("{}\\sub\\*.*", d.display()), None, 3, None).unwrap();
         assert_eq!(dest, Dest::Dir(d.join("sub")));
         assert_eq!(mask, "*.*");
-        let (dest, mask) = parse_target(&format!("{}\\sub\\renamed.txt", d.display()), None, 1).unwrap();
+        let (dest, mask) = parse_target(&format!("{}\\sub\\renamed.txt", d.display()), None, 1, None).unwrap();
         assert_eq!(dest, Dest::Dir(d.join("sub")));
         assert_eq!(mask, "renamed.txt");
-        let (dest, _) = parse_target(&format!("{}\\newdir", d.display()), None, 2).unwrap();
+        let (dest, _) = parse_target(&format!("{}\\newdir", d.display()), None, 2, None).unwrap();
         assert_eq!(dest, Dest::Dir(d.join("newdir")));
-        let (dest, mask) = parse_target("sub\\*.bak", Some(d), 2).unwrap();
+        let (dest, mask) = parse_target("sub\\*.bak", Some(d), 2, None).unwrap();
         assert_eq!(dest, Dest::Dir(d.join("sub")));
         assert_eq!(mask, "*.bak");
         // Into an archive.
         let zip = d.join("a.zip");
         crate::archive::rebuild(&zip, &|_| true, &[], &mut |_, _| true, &AtomicBool::new(false)).unwrap();
-        let (dest, mask) = parse_target(&format!("{}\\inner\\*.*", zip.display()), None, 2).unwrap();
+        let (dest, mask) = parse_target(&format!("{}\\inner\\*.*", zip.display()), None, 2, None).unwrap();
         assert_eq!(dest, Dest::Archive { archive: zip.clone(), inner: "inner".into() });
         assert_eq!(mask, "*.*");
     }

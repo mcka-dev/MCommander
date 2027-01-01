@@ -3221,6 +3221,8 @@ pub fn wheel_lines(ui: &Ui, row_h: f32, page: usize) -> isize {
 
 #[cfg(test)]
 pub(crate) mod tests {
+    pub(crate) mod parameter_chains;
+
     #[test]
     fn browser_shortcut_drop_uses_the_folder_under_the_inactive_panel_pointer() {
         let root = tempfile::tempdir().unwrap();

@@ -91,7 +91,22 @@ impl Default for Preferences {
     }
 }
 
+#[derive(Default)]
+pub(crate) struct StartupOptions {
+    pub fullscreen: bool,
+    pub preview: bool,
+}
+
 impl Preferences {
+    pub(crate) fn resolve_startup_path(&mut self, path: PathBuf) -> (PathBuf, Option<String>) {
+        if matches!(self.startup, None | Some(Mode::Html)) && let Some((file, bookmark)) = html::split_bookmark(&path) {
+            self.startup = Some(Mode::Html);
+            (file, Some(bookmark))
+        } else {
+            (path, None)
+        }
+    }
+
     fn detect(self, path: &Path, bytes: &[u8]) -> Mode {
         self.startup.unwrap_or_else(|| {
             if self.show_images && is_image(path) { Mode::Image }
@@ -100,20 +115,22 @@ impl Preferences {
         })
     }
 
-    pub(crate) fn apply_arguments(&mut self, input: &str, code_page: &mut Option<u32>) -> Result<bool, String> {
+    pub(crate) fn apply_arguments(&mut self, input: &str, code_page: &mut Option<u32>) -> Result<StartupOptions, String> {
         let upper = input.to_ascii_uppercase();
         let mut tail = upper.as_str();
-        let mut fullscreen = false;
+        let mut launch = StartupOptions::default();
         while let Some(token) = tail.chars().next() {
             tail = &tail[token.len_utf8()..];
             match token {
                 'A' => { self.font = TextFont::Ansi; *code_page = self.font.code_page(); }
                 'S' => { self.font = TextFont::Oem; *code_page = self.font.code_page(); }
                 'V' => self.font = TextFont::Variable,
-                'F' => fullscreen = true,
-                'N' => { self.startup = None; self.show_images = false; }
+                'F' => launch.fullscreen = true,
+                'N' => { self.startup = None; self.show_images = false; launch.preview = false; }
                 'T' => {
-                    self.startup = Some(match tail.as_bytes().first() {
+                    let mode = tail.as_bytes().first().copied();
+                    launch.preview = mode == Some(b'8');
+                    self.startup = if launch.preview { None } else { Some(match mode {
                         Some(b'1') => Mode::Text,
                         Some(b'2') => Mode::Binary,
                         Some(b'3') => Mode::Hex,
@@ -121,8 +138,8 @@ impl Preferences {
                         Some(b'5') => Mode::Html,
                         Some(b'6') => { *code_page = Some(1200); Mode::Text }
                         Some(b'7') => { *code_page = Some(65001); Mode::Text }
-                        _ => return Err("Supported internal Lister modes are T1–T7.".into()),
-                    });
+                        _ => return Err("Choose a Lister mode from T1 to T8.".into()),
+                    }) };
                     tail = &tail[1..];
                 }
                 'C' => {
@@ -135,7 +152,7 @@ impl Preferences {
                 _ => return Err(format!("Unsupported Lister startup option: {input}")),
             }
         }
-        Ok(fullscreen)
+        Ok(launch)
     }
 
     pub(crate) fn apply_ini(&mut self, ini: &crate::ini::Ini) {
@@ -204,7 +221,10 @@ fn lister_preferences_restore_display_and_apply_standalone_overrides() {
     let path = dir.path().join("пример.txt");
     std::fs::write(&path, [0xCF, 0xF0, 0xE8, 0xE2, 0xE5, 0xF2]).unwrap();
     let mut code = None;
-    assert!(defaults.apply_arguments("AT1C1251F", &mut code).unwrap());
+    assert!(defaults.apply_arguments("AT1C1251F", &mut code).unwrap().fullscreen);
+    let mut preview = Preferences::default();
+    assert!(preview.apply_arguments("AT8C1251", &mut None).unwrap().preview);
+    assert!(preview.startup.is_none());
     let mut window = ViewerWindow::open(1, path.clone(), ViewerFile::open(&path).unwrap(), &Palette::light(), None);
     window.set_preferences(defaults, code);
     let viewer = window.state.lock().unwrap();
@@ -738,6 +758,10 @@ impl ViewerWindow {
     }
 
     pub(crate) fn set_preferences(&mut self, preferences: Preferences, code_page: Option<u32>) {
+        self.set_startup_preferences(preferences, code_page, None);
+    }
+
+    pub(crate) fn set_startup_preferences(&mut self, preferences: Preferences, code_page: Option<u32>, bookmark: Option<&str>) {
         let mut viewer = self.state.lock().unwrap();
         viewer.preferences = preferences;
         viewer.wrap = preferences.wrap;
@@ -745,7 +769,12 @@ impl ViewerWindow {
         viewer.set_code_page(code_page.or_else(|| preferences.font.code_page()));
         viewer.encoding_changed = false;
         let mode = preferences.detect(&viewer.path, &viewer.head);
-        viewer.set_mode(mode);
+        if mode == Mode::Html && !viewer.paged && bookmark.is_some() {
+            viewer.mode = Mode::Html;
+            viewer.decode_text_at_bookmark(bookmark);
+        } else {
+            viewer.set_mode(mode);
+        }
     }
 
     pub(crate) fn set_plugins(&mut self, plugins: &[crate::plugins::Plugin], config: &Path) {
@@ -786,6 +815,11 @@ impl ViewerWindow {
     pub(crate) fn display_state(&self) -> (PathBuf, Mode, TextFont, Option<u32>) {
         let viewer = self.state.lock().unwrap();
         (viewer.path.clone(), viewer.mode, viewer.preferences.font, viewer.code_page)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn startup_text_position(&self) -> Option<(usize, usize)> {
+        self.state.lock().unwrap().top_source
     }
 
     pub fn take_open_error(&self) -> Option<(PathBuf, io::Error)> {
@@ -1052,6 +1086,10 @@ impl Viewer {
     }
 
     fn decode_text(&mut self) {
+        self.decode_text_at_bookmark(None);
+    }
+
+    fn decode_text_at_bookmark(&mut self, bookmark: Option<&str>) {
         let text = if let Some(cp) = self.code_page {
             self.encoding = CODE_PAGES.iter().find(|(code, _)| *code == Some(cp)).map_or_else(|| format!("CP {cp}"), |(_, name)| (*name).into());
             let bom = if self.page_offset == 0 { matching_bom(&self.head, cp) } else { 0 };
@@ -1065,7 +1103,16 @@ impl Viewer {
             self.encoding = encoding_name(&self.head).into();
             decode(&self.head)
         };
-        let text = if self.mode == Mode::Html { html::text(&text) } else { text };
+        let text = if self.mode == Mode::Html {
+            let (text, position) = html::text(&text, bookmark);
+            if bookmark.is_some() {
+                self.top_source = position;
+                if position.is_none() { self.message = "HTML bookmark not found.".into(); }
+            }
+            text
+        } else {
+            text
+        };
         self.lines = text.split('\n').map(str::to_owned).collect();
         self.visual_cols = 0;
     }

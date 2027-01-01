@@ -76,6 +76,8 @@ pub(crate) fn import_tc_profiles(source: &crate::ini::Ini, profiles: &mut crate:
         let destination = format!("RenameProfile:{name}");
         let mask_key = format!("{name}_name");
         let ext_key = format!("{name}_ext");
+        let search_key = format!("{name}_search");
+        let replace_key = format!("{name}_replace");
         let mask = section.get(&mask_key);
         let extension = section.get(&ext_key);
         let read_mask = |value: &str| value.trim().strip_prefix('"').and_then(|value| value.strip_suffix('"'))
@@ -87,15 +89,24 @@ pub(crate) fn import_tc_profiles(source: &crate::ini::Ini, profiles: &mut crate:
             note(key, "Skipped rename profile with an invalid counter");
             continue;
         };
+        let flags: Vec<_> = blocks.collect();
+        // RegEx profile exported by Total Commander 11.58.
+        let regex = flags == ["1", "0", "0", "0", "1"];
+        let search = section.get(&search_key).map(read_mask).unwrap_or_default();
+        let replace = section.get(&replace_key).map(read_mask).unwrap_or_default();
         let prefix = format!("{name}_");
         let unsupported_fields = section.entries.iter().any(|(field, value)| {
             let Some(head) = field.get(..prefix.len()) else { return false };
             head.eq_ignore_ascii_case(&prefix) && !value.is_empty()
-                && ![key, &mask_key, &ext_key].iter().any(|known| field.eq_ignore_ascii_case(known))
+                && ![key, &mask_key, &ext_key, &search_key, &replace_key].iter().any(|known| field.eq_ignore_ascii_case(known))
                 && !field[prefix.len()..].rsplit_once('_').is_some_and(|(nested, _)| section.get(&format!("{prefix}{nested}_params")).is_some())
         });
-        if case != Some("0") || !(1..=10).contains(&digits) || blocks.any(|flag| !matches!(flag, "" | "0"))
-            || unsupported_fields
+        if case != Some("0") || !(1..=10).contains(&digits) || unsupported_fields
+            || if regex {
+                search.is_empty() || crate::tc_regex::build(&search, false).is_err()
+            } else {
+                !search.is_empty() || !replace.is_empty() || flags.iter().any(|flag| !matches!(*flag, "" | "0"))
+            }
         {
             note(key, "Skipped rename profile with unsupported search, case conversion or counter settings");
             continue;
@@ -132,6 +143,9 @@ pub(crate) fn import_tc_profiles(source: &crate::ini::Ini, profiles: &mut crate:
         tool.rules.counter_start = i64::from(start);
         tool.rules.counter_step = i64::from(step);
         tool.rules.counter_digits = digits as usize;
+        tool.rules.regex = regex;
+        tool.rules.search = search;
+        tool.rules.replace = replace;
         tool.save_profile(profiles, &destination);
         note(key, "Imported rename profile");
         note(&mask_key, "Used rename mask");
@@ -144,7 +158,7 @@ fn supported_tc_tag(tag: &str) -> bool {
     let head = chars.next();
     let spec = chars.as_str();
     match head {
-        Some('N' | 'E' | 'A' | 'P' | 'G') => spec.is_empty() || range(spec).is_some(),
+        Some('N' | 'E' | 'A' | 'P' | 'G') => spec.is_empty() || range(spec).is_some() || padded_range(spec).is_some(),
         Some('C') => counter(spec, &Rules::default()).is_some(),
         Some('=') => crate::plugins::content::Reference::parse(&format!("[{tag}]")).is_some(),
         _ => matches!(tag, "S" | "Y" | "y" | "M" | "D" | "h" | "m" | "s" | "YMD" | "ymd" | "hms"),
@@ -157,7 +171,7 @@ pub struct RenameTool {
     /// Focus the name mask on the first frames (modals start with a sizing pass).
     focus: u8,
     profile_name: String,
-    auto_start: bool,
+    auto_action: Option<AutoAction>,
     keep_after_run: bool,
     selected: Option<usize>,
     exact_names: Option<Vec<String>>,
@@ -165,6 +179,12 @@ pub struct RenameTool {
     external_order_stale: bool,
     list_error: Option<String>,
     moved_paths: Vec<(PathBuf, PathBuf)>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum AutoAction {
+    Rename,
+    Undo,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -240,9 +260,21 @@ fn range(spec: &str) -> Option<(i32, RangeEnd)> {
     }
 }
 
+fn padded_range(spec: &str) -> Option<(char, usize, usize)> {
+    let fill = spec.chars().next().filter(|ch| matches!(ch, '0' | ' '))?;
+    let (from, RangeEnd::Index(to)) = range(&spec[1..])? else { return None; };
+    let width = to.checked_sub(from)?.checked_add(1)?;
+    (from > 0 && (1..=255).contains(&width)).then_some((fill, from as usize, width as usize))
+}
+
 /// Characters `from..to` (1-based, inclusive; negative counts from the end).
 fn substr(s: &str, spec: &str) -> Result<String, String> {
     if spec.is_empty() { return Ok(s.to_owned()); }
+    if let Some((fill, from, width)) = padded_range(spec) {
+        let text = s.chars().skip(from - 1).take(width);
+        let missing = width - text.clone().count();
+        return Ok(std::iter::repeat_n(fill, missing).chain(text).collect());
+    }
     let (from, end) = range(spec).ok_or("Unsupported character range in rename mask")?;
     let chars: Vec<char> = s.chars().collect();
     let n = chars.len() as i64;
@@ -430,7 +462,7 @@ fn rename_profiles_round_trip_literal_whitespace_and_quotes() {
 
 impl RenameTool {
     pub fn new(items: Vec<(PathBuf, FileEntry)>) -> RenameTool {
-        RenameTool { items, rules: Rules::default(), focus: 2, profile_name: String::new(), auto_start: false,
+        RenameTool { items, rules: Rules::default(), focus: 2, profile_name: String::new(), auto_action: None,
             keep_after_run: false, selected: None, exact_names: None, external_list: None, external_order_stale: false,
             list_error: None, moved_paths: Vec::new() }
     }
@@ -461,7 +493,7 @@ impl RenameTool {
             return false;
         }
         self.profile_name = name.to_owned();
-        self.auto_start = auto_start;
+        self.auto_action = auto_start.then_some(AutoAction::Rename);
         self.keep_after_run = keep;
         self.exact_names = None;
         self.list_error = None;
@@ -482,6 +514,22 @@ impl RenameTool {
     }
 
     pub(crate) fn keep_after_run(&self) -> bool { self.keep_after_run }
+
+    pub(crate) fn closes_after_auto_run(&self) -> bool { self.auto_action.is_some() && !self.keep_after_run }
+
+    pub(crate) fn schedule_undo(&mut self) {
+        self.auto_action = Some(AutoAction::Undo);
+    }
+
+    fn restore_last(&mut self, undo: &mut Option<UndoBatch>) -> RenameResult {
+        let Some(batch) = undo.as_ref() else { return RenameResult::Error("There is no rename to undo.".into()); };
+        let result = batch.restore();
+        if matches!(result, RenameResult::Done { .. }) {
+            self.moved_paths = batch.0.iter().map(|(from, to, _)| (to.clone(), from.clone())).collect();
+            *undo = None;
+        }
+        result
+    }
 
     pub(crate) fn report_list_error(&mut self, message: String) {
         self.list_error = Some(message);
@@ -633,14 +681,18 @@ impl RenameTool {
             }
         });
         ui.add_space(6.0);
+        if self.auto_action == Some(AutoAction::Undo) {
+            self.auto_action = None;
+            return self.restore_last(undo);
+        }
         let preview = self.preview(|path, entry, field| {
             cache.value(ui.ctx(), plugins, path, entry, field).ok_or("Reading content field")?
                 .and_then(|value| value.ok_or("Content field has no value".into()))
         });
         let errors = preview.iter().filter(|p| p.is_err()).count();
         let pending = preview.iter().any(|result| matches!(result, Err(error) if error == "Reading content field"));
-        if self.auto_start && !pending {
-            self.auto_start = false;
+        if self.auto_action == Some(AutoAction::Rename) && !pending {
+            self.auto_action = None;
             return self.execute_preview(&preview, undo);
         }
         let mut action = RenameResult::Open;
@@ -748,14 +800,8 @@ impl RenameTool {
                 if start.clicked() {
                     result = self.execute_preview(&preview, undo);
                 }
-                if ui.add_enabled(undo.is_some(), egui::Button::new("Undo")).clicked()
-                    && let Some(batch) = undo.as_ref()
-                {
-                    result = batch.restore();
-                    if matches!(result, RenameResult::Done { .. }) {
-                        self.moved_paths = batch.0.iter().map(|(from, to, _)| (to.clone(), from.clone())).collect();
-                        *undo = None;
-                    }
+                if ui.add_enabled(undo.is_some(), egui::Button::new("Undo")).clicked() {
+                    result = self.restore_last(undo);
                 }
             });
         });
@@ -1054,12 +1100,15 @@ mod tests {
         let mut diagnostics = Vec::new();
         import_tc_profiles(&src, &mut profiles, |k, v| diagnostics.push((k.to_owned(), v.to_owned())));
         assert!(profiles.section("RenameProfile:Photos").is_some());
-        assert!(profiles.section("RenameProfile:Padded").is_none());
+        assert!(profiles.section("RenameProfile:Padded").is_some());
+        assert_eq!(substr("abc", "02-9").unwrap(), "000000bc");
+        assert_eq!(substr("а漢🙂", " 2-5").unwrap(), "  漢🙂");
+        assert!(substr("abc", "02-1024").is_err());
         let rules = Rules {
             name_mask: "[P1-3]-[N-4-2]-[C10+5:3]".into(), ext_mask: "[E1-2]".into(), ..Rules::default()
         };
         assert_eq!(new_name(Path::new(r"C:\trip\안aбcde.txt"), &entry("안aбcde.txt"), 2, &rules).unwrap(), "tri-бcd-020.tx");
-        assert!(diagnostics.iter().any(|(key, _)| key == "Padded_params"));
+        assert!(diagnostics.iter().any(|(key, note)| key == "Padded_params" && note == "Imported rename profile"));
     }
 
     #[test]

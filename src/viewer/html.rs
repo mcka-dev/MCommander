@@ -1,7 +1,19 @@
 //! Plain-text HTML extraction. The viewer never executes markup or loads resources.
 
-pub(super) fn text(mut input: &str) -> String {
+use std::path::{Path, PathBuf};
+
+pub(crate) fn split_bookmark(path: &Path) -> Option<(PathBuf, String)> {
+    let (name, bookmark) = path.file_name()?.to_str()?.rsplit_once('#')?;
+    let ext = Path::new(name).extension()?.to_str()?;
+    if bookmark.is_empty() || !["htm", "html", "xhtml"].iter().any(|e| ext.eq_ignore_ascii_case(e)) || path.exists() {
+        return None;
+    }
+    Some((path.with_file_name(name), bookmark.to_owned()))
+}
+
+pub(super) fn text(mut input: &str, bookmark: Option<&str>) -> (String, Option<(usize, usize)>) {
     let mut output = String::new();
+    let mut position = None;
     let mut space = false;
     let mut preformatted = false;
     while !input.is_empty() {
@@ -17,6 +29,7 @@ pub(super) fn text(mut input: &str) -> String {
             let named = |expected| name.eq_ignore_ascii_case(expected);
             if !closing && ["script", "style", "head", "template"].into_iter().any(named) {
                 input = skip_element(input, name);
+                continue;
             } else if named("pre") {
                 preformatted = !closing;
                 newline(&mut output, &mut space);
@@ -26,6 +39,13 @@ pub(super) fn text(mut input: &str) -> String {
                 newline(&mut output, &mut space);
             } else if closing && (named("td") || named("th")) {
                 space = true;
+            }
+            if position.is_none() && !closing && let Some(bookmark) = bookmark
+                && has_bookmark(tag, named("a"), bookmark)
+            {
+                let (line, column) = output.rsplit_once('\n').map_or((0, output.len()), |(before, after)|
+                    (before.bytes().filter(|&b| b == b'\n').count() + 1, after.len()));
+                position = Some((line, column));
             }
         } else if let Some((value, tail)) = entity(input) {
             let mut utf8 = [0; 4];
@@ -37,7 +57,32 @@ pub(super) fn text(mut input: &str) -> String {
         }
     }
     output.truncate(output.trim_end().len());
-    output
+    (output, position)
+}
+
+fn has_bookmark(tag: &str, named_anchor: bool, bookmark: &str) -> bool {
+    let Some((_, mut attrs)) = tag.split_once(|c: char| c.is_ascii_whitespace()) else { return false; };
+    while !attrs.is_empty() {
+        attrs = attrs.trim_start();
+        let end = attrs.find(|c: char| c.is_ascii_whitespace() || c == '=').unwrap_or(attrs.len());
+        let (key, tail) = attrs.split_at(end);
+        let Some(value) = tail.trim_start().strip_prefix('=') else {
+            attrs = tail.trim_start();
+            continue;
+        };
+        let value = value.trim_start();
+        let (value, rest) = if let Some(quote) = value.chars().next().filter(|c| matches!(c, '\'' | '"')) {
+            let Some(fields) = value[1..].split_once(quote) else { return false; };
+            fields
+        } else {
+            value.split_at(value.find(|c: char| c.is_ascii_whitespace()).unwrap_or(value.len()))
+        };
+        if (key.eq_ignore_ascii_case("id") || named_anchor && key.eq_ignore_ascii_case("name")) && value == bookmark {
+            return true;
+        }
+        attrs = rest;
+    }
+    false
 }
 
 fn newline(output: &mut String, space: &mut bool) {
@@ -129,5 +174,14 @@ fn html_text_hides_markup_and_raw_elements_and_keeps_unicode() {
         <p title=">">Привет &amp; &#x1F642;<br>мир</p><!-- comment -->
         <script>if (x < 3) alert("hidden");</ScRiPt><pre>  x
   y</pre><p>2 < 3 &unknown;</p>"#;
-    assert_eq!(text(source), "Привет & 🙂\nмир\n  x\n  y\n2 < 3 &unknown;");
+    assert_eq!(text(source, None).0, "Привет & 🙂\nмир\n  x\n  y\n2 < 3 &unknown;");
+}
+
+#[test]
+fn html_bookmark_matches_id_and_named_anchors_in_visible_text() {
+    let source = r#"<h1>Старт</h1><p title="id='unrelated'"><a name='old'>Привет</a> <span id=next>мир</span></p>"#;
+    assert_eq!(text(source, Some("old")), ("Старт\nПривет мир".into(), Some((1, 0))));
+    assert_eq!(text(source, Some("next")).1, Some((1, "Привет".len())));
+    assert_eq!(text(source, Some("unrelated")).1, None);
+    assert_eq!(text(source, Some("Next")).1, None);
 }

@@ -76,6 +76,7 @@ pub struct SftpServer {
     pub port: u16,
     pub host_key: PublicKey,
     pub commit_attempts: Arc<std::sync::atomic::AtomicUsize>,
+    pub download_attempts: Arc<std::sync::atomic::AtomicUsize>,
 }
 
 /// Starts an SFTP server for `user` / `password` serving `root`.
@@ -87,12 +88,14 @@ pub fn sftp_on(root: &Path, user: &str, password: &str, port: u16) -> SftpServer
     sftp_with_fault(root, user, password, port, SftpFault::None)
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SftpFault {
     None,
     RefuseUpload,
     PartialUpload,
     SlowUpload,
+    RefuseDownload,
+    SlowDownload,
     RefuseCommit,
     CommitWithoutSuccessReply,
 }
@@ -110,18 +113,20 @@ pub fn sftp_with_fault(root: &Path, user: &str, password: &str, port: u16, fault
     let port = listener.local_addr().unwrap().port();
     listener.set_nonblocking(true).unwrap();
     let commit_attempts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let download_attempts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let mut server = SshServer {
         root: root.to_path_buf(), user: user.into(), password: password.into(),
         modes: Arc::new(Mutex::new(HashMap::new())),
         fault,
         commit_attempts: commit_attempts.clone(),
+        download_attempts: download_attempts.clone(),
     };
     runtime().spawn(async move {
         let listener = tokio::net::TcpListener::from_std(listener).unwrap();
         let _ = server.run_on_socket(config, &listener).await;
     });
     wait_for(port);
-    SftpServer { port, host_key, commit_attempts }
+    SftpServer { port, host_key, commit_attempts, download_attempts }
 }
 
 #[derive(Clone)]
@@ -132,6 +137,7 @@ struct SshServer {
     modes: Arc<Mutex<HashMap<PathBuf, u32>>>,
     fault: SftpFault,
     commit_attempts: Arc<std::sync::atomic::AtomicUsize>,
+    download_attempts: Arc<std::sync::atomic::AtomicUsize>,
 }
 
 impl russh::server::Server for SshServer {
@@ -186,6 +192,7 @@ impl russh::server::Handler for SshSession {
                 russh_sftp::server::run(channel.into_stream(), SftpDir {
                     root: self.server.root.clone(), handles: HashMap::new(), modes: self.server.modes.clone(), next: 1,
                     fault: self.server.fault, commit_attempts: self.server.commit_attempts.clone(),
+                    download_attempts: self.server.download_attempts.clone(),
                 }).await;
             }
             _ => session.channel_failure(channel_id)?,
@@ -207,6 +214,7 @@ struct SftpDir {
     next: u64,
     fault: SftpFault,
     commit_attempts: Arc<std::sync::atomic::AtomicUsize>,
+    download_attempts: Arc<std::sync::atomic::AtomicUsize>,
 }
 
 fn status(id: u32) -> Status {
@@ -294,7 +302,12 @@ impl russh_sftp::server::Handler for SftpDir {
     }
 
     async fn open(&mut self, id: u32, filename: String, pflags: OpenFlags, _attrs: FileAttributes) -> Result<Handle, Self::Error> {
-        if self.fault == SftpFault::RefuseUpload && filename.ends_with("/incoming") {
+        if pflags.contains(OpenFlags::READ) {
+            self.download_attempts.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+        if self.fault == SftpFault::RefuseUpload && filename.ends_with("/incoming")
+            || self.fault == SftpFault::RefuseDownload && pflags.contains(OpenFlags::READ)
+        {
             return Err(StatusCode::PermissionDenied);
         }
         let f = std::fs::OpenOptions::new()
@@ -309,6 +322,9 @@ impl russh_sftp::server::Handler for SftpDir {
 
     async fn read(&mut self, id: u32, handle: String, offset: u64, len: u32) -> Result<Data, Self::Error> {
         let Some(Open::File(f)) = self.handles.get_mut(&handle) else { return Err(StatusCode::Failure) };
+        if self.fault == SftpFault::SlowDownload {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
         f.seek(SeekFrom::Start(offset)).map_err(code)?;
         let mut buf = vec![0u8; len as usize];
         let n = f.read(&mut buf).map_err(code)?;

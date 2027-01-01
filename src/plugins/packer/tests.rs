@@ -238,6 +238,27 @@ fn total7zip_copy_keeps_renamed_members_for_o6_and_o9() -> io::Result<()> {
 }
 
 #[test]
+#[ignore = "requires Total7zip x64 and the 7-Zip CLI"]
+fn total7zip_stops_move_chains_and_keeps_both_versions() -> io::Result<()> {
+    isolated_total7zip_test("total7zip_stops_move_chains_and_keeps_both_versions", || {
+        let work = tempfile::tempdir()?;
+        let packers = total7zip(work.path(), "7zip_zip")?;
+        let folder = work.path().join("source");
+        std::fs::create_dir(&folder)?;
+        let name = "данные 한글.txt";
+        let source = folder.join(name);
+        let archive = work.path().join("архив.7zip_zip");
+        std::fs::write(&source, b"old destination")?;
+        packers.update(&archive, &[AddItem { source: source.clone(), name: name.into() }],
+            None, None, false, &AtomicBool::new(false))?;
+        std::fs::write(&source, b"new source")?;
+        let (mut app, ctx) = crate::ui::tests::test_app(&folder, crate::config::ViewMode::Brief);
+        app.zips.set_packers(packers);
+        crate::ui::tests::parameter_chains::assert_archive_move_stops(&mut app, &ctx, &archive, &source)
+    })
+}
+
+#[test]
 #[ignore = "requires Total7zip x64, the 7-Zip CLI and an interactive Windows desktop"]
 fn total7zip_reads_encrypted_unicode_archive() -> io::Result<()> {
     isolated_total7zip_test("total7zip_reads_encrypted_unicode_archive", || {

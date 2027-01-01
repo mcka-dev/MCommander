@@ -2064,6 +2064,7 @@ impl Worker {
             && match archive::format_of(&path.to_string_lossy()) {
                 Some(archive::Format::Rar | archive::Format::Legacy(_)) => true,
                 Some(archive::Format::Zip) => self.copy_policy.external_packers.prefer_external_zip,
+                Some(archive::Format::SevenZ) => self.copy_policy.external_packers.reader_override().is_some(),
                 _ => false,
             };
         archive::PackSettings { external, ..Default::default() }
