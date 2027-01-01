@@ -32,7 +32,7 @@ impl Window {
             events,
             ..Default::default()
         };
-        let mut frame = self.ctx.run_ui(input, |_| assert!(!self.view.show(&self.ctx, &Palette::dark())));
+        let mut frame = self.ctx.run_ui(input, |ui| assert!(!self.view.show(ui, &Palette::dark(), false)));
         frame.textures_delta.clear();
         frame
     }

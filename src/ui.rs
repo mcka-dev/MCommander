@@ -4942,6 +4942,39 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn compare_command_opens_an_independent_window_for_each_pair() {
+        let dir = tempfile::tempdir().unwrap();
+        for name in ["alpha.txt", "beta.txt", "gamma.txt"] {
+            std::fs::write(dir.path().join(name), name).unwrap();
+        }
+        let (mut app, ctx) = test_app(dir.path(), ViewMode::Brief);
+        ctx.set_embed_viewports(false);
+        draw_frame(&mut app, &ctx, vec![]);
+        for entry in &mut app.atab_mut().entries {
+            entry.selected = matches!(entry.name.as_str(), "alpha.txt" | "beta.txt");
+        }
+        app.exec(&ctx, Cmd::CompareContent);
+        let first = draw_frame(&mut app, &ctx, vec![]);
+        let first_id = *first.viewport_output.keys().find(|&&id| id != egui::ViewportId::ROOT).unwrap();
+        assert!(first.viewport_output[&first_id].builder.title.as_deref().unwrap().ends_with("alpha.txt ↔ beta.txt"));
+        assert!(app.dialog.is_none());
+
+        draw_frame(&mut app, &ctx, dialog_key(Key::Tab));
+        assert_eq!(app.active, Side::Left);
+        for entry in &mut app.atab_mut().entries {
+            entry.selected = matches!(entry.name.as_str(), "beta.txt" | "gamma.txt");
+        }
+        app.exec(&ctx, Cmd::CompareContent);
+        let both = draw_frame(&mut app, &ctx, vec![]);
+        assert_eq!(both.viewport_output.len(), 3);
+        assert_eq!(both.viewport_output[&first_id].builder.title, first.viewport_output[&first_id].builder.title);
+        assert!(both.viewport_output.values().any(|output| {
+            output.builder.title.as_deref().is_some_and(|title| title.ends_with("beta.txt ↔ gamma.txt"))
+        }));
+        assert!(app.dialog.is_none());
+    }
+
+    #[test]
     fn command_palette_opens_filters_and_routes_current_input_once() {
         use crate::dialogs::{Dialog, GeneralSection, OptionsPage};
         let dir = tempfile::tempdir().unwrap();

@@ -12,6 +12,8 @@ mod find;
 mod toolbar;
 mod context;
 mod history;
+mod window;
+pub(crate) use window::CompareWindow;
 
 const READ_LIMIT: u64 = 8 * 1024 * 1024;
 const EDIT_LIMIT: usize = 1024 * 1024;
@@ -446,7 +448,19 @@ fn aligned_rows(changes: &[Hunk], ends: [usize; 2], only_changes: bool, context:
 }
 
 #[derive(Clone, Copy, PartialEq)]
-enum Pending { Compare, Close, Exit, Save }
+enum Pending { Compare, Close, Save }
+
+fn widget_id(ctx: &egui::Context, name: &'static str) -> egui::Id {
+    egui::Id::unique((ctx.viewport_id(), name))
+}
+
+fn path_id(ctx: &egui::Context, side: usize) -> egui::Id {
+    widget_id(ctx, "compare-path").with(side)
+}
+
+fn modal_key(ctx: &egui::Context, name: &str) -> String {
+    format!("{name}-{}", ctx.viewport_id().0.value())
+}
 
 pub(crate) struct CompareView {
     external: external::Watch,
@@ -465,22 +479,31 @@ enum Loaded {
 }
 
 impl CompareView {
-    pub fn new(ctx: &egui::Context, paths: [PathBuf; 2]) -> Self {
+    #[cfg(test)]
+    fn new(ctx: &egui::Context, paths: [PathBuf; 2]) -> Self {
+        Self::new_in(ctx, paths, ctx.viewport_id())
+    }
+
+    fn new_in(ctx: &egui::Context, paths: [PathBuf; 2], viewport: egui::ViewportId) -> Self {
         let mut view = Self {
             external: Default::default(),
             paths: paths.each_ref().map(|path| path.to_string_lossy().into_owned()),
             current: None, loading: None, status: String::new(), confirm: None, read_only: false, text_page: None,
         };
-        view.compare(ctx);
+        view.compare_in(ctx, viewport);
         view
     }
 
-    pub fn read_only(mut self) -> Self {
+    fn read_only(mut self) -> Self {
         self.read_only = true;
         self
     }
 
     fn compare(&mut self, ctx: &egui::Context) {
+        self.compare_in(ctx, ctx.viewport_id());
+    }
+
+    fn compare_in(&mut self, ctx: &egui::Context, viewport: egui::ViewportId) {
         let paths = self.paths.each_ref().map(|path| PathBuf::from(path.trim().trim_matches('"')));
         let page = self.text_page;
         let force_binary = matches!(&self.current, Some(Loaded::Standard(view)) if view.binary && view.can_decode());
@@ -494,7 +517,7 @@ impl CompareView {
                 else if oversized { large::View::open(paths).map(Loaded::Large) }
                 else { Comparison::open(paths, force_binary).map(Loaded::Standard) }.map_err(|error| error.to_string());
             let _ = sender.send(result);
-            ctx.request_repaint();
+            ctx.request_repaint_of(viewport);
         });
     }
 
@@ -502,32 +525,38 @@ impl CompareView {
         matches!(&self.current, Some(Loaded::Standard(comparison)) if comparison.files.iter().any(Document::changed))
     }
 
-    pub fn close_requested(&mut self, exit: bool) -> bool {
+    fn close_requested(&mut self) -> bool {
         if self.external.copying() || (self.loading.is_some() && self.dirty()) { return false; }
         if self.dirty() {
-            self.confirm = Some(if exit { Pending::Exit } else { Pending::Close });
+            self.confirm = Some(Pending::Close);
             false
         } else {
             true
         }
     }
 
-    pub fn show(&mut self, ctx: &egui::Context, pal: &Palette) -> bool {
-        self.check_external(ctx);
-        let width = (ctx.content_rect().width() - 48.0).max(340.);
-        let (close, esc) = crate::dialogs::modal_layout(ctx, "compare-by-content", "Compare by content", pal, width,
-            |ui| self.draw(ui, pal));
+    fn show(&mut self, ui: &mut Ui, pal: &Palette, window_close: bool) -> bool {
+        let ctx = ui.ctx().clone();
+        self.check_external(&ctx);
+        if window_close && self.close_requested() {
+            return true;
+        }
+        let popup_open = egui::Popup::is_any_open(&ctx);
+        let close = self.draw_content(ui, pal);
+        let width = (ctx.content_rect().width() - 48.0).max(300.);
         if self.external.open && self.confirm.is_none() {
-            self.external_dialog(ctx, pal, width.min(520.));
+            self.external_dialog(&ctx, pal, width.min(520.));
             return false;
         }
+        let esc = self.confirm.is_none() && !window_close && !popup_open && ui.is_enabled()
+            && toolbar::key(ui, egui::Modifiers::NONE, egui::Key::Escape);
         if self.confirm.is_none() && (close || esc) {
-            if self.close_requested(false) { return true; }
+            if self.close_requested() { return true; }
             ctx.request_repaint();
             return false;
         }
         let Some(pending) = self.confirm else { return false; };
-        let (choice, cancel) = crate::dialogs::modal(ctx, "compare-save", "Save changes?", pal, width.min(420.), |ui| {
+        let (choice, cancel) = crate::dialogs::modal(&ctx, &modal_key(&ctx, "compare-save"), "Save changes?", pal, width.min(420.), |ui| {
             if let Some(Loaded::Standard(comp)) = &self.current {
                 for (side, doc) in ["Left", "Right"].into_iter().zip(&comp.files).filter(|(_, file)| file.changed()) {
                     let name = doc.path.file_name().unwrap_or_default().to_string_lossy();
@@ -561,15 +590,18 @@ impl CompareView {
             }
             Pending::Compare => {
                 self.text_page = None;
-                self.compare(ctx);
+                self.compare(&ctx);
                 false
             }
             Pending::Close => true,
-            Pending::Exit => {
-                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
-                true
-            }
         }
+    }
+
+    fn draw_content(&mut self, ui: &mut Ui, pal: &Palette) -> bool {
+        let viewport = ui.ctx().viewport_id();
+        egui::CentralPanel::default()
+            .frame(egui::Frame::new().fill(pal.face).inner_margin(egui::Margin::same(12)))
+            .show(ui, |ui| ui.push_id(viewport, |ui| self.draw(ui, pal)).inner).inner
     }
 
     fn draw(&mut self, ui: &mut Ui, pal: &Palette) -> bool {
@@ -594,7 +626,7 @@ impl CompareView {
                 Err(error) => self.status = error,
             }
         }
-        if self.confirm.is_none() && !self.external.open && self.loading.is_none() && !self.read_only
+        if ui.is_enabled() && self.confirm.is_none() && !self.external.open && self.loading.is_none() && !self.read_only
             && self.dirty() && toolbar::key(ui, egui::Modifiers::CTRL, egui::Key::S) {
             self.confirm = Some(Pending::Save);
         }
@@ -605,10 +637,10 @@ impl CompareView {
         if self.loading.is_none() { self.external.banner(ui); }
         let compare = ui.horizontal(|ui| {
             let width = ((ui.available_width() - 88.0) * 0.5 - ui.spacing().item_spacing.x).max(64.0);
-            ui.add(crate::text_edit::field(&mut self.paths[0], width).id(egui::Id::unique(("compare-path", 0))))
+            ui.add(crate::text_edit::field(&mut self.paths[0], width).id(path_id(ui.ctx(), 0)))
                 .on_hover_text(&self.paths[0]);
             let clicked = ui.add_enabled(self.loading.is_none(), egui::Button::new("Compare").min_size(egui::vec2(88.0, 24.0))).clicked();
-            ui.add(crate::text_edit::field(&mut self.paths[1], width).id(egui::Id::unique(("compare-path", 1))))
+            ui.add(crate::text_edit::field(&mut self.paths[1], width).id(path_id(ui.ctx(), 1)))
                 .on_hover_text(&self.paths[1]);
             clicked
         }).inner;

@@ -290,6 +290,8 @@ pub struct App {
     next_job: u64,
     visibility_before_override: HashMap<crate::commands::Visibility, bool>,
     pub viewers: Vec<crate::viewer::ViewerWindow>,
+    pub(crate) comparisons: Vec<crate::compare_view::CompareWindow>,
+    next_compare: u64,
     pub(crate) rename_undo: Option<crate::rename::UndoBatch>,
     next_viewer: u64,
     pub search: Option<crate::search::SearchHandle>,
@@ -546,6 +548,8 @@ impl App {
             next_job: 1,
             visibility_before_override: HashMap::new(),
             viewers: Vec::new(),
+            comparisons: Vec::new(),
+            next_compare: 1,
             rename_undo: None,
             next_viewer: 1,
             search: None,
@@ -699,7 +703,7 @@ impl App {
                 Standalone::Compare => {
                     let (Some(left), Some(right)) = (left, right) else { return Err("Supply two files to compare.".into()); };
                     if !options.is_empty() { return Err("Compare does not accept additional startup options.".into()); }
-                    self.dialog = Some(Dialog::Compare(Box::new(crate::compare_view::CompareView::new(ctx, [left, right]))));
+                    self.comparisons.push(crate::compare_view::CompareWindow::new(ctx, 1, [left, right], false, true));
                 }
                 Standalone::Find => {
                     if right.is_some() { return Err("Supply one starting path for Find Files.".into()); }
@@ -5437,7 +5441,7 @@ impl App {
                     self.error(format!("Could not start a separate search: {error}"));
                 }
             }
-            CompareContent => self.compare_content(),
+            CompareContent => self.compare_content(ctx),
             Checksum => self.checksum(),
             VerifyChecksums => self.verify_checksums(),
             Hotlist => self.open_hotlist(None),
@@ -7183,12 +7187,19 @@ impl App {
         });
     }
 
-    fn compare_content(&mut self) {
+    fn compare_content(&mut self, ctx: &egui::Context) {
         let Some(paths) = crate::compare_view::panel_files(self.atab(), self.tab(self.active.other())) else {
             self.error("Select two files or place the cursor on a file in each panel.");
             return;
         };
-        self.dialog = Some(Dialog::Compare(Box::new(crate::compare_view::CompareView::new(&self.ctx_clone(), paths))));
+        self.open_comparison(ctx, paths, false);
+    }
+
+    pub(crate) fn open_comparison(&mut self, ctx: &egui::Context, paths: [PathBuf; 2], read_only: bool) {
+        let number = self.next_compare;
+        self.next_compare += 1;
+        self.comparisons.push(crate::compare_view::CompareWindow::new(ctx, number, paths, read_only, false));
+        ctx.request_repaint();
     }
 
     fn checksum(&mut self) {
@@ -8866,11 +8877,11 @@ impl eframe::App for App {
         if self.standalone.is_none() {
             self.handle_input(&ctx, &raw_keys);
         }
+        let root_compare = self.standalone == Some(Standalone::Compare);
         let confirm_exit = ctx.input(|input| input.viewport().close_requested())
-            && self.dialog.as_mut().is_some_and(|dialog| match dialog {
-                Dialog::Compare(compare) => !compare.close_requested(true),
-                _ => false,
-            });
+            && if root_compare { !self.comparisons.is_empty() } else {
+                self.comparisons.iter().any(|window| window.intercept_app_close(&ctx))
+            };
         if confirm_exit {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
         }
@@ -8902,6 +8913,7 @@ impl eframe::App for App {
         crate::dialogs::draw(self, &ctx);
         crate::transfer_queue::Queue::draw(self, &ctx);
         crate::ui::draw_popup(self, &ctx);
+        self.comparisons.retain_mut(|window| if root_compare { window.show_root(ui, &self.pal) } else { window.show(&ctx, &self.pal) });
         // Viewer windows.
         let pal = self.pal.clone();
         let root_lister = self.standalone == Some(Standalone::Lister);
@@ -9014,7 +9026,9 @@ impl eframe::App for App {
             }
             if !root_find || self.standalone.is_some() { self.search = Some(s); }
         }
-        if self.standalone.is_some() && self.dialog.is_none() && self.search.is_none() && self.viewers.is_empty() && self.jobs.is_empty() {
+        if self.standalone.is_some() && self.dialog.is_none() && self.search.is_none()
+            && self.viewers.is_empty() && self.comparisons.is_empty() && self.jobs.is_empty()
+        {
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
         }
         self.poll_button_chains(&ctx);

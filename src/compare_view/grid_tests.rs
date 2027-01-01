@@ -125,7 +125,7 @@ fn confirmation_keeps_diff_visible_and_escape_cancels_without_losing_edits() {
             ..Default::default()
         };
         let mut closed = false;
-        let mut out = ctx.run_ui(input, |_| closed = view.show(&ctx, &Palette::dark()));
+        let mut out = ctx.run_ui(input, |ui| closed = view.show(ui, &Palette::dark(), false));
         out.textures_delta.clear();
         assert!(!closed);
         out
@@ -145,8 +145,8 @@ fn confirmation_keeps_diff_visible_and_escape_cancels_without_losing_edits() {
     frame(&mut view, press(Key::Escape, Modifiers::NONE));
     assert!(view.confirm.is_none());
     assert!(view.dirty());
-    assert!(!view.close_requested(true));
-    assert!(view.confirm == Some(Pending::Exit));
+    assert!(!view.close_requested());
+    assert!(view.confirm == Some(Pending::Close));
 }
 
 fn draw(ctx: &Context, comp: &mut Comparison, events: Vec<Event>, read_only: bool) -> FullOutput {
@@ -535,12 +535,13 @@ fn history_shortcuts_leave_path_and_find_fields_their_own_undo() {
             events,
             ..Default::default()
         };
-        ctx.run_ui(input, |_| assert!(!view.show(&ctx, &Palette::dark()))).textures_delta.clear();
+        ctx.run_ui(input, |ui| assert!(!view.show(ui, &Palette::dark(), false))).textures_delta.clear();
     };
     frame(&mut view, vec![]);
     frame(&mut view, vec![]);
     for side in 0..2 {
-        ctx.memory_mut(|m| m.request_focus(egui::Id::unique(("compare-path", side))));
+        let id = path_id(&ctx, side);
+        ctx.memory_mut(|m| m.request_focus(id));
         frame(&mut view, press(Key::Z, Modifiers::CTRL | Modifiers::COMMAND));
         assert!(view.dirty());
     }
@@ -831,7 +832,7 @@ fn paged_binary_toggle_returns_to_full_files() {
 }
 
 #[test]
-fn compare_button_keeps_the_dialog_and_previous_hex_rows_visible_until_completion() {
+fn compare_button_keeps_previous_hex_rows_visible_until_completion() {
     let dir = tempfile::tempdir().unwrap();
     let paths = [dir.path().join("a.bin"), dir.path().join("b.bin")];
     for (path, byte) in paths.iter().zip([10, 11]) {
@@ -849,7 +850,7 @@ fn compare_button_keeps_the_dialog_and_previous_hex_rows_visible_until_completio
             events,
             ..Default::default()
         };
-        let mut frame = ctx.run_ui(input, |_| assert!(!view.show(&ctx, &Palette::dark())));
+        let mut frame = ctx.run_ui(input, |ui| assert!(!view.show(ui, &Palette::dark(), false)));
         frame.textures_delta.clear();
         frame
     };
@@ -858,7 +859,6 @@ fn compare_button_keeps_the_dialog_and_previous_hex_rows_visible_until_completio
     let offset = |output: &FullOutput, label| labels(output, label).next().expect(label);
     let button = offset(&before, "Compare");
     let row = offset(&before, "00 0A 00 00 00 00 00 00 00 00 00 00 00 00 00 00");
-    let title = offset(&before, "Compare by content");
     let close = offset(&before, "Close");
     frame(
         &mut view,
@@ -881,7 +881,6 @@ fn compare_button_keeps_the_dialog_and_previous_hex_rows_visible_until_completio
             modifiers: Modifiers::NONE,
         }],
     );
-    assert_eq!(offset(&clicked, "Compare by content"), title);
     assert_eq!(offset(&clicked, "Close"), close);
     assert_eq!(offset(&clicked, "00 0A 00 00 00 00 00 00 00 00 00 00 00 00 00 00"), row);
     assert_eq!(labels(&clicked, "Comparing files…").count(), 1);
@@ -890,7 +889,6 @@ fn compare_button_keeps_the_dialog_and_previous_hex_rows_visible_until_completio
     let (sender, receiver) = mpsc::channel();
     view.loading = Some(receiver);
     let pending = frame(&mut view, vec![]);
-    assert_eq!(offset(&pending, "Compare by content"), title);
     assert_eq!(offset(&pending, "Close"), close);
     assert_eq!(offset(&pending, "00 0A 00 00 00 00 00 00 00 00 00 00 00 00 00 00"), row);
     sender.send(worker.recv_timeout(std::time::Duration::from_secs(10)).unwrap()).unwrap();

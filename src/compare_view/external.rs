@@ -136,6 +136,7 @@ impl Watch {
         let path = doc.path.clone();
         let bytes = doc.encoded()?;
         let (tx, rx) = mpsc::channel();
+        let viewport = ctx.viewport_id();
         let ctx = ctx.clone();
         std::thread::spawn(move || {
             let result = (|| {
@@ -152,7 +153,7 @@ impl Watch {
                 Ok(target)
             })();
             let _ = tx.send(result);
-            ctx.request_repaint();
+            ctx.request_repaint_of(viewport);
         });
         self.copy = Some((side, rx));
         Ok(())
@@ -248,6 +249,7 @@ impl CompareView {
             let sources = [0, 1].map(|side| (current.path(side).to_owned(), current.baseline(side)));
             let (tx, rx) = mpsc::channel();
             watch.checking = Some(rx);
+            let viewport = ctx.viewport_id();
             let ctx = ctx.clone();
             std::thread::spawn(move || {
                 let results = sources.map(|(path, baseline)| {
@@ -255,7 +257,7 @@ impl CompareView {
                     (baseline, change)
                 });
                 let _ = tx.send(results);
-                ctx.request_repaint();
+                ctx.request_repaint_of(viewport);
             });
         }
     }
@@ -276,7 +278,7 @@ impl CompareView {
         };
         let mut reload = false;
         let (keep, esc) =
-            crate::dialogs::modal(ctx, "compare-external", "Files changed outside MCommander", pal, width, |ui| {
+            crate::dialogs::modal(ctx, &super::modal_key(ctx, "compare-external"), "Files changed outside MCommander", pal, width, |ui| {
                 for (side, label) in ["Left", "Right"].into_iter().enumerate() {
                     let edited = match current {
                         Loaded::Standard(view) => Some(&view.files[side]).filter(|d| d.changed()),

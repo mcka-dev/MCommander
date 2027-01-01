@@ -50,7 +50,7 @@ fn ctrl_s_can_cancel_or_save_without_closing_the_comparison() {
             events,
             ..Default::default()
         };
-        ctx.run_ui(input, |_| assert!(!view.show(&ctx, &Palette::dark()))).textures_delta.clear();
+        ctx.run_ui(input, |ui| assert!(!view.show(ui, &Palette::dark(), false))).textures_delta.clear();
     };
     frame(&mut view, vec![]);
     frame(&mut view, vec![]);

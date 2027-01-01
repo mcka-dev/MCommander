@@ -229,6 +229,7 @@ impl View {
         let (sender, result) = mpsc::channel();
         let cancel = Arc::new(AtomicBool::new(false));
         let active = cancel.clone();
+        let viewport = ctx.viewport_id();
         let ctx = ctx.clone();
         let files = self.files.clone();
         let lengths = self.lengths;
@@ -238,7 +239,7 @@ impl View {
         self.status = "Scanning for the next difference…".into();
         std::thread::spawn(move || {
             let _ = sender.send(find_difference(&files, lengths, start, backwards, skip, &active));
-            ctx.request_repaint();
+            ctx.request_repaint_of(viewport);
         });
     }
 

@@ -37,7 +37,8 @@ pub(super) struct Find {
 
 impl Find {
     pub fn focused(&self, ui: &Ui) -> bool {
-        self.open && ui.memory(|m| m.has_focus(egui::Id::unique("find-in-comparison")))
+        let id = super::widget_id(ui.ctx(), "find-in-comparison");
+        self.open && ui.memory(|m| m.has_focus(id))
     }
 
     pub fn button(&mut self, ui: &mut Ui) {
@@ -128,7 +129,7 @@ impl Find {
         }
         let mut reveal = self.focus;
         search_bar(ui, pal, |ui| {
-            let id = egui::Id::unique("find-in-comparison");
+            let id = super::widget_id(ui.ctx(), "find-in-comparison");
             if self.focus {
                 crate::dialogs::focus_select(ui, id, 0, self.query.chars().count());
                 self.focus = false;

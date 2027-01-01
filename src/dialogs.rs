@@ -244,7 +244,6 @@ pub enum Dialog {
     Plugins(crate::plugins::Editor),
     MultiRename(Box<crate::rename::RenameTool>),
     Sync(Box<crate::sync::SyncTool>),
-    Compare(Box<crate::compare_view::CompareView>),
     Tree(Box<crate::tree::TreeDialog>),
     About,
     Keyboard,
@@ -800,7 +799,7 @@ fn help_topic(dialog: Option<&Dialog>) -> usize {
         Some(Dialog::ChainStep { dialog, .. }) => help_topic(Some(dialog)),
         Some(Dialog::Transfer { .. } | Dialog::Confirm { .. }) => 1,
         Some(Dialog::Pack { .. } | Dialog::Unpack { .. } | Dialog::FileParts { .. }) => 2,
-        Some(Dialog::Sync(_) | Dialog::Compare(_)) => 3,
+        Some(Dialog::Sync(_)) => 3,
         Some(Dialog::Palette(_) | Dialog::Options { .. } | Dialog::Sites { .. } | Dialog::SiteEdit(_)) => 4,
         Some(Dialog::SystemAssociations { .. }) => 5,
         Some(Dialog::About) => 6,
@@ -812,6 +811,22 @@ pub(crate) fn open_help(app: &mut App) {
     if matches!(app.dialog, Some(Dialog::Help { .. })) { return; }
     let previous = app.dialog.take();
     app.dialog = Some(Dialog::Help { topic: help_topic(previous.as_ref()), return_to: previous.map(Box::new) });
+}
+
+pub(crate) fn help_modal(ctx: &Context, pal: &Palette, topic: &mut usize) -> bool {
+    let id = format!("help-index-{}", ctx.viewport_id().0.value());
+    let (close, escape) = modal_layout(ctx, &id, "MCommander Help", pal, 630.0_f32.min(ctx.content_rect().width() - 48.0), |ui| {
+        ui.columns(2, |columns| {
+            for (i, (name, _)) in HELP_TOPICS.iter().enumerate() {
+                columns[0].selectable_value(topic, i, *name);
+            }
+            let (name, text) = HELP_TOPICS[*topic];
+            columns[1].heading(name);
+            columns[1].add(egui::Label::new(text).wrap());
+        });
+        buttons(ui, &["Close"], Some(0)).is_some()
+    });
+    close || escape
 }
 
 pub fn draw(app: &mut App, ctx: &Context) {
@@ -2147,7 +2162,6 @@ pub fn draw(app: &mut App, ctx: &Context) {
                 crate::rename::RenameResult::Open => !esc,
             }
         }
-        Dialog::Compare(compare) => !compare.show(ctx, &pal),
         Dialog::Sync(tool) => {
             let language = &app.cfg.language;
             let title = language.text("sync.title", "Synchronize directories");
@@ -2212,18 +2226,7 @@ pub fn draw(app: &mut App, ctx: &Context) {
             !escape && !action.1 && action.0.is_none()
         }
         Dialog::Help { topic, return_to } => {
-            let (close, escape) = modal_layout(ctx, "help-index", "MCommander Help", &pal, 630.0, |ui| {
-                ui.columns(2, |columns| {
-                    for (i, (name, _)) in HELP_TOPICS.iter().enumerate() {
-                        columns[0].selectable_value(topic, i, *name);
-                    }
-                    let (name, text) = HELP_TOPICS[*topic];
-                    columns[1].heading(name);
-                    columns[1].add(egui::Label::new(text).wrap());
-                });
-                buttons(ui, &["Close"], Some(0)).is_some()
-            });
-            if close || escape {
+            if help_modal(ctx, &pal, topic) {
                 app.dialog = return_to.take().map(|previous| *previous);
                 false
             } else {
@@ -3011,7 +3014,7 @@ fn draw_job(app: &mut App, ctx: &Context) {
             Some(Action::Decide(Decision::Cancel)) => app.jobs[idx].cancel(),
             Some(Action::Decide(decision)) => app.jobs[idx].decide(decision),
             Some(Action::View(path)) => app.open_viewer(path),
-            Some(Action::Compare(paths)) => app.dialog = Some(Dialog::Compare(Box::new(crate::compare_view::CompareView::new(ctx, paths).read_only()))),
+            Some(Action::Compare(paths)) => app.open_comparison(ctx, paths, true),
             None => {}
         }
         return;

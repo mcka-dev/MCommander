@@ -755,7 +755,7 @@ impl ListerMenu {
     }
 }
 
-fn caption_colors(pal: &Palette, system_theme: Option<egui::Theme>) -> Option<(Color32, Color32)> {
+pub(crate) fn caption_colors(pal: &Palette, system_theme: Option<egui::Theme>) -> Option<(Color32, Color32)> {
     let system_dark = system_theme.map(|theme| theme == egui::Theme::Dark);
     (system_dark != Some(pal.dark)).then_some((pal.face, pal.text))
 }

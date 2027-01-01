@@ -211,8 +211,9 @@ impl Comparison {
     fn history_tools(&mut self, ui: &mut Ui, status: &mut String) {
         let undo = tool(ui, '\u{e7a7}', "↶", "Undo  (Ctrl+Z)", !self.undo.is_empty(), false);
         let redo = tool(ui, '\u{e7a6}', "↷", "Redo  (Ctrl+Shift+Z)", !self.redo.is_empty(), false);
+        let paths = [0, 1].map(|side| super::path_id(ui.ctx(), side));
         let shortcuts = !self.grid.find.focused(ui)
-            && !ui.memory(|m| (0..2).any(|side| m.has_focus(egui::Id::unique(("compare-path", side)))));
+            && !ui.memory(|m| paths.into_iter().any(|id| m.has_focus(id)));
         // egui accepts extra Shift on Ctrl+Z, so match Redo first.
         let command =
             |ui: &mut Ui, extra, k| key(ui, Modifiers::CTRL | extra, k) || key(ui, Modifiers::COMMAND | extra, k);
