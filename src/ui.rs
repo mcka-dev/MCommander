@@ -11493,6 +11493,43 @@ pub(crate) mod tests {
     }
 
     #[test]
+    #[ignore = "requires the isolated NTFS VHD prepared for the P2 acceptance stand"]
+    fn p2_volume_label_round_trip_on_the_isolated_ntfs_volume() {
+        use crate::dialogs::{Dialog, InputKind};
+        use crate::win::volume;
+
+        let root = std::path::PathBuf::from(std::env::var_os("MCOMMANDER_TEST_NTFS_LABEL_ROOT").unwrap());
+        let marker = std::fs::read_to_string(root.join("mcommander-p2-fixture.txt")).unwrap();
+        assert_eq!(marker.trim(), "MCommander P2 isolated NTFS VHD");
+        let letter = root.to_str().unwrap().chars().next().unwrap();
+        assert_eq!(root, std::path::Path::new(&format!("{letter}:\\")));
+        let initial = volume::read(letter).unwrap();
+        assert_eq!(initial.filesystem, "NTFS");
+        assert_eq!(initial.label, "MC P2 TEST");
+        let trial = tempfile::tempdir_in(root).unwrap();
+        let (mut app, ctx) = test_app(trial.path(), ViewMode::Brief);
+        let run = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            for (key, expected) in [(Key::Escape, initial.label.as_str()), (Key::Enter, "MCommander Проверка")] {
+                app.exec(&ctx, Cmd::VolumeLabel);
+                let Some(Dialog::Input { kind: InputKind::VolumeLabel { serial, .. }, text, .. }) = &mut app.dialog else {
+                    panic!("Expected Volume Label dialog");
+                };
+                assert_eq!(*serial, initial.serial);
+                *text = "MCommander Проверка".into();
+                draw_frame(&mut app, &ctx, vec![]);
+                draw_frame(&mut app, &ctx, dialog_key(key));
+                assert!(app.dialog.is_none());
+                assert_eq!(volume::read(letter).unwrap().label, expected);
+            }
+        }));
+        volume::set(letter, initial.serial, &initial.label).unwrap();
+        assert_eq!(volume::read(letter).unwrap().label, initial.label);
+        if let Err(failure) = run {
+            std::panic::resume_unwind(failure);
+        }
+    }
+
+    #[test]
     #[ignore = "set MCOMMANDER_TEST_NTFS_SMB_ROOT and MCOMMANDER_TEST_SMB_DRIVE to the same test share"]
     fn p2_smb_unc_and_mapped_panels_refresh_for_external_changes() {
         use std::{fs, path::{Component, PathBuf, Prefix}, time::{Duration, Instant}};
@@ -11535,6 +11572,15 @@ pub(crate) mod tests {
             }
         };
         wait_for(&mut app, created, None);
+        app.active = Side::Right;
+        let index = app.tab(Side::Right).index_of(created).unwrap();
+        app.tab_mut(Side::Right).set_cursor(index);
+        app.exec(&ctx, crate::commands::tc_command("cm_CopyNetNamesToClip").unwrap().cmd.clone());
+        let frame = draw_frame(&mut app, &ctx, vec![]);
+        let unc_name = share.path().join(created);
+        assert!(frame.platform_output.commands.iter().any(|command| {
+            matches!(command, egui::OutputCommand::CopyText(text) if std::path::Path::new(text) == unc_name)
+        }), "{:?}", frame.platform_output.commands);
         app.update_watches();
         let second = "добавлен.txt";
         fs::write(mapped_dir.join(second), b"added after opening").unwrap();
@@ -11556,6 +11602,10 @@ pub(crate) mod tests {
         wait_for(&mut app, "nested.txt", Some(created));
         assert_eq!(app.tab(Side::Left).loc, Location::fs(share.path().join(nested)));
         assert_eq!(app.tab(Side::Right).loc, Location::fs(mapped_dir.join(nested)));
+        app.exec(&ctx, Cmd::Parent);
+        wait_for(&mut app, created, Some("nested.txt"));
+        assert_eq!(app.tab(Side::Left).loc, Location::fs(share.path()));
+        assert_eq!(app.tab(Side::Right).loc, Location::fs(&mapped_dir));
     }
 
     #[test]
