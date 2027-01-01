@@ -512,9 +512,6 @@ fn command_line(app: &mut App, ui: &mut Ui) {
 fn middle_bar(app: &mut App, ui: &mut Ui, rect: Rect, full: Rect) {
     let resp = ui.interact(rect, egui::Id::unique("divider"), Sense::click_and_drag());
     let stacked = app.cfg.stacked_panels;
-    if resp.hovered() || resp.dragged() {
-        ui.ctx().set_cursor_icon(if stacked { CursorIcon::ResizeVertical } else { CursorIcon::ResizeHorizontal });
-    }
     let divider = if stacked { &mut app.cfg.stacked_divider } else { &mut app.cfg.divider };
     if resp.dragged() && let Some(p) = resp.interact_pointer_pos() {
         let (position, avail) = if stacked {
@@ -533,13 +530,17 @@ fn middle_bar(app: &mut App, ui: &mut Ui, rect: Rect, full: Rect) {
     }
     if !app.cfg.show_middle_bar {
         app.bar_areas[1] = Rect::NOTHING;
-        return;
-    }
-    if stacked {
+    } else if stacked {
         crate::bar_ui::draw_middle_horizontal(app, ui, rect);
     } else {
         let top = rect.top() + if app.cfg.show_drive_buttons && app.cfg.two_drive_bars { DRIVEBAR_H } else { 0.0 } + 4.0;
         crate::bar_ui::draw_vertical(app, ui, rect, top);
+    }
+    // Buttons share the divider's area. Only its free space advertises resizing.
+    if resp.dragged() || (resp.hovered() && ui.input(|input| input.pointer.hover_pos())
+        .is_some_and(|pos| app.bar_button_at(pos).is_none()))
+    {
+        ui.ctx().set_cursor_icon(if stacked { CursorIcon::ResizeVertical } else { CursorIcon::ResizeHorizontal });
     }
 }
 
@@ -11741,6 +11742,39 @@ pub(crate) mod tests {
         app.copy_bar_button(main, 0, true, |text| { assert_eq!(text, clipboard); Ok(()) });
         assert!(app.bars[main.index()].buttons.is_empty());
         assert!(ButtonBar::load(&app.bar_file(main)).unwrap().buttons.is_empty());
+    }
+
+    #[test]
+    fn divider_cursor_only_appears_away_from_toolbar_buttons() {
+        use crate::buttonbar::{BarButton, BarKind};
+        use crate::dialogs::{Dialog, InputKind};
+        use egui::{Event, Modifiers};
+
+        let dir = tempfile::tempdir().unwrap();
+        for stacked in [false, true] {
+            let (mut app, ctx) = test_app(dir.path(), ViewMode::Brief);
+            app.cfg.stacked_panels = stacked;
+            app.cfg.show_middle_bar = true;
+            let bar = BarKind::Vertical;
+            app.bars[bar.index()].buttons = vec![BarButton { cmd: "cm_MkDir".into(), ..Default::default() }];
+            draw_frame(&mut app, &ctx, vec![]);
+            let button = app.bar_hits.iter().find(|(kind, _, _)| *kind == bar).unwrap().2.center();
+            let area = app.bar_areas[bar.index()];
+            let (free, resize_cursor) = if stacked {
+                (pos2(area.right() - 24.0, area.center().y), CursorIcon::ResizeVertical)
+            } else {
+                (pos2(area.center().x, area.bottom() - 24.0), CursorIcon::ResizeHorizontal)
+            };
+
+            for (pos, expected) in [(button, CursorIcon::Default), (free, resize_cursor), (button, CursorIcon::Default)] {
+                let frame = draw_frame(&mut app, &ctx, vec![Event::PointerMoved(pos)]);
+                assert_eq!(frame.platform_output.cursor_icon, expected, "stacked={stacked}, pos={pos:?}");
+            }
+            for pressed in [true, false] {
+                draw_frame(&mut app, &ctx, pointer_button(button, pressed, Modifiers::NONE));
+            }
+            assert!(matches!(app.dialog, Some(Dialog::Input { kind: InputKind::MkDir, .. })));
+        }
     }
 
     #[test]
