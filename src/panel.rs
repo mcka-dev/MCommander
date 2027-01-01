@@ -553,6 +553,11 @@ impl Tab {
         self.entries.extend(visible);
     }
 
+    /// Includes filtered rows without copying or restoring their display order.
+    pub(crate) fn all_entries(&self) -> impl Iterator<Item = &FileEntry> + Clone {
+        self.entries.iter().chain(self.search_hidden.iter().map(|(_, e)| e))
+    }
+
     /// The whole listing in display order, including the rows a live search hides.
     pub fn full_listing(&self) -> Vec<FileEntry> {
         let mut out = Vec::with_capacity(self.entries.len() + self.search_hidden.len());
@@ -725,7 +730,7 @@ impl Tab {
             return listing.err();
         }
         let cursor_key = self.cursor_entry().map(key_of);
-        let all = self.entries.iter().chain(self.search_hidden.iter().map(|(_, e)| e));
+        let all = self.all_entries();
         let selected: HashSet<_> = all.clone().filter(|e| e.selected).map(key_of).collect();
         let sizes: HashMap<_, u64> =
             all.filter_map(|e| e.dir_size.map(|s| (key_of(e), s))).collect();

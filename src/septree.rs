@@ -737,7 +737,7 @@ pub fn draw(app: &mut App, ui: &mut Ui, rect: Rect, t: usize, side: Side) {
         app.focus = if replaced_panel { crate::app::MainFocus::Panel } else { crate::app::MainFocus::Tree };
         app.quick = None;
         if app.rename.is_some() {
-            app.finish_rename(true);
+            app.finish_rename(false);
         }
     }
     if let Some(p) = open {

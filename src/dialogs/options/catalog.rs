@@ -515,6 +515,11 @@ pub(super) static PAGES: &[Page] = &[
         name: "Formats and columns",
         route: OptionsPage::FileList,
         fields: &[
+            check(
+                "Align file extensions in Brief and Full",
+                "aligned extension separate column tabstops расширения файлов выравнивание столбец колонка",
+                |c| &mut c.panel_formats.separate_extension,
+            ),
             Field {
                 title: "Directory sorting",
                 tags: "DirectorySort extension name сортировка",

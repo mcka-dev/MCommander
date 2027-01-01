@@ -1365,6 +1365,19 @@ fn entry_name(e: &FileEntry, dir_brackets: bool) -> String {
     if e.is_dir && dir_brackets { format!("[{name}]") } else { name.to_string() }
 }
 
+fn entry_name_parts(e: &FileEntry, dir_brackets: bool, aligned: bool) -> (std::borrow::Cow<'_, str>, &str) {
+    if e.is_dir && dir_brackets {
+        return (entry_name(e, dir_brackets).into(), "");
+    }
+    if aligned {
+        let (stem, extension) = format::split_ext(e.name_shown(), e.is_dir);
+        if !extension.is_empty() {
+            return (stem.into(), extension);
+        }
+    }
+    (e.name_shown().into(), "")
+}
+
 fn entry_size_text(entry: &FileEntry, formats: &crate::panel_format::Settings) -> String {
     if entry.is_link() && entry.mode.is_some_and(|mode| mode & 0xf000 == 0xa000) { "<LNK>".into() }
     else if entry.is_dir && entry.dir_size.is_none() { "<DIR>".into() }
@@ -1375,7 +1388,17 @@ fn entry_size_text(entry: &FileEntry, formats: &crate::panel_format::Settings) -
 struct BriefColumnWidth {
     key: egui::Id,
     limit: f32,
-    width: f32,
+    name: f32,
+    extension: f32,
+}
+
+impl BriefColumnWidth {
+    fn fit(self, available: f32) -> (f32, f32) {
+        // Even a very long suffix must leave room for the name.
+        let extension = self.extension.min(((available - FILE_NAME_INSET) * 0.5).max(0.0));
+        let width = (self.name + extension).max(BRIEF_MIN_COLUMN_W).min(available.max(1.0));
+        (width, extension)
+    }
 }
 
 fn truncated_single_line(text: String, font: &FontId, width: f32) -> egui::text::LayoutJob {
@@ -1384,39 +1407,40 @@ fn truncated_single_line(text: String, font: &FontId, width: f32) -> egui::text:
     job
 }
 
-fn measure_brief_width(ui: &Ui, entries: &[FileEntry], font: &FontId, dir_brackets: bool, limit: f32) -> f32 {
-    ui.fonts_mut(|fonts| {
-        let mut width = BRIEF_MIN_COLUMN_W;
-        for entry in entries {
-            let job = truncated_single_line(entry_name(entry, dir_brackets), font, f32::INFINITY);
-            let text_width = fonts.layout_job(job).size().x;
-            width = width.max((text_width + FILE_NAME_INSET + FILE_NAME_PAD).ceil());
-            if width >= limit {
-                break;
-            }
-        }
-        width
-    })
-}
-
-fn brief_column_width(app: &App, ui: &Ui, side: Side, font: &FontId, available: f32) -> f32 {
-    if available <= BRIEF_MIN_COLUMN_W {
-        return available.max(1.0);
+fn brief_column_width(app: &App, ui: &Ui, side: Side, font: &FontId, available: f32) -> (f32, f32) {
+    let aligned = app.cfg.panel_formats.separate_extension;
+    if !aligned && available <= BRIEF_MIN_COLUMN_W {
+        return (available.max(1.0), 0.0);
     }
     let tab = app.tab(side);
     let dir_brackets = app.cfg.dir_brackets;
     let id = ui.scope_id().with(("brief-column-width", side.index()));
-    let key = id.with((tab.id, tab.loaded_at, &app.cfg.font_family, font.size.to_bits(), ui.pixels_per_point().to_bits(), dir_brackets));
+    let key = id.with((tab.id, tab.loaded_at, &app.cfg.font_family, font.size.to_bits(), ui.pixels_per_point().to_bits(), dir_brackets, aligned));
     if let Some(cached) = ui.data_mut(|d| d.get_temp::<BriefColumnWidth>(id))
         && cached.key == key
-        && (cached.width < cached.limit || cached.width >= available)
+        && (cached.name < cached.limit || cached.name >= available)
     {
-        return cached.width.min(available);
+        return cached.fit(available);
     }
-    // Stop measuring once one column will use the whole panel.
-    let width = measure_brief_width(ui, &tab.entries, font, dir_brackets, available);
-    ui.data_mut(|d| d.insert_temp(id, BriefColumnWidth { key, limit: available, width }));
-    width.min(available)
+    // The longest stem and the widest extension can belong to different files.
+    let mut widths = BriefColumnWidth { key, limit: available, name: 0.0, extension: 0.0 };
+    ui.fonts_mut(|fonts| {
+        let mut measure = |text| fonts.layout_job(truncated_single_line(text, font, f32::INFINITY)).size().x.ceil();
+        for entry in tab.all_entries() {
+            let (name, extension) = entry_name_parts(entry, dir_brackets, aligned);
+            if widths.name < available {
+                widths.name = widths.name.max(measure(name.into_owned()) + FILE_NAME_INSET + FILE_NAME_PAD);
+            }
+            if !extension.is_empty() {
+                widths.extension = widths.extension.max(measure(extension.to_owned()) + 2.0 * FILE_NAME_PAD);
+            }
+            if widths.name >= available && (!aligned || widths.extension >= widths.name * 0.5) {
+                break;
+            }
+        }
+    });
+    ui.data_mut(|d| d.insert_temp(id, widths));
+    widths.fit(available)
 }
 
 fn draw_icon(app: &mut App, ui: &Ui, r: Rect, e: &FileEntry, full: Option<std::path::PathBuf>, loc: &Location) {
@@ -1544,11 +1568,11 @@ fn file_list(app: &mut App, ui: &mut Ui, body: Rect, side: Side) {
     let fnt = font(app);
     let cells_in = |span: f32, cell: f32| (span / cell).floor().max(1.0) as usize;
     // Brief view lays entries out in columns of `rows` entries.
-    let (col_w, ncols_vis) = if view == ViewMode::Brief {
-        let width = brief_column_width(app, ui, side, &fnt, rect.width());
-        (width, cells_in(rect.width(), width))
+    let (col_w, brief_ext_w, ncols_vis) = if view == ViewMode::Brief {
+        let (width, extension) = brief_column_width(app, ui, side, &fnt, rect.width());
+        (width, extension, cells_in(rect.width(), width))
     } else {
-        (0.0, 1)
+        (0.0, 0.0, 1)
     };
     // Test the full area first so a scrollbar cannot create its own overflow.
     let mut rows = cells_in(rect.height(), rh);
@@ -1721,7 +1745,7 @@ fn file_list(app: &mut App, ui: &mut Ui, body: Rect, side: Side) {
         app.active = side;
         app.focus = MainFocus::Panel;
         if app.rename.as_ref().is_some_and(|r| r.side == side) {
-            app.finish_rename(true);
+            app.finish_rename(false);
         }
     }
     let top = app.tab(side).top;
@@ -1821,6 +1845,11 @@ fn file_list(app: &mut App, ui: &mut Ui, body: Rect, side: Side) {
         tab.index_of(&rename.original)
     });
     let cols = columns(app, list_rect.width(), side);
+    let extension_width = match view {
+        ViewMode::Brief => brief_ext_w,
+        ViewMode::Full if custom.is_none() && app.cfg.panel_formats.separate_extension => cols[1],
+        _ => 0.0,
+    };
     let loc = app.tab(side).loc.clone();
     let visible_count = match view {
         ViewMode::Full | ViewMode::Custom(_) | ViewMode::Tree | ViewMode::Comments => rows + 1,
@@ -1900,18 +1929,40 @@ fn file_list(app: &mut App, ui: &mut Ui, body: Rect, side: Side) {
         if icon_r.intersects(list_rect) {
             draw_icon(app, ui, icon_r, &e, loc.child_path(&e), &loc);
         }
-        let name_x = name_left + FILE_NAME_INSET;
+        if view.detailed() && custom.is_none() {
+            let formats = &app.cfg.panel_formats;
+            let mut x = list_rect.left() + cols[0] + cols[1];
+            let size_clip = Rect::from_min_size(pos2(x, row_rect.top()), vec2(cols[2], rh)).intersect(list_rect);
+            painter.with_clip_rect(size_clip).text(pos2(x + cols[2] - 4.0, row_rect.center().y), Align2::RIGHT_CENTER,
+                entry_size_text(&e, formats), fnt.clone(), color);
+            x += cols[2];
+            if let Some(t) = e.modified {
+                painter.with_clip_rect(Rect::from_min_size(pos2(x, row_rect.top()), vec2(cols[3], rh))).text(pos2(x + 4.0, row_rect.center().y), Align2::LEFT_CENTER, formats.date(t), fnt.clone(), color);
+            }
+            x += cols[3];
+            painter.text(pos2(x + 4.0, row_rect.center().y), Align2::LEFT_CENTER, e.attr_text(), fnt.clone(), color);
+        }
         if renaming == Some(i) {
             continue;
         }
-        let formats = &app.cfg.panel_formats;
-        let (name, extension) = if view == ViewMode::Full && formats.separate_extension && !e.is_dir {
-            let (stem, extension) = format::split_ext(e.name_shown(), false);
-            (stem.to_owned(), extension)
-        } else {
-            (entry_name(&e, app.cfg.dir_brackets), "")
-        };
-        let name_rect = Rect::from_min_max(pos2(name_x, row_rect.top()), pos2(name_left + name_w - FILE_NAME_PAD, row_rect.bottom())).intersect(list_rect);
+        let name_x = name_left + FILE_NAME_INSET;
+        let (name, extension) = entry_name_parts(&e, app.cfg.dir_brackets, extension_width > 0.0);
+        let name = name.into_owned();
+        let label_rect = Rect::from_min_max(pos2(name_x, row_rect.top()), pos2(name_left + name_w - FILE_NAME_PAD, row_rect.bottom())).intersect(list_rect);
+        let mut name_rect = label_rect;
+        let mut extension_elided = false;
+        if !extension.is_empty() {
+            let ext_left = name_left + name_w - extension_width;
+            name_rect.max.x = name_rect.right().min(ext_left - FILE_NAME_PAD);
+            let clip = label_rect.with_min_x(ext_left + FILE_NAME_PAD);
+            if clip.is_positive() {
+                let ext = painter.layout_job(truncated_single_line(extension.to_owned(), &fnt, clip.width()));
+                extension_elided = ext.elided;
+                painter.with_clip_rect(clip).galley(pos2(clip.left(), clip.center().y - ext.size().y / 2.0), ext, color);
+            } else {
+                extension_elided = true;
+            }
+        }
         let name_painter = painter.with_clip_rect(name_rect);
         let galley = if view == ViewMode::Brief && name_rect.is_positive() {
             name_painter.layout_job(truncated_single_line(name, &fnt, name_rect.width()))
@@ -1919,12 +1970,12 @@ fn file_list(app: &mut App, ui: &mut Ui, body: Rect, side: Side) {
             name_painter.layout_no_wrap(name, fnt.clone(), color)
         };
         if app.cfg.show_file_tooltips && let Some(original) = e.shell.as_ref().and_then(|s| s.original_path.as_ref()) {
-            ui.interact(name_rect, resp.id.with(("original-path", i)), Sense::hover()).on_hover_ui(|ui| {
+            ui.interact(label_rect, resp.id.with(("original-path", i)), Sense::hover()).on_hover_ui(|ui| {
                 ui.add(egui::Label::new(original.display().to_string()).wrap());
             });
-        } else if app.cfg.show_file_tooltips && name_rect.is_positive()
-            && (galley.elided || galley.size().x > name_rect.width()) {
-            ui.interact(name_rect, resp.id.with(("file-name", i)), Sense::hover()).on_hover_ui(|ui| {
+        } else if app.cfg.show_file_tooltips && label_rect.is_positive()
+            && (extension_elided || galley.elided || galley.size().x > name_rect.width()) {
+            ui.interact(label_rect, resp.id.with(("file-name", i)), Sense::hover()).on_hover_ui(|ui| {
                 if let Some(path)=loc.child_path(&e) && loc.fs_path().is_some() {
                     let id=ui.scope_id().with("wdx-hint");
                     let frame=ui.ctx().cumulative_frame_nr();
@@ -1961,23 +2012,6 @@ fn file_list(app: &mut App, ui: &mut Ui, body: Rect, side: Side) {
                 if let Some(path)=path.as_deref(){cache.value(ui.ctx(),plugins,path,&e,field)?.ok().flatten()}
                 else{cache.lookup(ui.ctx(),plugins,&std::path::Path::new(&loc.display()).join(&e.name),&e,field,true)?.ok().flatten()}
             });
-        } else if view.detailed() {
-            let ext_left = list_rect.left() + cols[0];
-            if !extension.is_empty() {
-                let clip = Rect::from_min_size(pos2(ext_left, row_rect.top()), vec2(cols[1], rh)).intersect(list_rect);
-                painter.with_clip_rect(clip).text(pos2(ext_left + 4.0, row_rect.center().y),
-                    Align2::LEFT_CENTER, extension, fnt.clone(), color);
-            }
-            let mut x = list_rect.left() + cols[0] + cols[1];
-            let size_clip = Rect::from_min_size(pos2(x, row_rect.top()), vec2(cols[2], rh)).intersect(list_rect);
-            painter.with_clip_rect(size_clip).text(pos2(x + cols[2] - 4.0, row_rect.center().y), Align2::RIGHT_CENTER,
-                entry_size_text(&e, formats), fnt.clone(), color);
-            x += cols[2];
-            if let Some(t) = e.modified {
-                painter.with_clip_rect(Rect::from_min_size(pos2(x, row_rect.top()), vec2(cols[3], rh))).text(pos2(x + 4.0, row_rect.center().y), Align2::LEFT_CENTER, formats.date(t), fnt.clone(), color);
-            }
-            x += cols[3];
-            painter.text(pos2(x + 4.0, row_rect.center().y), Align2::LEFT_CENTER, e.attr_text(), fnt.clone(), color);
         }
     }
     if let Some(err) = app.tab(side).error.clone() {
@@ -2037,10 +2071,34 @@ fn file_list(app: &mut App, ui: &mut Ui, body: Rect, side: Side) {
             let (enter, cancel) = ui.input(|i| (i.modifiers.is_none() && i.key_pressed(Key::Enter), i.key_pressed(Key::Escape)));
             let menu_open = crate::text_edit::menu_open(ui.ctx(), id);
             let was_focused = ui.memory(|m| m.has_focus(id));
-            let resp = ui.put(row_rect, crate::text_edit::custom(edit).id(id));
+            let mut field = row_rect;
+            let mut confirmed = false;
+            let mut pressing = false;
+            if matches!(view, ViewMode::Brief | ViewMode::Full) && row_rect.width() >= 3.0 * row_rect.height() {
+                let width = row_rect.height();
+                let mut right = row_rect.right();
+                if view == ViewMode::Brief && index + rows >= n {
+                    right = (right + width).min(list_rect.right() - 1.0);
+                }
+                field.max.x = right - width;
+                let button = Rect::from_min_size(field.right_top(), vec2(width, width));
+                // Claim both click and drag so the file list cannot handle the same press.
+                let confirm = ui.put(button, egui::Button::new("✔").sense(Sense::click_and_drag()))
+                    .on_hover_cursor(CursorIcon::PointingHand)
+                    .on_hover_text("Confirm rename (Enter)");
+                confirmed = confirm.clicked();
+                pressing = confirm.is_pointer_button_down_on();
+            }
+            let resp = ui.put(field, crate::text_edit::custom(edit).id(id));
             if !menu_open && !crate::text_edit::menu_open(ui.ctx(), id) {
-                if cancel || resp.lost_focus() || (enter && was_focused) {
-                    app.finish_rename(enter && was_focused && !cancel);
+                let accept = confirmed || (enter && was_focused);
+                if cancel || accept {
+                    app.finish_rename(accept && !cancel);
+                } else if pressing {
+                    // Keep the editor alive until the mouse is released on the button.
+                    resp.request_focus();
+                } else if resp.lost_focus() {
+                    app.finish_rename(false);
                 }
             }
         } else {
@@ -2124,7 +2182,7 @@ fn right_button_select(app: &mut App, ui: &Ui, side: Side, list_rect: Rect, inde
         app.active = side;
         app.focus = MainFocus::Panel;
         if app.rename.as_ref().is_some_and(|r| r.side == side) {
-            app.finish_rename(true);
+            app.finish_rename(false);
         }
         let tab = app.tab_mut(side);
         let hit = index_at(pos, tab.top);
@@ -5886,7 +5944,8 @@ pub(crate) mod tests {
         ctx.add_font_provider(std::sync::Arc::new(egui_system_font_provider::SystemFontProvider::new()));
         let output = draw_frame(&mut app, &ctx, vec![]);
         let text: Vec<_> = painted_text(&output, Rect::EVERYTHING).map(|(shape, _)| shape.galley.text()).collect();
-        assert!(text.contains(&filename));
+        assert!(text.contains(&"한글 Ⅳ"));
+        assert!(text.contains(&"txt"));
         assert!(text.iter().any(|label| label.contains(folder)));
         ctx.fonts_mut(|fonts| {
             for ch in ['한', '글', '프', 'Ⅳ', 'Ⅻ'] {
@@ -6590,9 +6649,24 @@ pub(crate) mod tests {
         }
     }
 
-    fn filename_pos(app: &App, frame: &egui::FullOutput, side: Side, name: &str) -> Pos2 {
+    fn painted_filename<'a>(app: &App, frame: &'a egui::FullOutput, side: Side, name: &str) -> &'a egui::epaint::TextShape {
         let list = app.list_rects[side.index()];
-        let (text, _) = painted_text(frame, list).find(|(text, _)| text.galley.text() == name).unwrap();
+        let find = |label| painted_text(frame, list)
+            .find_map(|(text, _)| (text.galley.text() == label).then_some(text));
+        if let Some(text) = find(name) {
+            return text;
+        }
+        if app.cfg.panel_formats.separate_extension
+            && matches!(app.tab(side).view, ViewMode::Brief | ViewMode::Full)
+            && let Some(text) = find(format::split_ext(name, false).0)
+        {
+            return text;
+        }
+        panic!("Missing filename {name:?} on the {side:?} panel");
+    }
+
+    fn filename_pos(app: &App, frame: &egui::FullOutput, side: Side, name: &str) -> Pos2 {
+        let text = painted_filename(app, frame, side, name);
         text.pos + text.galley.size() * 0.5
     }
 
@@ -8447,10 +8521,9 @@ pub(crate) mod tests {
             app.cfg.theme = ThemeMode::Light;
             assert_eq!(app.cfg.font_family, "Segoe UI");
             let frame = draw_frame(&mut app, &ctx, Vec::new());
-            let list = app.list_rects[Side::Left.index()];
             let dim = Color32::from_gray(0x6D);
             for (name, color) in [("normal.txt", Color32::BLACK), ("hidden.txt", dim), ("system.txt", dim), ("marked.txt", app.pal.marked)] {
-                let (text, _) = painted_text(&frame, list).find(|(t, _)| t.galley.text() == name).unwrap();
+                let text = painted_filename(&app, &frame, Side::Left, name);
                 assert_eq!(text.fallback_color, color, "{name} in {view:?}");
                 assert_eq!(text.galley.job.sections[0].format.font_id.size, 12.0, "{name} in {view:?}");
             }
@@ -11135,9 +11208,8 @@ pub(crate) mod tests {
             assert!(app.popup.is_none());
             assert_eq!(marked(&app), ["folder", "alpha.txt", "gamma.txt"], "The full group should be marked before the popup in {view:?}");
             for name in ["[folder]", "alpha.txt", "gamma.txt"] {
-                assert!(painted_text(&frame, app.list_rects[side.index()]).any(|(text, _)|
-                    text.galley.text() == name && text.fallback_color == app.pal.marked),
-                    "Expected a visible mark on {name} during the hold in {view:?}");
+                let text = painted_filename(&app, &frame, side, name);
+                assert_eq!(text.fallback_color, app.pal.marked, "Expected a visible mark on {name} during the hold in {view:?}");
             }
             timed_frame(&mut app, &ctx, 6.0 + delay + 0.01, vec![]);
             assert!(app.popup.is_none(), "The indicator should clear before the menu opens");
@@ -12780,6 +12852,176 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn command_palette_opens_and_saves_aligned_file_extensions() {
+        use crate::dialogs::{Dialog, OptionsPage};
+
+        let dir = tempfile::tempdir().unwrap();
+        let (mut app, ctx) = test_app(dir.path(), ViewMode::Brief);
+        ctx.all_styles_mut(|style| style.animation_time = 0.0);
+        let render = |app: &mut App, events| render_frame(app, &ctx, egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1200., 960.))),
+            events,
+            ..Default::default()
+        });
+        let title = "Align file extensions in Brief and Full";
+        for (query, enabled) in [("расширения файлов", true), (title, false)] {
+            render(&mut app, modified_key(Key::P, egui::Modifiers::CTRL | egui::Modifiers::SHIFT));
+            render(&mut app, vec![]);
+            let results = render(&mut app, vec![egui::Event::Text(query.into())]);
+            assert!(painted_text(&results, Rect::EVERYTHING).any(|(t, _)| t.galley.text().contains(title)));
+            render(&mut app, dialog_key(Key::Enter));
+            assert!(matches!(&app.dialog, Some(Dialog::Options { page: OptionsPage::FileList, config, .. })
+                if config.panel_formats.separate_extension == enabled));
+            render(&mut app, vec![]);
+            for label in [title, "OK"] {
+                assert_eq!(app.cfg.panel_formats.separate_extension, enabled);
+                let pos = dialog_label(&render(&mut app, vec![]), label);
+                for pressed in [true, false] {
+                    render(&mut app, pointer_button(pos, pressed, egui::Modifiers::NONE));
+                }
+            }
+            assert!(app.dialog.is_none());
+            assert_eq!(app.cfg.panel_formats.separate_extension, !enabled);
+            assert_eq!(crate::config::Config::load(app.cfg.file.clone()).panel_formats.separate_extension, !enabled);
+        }
+    }
+
+    #[test]
+    fn file_extensions_align_in_brief_and_full_and_switch_back_without_reloading() {
+        let dir = tempfile::tempdir().unwrap();
+        for name in ["a.txt", "длинное имя.tar.gz", "README", ".gitignore"] {
+            std::fs::write(dir.path().join(name), b"").unwrap();
+        }
+        std::fs::create_dir(dir.path().join("folder.v1")).unwrap();
+        let (mut app, ctx) = test_app(dir.path(), ViewMode::Brief);
+        app.tab_mut(Side::Right).view = ViewMode::Full;
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1400., 640.));
+        for aligned in [true, false, true] {
+            assert_eq!(app.cfg.panel_formats.separate_extension, aligned);
+            let frame = render_frame(&mut app, &ctx, egui::RawInput { screen_rect: Some(screen), ..Default::default() });
+            for side in [Side::Left, Side::Right] {
+                let list = app.list_rects[side.index()];
+                let find = |label: &str| painted_text(&frame, list).find(|(t, _)| t.galley.text() == label);
+                for name in ["README", ".gitignore", "[folder.v1]"] {
+                    assert!(find(name).is_some(), "{name}");
+                }
+                let mut left = None;
+                for (full, stem, ext) in [("a.txt", "a", "txt"), ("длинное имя.tar.gz", "длинное имя.tar", "gz")] {
+                    assert_eq!(find(full).is_none(), aligned);
+                    assert_eq!(find(stem).is_some(), aligned);
+                    assert_eq!(find(ext).is_some(), aligned);
+                    if aligned {
+                        let (extension, clip) = find(ext).unwrap();
+                        let x = extension.pos.x;
+                        assert_eq!(*left.get_or_insert(x), x);
+                        assert!(find(stem).unwrap().1.right() < x);
+                        assert!(x + extension.galley.size().x <= clip.right() + 1.);
+                        if side == Side::Right {
+                            assert!((x - list.left() - columns(&app, list.width(), side)[0] - FILE_NAME_PAD).abs() <= 1.);
+                        }
+                    }
+                }
+            }
+            app.cfg.panel_formats.separate_extension = !aligned;
+        }
+    }
+
+    #[test]
+    fn brief_aligned_extensions_keep_their_own_cell_after_filter_and_resize() {
+        let dir = tempfile::tempdir().unwrap();
+        let stem = "длинное имя файла для проверки";
+        let suffix = "longextension";
+        for name in ["README", "a.txt", "b.txt", &format!("{stem}.gz"), &format!("c.{suffix}")] {
+            std::fs::write(dir.path().join(name), b"").unwrap();
+        }
+        let (mut app, ctx) = test_app(dir.path(), ViewMode::Brief);
+        app.cfg.panel_formats.separate_extension = true;
+        let height = COLHDR_H + 3.0 * file_row_height(&app);
+        let render = |app: &mut App, width| {
+            let panel = Rect::from_min_size(pos2(8., 8.), vec2(width, height));
+            let mut frame = ctx.run_ui(egui::RawInput::default(), |ui| file_list(app, ui, panel, Side::Left));
+            frame.textures_delta.clear();
+            frame
+        };
+        app.tab_mut(Side::Left).set_search_text("README".into(), Default::default());
+        render(&mut app, 800.);
+        app.tab_mut(Side::Left).set_search_text(String::new(), Default::default());
+        for width in [800., 140., 800.] {
+            let frame = render(&mut app, width);
+            let list = app.list_rects[Side::Left.index()];
+            let mut offsets = Vec::new();
+            for (text, clip) in painted_text(&frame, list) {
+                if matches!(text.galley.text(), "txt" | "gz" | "longextension") {
+                    assert!(text.pos.x + text.galley.size().x <= clip.right() + 1.);
+                    assert!(clip.right() <= list.right());
+                    offsets.push(text.pos.x);
+                }
+            }
+            if width > 140. {
+                assert_eq!(offsets.len(), 4);
+                offsets.dedup();
+                assert_eq!(offsets.len(), 2, "Each Brief column has its own extension position");
+                assert!(painted_text(&frame, list).all(|(t, _)| !t.galley.elided));
+            } else {
+                assert!(!offsets.is_empty());
+                assert!(offsets.iter().all(|&x| x > list.center().x && x < list.right()));
+            }
+        }
+    }
+
+    #[test]
+    fn inline_rename_joins_aligned_extensions_and_checks_the_edited_name() {
+        for view in [ViewMode::Brief, ViewMode::Full] {
+            let dir = tempfile::tempdir().unwrap();
+            let source = dir.path().join("отчет.tar.gz");
+            let target = dir.path().join("новый.tar.gz");
+            std::fs::write(&source, b"content").unwrap();
+            std::fs::write(dir.path().join("other.png"), b"keep").unwrap();
+            let (mut app, ctx) = test_app(dir.path(), view);
+            app.active = Side::Left;
+            app.cfg.panel_formats.separate_extension = true;
+            let render = |app: &mut App, events| render_frame(app, &ctx, egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1400., 640.))), events, ..Default::default()
+            });
+            render(&mut app, vec![]);
+            let list = app.list_rects[Side::Left.index()];
+            let id = egui::Id::unique("inline-rename");
+            for confirm in [false, true] {
+                let index = app.atab().index_of("отчет.tar.gz").unwrap();
+                app.atab_mut().set_cursor(index);
+                render(&mut app, dialog_key(Key::F2));
+                let frame = render(&mut app, vec![]);
+                let has = |label: &str| painted_text(&frame, list).any(|(t, _)| t.galley.text() == label);
+                assert!(has("отчет.tar.gz") && !has("gz") && has("png"));
+                if view == ViewMode::Full {
+                    assert!(has("7"), "The file size should stay visible");
+                }
+                let selected = egui::TextEdit::load_state(&ctx, id).unwrap().cursor.char_range().unwrap();
+                assert_eq!(selected.slice_str("отчет.tar.gz"), "отчет.tar.gz");
+                let frame = render(&mut app, vec![egui::Event::Text("новый.tar.gz".into())]);
+                assert_eq!(app.rename.as_ref().unwrap().text, "новый.tar.gz");
+                let edit = ctx.read_response(id).unwrap().rect;
+                let button = dialog_label(&frame, "✔");
+                assert!(button.x > edit.right() && list.contains(button));
+                let pos = if confirm { button } else { list.center() };
+                render(&mut app, pointer_button(pos, true, egui::Modifiers::NONE));
+                assert!(app.jobs.is_empty() && source.exists());
+                assert_eq!(app.rename.is_some(), confirm, "Button down in {view:?}");
+                render(&mut app, pointer_button(pos, false, egui::Modifiers::NONE));
+                assert!(app.rename.is_none());
+                if !confirm {
+                    assert!(app.jobs.is_empty() && source.exists() && !target.exists());
+                }
+            }
+            if let Some(job) = app.jobs.first() {
+                wait_for_job(job, |p| p.finished);
+            }
+            assert!(!source.exists(), "Confirmation did not rename the file in {view:?}");
+            assert_eq!(std::fs::read(target).unwrap(), b"content");
+        }
+    }
+
+    #[test]
     fn brief_view_fits_long_names_and_elides_in_a_narrow_panel() {
         let dir = tempfile::tempdir().unwrap();
         let folder = "Зарубежные хиты по-новому - сборник за 2024 год [03-06]";
@@ -12787,6 +13029,7 @@ pub(crate) mod tests {
         std::fs::create_dir(dir.path().join(folder)).unwrap();
         std::fs::write(dir.path().join(file), b"audio").unwrap();
         let (mut app, ctx) = test_app(dir.path(), ViewMode::Brief);
+        app.cfg.panel_formats.separate_extension = false;
         let folder_label = format!("[{folder}]");
         let labels = [folder_label.as_str(), file];
         let narrow = Rect::from_min_size(Pos2::ZERO, vec2(480.0, 500.0));

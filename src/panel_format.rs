@@ -24,7 +24,7 @@ pub(crate) struct Settings {
 
 impl Default for Settings {
     fn default() -> Self {
-        Self { separate_extension: false, size_style: 0, footer_style: 1, decimal_units: false,
+        Self { separate_extension: true, size_style: 0, footer_style: 1, decimal_units: false,
             date_order: 2, full_year: true, am_pm: false, seconds: false,
             show_directory_count: true, separators: ['-', ':', ' ', '.'] }
     }
@@ -120,7 +120,6 @@ impl Settings {
 }
 
 pub(crate) fn edit(ui: &mut egui::Ui, settings: &mut Settings) {
-    ui.checkbox(&mut settings.separate_extension, "Show file extensions in their own column");
     for (label, style) in [("File size", &mut settings.size_style), ("Header and footer size", &mut settings.footer_style)] {
         ui.horizontal(|ui| {
             ui.label(label);

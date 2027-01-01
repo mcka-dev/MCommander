@@ -1775,6 +1775,20 @@ PopupDelay=800
     }
 
     #[test]
+    fn file_extensions_align_when_the_profile_has_no_saved_preference() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("mcommander.ini");
+        for (contents, aligned) in [
+            ("[Configuration]\n", true),
+            ("[Configuration]\nAligned extension=0\n", false),
+            ("[Configuration]\nAligned extension=1\n", true),
+        ] {
+            std::fs::write(&path, contents).unwrap();
+            assert_eq!(Config::load(path.clone()).panel_formats.separate_extension, aligned);
+        }
+    }
+
+    #[test]
     fn config_round_trips_through_ini() {
         let mut c = Config::default();
         c.theme = ThemeMode::Dark;
