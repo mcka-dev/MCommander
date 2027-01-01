@@ -1479,6 +1479,15 @@ fn draw_icon(app: &mut App, ui: &Ui, r: Rect, e: &FileEntry, full: Option<std::p
         || matches!(loc, Location::Wfx { .. }) && e.is_link() && plugin_icon.is_none()) {
         paint_icons::paint(ui.painter(), r, Icon::LinkBadge, app.pal.text);
     }
+    draw_system_file_badge(ui.painter(), r, e);
+}
+
+fn draw_system_file_badge(painter: &egui::Painter, icon: Rect, entry: &FileEntry) {
+    if !entry.is_dir && entry.attrs & format::ATTR_SYSTEM != 0 {
+        let size = icon.width().min(icon.height()).min(24.0);
+        let badge = Rect::from_min_size(icon.right_top() - vec2(size, 0.0), egui::Vec2::splat(size));
+        paint_icons::paint(painter, badge, Icon::SystemFileBadge, Color32::WHITE);
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -2376,6 +2385,9 @@ fn draw_thumb_cell(app: &mut App, ui: &Ui, painter: &egui::Painter, r: Rect, e: 
                 let side = dst.width().min(dst.height()).min(32.0);
                 let icon = Rect::from_min_size(dst.left_bottom() - vec2(0.0, side), vec2(side, side));
                 paint_icons::paint(painter, icon, Icon::LinkBadge, pal.text);
+            }
+            if app.cfg.show_file_icons {
+                draw_system_file_badge(painter, dst, e);
             }
         }
         None => {
@@ -13226,6 +13238,38 @@ pub(crate) mod tests {
             assert!(p.errors.is_empty() && p.done_sources.is_empty());
             for path in &paths {
                 assert_eq!(std::fs::read(path).unwrap(), b"keep");
+            }
+        }
+    }
+
+    #[test]
+    fn file_views_overlay_only_system_file_icons() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = "sample.txt";
+        std::fs::write(dir.path().join(file), b"sample").unwrap();
+        std::fs::create_dir(dir.path().join("folder")).unwrap();
+        for view in [ViewMode::Brief, ViewMode::Full, ViewMode::Thumbs] {
+            let (mut app, ctx) = test_app(dir.path(), view);
+            let tab = app.tab_mut(Side::Left);
+            let index = tab.index_of(file).unwrap();
+            let folder = tab.index_of("folder").unwrap();
+            tab.entries[folder].attrs |= format::ATTR_SYSTEM;
+            app.cfg.show_overlay_icons = false;
+            for (attrs, icons, expected) in [
+                (0, true, 0),
+                (format::ATTR_HIDDEN, true, 0),
+                (format::ATTR_SYSTEM, true, 1),
+                (format::ATTR_SYSTEM | format::ATTR_HIDDEN, true, 1),
+                (format::ATTR_SYSTEM, false, 0),
+            ] {
+                app.tab_mut(Side::Left).entries[index].attrs = attrs;
+                app.cfg.show_file_icons = icons;
+                let frame = draw_frame(&mut app, &ctx, vec![]);
+                let list = app.list_rects[Side::Left.index()];
+                let badges = frame.shapes.iter().filter(|shape| matches!(&shape.shape,
+                    egui::Shape::Circle(dot) if dot.fill == Color32::from_rgb(0xD8, 0x3B, 0x2B)
+                        && list.contains(dot.center) && shape.clip_rect.contains(dot.center)));
+                assert_eq!(badges.count(), expected, "{view:?}, attrs {attrs:#x}, icons {icons}");
             }
         }
     }

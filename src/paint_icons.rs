@@ -36,6 +36,7 @@ pub enum Icon {
     Folder,
     File,
     LinkBadge,
+    SystemFileBadge,
     Tree,
     Gear,
     ChevronDown,
@@ -324,6 +325,12 @@ pub fn paint(pt: &Painter, rect: Rect, icon: Icon, fg: Color32) {
             let stroke = g.s(1.05, BLUE);
             pt.line_segment([g.p(1.75, 14.25), g.p(5.25, 10.75)], stroke);
             pt.add(Shape::line(vec![g.p(2.65, 10.75), g.p(5.25, 10.75), g.p(5.25, 13.35)], stroke));
+        }
+        Icon::SystemFileBadge => {
+            pt.rect_filled(g.rect(9.5, 0.0, 15.5, 8.5), 2.0 * g.k, paper);
+            pt.circle_filled(g.p(12.5, 10.0), 2.5 * g.k, paper);
+            pt.rect_filled(g.rect(11.0, 1.0, 14.0, 7.5), g.k, RED);
+            pt.circle_filled(g.p(12.5, 10.0), 1.4 * g.k, RED);
         }
         Icon::Tree => {
             folder(pt, &g, 0.5, 0.5, 6.5, 5.0);
