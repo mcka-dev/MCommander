@@ -116,7 +116,7 @@ pub fn draw(app: &mut App, ui: &mut Ui) {
     }
     egui::CentralPanel::no_frame().show(ui, |ui| {
         let window = ui.max_rect();
-        ui.painter().rect_filled(window, 0.0, pal.face);
+        // App::clear_color already clears the entire viewport to pal.face.
         // One separate tree: a column at the far left for the active panel.
         let full = if app.cfg.separate_tree == 1 {
             let w = tree_width(app, window.width() * 0.5);
@@ -145,23 +145,33 @@ pub fn draw(app: &mut App, ui: &mut Ui) {
         } else {
             6.0
         };
-        let (left, mid, right) = if app.cfg.stacked_panels {
+        let stacked = app.cfg.stacked_panels;
+        let layout = |ratio: f32| if stacked {
             let avail = (full.height() - thickness).max(0.0);
-            let edge = (avail * app.cfg.stacked_divider).round();
+            let edge = (avail * ratio).round();
             let top = Rect::from_min_size(full.min, vec2(full.width(), edge));
             let mid = Rect::from_min_size(top.left_bottom(), vec2(full.width(), thickness));
             (top, mid, Rect::from_min_max(mid.left_bottom(), full.max))
         } else {
             let avail = (full.width() - thickness).max(0.0);
-            let edge = (avail * app.cfg.divider).round();
+            let edge = (avail * ratio).round();
             let left = Rect::from_min_size(full.min, vec2(edge, full.height()));
             let mid = Rect::from_min_size(left.right_top(), vec2(thickness, full.height()));
             (left, mid, Rect::from_min_max(mid.right_top(), full.max))
         };
+        // Apply the drag before both panels compute their visible rows and hit areas.
+        let divider = if stacked { &mut app.cfg.stacked_divider } else { &mut app.cfg.divider };
+        let resp = ui.interact(layout(*divider).1, egui::Id::unique("divider"), Sense::click_and_drag());
+        if resp.dragged() && let Some(p) = resp.interact_pointer_pos() {
+            let (position, span) = if stacked { (p.y - full.top(), full.height()) } else { (p.x - full.left(), full.width()) };
+            if span > thickness { *divider = ((position - thickness / 2.0) / (span - thickness)).clamp(0.1, 0.9); }
+        }
+        if resp.double_clicked() { *divider = 0.5; }
+        let (left, mid, right) = layout(*divider);
         app.panel_rects = [left, right];
         if left.is_positive() { draw_half(app, ui, left, Side::Left); }
         if right.is_positive() { draw_half(app, ui, right, Side::Right); }
-        middle_bar(app, ui, mid, full);
+        middle_bar(app, ui, mid, resp);
         drop_folders::draw(app, ui);
         draw_drag_overlay(app, ui);
         handle_external_drop(app, ui);
@@ -512,21 +522,8 @@ fn command_line(app: &mut App, ui: &mut Ui) {
 
 // ---- middle button bar ------------------------------------------------------------------
 
-fn middle_bar(app: &mut App, ui: &mut Ui, rect: Rect, full: Rect) {
-    let resp = ui.interact(rect, egui::Id::unique("divider"), Sense::click_and_drag());
+fn middle_bar(app: &mut App, ui: &mut Ui, rect: Rect, resp: egui::Response) {
     let stacked = app.cfg.stacked_panels;
-    let divider = if stacked { &mut app.cfg.stacked_divider } else { &mut app.cfg.divider };
-    if resp.dragged() && let Some(p) = resp.interact_pointer_pos() {
-        let (position, avail) = if stacked {
-            (p.y - full.top() - rect.height() / 2.0, full.height() - rect.height())
-        } else {
-            (p.x - full.left() - rect.width() / 2.0, full.width() - rect.width())
-        };
-        if avail > 0.0 { *divider = (position / avail).clamp(0.1, 0.9); }
-    }
-    if resp.double_clicked() {
-        *divider = 0.5;
-    }
     if resp.secondary_clicked() {
         let at = resp.interact_pointer_pos().unwrap_or(rect.center());
         crate::bar_ui::vertical_bar_menu(app, at);
@@ -1387,7 +1384,6 @@ fn entry_size_text(entry: &FileEntry, formats: &crate::panel_format::Settings) -
 #[derive(Clone, Copy)]
 struct BriefColumnWidth {
     key: egui::Id,
-    limit: f32,
     name: f32,
     extension: f32,
 }
@@ -1418,24 +1414,36 @@ fn brief_column_width(app: &App, ui: &Ui, side: Side, font: &FontId, available: 
     let key = id.with((tab.id, tab.loaded_at, &app.cfg.font_family, font.size.to_bits(), ui.pixels_per_point().to_bits(), dir_brackets, aligned));
     if let Some(cached) = ui.data_mut(|d| d.get_temp::<BriefColumnWidth>(id))
         && cached.key == key
-        && (cached.name < cached.limit || cached.name >= available)
     {
         return cached.fit(available);
     }
     // The longest stem and the widest extension can belong to different files.
-    let mut widths = BriefColumnWidth { key, limit: available, name: 0.0, extension: 0.0 };
+    let mut widths = BriefColumnWidth { key, name: 0.0, extension: 0.0 };
     ui.fonts_mut(|fonts| {
-        let mut measure = |text| fonts.layout_job(truncated_single_line(text, font, f32::INFINITY)).size().x.ceil();
+        // A galley holds shaped glyphs and meshes. Only lay out visible rows
+        // in large folders, and cache character advances for the width pass.
+        let large = tab.all_entries().len() > 512;
+        let mut ascii = [None; 128];
+        let mut other = std::collections::HashMap::new();
+        let mut measure = |text: &str| {
+            if !large {
+                return fonts.layout_job(truncated_single_line(text.to_owned(), font, f32::INFINITY)).size().x.ceil();
+            }
+            let width = text.chars().map(|c| {
+                if c.is_ascii() {
+                    *ascii[c as usize].get_or_insert_with(|| fonts.glyph_width(font, c))
+                } else {
+                    *other.entry(c).or_insert_with(|| fonts.glyph_width(font, c))
+                }
+            }).sum::<f32>();
+            width.ceil() + 1.0
+        };
         for entry in tab.all_entries() {
-            let (name, extension) = entry_name_parts(entry, dir_brackets, aligned);
-            if widths.name < available {
-                widths.name = widths.name.max(measure(name.into_owned()) + FILE_NAME_INSET + FILE_NAME_PAD);
-            }
+            let (name, extension) = entry_name_parts(entry, dir_brackets && !large, aligned);
+            let brackets = if large && dir_brackets && entry.is_dir { measure("[]") } else { 0.0 };
+            widths.name = widths.name.max(measure(&name) + brackets + FILE_NAME_INSET + FILE_NAME_PAD);
             if !extension.is_empty() {
-                widths.extension = widths.extension.max(measure(extension.to_owned()) + 2.0 * FILE_NAME_PAD);
-            }
-            if widths.name >= available && (!aligned || widths.extension >= widths.name * 0.5) {
-                break;
+                widths.extension = widths.extension.max(measure(extension) + 2.0 * FILE_NAME_PAD);
             }
         }
     });
@@ -3404,6 +3412,7 @@ pub fn wheel_lines(ui: &Ui, row_h: f32, page: usize) -> isize {
 
 #[cfg(test)]
 pub(crate) mod tests {
+    mod panel_performance;
     pub(crate) mod parameter_chains;
 
     #[test]
@@ -5057,7 +5066,7 @@ pub(crate) mod tests {
         let entries = conn.with(|fs| fs.list("/")).unwrap();
         let tab = app.atab_mut();
         tab.loc = Location::Remote { conn: conn.clone(), path: "/".into() };
-        tab.entries = remote::to_file_entries(entries, true);
+        tab.entries = remote::to_file_entries(entries, true).into();
         tab.cursor = tab.index_of("hello.txt").unwrap();
         app.exec(&ctx, Cmd::Attributes);
         draw_frame(&mut app, &ctx, vec![]);
@@ -6710,7 +6719,7 @@ pub(crate) mod tests {
             let (mut app, ctx) = test_app(dir.path(), view);
             let right = app.tab_mut(Side::Right);
             right.view = view;
-            right.entries.truncate(1);
+            right.entries = vec![right.entries[0].clone()].into();
             let rh = file_row_height(&app);
             let row_step = if view == ViewMode::Thumbs { THUMB_CELL + rh } else { rh };
             let fit = COLHDR_H + rows as f32 * row_step;
@@ -8467,7 +8476,7 @@ pub(crate) mod tests {
         tab.loc = loc.clone();
         tab.loading = Some(loc.clone());
         tab.listing_generation = 2;
-        tab.entries = crate::panel::network_entries(None, []);
+        tab.entries = crate::panel::network_entries(None, []).into();
         let tab_id = tab.id;
 
         for (generation, path) in [(1, r"\\Old\Data"), (2, r"\\Office\Data")] {
@@ -11513,7 +11522,7 @@ pub(crate) mod tests {
         let loc = Location::Shell { title: "Test".into(), name: dir.path().to_string_lossy().into_owned(), parent: None };
         let (entries, _) = crate::panel::read_shell(&loc, Default::default()).unwrap();
         app.atab_mut().loc = loc;
-        app.atab_mut().entries = entries;
+        app.atab_mut().entries = entries.into();
         for view in [ViewMode::Full, ViewMode::Brief, ViewMode::Thumbs] {
             app.atab_mut().view = view;
             app.atab_mut().set_cursor(20);
@@ -12126,7 +12135,7 @@ pub(crate) mod tests {
             tab.loc = disconnected.clone();
             tab.history.push(disconnected.clone());
             tab.hist_pos = tab.history.len() - 1;
-            tab.entries = crate::vfs::list_fs(usb.path(), opts).unwrap();
+            tab.entries = crate::vfs::list_fs(usb.path(), opts).unwrap().into();
             tab.loading = Some(disconnected.clone());
             let cancelled = Arc::new(AtomicBool::new(false));
             tab.listing_cancel = Some(cancelled.clone());

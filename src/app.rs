@@ -182,6 +182,15 @@ pub enum ListingTarget {
     Paired { session: u64, source: Side, old: Location, current: Location },
 }
 
+enum LocalRead {
+    Regular,
+    Ready(Vec<FileEntry>),
+    Pending,
+}
+
+// Maximum number of local directory entries examined before handing off the iterator.
+const LOCAL_BATCH: usize = 2048;
+
 pub struct FolderRetry {
     side: Side,
     tab_id: u64,
@@ -198,6 +207,10 @@ pub struct DirSizeScan {
 }
 
 pub enum BgMsg {
+    LocalListed {
+        tab_id: u64, generation: u64, loc: Location, focus: Option<String>,
+        target: ListingTarget, opts: ListOptions, entries: Vec<FileEntry>, sort: SortSpec,
+    },
     WfxRequest(crate::plugins::filesystem::Request),
     WfxDone { side: Side, tab: u64, location: Location, cancel: Arc<AtomicBool>, action: std::io::Result<crate::plugins::filesystem::Execution> },
     ProfileName(String),
@@ -674,6 +687,15 @@ impl App {
                     app.spawn_listing(side, i, loc, None, ListingTarget::Navigate(None));
                     continue;
                 }
+                match app.read_local(side, i, &loc, None, ListingTarget::Navigate(None)) {
+                    LocalRead::Pending => continue,
+                    LocalRead::Ready(entries) => {
+                        let tab = &mut app.panels[side.index()].tabs[i];
+                        let _ = tab.finish_go(loc, Ok((entries, None)), None, None);
+                        continue;
+                    }
+                    LocalRead::Regular => {}
+                }
                 let tab = &mut app.panels[side.index()].tabs[i];
                 if tab.go(loc.clone(), None, lo, &mut app.zips).is_err() {
                     // A saved protected folder may exist but require fresh consent.
@@ -882,6 +904,42 @@ impl App {
         })
     }
 
+    // Called after the slow-drive check. Preserve the existing alias / denied
+    // access path if opening the directory fails.
+    fn read_local(&mut self, side: Side, index: usize, loc: &Location, focus: Option<&str>, target: ListingTarget) -> LocalRead {
+        let Some(dir) = loc.fs_path() else { return LocalRead::Regular };
+        let opts = self.list_opts();
+        let tab = &self.panels[side.index()].tabs[index];
+        if tab.branch && tab.loc == *loc && !matches!(target, ListingTarget::NewTab { .. }) {
+            return LocalRead::Regular;
+        }
+        let Ok(mut scan) = vfs::FsRead::open(dir, opts) else { return LocalRead::Regular };
+        if scan.read_batch(LOCAL_BATCH) {
+            return LocalRead::Ready(scan.finish(dir));
+        }
+        let ctx = self.ctx_clone();
+        let tx = self.bg_tx.clone();
+        let tab = &mut self.panels[side.index()].tabs[index];
+        let (tab_id, generation) = tab.begin_listing(loc);
+        let cancel = Arc::new(AtomicBool::new(false));
+        tab.listing_cancel = Some(cancel.clone());
+        let (sort, secondary, directories) = (tab.sort, tab.secondary.clone(), tab.directory_sort);
+        let loc = loc.clone();
+        let focus = focus.map(str::to_owned);
+        std::thread::spawn(move || {
+            while !cancel.load(Ordering::Relaxed) && !scan.read_batch(LOCAL_BATCH) {}
+            if cancel.load(Ordering::Relaxed) { return; }
+            let mut entries = scan.finish(loc.fs_path().unwrap());
+            // The final stable sort also checks any changed keys and restored
+            // directory sizes. An already sorted slice takes a linear pass.
+            vfs::sort_with_secondary(&mut entries, sort, &secondary, directories);
+            if cancel.load(Ordering::Relaxed) { return; }
+            let _ = tx.send(BgMsg::LocalListed { tab_id, generation, loc, focus, target, opts, entries, sort });
+            ctx.request_repaint();
+        });
+        LocalRead::Pending
+    }
+
     /// Reads `loc` for tab `index` of `side` in the background.
     fn spawn_listing(&mut self, side: Side, index: usize, loc: Location, focus: Option<String>, target: ListingTarget) {
         if loc.fs_path().is_none() && !matches!(loc, Location::Archive { .. } | Location::Remote { .. } | Location::Network(_) | Location::Wfx { .. } | Location::Shell { .. } | Location::Results { origin: Some(_), .. }) {
@@ -909,11 +967,7 @@ impl App {
         let new_tab = matches!(target, ListingTarget::NewTab { .. });
         let branch = tab.branch && loc == tab.loc && !new_tab;
         let selected = branch.then(|| tab.branch_selection.clone()).flatten();
-        tab.cancel_listing();
-        tab.loading = Some(loc.clone());
-        tab.listing_generation = tab.listing_generation.wrapping_add(1);
-        let generation = tab.listing_generation;
-        let tab_id = tab.id;
+        let (tab_id, generation) = tab.begin_listing(&loc);
         let cancel = (branch || matches!(&loc, Location::Archive { .. })).then(|| Arc::new(AtomicBool::new(false)));
         tab.listing_cancel = cancel.clone();
         let tx = self.bg_tx.clone();
@@ -1131,10 +1185,15 @@ impl App {
             self.spawn_listing(side, index, loc, focus.map(str::to_owned), ListingTarget::NewTab { activate, filter });
             return;
         }
-        let tab = self.tab(side);
-        let mut next = tab.with_layout(loc.clone());
+        let read = self.read_local(side, index, &loc, focus, ListingTarget::NewTab { activate, filter: filter.clone() });
+        let mut next = self.tab(side).with_layout(loc.clone());
         next.ignored = self.ignored.clone();
-        match next.go_filtered(loc, focus, self.list_opts(), &mut self.zips, filter.as_ref()) {
+        let result = match read {
+            LocalRead::Pending => return,
+            LocalRead::Ready(entries) => next.finish_go(loc, Ok((entries, None)), focus, filter.as_ref()),
+            LocalRead::Regular => next.go_filtered(loc, focus, self.list_opts(), &mut self.zips, filter.as_ref()),
+        };
+        match result {
             Ok(()) => {
                 let panel = &mut self.panels[side.index()];
                 panel.insert_tab_after(index, next, activate);
@@ -1179,9 +1238,9 @@ impl App {
             Match::Candidate(_) | Match::Missing => return self.sync_missing(side, previous, target),
             Match::Unrelated => { self.sync_last_missing = None; return; }
         };
+        let index = self.panels[other.index()].active;
+        let request = ListingTarget::Paired { session: self.sync_generation, source: side, old: previous.clone(), current: target.clone() };
         if self.is_slow(&candidate) {
-            let index = self.panels[other.index()].active;
-            let request = ListingTarget::Paired { session: self.sync_generation, source: side, old: previous.clone(), current: target.clone() };
             self.spawn_listing(other, index, candidate, None, request);
         } else {
             if let Location::Archive { archive, inner } = &candidate
@@ -1194,7 +1253,18 @@ impl App {
                 return;
             }
             let opts = self.list_opts();
-            if self.panels[other.index()].tab_mut().go(candidate, None, opts, &mut self.zips).is_err() {
+            let read = self.read_local(other, index, &candidate, None, request);
+            let tab = self.panels[other.index()].tab_mut();
+            let result = match read {
+                LocalRead::Pending => return,
+                LocalRead::Ready(entries) => {
+                    tab.cancel_listing();
+                    tab.loading = None;
+                    tab.finish_go(candidate, Ok((entries, None)), None, None)
+                }
+                LocalRead::Regular => tab.go(candidate, None, opts, &mut self.zips),
+            };
+            if result.is_err() {
                 self.sync_missing(side, previous, target);
                 return;
             }
@@ -1253,8 +1323,22 @@ impl App {
             }
             return;
         }
+        let index = self.panels[side.index()].active;
+        let read = self.read_local(side, index, &loc, focus, ListingTarget::Navigate(filter.clone()));
         let tab = self.panels[side.index()].tab_mut();
-        if let Err(e) = tab.go_filtered(loc, focus, lo, &mut self.zips, filter.as_ref()) {
+        let result = match read {
+            LocalRead::Pending => {
+                if self.rename.as_ref().is_some_and(|r| r.side == side) { self.rename = None; }
+                return;
+            }
+            LocalRead::Ready(entries) => {
+                tab.cancel_listing();
+                tab.loading = None;
+                tab.finish_go(loc, Ok((entries, None)), focus, filter.as_ref())
+            }
+            LocalRead::Regular => tab.go_filtered(loc, focus, lo, &mut self.zips, filter.as_ref()),
+        };
+        if let Err(e) = result {
             self.listing_error(side, e, focus, ListingTarget::Navigate(filter));
             return;
         }
@@ -1428,18 +1512,28 @@ impl App {
                 t.invalidate(dir);
             }
         }
+        if self.tab(side).loading.is_some() { return; }
+        let index = self.panels[side.index()].active;
         if self.is_slow(&loc) || self.tab(side).branch {
-            if self.tab(side).loading.is_none() {
-                let index = self.panels[side.index()].active;
-                self.spawn_listing(side, index, loc, None, target);
-            }
+            self.spawn_listing(side, index, loc, None, target);
             return;
         }
-        if target == ListingTarget::Watch {
-            self.panels[side.index()].tab_mut().refresh_watched(lo, &mut self.zips, &self.cfg.refresh);
-        } else if let Some(e) = self.panels[side.index()].tab_mut().refresh(lo, &mut self.zips)
-            && target == ListingTarget::Reread
-        {
+        let read = self.read_local(side, index, &loc, None, target.clone());
+        let tab = self.panels[side.index()].tab_mut();
+        let error = match read {
+            LocalRead::Pending => return,
+            LocalRead::Ready(entries) if target == ListingTarget::Watch => {
+                tab.finish_refresh_watched(Ok((entries, None)), lo, &mut self.zips, &self.cfg.refresh);
+                None
+            }
+            LocalRead::Ready(entries) => tab.finish_refresh(Ok((entries, None)), lo, &mut self.zips),
+            LocalRead::Regular if target == ListingTarget::Watch => {
+                tab.refresh_watched(lo, &mut self.zips, &self.cfg.refresh);
+                None
+            }
+            LocalRead::Regular => tab.refresh(lo, &mut self.zips),
+        };
+        if let Some(e) = error && target == ListingTarget::Reread {
             self.listing_error(side, e, None, target);
         }
         self.update_watches();
@@ -1544,7 +1638,7 @@ impl App {
                 }
                 let slow = self.is_slow(&loc) || self.panels[side.index()].tabs[index].branch;
                 let tab = &mut self.panels[side.index()].tabs[index];
-                if slow || tab.loading.is_some() {
+                if slow || tab.loading.is_some() || tab.all_entries().len() >= LOCAL_BATCH {
                     tab.hide_excluded(opts);
                     if tab.loading.is_none() {
                         self.spawn_listing(side, index, loc, None, ListingTarget::Refresh);
@@ -1809,17 +1903,25 @@ impl App {
             self.sync_generation = self.sync_generation.wrapping_add(1);
             self.tab(side).loc.clone()
         });
+        let index = self.panels[side.index()].active;
+        let focus = self.tab(side).loc.parent().filter(|(p, _)| *p == target.1).map(|(_, n)| n);
         if self.is_slow(&target.1) {
             // Read in the background; the history is restored afterwards.
-            let index = self.panels[side.index()].active;
-            let tab = self.panels[side.index()].tab_mut();
-            let focus = tab.loc.parent().filter(|(p, _)| *p == target.1).map(|(_, n)| n);
             self.spawn_listing(side, index, target.1, focus, ListingTarget::History(target.0));
             return;
         }
+        let read = self.read_local(side, index, &target.1, focus.as_deref(), ListingTarget::History(target.0));
         let tab = self.panels[side.index()].tab_mut();
-        if let Err(e) = tab.history_jump(target.0, lo, &mut self.zips) {
-            let focus = tab.loc.parent().filter(|(p, _)| *p == target.1).map(|(_, n)| n);
+        let result = match read {
+            LocalRead::Pending => return,
+            LocalRead::Ready(entries) => {
+                tab.cancel_listing();
+                tab.loading = None;
+                tab.finish_history(target.0, target.1, Ok((entries, None)), focus.as_deref())
+            }
+            LocalRead::Regular => tab.history_jump(target.0, lo, &mut self.zips),
+        };
+        if let Err(e) = result {
             self.listing_error(side, e, focus.as_deref(), ListingTarget::History(target.0));
         }
         self.remember_drive(side);
@@ -2399,6 +2501,19 @@ impl App {
                         title, completed: passed, total: passed + errors as u64, bytes: 0, errors, cancelled: false,
                     });
                     self.dialog = Some(Dialog::Message { title: title.into(), text, error: errors != 0 });
+                }
+                BgMsg::LocalListed { tab_id, generation, loc, focus, target, opts, entries, sort } => {
+                    // A change to Unsorted requires the original filesystem order.
+                    let retry = self.panels.iter().enumerate().find_map(|(side, panel)| {
+                        panel.tabs.iter().position(|tab| tab.id == tab_id && tab.listing_generation == generation
+                            && tab.loading.as_ref() == Some(&loc) && tab.sort != sort && tab.sort.column == SortColumn::Unsorted)
+                            .map(|index| ([Side::Left, Side::Right][side], index))
+                    });
+                    if let Some((side, index)) = retry {
+                        self.spawn_listing(side, index, loc, focus, target);
+                    } else {
+                        self.finish_listing((tab_id, generation), loc, (Ok((entries, None)), None), focus, target, opts);
+                    }
                 }
                 BgMsg::Listed { tab_id, generation, loc, resolved, listing, focus, target, opts } => self.finish_listing((tab_id, generation), loc, (listing, resolved), focus, target, opts),
                 BgMsg::NetworkSeed { tab_id, generation, entries, focus } => {
@@ -3117,7 +3232,9 @@ impl App {
                 self.cmdline.clear();
                 self.cmd_recall = None;
                 self.focus = MainFocus::Panel;
-            } else if matches!(self.atab().loading, Some(Location::Archive { .. })) {
+            } else if matches!(self.atab().loading, Some(Location::Archive { .. }))
+                || self.atab().listing_cancel.is_some() && (!self.atab().branch || self.atab().loading.as_ref() != Some(&self.atab().loc))
+            {
                 self.atab_mut().cancel_listing();
             } else if self.atab_mut().cancel_listing() {
                 self.atab_mut().branch = false;
@@ -4843,15 +4960,25 @@ impl App {
                 }
             }
             NewTab => {
-                let t = self.panels[side.index()].tab();
-                let mut nt = t.with_layout(t.loc.clone());
+                let loc = self.tab(side).loc.clone();
+                let slow = self.is_slow(&loc);
+                let mut nt = self.tab(side).with_layout(loc.clone());
                 nt.ignored = self.ignored.clone();
-                if self.is_slow(&t.loc) || nt.go(t.loc.clone(), None, lo, &mut self.zips).is_err() {
+                let index = self.panels[side.index()].active;
+                let snapshot = if slow {
+                    true
+                } else {
+                    let target = ListingTarget::NewTab { activate: true, filter: None };
+                    match self.read_local(side, index, &loc, None, target) {
+                        LocalRead::Pending => return,
+                        LocalRead::Ready(entries) => nt.finish_go(loc, Ok((entries, None)), None, None).is_err(),
+                        LocalRead::Regular => nt.go(loc, None, lo, &mut self.zips).is_err(),
+                    }
+                };
+                if snapshot {
                     // Copy the full snapshot for slow or protected folders.
-                    nt.entries = t.full_listing().into_iter().map(|mut e| {
-                        e.selected = false;
-                        e
-                    }).collect();
+                    nt.entries = self.tab(side).full_listing().into();
+                    for entry in &mut nt.entries { entry.selected = false; }
                 }
                 let p = &mut self.panels[side.index()];
                 p.insert_tab_after(p.active, nt, true);
@@ -9372,6 +9499,61 @@ pub fn setup_font_style(ctx: &egui::Context, size: f32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn local_batches_survive_navigation_history_and_filtered_refresh() {
+        let dir = tempfile::tempdir().unwrap();
+        let large = dir.path().join("Большая папка");
+        std::fs::create_dir(&large).unwrap();
+        for i in 0..LOCAL_BATCH + 1 {
+            std::fs::write(large.join(format!("файл{i}.txt")), []).unwrap();
+        }
+        let (mut app, ctx) = crate::ui::tests::test_app(dir.path(), ViewMode::Brief);
+        let side = app.active;
+        let root = app.atab().loc.clone();
+        let location = Location::fs(large);
+        let wait = |app: &mut App| {
+            let started = Instant::now();
+            while app.atab().loading.is_some() {
+                assert!(started.elapsed().as_secs() < 15);
+                app.poll_background(&ctx);
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+        };
+        app.go(side, location.clone(), None);
+        let tab = app.atab();
+        assert_eq!(tab.loading.as_ref(), Some(&location));
+        let cancel = tab.listing_cancel.clone().unwrap();
+        let (tab_id, generation, sort) = (tab.id, tab.listing_generation, tab.sort);
+        app.go(side, root.clone(), None);
+        assert!(cancel.load(Ordering::Relaxed));
+        app.go(side, location.clone(), Some("файл10.txt"));
+        // Even a result queued just before cancellation must lose to the new request.
+        app.bg_tx.send(BgMsg::LocalListed {
+            tab_id, generation, loc: location.clone(), focus: None, target: ListingTarget::Navigate(None),
+            opts: app.list_opts(), entries: Vec::new(), sort,
+        }).unwrap();
+        wait(&mut app);
+        assert_eq!(app.atab().entries.len(), LOCAL_BATCH + 2);
+        assert_eq!(app.atab().cursor_entry().unwrap().name, "файл10.txt");
+        assert_eq!(app.atab().entries[3].name, "файл2.txt");
+        let index = app.atab().cursor;
+        app.atab_mut().toggle(index);
+        app.atab_mut().set_search_text("файл2".into(), Default::default());
+        app.refresh(side);
+        assert!(app.atab().loading.is_some());
+        wait(&mut app);
+        assert_eq!(app.atab().stats().sel_files, 0);
+        app.atab_mut().set_search_text(String::new(), Default::default());
+        assert_eq!(app.atab().stats().sel_files, 1);
+        app.history_step(side, -1);
+        assert_eq!(app.atab().loc, root);
+        app.history_step(side, 1);
+        assert!(app.atab().loading.is_some());
+        wait(&mut app);
+        assert_eq!(app.atab().loc, location);
+        assert_eq!(app.atab().stats().total_files, LOCAL_BATCH + 1);
+    }
 
     #[test]
     fn wcx_registered_extension_opens_browses_extracts_and_tests_unicode_members() {

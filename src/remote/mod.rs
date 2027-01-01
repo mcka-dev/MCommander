@@ -22,7 +22,7 @@ use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
 
-pub(crate) use cancellation::Cancellation;
+pub use cancellation::Cancellation;
 pub use trust::TrustStore;
 
 #[derive(Debug)]

@@ -25,7 +25,7 @@ use std::sync::{Mutex, OnceLock};
 use windows::Win32::Foundation::{GlobalFree, HANDLE, HGLOBAL, HWND, LPARAM, LRESULT, MAX_PATH, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
     BITMAP, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, DeleteObject, GetDC, GetDIBits, GetObjectW,
-    HGDIOBJ, RDW_INTERNALPAINT, RDW_UPDATENOW, RedrawWindow, ReleaseDC,
+    HGDIOBJ, RDW_INTERNALPAINT, RDW_UPDATENOW, RedrawWindow, ReleaseDC, ValidateRect,
 };
 use windows::Win32::Storage::FileSystem::{
     FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_NORMAL, FILE_FLAGS_AND_ATTRIBUTES, GetDiskFreeSpaceExW, GetDriveTypeW,
@@ -52,6 +52,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     DBT_DEVICEARRIVAL, DBT_DEVICEREMOVECOMPLETE, DBT_DEVNODES_CHANGED, DBT_DEVTYP_VOLUME, DEV_BROADCAST_HDR, DEV_BROADCAST_VOLUME,
     WM_APPCOMMAND, WM_CHAR, WM_DEVICECHANGE, WM_DRAWITEM, WM_INITMENUPOPUP, WM_KEYDOWN, WM_KEYUP, WM_KILLFOCUS, WM_LBUTTONDOWN, WM_MBUTTONDOWN,
     WM_MEASUREITEM, WM_MENUCHAR, WM_NCLBUTTONDOWN, WM_RBUTTONDOWN, WM_SYSCHAR, WM_SYSCOMMAND, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_XBUTTONDOWN,
+    SIZE_RESTORED, WM_ENTERSIZEMOVE, WM_EXITSIZEMOVE, WM_PAINT, WM_SIZE,
 };
 use windows::core::PCWSTR;
 
@@ -990,6 +991,13 @@ static EGUI_CTX: OnceLock<egui::Context> = OnceLock::new();
 thread_local! {
     static TITLE_BAR_PRESS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static DRIVE_CHANGE: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
+    static LIVE_RESIZE: std::cell::Cell<Option<LiveResize>> = const { std::cell::Cell::new(None) };
+}
+
+#[derive(Clone, Copy)]
+struct LiveResize {
+    pending: Option<LPARAM>,
+    last_paint: std::time::Instant,
 }
 
 pub(crate) fn take_drive_change() -> Option<u32> {
@@ -1085,6 +1093,48 @@ unsafe extern "system" fn subclass_proc(
         return unsafe { DefSubclassProc(hwnd, msg, wparam, lparam) };
     }
     match msg {
+        WM_ENTERSIZEMOVE => {
+            LIVE_RESIZE.set(Some(LiveResize { pending: None, last_paint: std::time::Instant::now() }));
+        }
+        WM_SIZE | WM_PAINT => {
+            let Some(mut resize) = LIVE_RESIZE.get() else {
+                return unsafe { DefSubclassProc(hwnd, msg, wparam, lparam) };
+            };
+            // eframe paints synchronously on resize. Coalesce intermediate sizes
+            // until the next paint, with a fallback if input starves WM_PAINT.
+            if msg == WM_SIZE {
+                if wparam.0 == SIZE_RESTORED as usize && lparam.0 & 0xffff != 0 && lparam.0 >> 16 != 0
+                    && resize.last_paint.elapsed() < std::time::Duration::from_millis(32)
+                    && unsafe { RedrawWindow(Some(hwnd), None, None, RDW_INTERNALPAINT).as_bool() }
+                {
+                    resize.pending = Some(lparam);
+                    LIVE_RESIZE.set(Some(resize));
+                    return LRESULT(0);
+                }
+                resize.pending = None;
+                LIVE_RESIZE.set(Some(resize));
+            }
+            let result = if let Some(size) = resize.pending.take() {
+                LIVE_RESIZE.set(Some(resize));
+                // Deliver the size *as* this paint. No second resize on mouse up.
+                unsafe {
+                    let _ = ValidateRect(Some(hwnd), None);
+                    DefSubclassProc(hwnd, WM_SIZE, WPARAM(SIZE_RESTORED as usize), size)
+                }
+            } else {
+                unsafe { DefSubclassProc(hwnd, msg, wparam, lparam) }
+            };
+            if let Some(mut resize) = LIVE_RESIZE.get() {
+                resize.last_paint = std::time::Instant::now();
+                LIVE_RESIZE.set(Some(resize));
+            }
+            return result;
+        }
+        WM_EXITSIZEMOVE => {
+            if let Some(size) = LIVE_RESIZE.take().and_then(|resize| resize.pending) {
+                unsafe { DefSubclassProc(hwnd, WM_SIZE, WPARAM(SIZE_RESTORED as usize), size); }
+            }
+        }
         WM_DEVICECHANGE => {
             if let Some(removed) = unsafe { drive_change(wparam.0 as u32, lparam) } {
                 DRIVE_CHANGE.set(Some(DRIVE_CHANGE.get().unwrap_or_default() | removed));
@@ -1909,6 +1959,55 @@ unsafe fn track_shell_menu(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn live_resize_delivers_last_size_and_preserves_window_state_changes() {
+        use windows::Win32::UI::WindowsAndMessaging::{
+            CreateWindowExW, DestroyWindow, SendMessageW, SIZE_MAXIMIZED, SIZE_MINIMIZED, WS_OVERLAPPEDWINDOW,
+        };
+        use windows::core::w;
+        thread_local! {
+            static SIZES: std::cell::RefCell<Vec<(usize, isize)>> = const { std::cell::RefCell::new(Vec::new()) };
+        }
+        unsafe extern "system" fn record(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM, _: usize, _: usize) -> LRESULT {
+            if msg == WM_SIZE { SIZES.with_borrow_mut(|sizes| sizes.push((wp.0, lp.0))); }
+            unsafe { DefSubclassProc(hwnd, msg, wp, lp) }
+        }
+        let hwnd = unsafe {
+            let hwnd = CreateWindowExW(Default::default(), w!("STATIC"), w!("Resize test"), WS_OVERLAPPEDWINDOW,
+                0, 0, 400, 300, None, None, None, None).unwrap();
+            assert!(SetWindowSubclass(hwnd, Some(record), 1, 0).as_bool());
+            assert!(SetWindowSubclass(hwnd, Some(subclass_proc), 2, 0).as_bool());
+            hwnd
+        };
+        let send = |msg, kind, value| unsafe { SendMessageW(hwnd, msg, Some(WPARAM(kind)), Some(LPARAM(value))) };
+        send(WM_SIZE, 0, 1);
+        send(WM_ENTERSIZEMOVE, 0, 0);
+        let size = |width| (300isize << 16) | width;
+        send(WM_SIZE, 0, size(402));
+        send(WM_SIZE, 0, size(403));
+        send(WM_PAINT, 0, 0);
+        assert!(LIVE_RESIZE.get().unwrap().pending.is_none());
+        send(WM_EXITSIZEMOVE, 0, 0);
+        assert!(LIVE_RESIZE.get().is_none());
+        send(WM_ENTERSIZEMOVE, 0, 0);
+        send(WM_SIZE, 0, size(404));
+        send(WM_EXITSIZEMOVE, 0, 0);
+        send(WM_ENTERSIZEMOVE, 0, 0);
+        send(WM_SIZE, 0, size(405));
+        send(WM_SIZE, SIZE_MINIMIZED as usize, 0);
+        send(WM_SIZE, SIZE_MAXIMIZED as usize, 5);
+        send(WM_EXITSIZEMOVE, 0, 0);
+        send(WM_SIZE, 0, 6);
+        unsafe { DestroyWindow(hwnd).unwrap(); }
+        SIZES.with_borrow(|sizes| {
+            assert_eq!(sizes.first(), Some(&(0, 1)));
+            for width in [403, 404] {
+                assert_eq!(sizes.iter().filter(|&&s| s == (0, size(width))).count(), 1);
+            }
+            assert!(sizes.ends_with(&[(SIZE_MINIMIZED as usize, 0), (SIZE_MAXIMIZED as usize, 5), (0, 6)]));
+        });
+    }
+
     #[test]
     fn reads_the_fixed_version_resource_of_a_windows_system_dll() {
         let windows = std::env::var_os("SystemRoot").expect("Windows directory");

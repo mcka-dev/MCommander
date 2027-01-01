@@ -1,5 +1,7 @@
 //! File panel model: tabs, listing, cursor, selection, history and filters.
 
+mod entries;
+use entries::Entries;
 use crate::archive::ArchiveIndex;
 use crate::config::ViewMode;
 use crate::mask::MaskSet;
@@ -316,7 +318,7 @@ pub struct Tab {
     pub loading: Option<Location>,
     pub listing_generation: u64,
     pub loc: Location,
-    pub entries: Vec<FileEntry>,
+    pub entries: Entries,
     pub cursor: usize,
     /// First visible row (full view) or first visible column * rows (brief view).
     pub top: usize,
@@ -334,8 +336,6 @@ pub struct Tab {
     pub search_text: String,
     pub only_selected: bool,
     search_match: QuickMatch,
-    /// The rows the search filter hides, with their index in the full listing.
-    search_hidden: Vec<(usize, FileEntry)>,
     comparison_hidden: Option<HashSet<String>>,
     pub branch: bool,
     pub(crate) branch_selection: Option<Arc<Vec<FileEntry>>>,
@@ -373,7 +373,7 @@ impl Tab {
             plugin_sort:None,
             history: vec![loc.clone()],
             loc,
-            entries: Vec::new(),
+            entries: Entries::default(),
             cursor: 0,
             top: 0,
             sort,
@@ -389,7 +389,6 @@ impl Tab {
             search_text: String::new(),
             only_selected: false,
             search_match: QuickMatch::default(),
-            search_hidden: Vec::new(),
             comparison_hidden: None,
             branch: false,
             branch_selection: None,
@@ -417,12 +416,10 @@ impl Tab {
     pub fn duplicate(&self) -> Tab {
         let mut copy = self.with_layout(self.loc.clone());
         copy.stored_sort.clone_from(&self.stored_sort);
-        copy.entries = self.entries.clone();
-        copy.search_hidden = self.search_hidden.clone();
-        for entry in copy.entries.iter_mut().chain(copy.search_hidden.iter_mut().map(|(_, e)| e)) {
+        copy.entries = self.full_listing().into();
+        for entry in &mut copy.entries {
             entry.selected = false;
         }
-        copy.restore_search_rows();
         copy.cursor = self.cursor;
         copy.top = self.top;
         copy.filter = self.filter.clone();
@@ -500,27 +497,22 @@ impl Tab {
             entries.sort_by_cached_key(|entry| previous.get(&key_of(entry)).copied().unwrap_or(usize::MAX));
         }
         self.plugin_sort=None;
-        self.entries = entries;
+        self.entries = entries.into();
         self.partition_search();
     }
 
     fn partition_search(&mut self) {
         self.plugin_sort=None;
-        self.search_hidden.clear();
         if self.search_text.is_empty() && !self.only_selected && self.comparison_hidden.is_none() {
             return;
         }
         // `..` stays, as in TC.
         let matches = quick_matcher(&self.search_text, self.search_match);
-        for (index, entry) in std::mem::take(&mut self.entries).into_iter().enumerate() {
+        self.entries.filter(|entry| {
             let excluded = self.comparison_hidden.as_ref().is_some_and(|hidden| hidden.contains(&entry.name));
-            if entry.is_parent || (!excluded && (!self.only_selected || entry.selected)
-                && (self.search_text.is_empty() || matches(&entry.name))) {
-                self.entries.push(entry);
-            } else {
-                self.search_hidden.push((index, entry));
-            }
-        }
+            entry.is_parent || (!excluded && (!self.only_selected || entry.selected)
+                && (self.search_text.is_empty() || matches(&entry.name)))
+        });
     }
 
     pub fn comparison_active(&self) -> bool {
@@ -542,39 +534,24 @@ impl Tab {
     }
 
     fn restore_search_rows(&mut self) {
-        if self.search_hidden.is_empty() {
-            return;
-        }
-        let mut visible = std::mem::take(&mut self.entries).into_iter();
-        for (index, entry) in self.search_hidden.drain(..) {
-            self.entries.extend(visible.by_ref().take(index.saturating_sub(self.entries.len())));
-            self.entries.push(entry);
-        }
-        self.entries.extend(visible);
+        self.entries.restore();
     }
 
     /// Includes filtered rows without copying or restoring their display order.
-    pub(crate) fn all_entries(&self) -> impl Iterator<Item = &FileEntry> + Clone {
-        self.entries.iter().chain(self.search_hidden.iter().map(|(_, e)| e))
+    pub(crate) fn all_entries(&self) -> std::slice::Iter<'_, FileEntry> {
+        self.entries.all().iter()
     }
 
     /// The whole listing in display order, including the rows a live search hides.
     pub fn full_listing(&self) -> Vec<FileEntry> {
-        let mut out = Vec::with_capacity(self.entries.len() + self.search_hidden.len());
-        let mut visible = self.entries.iter();
-        for (index, entry) in &self.search_hidden {
-            out.extend(visible.by_ref().take(index.saturating_sub(out.len())).cloned());
-            out.push(entry.clone());
-        }
-        out.extend(visible.cloned());
-        out
+        self.entries.snapshot()
     }
 
     pub fn set_directory_size(&mut self, index: usize, name: &str, size: Option<u64>) {
         let matches = |entry: &FileEntry| entry.is_dir && !entry.is_parent && entry.name == name;
         if self.entries.get(index).is_some_and(matches) {
             self.entries[index].dir_size = size;
-        } else if let Some(entry) = self.entries.iter_mut().chain(self.search_hidden.iter_mut().map(|(_, entry)| entry))
+        } else if let Some(entry) = self.entries.all_mut().iter_mut()
             .find(|entry| matches(entry))
         {
             entry.dir_size = size;
@@ -585,8 +562,8 @@ impl Tab {
     /// search filter hides when `hidden` is set.
     pub fn has_match(&self, text: &str, m: QuickMatch, hidden: bool) -> bool {
         let matches = quick_matcher(text, m);
-        let extra = self.search_hidden.iter().map(|(_, e)| e).filter(|_| hidden);
-        self.entries.iter().chain(extra).any(|e| !e.is_parent && matches(&e.name))
+        let rows = if hidden { self.entries.all() } else { &self.entries };
+        rows.iter().any(|e| !e.is_parent && matches(&e.name))
     }
 
     /// Shows only the names matching `text` (all for an empty text). The cursor
@@ -613,8 +590,9 @@ impl Tab {
     }
 
     pub fn update_selected_visibility(&mut self) {
-        if self.only_selected && self.entries.iter().all(|e| e.is_parent || e.selected) {
-            return;
+        if self.only_selected {
+            let s = self.stats();
+            if s.sel_files == s.total_files && s.sel_dirs == s.total_dirs { return; }
         }
         let focus = self.cursor_entry().map(key_of);
         self.restore_search_rows();
@@ -690,6 +668,13 @@ impl Tab {
         self.finish_refresh(listing, opts, zips)
     }
 
+    pub(crate) fn begin_listing(&mut self, loc: &Location) -> (u64, u64) {
+        self.cancel_listing();
+        self.loading = Some(loc.clone());
+        self.listing_generation = self.listing_generation.wrapping_add(1);
+        (self.id, self.listing_generation)
+    }
+
     pub fn cancel_listing(&mut self) -> bool {
         let Some(cancel) = self.listing_cancel.take() else { return false; };
         cancel.store(true, std::sync::atomic::Ordering::Relaxed);
@@ -726,7 +711,7 @@ impl Tab {
 
     fn finish_refresh_with(&mut self, listing: Listing, opts: ListOptions, zips: &mut ArchiveCache, append_new: bool, keep_totals: bool) -> Option<ListingError> {
         // A protected directory still exists. Keep the last listing on automatic refresh.
-        if matches!(&listing, Err(e) if e.denied.is_some() && (!self.entries.is_empty() || !self.search_hidden.is_empty())) {
+        if matches!(&listing, Err(e) if e.denied.is_some() && !self.entries.all().is_empty()) {
             return listing.err();
         }
         let cursor_key = self.cursor_entry().map(key_of);
@@ -742,12 +727,10 @@ impl Tab {
                     self.restore_search_rows();
                     self.entries.iter().enumerate().map(|(index, entry)| (key_of(entry), index)).collect()
                 });
-                for e in entries.iter_mut() {
-                    let k = key_of(e);
-                    e.selected = selected.contains(&k);
-                    if e.is_dir {
-                        e.dir_size = sizes.get(&k).copied();
-                    }
+                for e in &mut entries {
+                    let key = (!selected.is_empty() || e.is_dir && !sizes.is_empty()).then(|| key_of(e));
+                    e.selected = key.as_ref().is_some_and(|k| selected.contains(k));
+                    if e.is_dir { e.dir_size = key.as_ref().and_then(|k| sizes.get(k)).copied(); }
                 }
                 self.zip = zip;
                 self.error = None;
@@ -779,8 +762,7 @@ impl Tab {
         let keep = |entry: &FileEntry| entry.is_parent || opts.shows(entry.attrs);
         let cursor = self.entries.iter().take(self.cursor).filter(|e| keep(e)).count();
         // Rebuild hidden indices as well, so clearing the filter cannot reveal excluded files.
-        self.restore_search_rows();
-        let previous_len = self.entries.len();
+        let previous_len = self.entries.all().len();
         self.entries.retain(keep);
         if self.entries.len() != previous_len {
             self.anchor = None;
@@ -984,25 +966,7 @@ impl Tab {
     }
 
     pub fn stats(&self) -> Stats {
-        let mut s = Stats::default();
-        for e in self.entries.iter().filter(|e| !e.is_parent) {
-            if e.is_dir {
-                s.total_dirs += 1;
-                s.total_bytes += e.dir_size.unwrap_or(0);
-                if e.selected {
-                    s.sel_dirs += 1;
-                    s.sel_bytes += e.dir_size.unwrap_or(0);
-                }
-            } else {
-                s.total_files += 1;
-                s.total_bytes += e.size;
-                if e.selected {
-                    s.sel_files += 1;
-                    s.sel_bytes += e.size;
-                }
-            }
-        }
-        s
+        self.entries.stats()
     }
 
     pub fn can_go_back(&self) -> bool {
@@ -1103,7 +1067,8 @@ pub fn quick_matcher(text: &str, m: QuickMatch) -> impl Fn(&str) -> bool + use<>
         pattern.push(c);
     }
     pattern.push('*');
-    move |name| crate::mask::wildcard(&pattern, name)
+    let pattern = pattern.to_lowercase();
+    move |name| crate::mask::wildcard_lowered(&pattern, name)
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Hash)]

@@ -81,43 +81,28 @@ pub fn split_ext(name: &str, is_dir: bool) -> (&str, &str) {
 /// close to Explorer's `StrCmpLogicalW` ordering.
 pub fn natural_cmp(a: &str, b: &str) -> std::cmp::Ordering {
     use std::cmp::Ordering;
-    let mut ai = a.chars().peekable();
-    let mut bi = b.chars().peekable();
-    loop {
-        match (ai.peek().copied(), bi.peek().copied()) {
-            (None, None) => return a.cmp(b),
-            (None, Some(_)) => return Ordering::Less,
-            (Some(_), None) => return Ordering::Greater,
-            (Some(ca), Some(cb)) => {
-                if ca.is_ascii_digit() && cb.is_ascii_digit() {
-                    let mut na = String::new();
-                    while let Some(c) = ai.peek().copied().filter(char::is_ascii_digit) {
-                        na.push(c);
-                        ai.next();
-                    }
-                    let mut nb = String::new();
-                    while let Some(c) = bi.peek().copied().filter(char::is_ascii_digit) {
-                        nb.push(c);
-                        bi.next();
-                    }
-                    let ta = na.trim_start_matches('0');
-                    let tb = nb.trim_start_matches('0');
-                    let ord = ta.len().cmp(&tb.len()).then_with(|| ta.cmp(tb));
-                    if ord != Ordering::Equal {
-                        return ord;
-                    }
-                } else {
-                    let la = ca.to_lowercase().next().unwrap_or(ca);
-                    let lb = cb.to_lowercase().next().unwrap_or(cb);
-                    if la != lb {
-                        return la.cmp(&lb);
-                    }
-                    ai.next();
-                    bi.next();
-                }
-            }
-        }
+    fn digits<'a>(s: &mut &'a str) -> &'a str {
+        let len = s.as_bytes().iter().take_while(|c| c.is_ascii_digit()).count();
+        let (run, rest) = s.split_at(len);
+        *s = rest;
+        run.trim_start_matches('0')
     }
+
+    let (mut left, mut right) = (a, b);
+    while let (Some(x), Some(y)) = (left.chars().next(), right.chars().next()) {
+        let ord = if x.is_ascii_digit() && y.is_ascii_digit() {
+            let x = digits(&mut left);
+            let y = digits(&mut right);
+            x.len().cmp(&y.len()).then_with(|| x.cmp(y))
+        } else {
+            left = &left[x.len_utf8()..];
+            right = &right[y.len_utf8()..];
+            if x == y { continue; }
+            x.to_lowercase().next().cmp(&y.to_lowercase().next())
+        };
+        if ord != Ordering::Equal { return ord; }
+    }
+    left.len().cmp(&right.len()).then_with(|| a.cmp(b))
 }
 
 #[cfg(test)]
@@ -159,5 +144,8 @@ mod tests {
         assert_eq!(natural_cmp("maps_app", "MCommander"), Ordering::Less);
         assert_eq!(natural_cmp("abc", "ABC"), "abc".cmp("ABC"));
         assert_eq!(natural_cmp("a", "a1"), Ordering::Less);
+        assert_eq!(natural_cmp("Фото0002_9", "фото2_10"), Ordering::Less);
+        assert_eq!(natural_cmp("a000", "a0"), "a000".cmp("a0"));
+        assert_eq!(natural_cmp("file99999999999999999999", "file100000000000000000000"), Ordering::Less);
     }
 }

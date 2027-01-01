@@ -4,7 +4,7 @@ use tokio::sync::Notify;
 
 /// A cancellation flag shared by synchronous file operations and async FTP waits.
 #[derive(Default)]
-pub(crate) struct Cancellation {
+pub struct Cancellation {
     flag: AtomicBool,
     notify: Notify,
 }

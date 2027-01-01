@@ -3,45 +3,53 @@
 /// Case-insensitive DOS-style wildcard match with `*` and `?`.
 /// As in Windows, `*.*` matches every name and `name.*` also matches `name`.
 pub fn wildcard(pattern: &str, name: &str) -> bool {
-    if pattern == "*" || pattern == "*.*" {
+    let lower = (!pattern.is_ascii()).then(|| pattern.to_lowercase());
+    wildcard_lowered(lower.as_deref().unwrap_or(pattern), name)
+}
+
+/// Quick search can fold the pattern just once for the whole panel.
+pub(crate) fn wildcard_lowered(p: &str, name: &str) -> bool {
+    if p == "*" || p == "*.*" {
         return true;
     }
-    let p: Vec<char> = pattern.to_lowercase().chars().collect();
-    let n: Vec<char> = name.to_lowercase().chars().collect();
-    if matches(&p, &n) {
+    // Fold ASCII while comparing. Keep Rust's full Unicode lowercase semantics
+    // (including expansions and contextual Greek sigma) for other names.
+    let name_lower = (!name.is_ascii()).then(|| name.to_lowercase());
+    let n = name_lower.as_deref().unwrap_or(name);
+    if matches(p, n) {
         return true;
     }
     // "readme.*" should also match "readme" (no extension).
-    if p.ends_with(&['.', '*']) && !n.contains(&'.') {
-        return matches(&p[..p.len() - 2], &n);
+    if let Some(stem) = p.strip_suffix(".*") && !n.contains('.') {
+        return matches(stem, n);
     }
     false
 }
 
-fn matches(p: &[char], n: &[char]) -> bool {
-    // Iterative glob matching with backtracking on the last '*'.
-    let (mut pi, mut ni) = (0, 0);
-    let (mut star, mut mark) = (None, 0);
-    while ni < n.len() {
-        if pi < p.len() && (p[pi] == '?' || p[pi] == n[ni]) {
-            pi += 1;
-            ni += 1;
-        } else if pi < p.len() && p[pi] == '*' {
-            star = Some(pi);
-            mark = ni;
-            pi += 1;
-        } else if let Some(s) = star {
-            pi = s + 1;
-            mark += 1;
-            ni = mark;
+fn matches(mut p: &str, mut n: &str) -> bool {
+    if let Some(suffix) = p.strip_prefix('*') && !suffix.contains(['*', '?']) {
+        return n.len() >= suffix.len() && n.as_bytes()[n.len()-suffix.len()..].eq_ignore_ascii_case(suffix.as_bytes());
+    }
+    // Keep UTF-8 boundaries when '?' or backtracking consumes one character.
+    let mut star = None;
+    while let Some(c) = n.chars().next() {
+        if p == "*" { return true; }
+        if let Some(ch) = p.chars().next() && (ch == '?' || ch.eq_ignore_ascii_case(&c)) {
+            p = &p[ch.len_utf8()..];
+            n = &n[c.len_utf8()..];
+        } else if let Some(rest) = p.strip_prefix('*') {
+            p = rest;
+            star = Some((p, n));
+        } else if let Some((rest, prev)) = star {
+            let Some(ch) = prev.chars().next() else { return false };
+            p = rest;
+            n = &prev[ch.len_utf8()..];
+            star = Some((p, n));
         } else {
             return false;
         }
     }
-    while pi < p.len() && p[pi] == '*' {
-        pi += 1;
-    }
-    pi == p.len()
+    p.trim_start_matches('*').is_empty()
 }
 
 /// A set of include and exclude patterns, e.g. `*.rs;*.toml | target\`.
@@ -329,6 +337,19 @@ pub fn has_wildcards(s: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn wildcard_keeps_unicode_boundaries_case_expansions_and_dos_extensions() {
+        for (pattern, name, expected) in [
+            ("*?.TXT", "файл😀.txt", true), ("?.txt", "😀.txt", true),
+            ("*.rs", "дЯ", false), ("**Б*?*.txt", "аБя.TXT", true),
+            ("?x", "İx", false), ("??x", "İx", true), ("ΟΣ", "ος", true),
+            ("*.ПНГ", "имя.пнг", true), ("*.txt", "док.txt.bak", false),
+            ("Отчет.*", "ОТЧЕТ", true), ("*7.*", "а7", true), ("*?*", "", false),
+        ] {
+            assert_eq!(wildcard(pattern, name), expected, "{pattern} / {name}");
+        }
+    }
 
     #[test]
     fn wildcard_basics() {

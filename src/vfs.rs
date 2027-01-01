@@ -719,29 +719,66 @@ impl ListOptions {
 
 /// Reads a filesystem directory, including metadata for the parent row.
 pub fn list_fs(dir: &Path, opts: ListOptions) -> std::io::Result<Vec<FileEntry>> {
+    let mut scan = FsRead::open(dir, opts)?;
+    scan.read_batch(usize::MAX);
+    Ok(scan.finish(dir))
+}
+
+/// A local enumeration can move to a worker without reopening the directory.
+pub(crate) struct FsRead {
+    input: std::fs::ReadDir,
+    entries: Vec<FileEntry>,
+    opts: ListOptions,
+}
+
+impl FsRead {
+    pub(crate) fn open(dir: &Path, opts: ListOptions) -> std::io::Result<Self> {
+        let input = std::fs::read_dir(dir)?;
+        let mut entries = Vec::new();
+        if let Some(parent) = parent_row(dir, opts) {
+            entries.push(parent);
+        }
+        Ok(Self { input, entries, opts })
+    }
+
+    pub(crate) fn read_batch(&mut self, count: usize) -> bool {
+        use std::os::windows::fs::MetadataExt;
+        // Charge even invisible files to the foreground budget.
+        for _ in 0..count {
+            let Some(result) = self.input.next() else { return true };
+            if let Ok(entry) = result && let Ok(meta) = entry.metadata()
+                && self.opts.shows(meta.file_attributes())
+            {
+                self.entries.push(fs_entry(&entry, &meta));
+            }
+        }
+        false
+    }
+
+    pub(crate) fn finish(mut self, dir: &Path) -> Vec<FileEntry> {
+        resolve_links(dir, &mut self.entries);
+        self.entries
+    }
+}
+
+fn parent_row(dir: &Path, opts: ListOptions) -> Option<FileEntry> {
     use std::os::windows::fs::MetadataExt;
-    let mut out = Vec::new();
     let is_unc_share = unc_parts(&dir.to_string_lossy()).is_some_and(|(_, share)| !share.is_empty() && !share.contains('\\'));
     let is_root = dir.parent().is_none() && !is_unc_share;
     if !is_root || opts.show_parent_in_root {
         let meta = dir.parent().filter(|_| !is_unc_share).and_then(|path| path.symlink_metadata().ok());
-        out.push(FileEntry::parent_entry(
+        return Some(FileEntry::parent_entry(
             meta.as_ref().and_then(|m| m.modified().ok()),
             meta.map(|m| m.file_attributes()).unwrap_or(ATTR_DIRECTORY),
         ));
     }
-    for entry in std::fs::read_dir(dir)? {
-        let Ok(entry) = entry else { continue };
-        let Ok(meta) = entry.metadata() else { continue };
-        let attrs = meta.file_attributes();
-        if !opts.shows(attrs) {
-            continue;
-        }
-        out.push(fs_entry(&entry, &meta));
-    }
+    None
+}
+
+fn resolve_links(dir: &Path, out: &mut [FileEntry]) {
     if out.iter().any(|entry| !entry.is_parent && entry.is_link()) {
         let mut links = crate::win::wsl::resolve_links(dir);
-        for entry in &mut out {
+        for entry in out {
             if !entry.is_parent && entry.is_link() && let Some(link) = links.remove(&entry.name) {
                 entry.is_dir = matches!(link, WslLink::Directory(_));
                 if entry.is_dir {
@@ -751,7 +788,6 @@ pub fn list_fs(dir: &Path, opts: ListOptions) -> std::io::Result<Vec<FileEntry>>
             }
         }
     }
-    Ok(out)
 }
 
 fn fs_entry(entry: &std::fs::DirEntry, meta: &std::fs::Metadata) -> FileEntry {
