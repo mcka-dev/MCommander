@@ -2475,9 +2475,9 @@ fn status_line(app: &App, ui: &Ui, rect: Rect, side: Side) {
     let tab = app.tab(side);
     let s = tab.stats();
     let totals = tab.watched_totals.filter(|_| !app.cfg.refresh.update_footer).unwrap_or(s);
-    let entry = tab.cursor_entry().filter(|entry| {
+    let entry = tab.cursor_entry().filter(|_| {
         tab.view == ViewMode::Brief && (!app.quick_view || side == app.active)
-            && s.sel_files == 0 && s.sel_dirs == 0 && !entry.is_parent
+            && s.sel_files == 0 && s.sel_dirs == 0
     });
     let (name, mut text) = if let Some(entry) = entry {
         let (stem, ext) = format::split_ext(&entry.name, entry.is_dir);
@@ -12270,19 +12270,38 @@ pub(crate) mod tests {
 
     #[test]
     fn brief_status_shows_the_cursor_entry_until_files_are_marked() {
+        use std::os::windows::fs::{MetadataExt as _, OpenOptionsExt as _};
+        use windows::Win32::Storage::FileSystem::{FILE_FLAG_BACKUP_SEMANTICS, FILE_WRITE_ATTRIBUTES};
+
         let dir = tempfile::tempdir().unwrap();
-        std::fs::write(dir.path().join("alpha.txt"), vec![0; 12_345]).unwrap();
-        std::fs::write(dir.path().join("beta.bin"), [0; 64]).unwrap();
-        let (mut app, ctx) = test_app(dir.path(), ViewMode::Brief);
+        let child = dir.path().join("child");
+        std::fs::create_dir(&child).unwrap();
+        std::fs::write(child.join("alpha.txt"), vec![0; 12_345]).unwrap();
+        std::fs::write(child.join("beta.bin"), [0; 64]).unwrap();
+        let parent_date = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_600_000_000);
+        std::fs::OpenOptions::new()
+            .access_mode(FILE_WRITE_ATTRIBUTES.0)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS.0)
+            .open(dir.path()).unwrap()
+            .set_modified(parent_date).unwrap();
+        assert_ne!(std::fs::metadata(&child).unwrap().modified().unwrap(), parent_date);
+        let parent_attrs = format::attr_string(std::fs::metadata(dir.path()).unwrap().file_attributes());
+        let (mut app, ctx) = test_app(&child, ViewMode::Brief);
         app.active = Side::Left;
         let index = app.atab().index_of("alpha.txt").unwrap();
-        app.atab_mut().set_cursor(index);
         let status_text = |app: &App, frame: &egui::FullOutput| {
             let list = app.list_rects[Side::Left.index()];
             let footer = Rect::from_min_size(list.left_bottom() + vec2(0.0, 2.0), vec2(list.width(), STATUS_H));
             painted_text(frame, footer).map(|(shape, _)| shape.galley.text().to_owned()).collect::<Vec<_>>()
         };
 
+        app.atab_mut().set_cursor(0);
+        assert!(app.atab().cursor_entry().unwrap().is_parent);
+        let frame = draw_frame(&mut app, &ctx, vec![]);
+        let date = app.cfg.panel_formats.date(parent_date);
+        assert_eq!(status_text(&app, &frame), ["[..]".to_owned(), format!("<DIR>   {date}   {parent_attrs}")]);
+
+        app.atab_mut().set_cursor(index);
         let frame = draw_frame(&mut app, &ctx, vec![]);
         let alpha = app.atab().cursor_entry().unwrap();
         let date = format::datetime(alpha.modified.unwrap());
@@ -12298,6 +12317,7 @@ pub(crate) mod tests {
         assert!(texts[1].starts_with("bin   64   "));
 
         app.atab_mut().toggle(index);
+        app.atab_mut().set_cursor(0);
         let frame = draw_frame(&mut app, &ctx, vec![]);
         assert!(status_text(&app, &frame)[0].contains("1 / 2 file(s)"));
 

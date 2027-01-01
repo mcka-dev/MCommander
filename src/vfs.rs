@@ -717,15 +717,14 @@ impl ListOptions {
     }
 }
 
-/// Reads a filesystem directory. Only WSL links need metadata beyond the
-/// directory enumeration (FindNextFile data).
+/// Reads a filesystem directory, including metadata for the parent row.
 pub fn list_fs(dir: &Path, opts: ListOptions) -> std::io::Result<Vec<FileEntry>> {
     use std::os::windows::fs::MetadataExt;
     let mut out = Vec::new();
     let is_unc_share = unc_parts(&dir.to_string_lossy()).is_some_and(|(_, share)| !share.is_empty() && !share.contains('\\'));
     let is_root = dir.parent().is_none() && !is_unc_share;
     if !is_root || opts.show_parent_in_root {
-        let meta = std::fs::metadata(dir).ok();
+        let meta = dir.parent().filter(|_| !is_unc_share).and_then(|path| path.symlink_metadata().ok());
         out.push(FileEntry::parent_entry(
             meta.as_ref().and_then(|m| m.modified().ok()),
             meta.map(|m| m.file_attributes()).unwrap_or(ATTR_DIRECTORY),
