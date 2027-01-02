@@ -1493,15 +1493,19 @@ fn draw_icon(app: &mut App, ui: &Ui, r: Rect, e: &FileEntry, full: Option<std::p
         || matches!(loc, Location::Wfx { .. }) && e.is_link() && plugin_icon.is_none()) {
         paint_icons::paint(ui.painter(), r, Icon::LinkBadge, app.pal.text);
     }
-    draw_system_file_badge(ui.painter(), r, e);
 }
 
-fn draw_system_file_badge(painter: &egui::Painter, icon: Rect, entry: &FileEntry) {
-    if !entry.is_dir && entry.attrs & format::ATTR_SYSTEM != 0 {
-        let size = icon.width().min(icon.height()).min(24.0);
-        let badge = Rect::from_min_size(icon.right_top() - vec2(size, 0.0), egui::Vec2::splat(size));
-        paint_icons::paint(painter, badge, Icon::SystemFileBadge, Color32::WHITE);
-    }
+fn draw_entry_badge(app: &App, painter: &egui::Painter, icon: Rect, entry: &FileEntry, side: Side) {
+    let badge = if app.counting_folder(side, entry) {
+        Icon::FolderSizeBadge
+    } else if app.cfg.show_file_icons && !entry.is_dir && entry.attrs & format::ATTR_SYSTEM != 0 {
+        Icon::SystemFileBadge
+    } else {
+        return;
+    };
+    let size = icon.width().min(icon.height()).min(24.0);
+    let rect = Rect::from_min_size(icon.right_top() - vec2(size, 0.0), egui::Vec2::splat(size));
+    paint_icons::paint(painter, rect, badge, Color32::WHITE);
 }
 
 #[derive(Clone, Copy)]
@@ -1923,7 +1927,7 @@ fn file_list(app: &mut App, ui: &mut Ui, body: Rect, side: Side) {
             if !is_current && i % 2 == 1 && let Some(color) = alternate {
                 painter.rect_filled(r, 0.0, color);
             }
-            let name = draw_thumb_cell(app, ui, &painter, r, &e, &loc, is_current, renaming == Some(i));
+            let name = draw_thumb_cell(app, ui, &painter, r, &e, &loc, is_current, renaming == Some(i), side);
             if drop_row == Some(i) {
                 outline_drop(r);
             }
@@ -1960,6 +1964,7 @@ fn file_list(app: &mut App, ui: &mut Ui, body: Rect, side: Side) {
         let icon_r = Rect::from_min_size(pos2(name_left + FILE_ICON_INSET, row_rect.center().y - FILE_ICON_W / 2.0), vec2(FILE_ICON_W, FILE_ICON_W));
         if icon_r.intersects(list_rect) {
             draw_icon(app, ui, icon_r, &e, loc.child_path(&e), &loc);
+            draw_entry_badge(app, &painter, icon_r, &e, side);
         }
         if view.detailed() && custom.is_none() {
             let formats = &app.cfg.panel_formats;
@@ -2394,7 +2399,7 @@ fn thumb_name_rect(cell: Rect, thumb_height: f32, row_h: f32) -> Rect {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn draw_thumb_cell(app: &mut App, ui: &Ui, painter: &egui::Painter, r: Rect, e: &FileEntry, loc: &Location, is_cursor: bool, renaming: bool) -> Option<Rect> {
+fn draw_thumb_cell(app: &mut App, ui: &Ui, painter: &egui::Painter, r: Rect, e: &FileEntry, loc: &Location, is_cursor: bool, renaming: bool, side: Side) -> Option<Rect> {
     let pal = app.pal.clone();
     let inner = r.shrink(3.0);
     if is_cursor {
@@ -2415,7 +2420,7 @@ fn draw_thumb_cell(app: &mut App, ui: &Ui, painter: &egui::Painter, r: Rect, e: 
         }
         _ => None,
     };
-    match thumb {
+    let icon = match thumb {
         Some((tex, px)) => {
             // Fit the image (physical pixels) into the box without upscaling.
             let size = px / app.ppp.max(0.5);
@@ -2427,16 +2432,16 @@ fn draw_thumb_cell(app: &mut App, ui: &Ui, painter: &egui::Painter, r: Rect, e: 
                 let icon = Rect::from_min_size(dst.left_bottom() - vec2(0.0, side), vec2(side, side));
                 paint_icons::paint(painter, icon, Icon::LinkBadge, pal.text);
             }
-            if app.cfg.show_file_icons {
-                draw_system_file_badge(painter, dst, e);
-            }
+            dst
         }
         None => {
             // Still loading (or no preview): the small icon, centred.
             let icon = Rect::from_center_size(image_box.center(), vec2(32.0, 32.0));
             draw_icon(app, ui, icon, e, full.clone(), loc);
+            icon
         }
-    }
+    };
+    draw_entry_badge(app, painter, icon, e, side);
     if renaming {
         return None;
     }
@@ -5039,6 +5044,7 @@ pub(crate) mod tests {
                 {
                     assert_eq!(tab.cursor_entry().unwrap().name, "empty");
                     assert!(tab.entries.iter().filter(|entry| entry.is_parent || !entry.is_dir).all(|entry| entry.dir_size.is_none()));
+                    assert!(tab.entries.iter().all(|entry| !app.counting_folder(Side::Left, entry)));
                     return;
                 }
                 assert!(Instant::now() < deadline, "Folder sizes or ordering are incorrect in {:?}: {:?}. Status: {:?}", tab.loc,

@@ -289,6 +289,11 @@ pub struct DirSizeScan {
     cancel: Arc<crate::remote::Cancellation>,
 }
 
+struct DirSizeProgress {
+    scan: Arc<DirSizeScan>,
+    current: Option<Arc<str>>,
+}
+
 pub struct Listed {
     pub tab_id: u64,
     pub generation: u64,
@@ -328,7 +333,7 @@ pub enum BgMsg {
     FtpListPrepared(Result<Vec<crate::remote::download_list::PreparedJob>, String>),
     FtpListConnect(Box<crate::remote_ui::ConnectRequest>),
     PathCompletion { field: Option<Side>, tab: u64, base: PathBuf, draft: String, automatic: bool, choices: Vec<(String, String)> },
-    DirSize { scan: Arc<DirSizeScan>, index: usize, name: String, size: Option<u64> },
+    DirSize { scan: Arc<DirSizeScan>, index: usize, name: Arc<str>, size: Option<u64>, next: Option<Arc<str>> },
     DirSizesDone { scan: Arc<DirSizeScan>, error: Option<String> },
     DriveInfo { letter: char, requested: Instant, label: Option<String>, space: Option<(u64, u64)> },
     Occupied { cancel: Arc<AtomicBool>, space: vfs::OccupiedSpace },
@@ -495,7 +500,7 @@ pub struct App {
     pub size_cancel: Arc<AtomicBool>,
     pub(crate) selection_cancel: Arc<AtomicBool>,
     pub(crate) selection_result: Option<bool>,
-    dir_size_scans: Vec<Arc<DirSizeScan>>,
+    dir_size_scans: Vec<DirSizeProgress>,
     pub window_rect: Option<egui::Rect>,
     window_zoom: f32,
     pub maximized: bool,
@@ -2396,14 +2401,14 @@ impl App {
             let entry = tab.entries.get(index)?;
             (entry.is_dir && !entry.is_parent && !entry.is_link()
                 && !matches!(entry.name.as_str(), "" | "." | "..")
-                && !entry.name.contains(['/', '\r', '\n', '\0'])).then(|| (index, entry.name.clone()))
+                && !entry.name.contains(['/', '\r', '\n', '\0'])).then(|| (index, Arc::<str>::from(entry.name.as_str())))
         }).collect();
         if targets.is_empty() {
             return;
         }
         let scan = Arc::new(DirSizeScan { tab_id: tab.id, loaded_at: tab.loaded_at, cancel: Arc::default() });
         let ignored = self.ignored.clone();
-        self.dir_size_scans.push(scan.clone());
+        self.dir_size_scans.push(DirSizeProgress { scan: scan.clone(), current: Some(targets[0].1.clone()) });
         let tx = self.bg_tx.clone();
         let ctx = self.ctx_clone();
         std::thread::spawn(move || {
@@ -2412,7 +2417,8 @@ impl App {
                     .map(|(conn, _)| crate::remote::JobSession::open_cancellable(conn, scan.cancel.clone()))
                     .transpose()?;
                 let mut error = None;
-                for (index, name) in targets {
+                let mut targets = targets.into_iter().peekable();
+                while let Some((index, name)) = targets.next() {
                     scan.cancel.check()?;
                     let target = loc.child_dir(&name);
                     let size = if let (Some((conn, path)), Some(session)) = (target.remote(), &mut session) {
@@ -2441,7 +2447,8 @@ impl App {
                             None
                         }
                     };
-                    if tx.send(BgMsg::DirSize { scan: scan.clone(), index, name, size }).is_err() {
+                    let next = targets.peek().map(|(_, name)| name.clone());
+                    if tx.send(BgMsg::DirSize { scan: scan.clone(), index, name, size, next }).is_err() {
                         break;
                     }
                     ctx.request_repaint();
@@ -2454,9 +2461,22 @@ impl App {
         });
     }
 
+    pub(crate) fn counting_folder(&self, side: Side, entry: &FileEntry) -> bool {
+        if !entry.is_dir || entry.is_parent {
+            return false;
+        }
+        let tab = self.tab(side);
+        self.dir_size_scans.iter().any(|progress| {
+            let scan = &progress.scan;
+            scan.tab_id == tab.id && scan.loaded_at == tab.loaded_at
+                && progress.current.as_deref() == Some(entry.name.as_str())
+        })
+    }
+
     fn cancel_dir_sizes(&mut self, tab_id: u64) -> bool {
         let mut cancelled = false;
-        self.dir_size_scans.retain(|scan| {
+        self.dir_size_scans.retain(|progress| {
+            let scan = &progress.scan;
             if scan.tab_id != tab_id {
                 return true;
             }
@@ -2512,7 +2532,8 @@ impl App {
                 tab.poll_sort();
             }
         }
-        self.dir_size_scans.retain(|scan| {
+        self.dir_size_scans.retain(|progress| {
+            let scan = &progress.scan;
             let valid = self.panels.iter().flat_map(|panel| &panel.tabs)
                 .any(|tab| tab.id == scan.tab_id && tab.loaded_at == scan.loaded_at);
             if !valid {
@@ -2624,16 +2645,19 @@ impl App {
                     }
                     self.profile_name = Some(name);
                 }
-                BgMsg::DirSize { scan, index, name, size } => {
+                BgMsg::DirSize { scan, index, name, size, next } => {
                     if !scan.cancel.is_cancelled()
+                        && let Some(progress) = self.dir_size_scans.iter_mut()
+                            .find(|progress| Arc::ptr_eq(&progress.scan, &scan))
                         && let Some(tab) = self.panels.iter_mut().flat_map(|panel| &mut panel.tabs)
                             .find(|tab| tab.id == scan.tab_id && tab.loaded_at == scan.loaded_at)
                     {
+                        progress.current = next;
                         tab.set_directory_size(index, &name, size);
                     }
                 }
                 BgMsg::DirSizesDone { scan, error } => {
-                    self.dir_size_scans.retain(|running| !Arc::ptr_eq(running, &scan));
+                    self.dir_size_scans.retain(|progress| !Arc::ptr_eq(&progress.scan, &scan));
                     if !scan.cancel.is_cancelled()
                         && self.panels.iter().flat_map(|panel| &panel.tabs)
                             .any(|tab| tab.id == scan.tab_id && tab.loaded_at == scan.loaded_at)
@@ -9436,8 +9460,8 @@ impl eframe::App for App {
                 return;
             }
             self.size_cancel.store(true, Ordering::Relaxed);
-            for scan in &self.dir_size_scans {
-                scan.cancel.cancel();
+            for progress in &self.dir_size_scans {
+                progress.scan.cancel.cancel();
             }
             if self.standalone.is_none() && self.cfg.history_settings.save {
                 self.cfg.directory_history = self.snapshot_directory_history(&self.cfg.history_settings);
@@ -10034,28 +10058,75 @@ mod tests {
     }
 
     #[test]
-    fn escape_cancels_the_active_folder_scan_and_ignores_late_results() {
+    fn folder_size_badge_follows_the_scan_and_escape_clears_it() {
+        use crate::config::ViewMode;
+
         let dir = tempfile::tempdir().unwrap();
-        std::fs::create_dir(dir.path().join("folder")).unwrap();
-        let mut cfg = Config { file: dir.path().join("mcommander.ini"), ..Default::default() };
-        cfg.left.tabs = vec![dir.path().to_string_lossy().into_owned()];
-        cfg.right.tabs = cfg.left.tabs.clone();
-        let opts = Options { config: cfg.file.clone(), left: None, right: None, steps: Default::default() };
-        let ctx = egui::Context::default();
-        let mut app = App::new(&eframe::CreationContext::_new_kittest(ctx.clone()), cfg, opts);
+        for name in ["first", "second"] {
+            std::fs::create_dir(dir.path().join(name)).unwrap();
+        }
+        let (mut app, ctx) = crate::ui::tests::test_app(dir.path(), ViewMode::Brief);
+        app.active = Side::Left;
         let tab = app.atab();
-        let index = tab.index_of("folder").unwrap();
-        let scan = Arc::new(DirSizeScan { tab_id: tab.id, loaded_at: tab.loaded_at, cancel: Arc::default() });
-        app.dir_size_scans.push(scan.clone());
+        let [first, second] = ["first", "second"].map(|name| tab.index_of(name).unwrap());
+        let scan = Arc::new(DirSizeScan {
+            tab_id: tab.id, loaded_at: tab.loaded_at, cancel: Arc::default(),
+        });
+        app.dir_size_scans.push(DirSizeProgress { scan: scan.clone(), current: Some("first".into()) });
+        app.atab_mut().cursor = first;
+        let badge = |app: &mut App, view| {
+            app.atab_mut().view = view;
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(Pos2::ZERO, egui::vec2(1100.0, 620.0))),
+                ..Default::default()
+            };
+            let mut frame = ctx.run_ui(input, |ui| crate::ui::draw(app, ui));
+            frame.textures_delta.clear();
+            let badges: Vec<_> = frame.shapes.iter().filter_map(|shape| match &shape.shape {
+                egui::Shape::Circle(circle) if circle.stroke.color == egui::Color32::from_gray(250)
+                    && circle.fill == egui::Color32::TRANSPARENT
+                    && shape.clip_rect.contains(circle.center) => {
+                        let max_radius = if view == ViewMode::Thumbs { 8.0 } else { 5.5 };
+                        assert!(circle.radius + circle.stroke.width <= max_radius, "{view:?}: {circle:?}");
+                        Some(circle.center)
+                    }
+                _ => None,
+            }).collect();
+            assert!(badges.len() <= 1, "{view:?}: {badges:?}");
+            assert!(badges.iter().all(|pos| app.list_rects[Side::Left.index()].contains(*pos)));
+            badges.first().copied()
+        };
+        let views = [ViewMode::Brief, ViewMode::Full, ViewMode::Thumbs];
+        let before = views.map(|view| {
+            let pos = badge(&mut app, view).expect("badge on first folder");
+            let cell = app.cursor_rects[Side::Left.index()].unwrap();
+            assert!(cell.contains(pos) && pos.y < cell.center().y, "{view:?}: {pos:?} in {cell:?}");
+            if view == ViewMode::Thumbs {
+                assert!(pos.x > cell.center().x);
+            }
+            pos
+        });
+        app.bg_tx.send(BgMsg::DirSize {
+            scan: scan.clone(), index: first, name: "first".into(), size: Some(12), next: Some("second".into()),
+        }).unwrap();
+        app.poll_background(&ctx);
+        assert_eq!(app.atab().entries[first].dir_size, Some(12));
+        for (view, previous) in views.into_iter().zip(before) {
+            let next = badge(&mut app, view).expect("badge on second folder");
+            assert_ne!(next, previous, "{view:?}");
+        }
         let events = vec![Event::Key {
             key: Key::Escape, physical_key: Some(Key::Escape), pressed: true, repeat: false, modifiers: Modifiers::NONE,
         }];
         ctx.run_ui(egui::RawInput { events, ..Default::default() }, |_| app.handle_input(&ctx, &[])).textures_delta.clear();
         assert!(scan.cancel.is_cancelled() && app.dir_size_scans.is_empty());
 
-        app.bg_tx.send(BgMsg::DirSize { scan, index, name: "folder".into(), size: Some(12) }).unwrap();
+        app.bg_tx.send(BgMsg::DirSize {
+            scan, index: second, name: "second".into(), size: Some(42), next: None,
+        }).unwrap();
         app.poll_background(&ctx);
-        assert_eq!(app.atab().entries[index].dir_size, None);
+        assert_eq!(app.atab().entries[second].dir_size, None);
+        assert!(badge(&mut app, ViewMode::Brief).is_none());
     }
 
     #[test]

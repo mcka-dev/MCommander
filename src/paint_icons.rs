@@ -37,6 +37,7 @@ pub enum Icon {
     File,
     LinkBadge,
     SystemFileBadge,
+    FolderSizeBadge,
     Tree,
     Gear,
     ChevronDown,
@@ -331,6 +332,11 @@ pub fn paint(pt: &Painter, rect: Rect, icon: Icon, fg: Color32) {
             pt.circle_filled(g.p(12.5, 10.0), 2.5 * g.k, paper);
             pt.rect_filled(g.rect(11.0, 1.0, 14.0, 7.5), g.k, RED);
             pt.circle_filled(g.p(12.5, 10.0), 1.4 * g.k, RED);
+        }
+        Icon::FolderSizeBadge => {
+            let arrows = g.rect(5.0, 0.0, 16.0, 11.0);
+            pt.circle_stroke(arrows.center(), 2.0 * g.k, g.s(3.0, paper));
+            paint(pt, arrows, Icon::Refresh, fg);
         }
         Icon::Tree => {
             folder(pt, &g, 0.5, 0.5, 6.5, 5.0);
