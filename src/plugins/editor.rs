@@ -10,6 +10,7 @@ use std::{
 };
 
 const TYPES: [Kind; 4] = [Kind::Packer, Kind::FileSystem, Kind::Lister, Kind::Content];
+const CATALOG_URL: &str = "https://www.ghisler.com/plugins.htm";
 
 struct Installation {
     receiver: Receiver<io::Result<Prepared>>,
@@ -323,7 +324,7 @@ impl Editor {
         runtime: &filesystem::Runtime,
         config: &Path,
     ) {
-        self.draw_add(ui, pal);
+        self.draw_add(ui, pal, |url| crate::win::shell_execute("open", url, "", None));
         ui.add_space(8.0);
         ui.horizontal_wrapped(|ui| {
             if ui
@@ -364,10 +365,20 @@ impl Editor {
         }
     }
 
-    fn draw_add(&mut self, ui: &mut Ui, pal: &Palette) {
+    fn draw_add(
+        &mut self,
+        ui: &mut Ui,
+        pal: &Palette,
+        open_catalog: impl FnOnce(&str) -> Result<(), String>,
+    ) {
         ui.horizontal_wrapped(|ui| {
             ui.strong("Add a plugin");
-            ui.hyperlink_to("Plugin catalog", "https://www.ghisler.com/plugins.htm");
+            let link = ui.link("Plugin catalog").on_hover_text(CATALOG_URL);
+            if link.clicked() {
+                self.add_error = open_catalog(CATALOG_URL)
+                    .err()
+                    .map(|error| format!("Could not open the plugin catalog. {error}"));
+            }
         });
         ui.horizontal(|ui| {
             let spacing = ui.spacing().item_spacing.x;
@@ -627,4 +638,50 @@ fn check_interface(plugin: &Plugin) -> io::Result<String> {
         ),
         None => "Interface available. No file version resource.".into(),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use egui::{Context, Event, Key, Modifiers, PointerButton, RawInput, Shape};
+
+    #[test]
+    fn plugin_catalog_opens_from_keyboard_and_mouse_without_saving() {
+        let ctx = Context::default();
+        let mut editor = Editor::new(Vec::new(), None);
+        let pal = Palette::light();
+        let opens = std::cell::Cell::new(0);
+        let mut draw = |events| {
+            let mut frame = ctx.run_ui(RawInput { events, ..Default::default() }, |ui| {
+                editor.draw_add(ui, &pal, |url| {
+                    assert_eq!(url, "https://www.ghisler.com/plugins.htm");
+                    opens.set(opens.get() + 1);
+                    Err("Test browser error".into())
+                });
+                assert_eq!(crate::dialogs::buttons(ui, &["OK", "Cancel"], Some(0)), None);
+            });
+            frame.textures_delta.clear();
+            frame
+        };
+        let key = |key| vec![Event::Key {
+            key, physical_key: Some(key), pressed: true, repeat: false, modifiers: Modifiers::NONE,
+        }];
+        draw(Vec::new());
+        draw(key(Key::Tab));
+        let frame = draw(key(Key::Enter));
+        assert_eq!(opens.get(), 1);
+        let pos = frame.shapes.iter().find_map(|shape| match &shape.shape {
+            Shape::Text(text) if text.galley.text() == "Plugin catalog" => {
+                Some(text.pos + text.galley.size() * 0.5)
+            }
+            _ => None,
+        }).expect("plugin catalog link");
+        let click = |pressed| Event::PointerButton {
+            pos, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE,
+        };
+        draw(vec![Event::PointerMoved(pos), click(true)]);
+        draw(vec![click(false)]);
+        assert_eq!(opens.get(), 2);
+        assert_eq!(editor.add_error.as_deref(), Some("Could not open the plugin catalog. Test browser error"));
+    }
 }
