@@ -185,6 +185,11 @@ pub(crate) struct TransferOptions {
     pub selected_targets: Option<Vec<crate::ops::Dest>>,
 }
 
+pub struct OccupiedReport {
+    pub space: crate::vfs::OccupiedSpace,
+    pub volumes: [Option<crate::win::VolumeSpace>; 2],
+}
+
 pub enum Dialog {
     ChainStep { dialog: Box<Dialog>, confirmation: Box<crate::bar_ui::ConfirmationChain> },
     CommandBrowser { filter: String, focus: u8 },
@@ -234,7 +239,7 @@ pub enum Dialog {
     Attributes(AttrState),
     RemotePermissions(Box<crate::remote_permissions::RemotePermissions>),
     RemoteProperties(Box<crate::remote_properties::RemotePropertiesDialog>),
-    Occupied { what: String, result: Option<crate::vfs::OccupiedSpace> },
+    Occupied { what: String, result: Option<OccupiedReport> },
     Hotlist { entries: Vec<HotlistEntry>, sel: usize, reveal: bool },
     Options { config: Box<Config>, font_error: Option<String>, page: OptionsPage, state: Box<options::State> },
     Palette(Box<command_palette::State>),
@@ -561,8 +566,12 @@ pub(crate) fn modal<R>(ctx: &Context, id: &str, title: &str, pal: &Palette, widt
 }
 
 pub(crate) fn modal_layout<R>(ctx: &Context, id: &str, title: &str, pal: &Palette, width: f32, add: impl FnOnce(&mut Ui) -> R) -> (R, bool) {
+    show_modal(ctx, egui::Modal::new(egui::Id::unique(id)), title, pal, width, add)
+}
+
+fn show_modal<R>(ctx: &Context, modal: egui::Modal, title: &str, pal: &Palette, width: f32, add: impl FnOnce(&mut Ui) -> R) -> (R, bool) {
     let frame = modal_frame(ctx).fill(pal.face);
-    let modal = egui::Modal::new(egui::Id::unique(id)).frame(frame);
+    let modal = modal.frame(frame);
     if !egui::Popup::is_any_open(ctx)
         && ctx.memory(|m| m.is_above_modal_layer(modal.area.layer()))
         && let Some(focused) = ctx.memory(|m| m.focused())
@@ -1919,38 +1928,26 @@ pub fn draw(app: &mut App, ctx: &Context) {
             }
         }
         Dialog::Occupied { what, result } => {
-            let (r, esc) = modal(ctx, "dlg-occupied", "Occupied space", &pal, 420.0, |ui| {
-                ui.label(what.as_str());
-                ui.add_space(6.0);
-                match result {
-                    None => {
+            let screen = ctx.content_rect();
+            let panel = app.panel_rects[app.active.index()];
+            let width = (screen.width() - 48.0).clamp(0.0, 336.0);
+            let center = if panel.is_positive() { panel.center().x } else { screen.center().x };
+            let id = egui::Id::unique("dlg-occupied");
+            let modal = egui::Modal::new(id);
+            let area = modal.area.anchor(egui::Align2::CENTER_CENTER, egui::vec2(center - screen.center().x, 0.0));
+            let modal = egui::Modal { area, ..modal };
+            let (r, esc) = show_modal(ctx, modal, "Occupied space", &pal, width, |ui| {
+                scroll_above_actions(ui, &pal, "occupied-report", |ui| {
+                    if let Some(report) = result {
+                        draw_occupied_report(ui, report, &pal);
+                    } else {
+                        ui.add(egui::Label::new(what.as_str()).wrap());
                         ui.horizontal(|ui| {
                             ui.spinner();
                             ui.label("Calculating...");
                         });
                     }
-                    Some(space) => {
-                        if space.incomplete {
-                            ui.colored_label(pal.error, "Incomplete result. Some items could not be read or were skipped.");
-                        }
-                        egui::Grid::new("occ").num_columns(2).spacing([16.0, 4.0]).show(ui, |ui| {
-                            ui.label("Total size:");
-                            ui.label(format!("{} bytes ({})", format::thousands(space.bytes), format::human(space.bytes)));
-                            ui.end_row();
-                            for (label, size) in [("On source:", space.source), ("On target:", space.target)] {
-                                ui.label(label);
-                                ui.label(size.map_or_else(|| "Unavailable".into(), |n| format!("{} bytes", format::thousands(n))));
-                                ui.end_row();
-                            }
-                            ui.label("Files:");
-                            ui.label(format::thousands(space.files));
-                            ui.end_row();
-                            ui.label("Directories:");
-                            ui.label(format::thousands(space.dirs));
-                            ui.end_row();
-                        });
-                    }
-                }
+                });
                 let action = if result.is_some() { "OK" } else { "Cancel" };
                 buttons(ui, &[action], Some(0)).is_some()
             });
@@ -2292,6 +2289,45 @@ pub fn draw(app: &mut App, ctx: &Context) {
     }
     if accepted && let Some(confirmation) = confirmation {
         app.finish_chain_confirmation(*confirmation, work.unwrap(), completed);
+    }
+}
+
+fn draw_occupied_report(ui: &mut Ui, report: &OccupiedReport, pal: &Palette) {
+    let space = &report.space;
+    let has_total = !space.incomplete || space.files != 0;
+    ui.spacing_mut().item_spacing.y = 4.0;
+    ui.horizontal_top(|ui| {
+        ui.label(RichText::new("ⓘ").color(pal.accent).size(24.0));
+        ui.vertical(|ui| {
+            ui.strong(if space.incomplete { "Partial total" } else { "Total occupied space" });
+            if has_total {
+                ui.label(format!("{} bytes\nFiles: {}  ·  Folders: {}\n({} KiB, {} MiB, {} GiB)",
+                    format::thousands(space.bytes), format::thousands(space.files), format::thousands(space.dirs),
+                    format::thousands(space.bytes >> 10), format::thousands(space.bytes >> 20), format::thousands(space.bytes >> 30)));
+            } else {
+                ui.label("Size unavailable. No readable files were counted.");
+            }
+            if space.incomplete {
+                ui.colored_label(pal.error, "Some items could not be read or were skipped.");
+            }
+        });
+    });
+    ui.add_space(8.0);
+    ui.strong("Space by cluster size");
+    for (label, size) in [("Used on source", space.source), ("Required on target", space.target)] {
+        let value = size.filter(|_| has_total).map_or_else(|| "Unavailable".into(), |n| format!("{} bytes", format::thousands(n)));
+        ui.label(format!("{label}: {value}"));
+    }
+
+    ui.add_space(8.0);
+    ui.strong("Free space");
+    for (label, volume) in ["Source", "Target"].into_iter().zip(&report.volumes) {
+        let line = match volume {
+            Some(volume) => format!("{label} ({})  ·  {} of {} free", crate::vfs::display_path(&volume.root),
+                format::kilo(volume.free), format::kilo(volume.total)),
+            None => format!("{label}: Unavailable"),
+        };
+        ui.add(egui::Label::new(line).wrap());
     }
 }
 

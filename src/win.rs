@@ -258,34 +258,34 @@ pub fn volume_label(root: &Path) -> Option<String> {
 
 /// Allocation unit of the volume containing a directory (including mount points).
 pub fn cluster_size(dir: &Path) -> Option<u64> {
-    use windows::Win32::Storage::FileSystem::{GetDiskFreeSpaceW, GetVolumePathNameW};
-    let remote_root = unc_share_root(dir).map(|p| wide_path(&p));
-    let root = if let Some(root) = remote_root {
-        root
-    } else {
-        let path = wide_path(dir);
-        let mut root = vec![0u16; path.len().max(261) + 1];
-        if unsafe { GetVolumePathNameW(pcwstr(&path), &mut root) }.is_err() {
-            let prefix = match dir.components().next()? {
-                std::path::Component::Prefix(prefix) => prefix,
-                _ => return None,
-            };
-            if !matches!(prefix.kind(), std::path::Prefix::Disk(_) | std::path::Prefix::VerbatimDisk(_)) {
-                return None;
-            }
-            root = wide_path(&Path::new(prefix.as_os_str()).join("\\"));
-            if unsafe { GetDriveTypeW(pcwstr(&root)) } != DRIVE_REMOTE {
-                return None;
-            }
-        }
-        root
-    };
+    use windows::Win32::Storage::FileSystem::GetDiskFreeSpaceW;
+    let root = volume_root(dir)?;
     let (mut sectors, mut bytes) = (0, 0);
     unsafe {
         GetDiskFreeSpaceW(pcwstr(&root), Some(&mut sectors), Some(&mut bytes), None, None).ok()?;
     }
     let size = u64::from(sectors) * u64::from(bytes);
     (size != 0).then_some(size)
+}
+
+fn volume_root(dir: &Path) -> Option<Vec<u16>> {
+    use std::path::{Component, Prefix};
+    use windows::Win32::Storage::FileSystem::GetVolumePathNameW;
+
+    if let Some(root) = unc_share_root(dir) {
+        return Some(wide_path(&root));
+    }
+    let path = wide_path(dir);
+    let mut root = vec![0u16; path.len().max(261) + 1];
+    if unsafe { GetVolumePathNameW(pcwstr(&path), &mut root) }.is_ok() {
+        return Some(root);
+    }
+    let Component::Prefix(prefix) = dir.components().next()? else { return None };
+    if !matches!(prefix.kind(), Prefix::Disk(_) | Prefix::VerbatimDisk(_)) {
+        return None;
+    }
+    let root = wide_path(&Path::new(prefix.as_os_str()).join("\\"));
+    (unsafe { GetDriveTypeW(pcwstr(&root)) } == DRIVE_REMOTE).then_some(root)
 }
 
 fn unc_share_root(path: &Path) -> Option<PathBuf> {
@@ -316,10 +316,29 @@ fn allocation_queries_use_the_unc_share_root_with_a_trailing_separator() {
 
 /// (free bytes available to the caller, total bytes).
 pub fn disk_space(path: &Path) -> Option<(u64, u64)> {
-    let w = wide_path(path);
+    disk_space_wide(&wide_path(path))
+}
+
+fn disk_space_wide(path: &[u16]) -> Option<(u64, u64)> {
     let (mut free, mut total) = (0u64, 0u64);
-    unsafe { GetDiskFreeSpaceExW(pcwstr(&w), Some(&mut free), Some(&mut total), None) }.ok()?;
+    unsafe { GetDiskFreeSpaceExW(pcwstr(path), Some(&mut free), Some(&mut total), None) }.ok()?;
     Some((free, total))
+}
+
+pub struct VolumeSpace {
+    pub root: PathBuf,
+    pub free: u64,
+    pub total: u64,
+}
+
+pub fn volume_space(dir: &Path) -> Option<VolumeSpace> {
+    use std::os::windows::ffi::OsStringExt;
+
+    let root = volume_root(dir)?;
+    let (free, total) = disk_space_wide(&root).or_else(|| disk_space(dir))?;
+    let end = root.iter().position(|&ch| ch == 0)?;
+    let root = PathBuf::from(std::ffi::OsString::from_wide(&root[..end]));
+    Some(VolumeSpace { root, free, total })
 }
 
 // ---------------------------------------------------------------------------

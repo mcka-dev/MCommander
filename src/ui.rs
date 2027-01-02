@@ -5013,6 +5013,76 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn ctrl_l_reports_occupied_space_and_both_volumes() {
+        use crate::dialogs::Dialog;
+
+        let dir = tempfile::tempdir().unwrap();
+        let folder = dir.path().join("Данные");
+        std::fs::create_dir(&folder).unwrap();
+        std::fs::write(folder.join("large.bin"), [0; 8193]).unwrap();
+        std::fs::write(folder.join("small.txt"), b"x").unwrap();
+        let (mut app, ctx) = test_app(dir.path(), ViewMode::Brief);
+        app.active = Side::Left;
+        let tab = app.atab_mut();
+        tab.set_cursor(tab.index_of("Данные").unwrap());
+
+        draw_frame(&mut app, &ctx, modified_key(Key::L, egui::Modifiers::CTRL));
+        assert!(matches!(app.dialog, Some(Dialog::Occupied { .. })));
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !matches!(app.dialog, Some(Dialog::Occupied { result: Some(_), .. })) {
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::sleep(std::time::Duration::from_millis(5));
+            draw_frame(&mut app, &ctx, vec![]);
+        }
+        let frame = draw_frame(&mut app, &ctx, vec![]);
+        let Dialog::Occupied { result: Some(report), .. } = app.dialog.as_ref().unwrap() else { unreachable!() };
+        assert_eq!((report.space.bytes, report.space.files, report.space.dirs), (8194, 2, 1));
+        let cluster = crate::win::cluster_size(dir.path()).unwrap();
+        let allocated = (8193u64.div_ceil(cluster) + 1) * cluster;
+        assert_eq!((report.space.source, report.space.target), (Some(allocated), Some(allocated)));
+
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(900.0, 500.0));
+        let labels: Vec<_> = painted_text(&frame, screen).map(|(text, _)| text.galley.text()).collect();
+        let summary = "8 194 bytes\nFiles: 2  ·  Folders: 1\n(8 KiB, 0 MiB, 0 GiB)";
+        assert!(labels.contains(&summary), "{labels:?}");
+        let title = painted_text(&frame, screen).find(|(text, _)| text.galley.text() == "Occupied space").unwrap().0;
+        assert!(app.panel_rects[Side::Left.index()].contains(title.pos));
+        for (role, volume) in ["Source", "Target"].into_iter().zip(&report.volumes) {
+            let volume = volume.as_ref().unwrap();
+            assert!(volume.total > 0 && volume.free <= volume.total);
+            let line = format!("{role} ({})  ·  {} of {} free", crate::vfs::display_path(&volume.root),
+                format::kilo(volume.free), format::kilo(volume.total));
+            assert!(labels.contains(&line.as_str()), "{labels:?}");
+        }
+
+        let Some(Dialog::Occupied { result: Some(report), .. }) = &mut app.dialog else { unreachable!() };
+        report.space.incomplete = true;
+        let frame = draw_frame(&mut app, &ctx, vec![]);
+        let labels: Vec<_> = painted_text(&frame, screen).map(|(text, _)| text.galley.text()).collect();
+        assert!(labels.contains(&"Partial total") && labels.contains(&summary));
+        let Some(Dialog::Occupied { result: Some(report), .. }) = &mut app.dialog else { unreachable!() };
+        report.space = crate::vfs::OccupiedSpace { incomplete: true, source: Some(0), target: Some(0), ..Default::default() };
+        let frame = draw_frame(&mut app, &ctx, vec![]);
+        let labels: Vec<_> = painted_text(&frame, screen).map(|(text, _)| text.galley.text()).collect();
+        assert!(labels.contains(&"Size unavailable. No readable files were counted."));
+        assert!(labels.contains(&"Used on source: Unavailable") && labels.contains(&"Required on target: Unavailable"));
+
+        draw_frame(&mut app, &ctx, dialog_key(Key::Enter));
+        assert!(app.dialog.is_none());
+        assert_eq!(app.atab().cursor_entry().unwrap().name, "Данные");
+
+        draw_frame(&mut app, &ctx, modified_key(Key::P, egui::Modifiers::CTRL | egui::Modifiers::SHIFT));
+        draw_frame(&mut app, &ctx, vec![]);
+        draw_frame(&mut app, &ctx, vec![egui::Event::Text("calculate occupied space".into())]);
+        draw_frame(&mut app, &ctx, dialog_key(Key::Enter));
+        assert!(matches!(app.dialog, Some(Dialog::Occupied { .. })));
+        draw_frame(&mut app, &ctx, vec![]);
+        draw_frame(&mut app, &ctx, dialog_key(Key::Escape));
+        assert!(app.dialog.is_none());
+        assert!(app.size_cancel.load(std::sync::atomic::Ordering::Relaxed));
+    }
+
+    #[test]
     fn alt_shift_enter_counts_local_and_remote_folders_in_the_active_panel() {
         use crate::remote::{self, ConnParams, Connection, Protocol, Secret, live_tests};
         use std::time::{Duration, Instant};

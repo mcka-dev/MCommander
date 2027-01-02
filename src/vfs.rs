@@ -1110,19 +1110,14 @@ pub fn occupied_space(paths: &[PathBuf], target: Option<&Path>, cancel: &std::sy
         }
         if directory {
             total.dirs += 1;
-            let before = (total.source, total.target);
-            match scan_dir_size(path, cancel, true, ignored, |size| total.add_allocation(size, unit, target_unit)) {
+            match scan_dir_size(path, cancel, ScanMode::Occupied, ignored, |size| total.add_allocation(size, unit, target_unit)) {
                 Ok(scan) => {
                     total.bytes = total.bytes.saturating_add(scan.bytes);
                     total.files += scan.files;
                     total.dirs += scan.dirs;
-                    total.incomplete |= scan.skipped_link || cancel.load(Ordering::Relaxed);
+                    total.incomplete |= scan.incomplete || cancel.load(Ordering::Relaxed);
                 }
-                Err(_) => {
-                    // The logical totals also exclude this incomplete subtree.
-                    (total.source, total.target) = before;
-                    total.incomplete = true;
-                }
+                Err(_) => unreachable!("occupied space scans retain partial totals"),
             }
         } else {
             total.bytes = total.bytes.saturating_add(meta.len());
@@ -1135,16 +1130,16 @@ pub fn occupied_space(paths: &[PathBuf], target: Option<&Path>, cancel: &std::sy
 
 /// Total size and counts of a directory tree; stops early when `cancel` is set.
 pub fn dir_size(dir: &Path, cancel: &std::sync::atomic::AtomicBool, ignored: &crate::ignore_list::IgnoreList) -> (u64, u64, u64) {
-    let scan = scan_dir_size(dir, cancel, false, ignored, |_| {}).unwrap_or_default();
+    let scan = scan_dir_size(dir, cancel, ScanMode::Preview, ignored, |_| {}).unwrap_or_default();
     (scan.bytes, scan.files, scan.dirs)
 }
 
 pub fn directory_bytes(dir: &Path, cancel: &std::sync::atomic::AtomicBool, ignored: &crate::ignore_list::IgnoreList) -> std::io::Result<u64> {
-    let scan = scan_dir_size(dir, cancel, true, ignored, |_| {})?;
+    let scan = scan_dir_size(dir, cancel, ScanMode::Exact, ignored, |_| {})?;
     if cancel.load(std::sync::atomic::Ordering::Relaxed) {
         return Err(std::io::ErrorKind::Interrupted.into());
     }
-    if scan.skipped_link {
+    if scan.incomplete {
         return Err(std::io::Error::other("Incomplete size. The directory contains a link or mount point."));
     }
     Ok(scan.bytes)
@@ -1155,16 +1150,26 @@ struct DirectoryScan {
     bytes: u64,
     files: u64,
     dirs: u64,
-    skipped_link: bool,
+    incomplete: bool,
 }
 
-fn scan_dir_size(dir: &Path, cancel: &std::sync::atomic::AtomicBool, strict: bool, ignored: &crate::ignore_list::IgnoreList, mut on_file: impl FnMut(u64)) -> std::io::Result<DirectoryScan> {
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ScanMode {
+    Preview,
+    Occupied,
+    Exact,
+}
+
+fn scan_dir_size(dir: &Path, cancel: &std::sync::atomic::AtomicBool, mode: ScanMode, ignored: &crate::ignore_list::IgnoreList, mut on_file: impl FnMut(u64)) -> std::io::Result<DirectoryScan> {
     use std::os::windows::fs::MetadataExt;
     use std::sync::atomic::Ordering;
 
-    fn read<T>(result: std::io::Result<T>, strict: bool) -> std::io::Result<Option<T>> {
+    fn read<T>(result: std::io::Result<T>, mode: ScanMode, incomplete: &mut bool) -> std::io::Result<Option<T>> {
         match result {
-            Err(_) if !strict => Ok(None),
+            Err(_) if mode != ScanMode::Exact => {
+                *incomplete = true;
+                Ok(None)
+            }
             result => result.map(Some),
         }
     }
@@ -1175,13 +1180,13 @@ fn scan_dir_size(dir: &Path, cancel: &std::sync::atomic::AtomicBool, strict: boo
         if cancel.load(Ordering::Relaxed) {
             break;
         }
-        let Some(rd) = read(std::fs::read_dir(&d), strict)? else { continue };
+        let Some(rd) = read(std::fs::read_dir(&d), mode, &mut scan.incomplete)? else { continue };
         for item in rd {
             if cancel.load(Ordering::Relaxed) {
                 return Ok(scan);
             }
-            let Some(e) = read(item, strict)? else { continue };
-            let Some(m) = read(e.metadata(), strict)? else { continue };
+            let Some(e) = read(item, mode, &mut scan.incomplete)? else { continue };
+            let Some(m) = read(e.metadata(), mode, &mut scan.incomplete)? else { continue };
             let attrs = m.file_attributes();
             let is_dir = attrs & ATTR_DIRECTORY != 0;
             if !ignored.is_empty() && ignored.hides_below(&e.path(), is_dir, Some(&d)) {
@@ -1192,14 +1197,14 @@ fn scan_dir_size(dir: &Path, cancel: &std::sync::atomic::AtomicBool, strict: boo
                 if attrs & ATTR_REPARSE == 0 {
                     stack.push(e.path());
                 } else {
-                    scan.skipped_link = true;
+                    scan.incomplete = true;
                 }
-            } else if !strict || !m.file_type().is_symlink() {
+            } else if mode == ScanMode::Preview || !m.file_type().is_symlink() {
                 scan.files += 1;
                 scan.bytes = scan.bytes.saturating_add(m.file_size());
                 on_file(m.file_size());
             } else {
-                scan.skipped_link = true;
+                scan.incomplete = true;
             }
         }
     }
@@ -1601,6 +1606,39 @@ mod tests {
         space.add_allocation(1, None, Some(1024));
         assert_eq!(space.source, None);
         assert_eq!(space.target, Some(7168));
+    }
+
+    #[test]
+    fn occupied_space_keeps_totals_when_a_nested_folder_denies_listing() {
+        use std::{io::ErrorKind, process::Command, sync::atomic::AtomicBool};
+
+        let root = tempfile::tempdir().unwrap();
+        let blocked = root.path().join("blocked");
+        let readable = root.path().join("readable");
+        std::fs::create_dir(&blocked).unwrap();
+        std::fs::create_dir(&readable).unwrap();
+        std::fs::write(root.path().join("top.txt"), b"abc").unwrap();
+        std::fs::write(readable.join("nested.txt"), b"12345").unwrap();
+        std::fs::write(blocked.join("excluded.txt"), b"not counted").unwrap();
+        let permissions = |op, entry| {
+            let result = Command::new("icacls.exe").arg(&blocked).args([op, entry]).output().unwrap();
+            assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
+        };
+        // Deny only listing this test directory. Its metadata and siblings stay readable.
+        permissions("/deny", "*S-1-1-0:(RD)");
+        let listing = std::fs::read_dir(&blocked);
+        let cancel = AtomicBool::new(false);
+        let ignored = crate::ignore_list::IgnoreList::default();
+        let result = occupied_space(&[root.path().to_owned()], Some(root.path()), &cancel, &ignored);
+        let exact = directory_bytes(root.path(), &cancel, &ignored);
+        permissions("/remove:d", "*S-1-1-0");
+
+        assert_eq!(listing.unwrap_err().kind(), ErrorKind::PermissionDenied);
+        assert_eq!(exact.unwrap_err().kind(), ErrorKind::PermissionDenied);
+        assert!(result.incomplete);
+        assert_eq!((result.bytes, result.files, result.dirs), (8, 2, 3));
+        let allocated = crate::win::cluster_size(root.path()).map(|unit| 2 * unit);
+        assert_eq!((result.source, result.target), (allocated, allocated));
     }
 
     #[test]

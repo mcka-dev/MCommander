@@ -3,7 +3,7 @@
 use crate::commands::{Cmd, KeyCtx, TabAction, map_key};
 use crate::checksum::Algorithm;
 use crate::config::{Config, QuickSearchMode, ThemeMode, ViewMode};
-use crate::dialogs::{ConfirmAction, Dialog, InputKind};
+use crate::dialogs::{ConfirmAction, Dialog, InputKind, OccupiedReport};
 use crate::fonts;
 use crate::icons::IconCache;
 use crate::ops::{Dest, Job, OpKind, OpRequest, Source};
@@ -336,7 +336,7 @@ pub enum BgMsg {
     DirSize { scan: Arc<DirSizeScan>, index: usize, name: Arc<str>, size: Option<u64>, next: Option<Arc<str>> },
     DirSizesDone { scan: Arc<DirSizeScan>, error: Option<String> },
     DriveInfo { letter: char, requested: Instant, label: Option<String>, space: Option<(u64, u64)> },
-    Occupied { cancel: Arc<AtomicBool>, space: vfs::OccupiedSpace },
+    Occupied { cancel: Arc<AtomicBool>, report: OccupiedReport },
     ArchivesTested { text: String, passed: u64, errors: usize },
     NestedPanel(Side, bool, PathBuf, std::io::Result<Option<crate::search::StagedArchive>>),
     NestedViewReady(PathBuf, std::io::Result<crate::viewer::ViewerFile>),
@@ -2679,11 +2679,11 @@ impl App {
                     }
                     self.drive_extra.insert(letter, extra);
                 }
-                BgMsg::Occupied { cancel, space } => {
+                BgMsg::Occupied { cancel, report } => {
                     if Arc::ptr_eq(&cancel, &self.size_cancel)
                         && let Some(Dialog::Occupied { result, .. }) = &mut self.dialog
                     {
-                        *result = Some(space);
+                        *result = Some(report);
                     }
                 }
                 BgMsg::ArchivesTested { text, passed, errors } => {
@@ -7448,7 +7448,7 @@ impl App {
         if paths.is_empty() {
             return;
         }
-        let target = self.tab(side.other()).loc.fs_path().map(Path::to_owned);
+        let panel_paths = [side, side.other()].map(|side| self.tab(side).loc.fs_path().map(Path::to_owned));
         let what = if paths.len() == 1 { paths[0].display().to_string() } else { format!("{} selected items", paths.len()) };
         self.dialog = Some(Dialog::Occupied { what, result: None });
         let tx = self.bg_tx.clone();
@@ -7458,9 +7458,15 @@ impl App {
         let cancel = self.size_cancel.clone();
         let ignored = self.ignored.clone();
         std::thread::spawn(move || {
-            let space = vfs::occupied_space(&paths, target.as_deref(), &cancel, &ignored);
+            let space = vfs::occupied_space(&paths, panel_paths[1].as_deref(), &cancel, &ignored);
+            let volumes = panel_paths.map(|path| {
+                if cancel.load(Ordering::Relaxed) {
+                    return None;
+                }
+                path.as_deref().and_then(win::volume_space)
+            });
             if !cancel.load(Ordering::Relaxed) {
-                let _ = tx.send(BgMsg::Occupied { cancel, space });
+                let _ = tx.send(BgMsg::Occupied { cancel, report: OccupiedReport { space, volumes } });
                 ctx.request_repaint();
             }
         });
