@@ -10,6 +10,7 @@ use crate::vfs::{self, FileEntry, ListOptions, Location, SortSpec};
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Instant, SystemTime};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -167,8 +168,14 @@ pub fn read_fs_resolving_alias(loc: &Location, branch: bool, opts: ListOptions) 
 }
 
 /// Reads a directory on a server; runs on a worker thread.
-pub fn read_remote(conn: &crate::remote::Connection, path: &str, opts: ListOptions) -> Listing {
-    let list = conn.with(|fs| fs.list(path)).map_err(|e| format!("{}{path}\n\n{e}", conn.url_prefix()))?;
+pub fn read_remote(conn: &crate::remote::Connection, path: &str, opts: ListOptions, cancel: Option<&AtomicBool>) -> Listing {
+    let list = conn.with(|fs| {
+        // The tab may have gone away while waiting for the shared connection.
+        if cancel.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
+            return Err(std::io::ErrorKind::Interrupted.into());
+        }
+        fs.list(path)
+    }).map_err(|e| format!("{}{path}\n\n{e}", conn.url_prefix()))?;
     let mut out = Vec::new();
     if path != "/" {
         out.push(FileEntry::parent_entry(None, crate::format::ATTR_DIRECTORY));
@@ -245,10 +252,11 @@ pub fn read_network(host: Option<&str>, mapped: &[String]) -> Listing {
 pub(crate) fn read_wfx(
     runtime: &crate::plugins::filesystem::Runtime, plugin: crate::plugins::Plugin, config: PathBuf,
     prompt: crate::plugins::filesystem::Prompt, dir: String, ignore: Arc<crate::ignore_list::IgnoreList>, opts: ListOptions,
+    cancel: Option<Arc<AtomicBool>>,
 ) -> Listing {
     let name = plugin.name().to_owned();
     let context = format!("{name}: {dir}");
-    let rows = runtime.run(plugin, config, Some(prompt), move |session|
+    let rows = runtime.run_cancellable(plugin, config, Some(prompt), cancel, move |session|
         crate::plugins::filesystem::list_session(session, &name, &dir, &ignore))
         .map_err(|error| format!("{context}: {error}"))?;
     let mut entries = Vec::with_capacity(rows.len() + 1);
@@ -351,7 +359,7 @@ pub struct Tab {
     pub branch: bool,
     pub(crate) branch_selection: Option<Arc<Vec<FileEntry>>>,
     pub branch_incomplete: bool,
-    pub listing_cancel: Option<Arc<std::sync::atomic::AtomicBool>>,
+    pub listing_cancel: Option<Arc<AtomicBool>>,
     pub(crate) ignored: Arc<crate::ignore_list::IgnoreList>,
     pub history: Vec<Location>,
     pub hist_pos: usize,
@@ -471,7 +479,7 @@ impl Tab {
             Location::Shell { .. } => read_shell(loc, opts),
             Location::Network(host) => read_network(host.as_deref(), &[]),
             Location::Wfx { .. } => Err("WFX directories must be listed on a background worker.".to_owned().into()),
-            Location::Remote { conn, path } => read_remote(conn, path, opts),
+            Location::Remote { conn, path } => read_remote(conn, path, opts, None),
         }
     }
 
@@ -715,7 +723,7 @@ impl Tab {
     pub fn cancel_listing(&mut self) -> bool {
         self.repeat_refresh = None;
         let Some(cancel) = self.listing_cancel.take() else { return false; };
-        cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+        cancel.store(true, Ordering::Relaxed);
         self.listing_generation = self.listing_generation.wrapping_add(1);
         self.loading = None;
         true

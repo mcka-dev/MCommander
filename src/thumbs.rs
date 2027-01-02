@@ -2,10 +2,10 @@
 //! from Explorer's thumbnail providers on a worker thread; the most recently
 //! requested (= visible) items are produced first.
 
-use egui::{ColorImage, TextureHandle, TextureOptions};
-use std::collections::{HashMap, HashSet};
+use crate::texture_cache::{TextureCache, upload};
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
-use std::sync::mpsc::{Receiver, channel};
+use std::sync::mpsc::Receiver;
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::SystemTime;
 
@@ -22,11 +22,8 @@ const MAX_QUEUE: usize = 256;
 /// Textures kept before least-recently used ones are released.
 const MAX_TEXTURES: usize = 600;
 
-struct Entry {
-    texture: Option<TextureHandle>,
-    last_used: u64,
-    bytes: usize,
-}
+/// Bound decoded images both in transit and uploaded per frame.
+const MAX_READY: usize = 4;
 
 #[derive(Clone, Debug)]
 pub(crate) struct Settings {
@@ -101,7 +98,6 @@ pub(crate) fn caption_field(entry: &crate::vfs::FileEntry, path: Option<&Path>, 
 #[derive(Default)]
 struct Queue {
     stack: Vec<(u64, Key)>,
-    loading: Option<(u64, Key)>,
     plugins: Arc<[crate::plugins::Plugin]>,
     ini: Arc<PathBuf>,
     closed: bool,
@@ -116,19 +112,17 @@ enum Message {
 }
 
 pub struct ThumbCache {
-    entries: HashMap<Key, Entry>,
-    pending: HashMap<Key, u64>,
+    entries: TextureCache<Key>,
+    pending: HashSet<Key>,
     queue: Arc<(Mutex<Queue>, Condvar)>,
     rx: Receiver<Message>,
-    frame: u64,
     generation: u64,
-    bytes: usize,
 }
 
 impl ThumbCache {
     pub fn new(ctx: egui::Context) -> ThumbCache {
         let queue: Arc<(Mutex<Queue>, Condvar)> = Arc::default();
-        let (tx, rx) = channel();
+        let (tx, rx) = std::sync::mpsc::sync_channel(MAX_READY);
         let q = queue.clone();
         std::thread::Builder::new()
             .name("thumbnails".into())
@@ -146,7 +140,6 @@ impl ThumbCache {
                             if let Some(clear) = guard.clear_disk.take() { break (None, Some(clear), true, Arc::default(), Arc::default(), false); }
                             if let Some(p) = guard.stack.pop() {
                                 let reload = guard.reload.remove(&p.1.0);
-                                guard.loading = Some(p.clone());
                                 break (Some(p), guard.disk.clone(), false, guard.plugins.clone(), guard.ini.clone(), reload);
                             }
                             guard = cv.wait(guard).unwrap();
@@ -174,7 +167,6 @@ impl ThumbCache {
                         }
                         Some(img)
                     });
-                    q.0.lock().unwrap().loading = None;
                     if tx.send(Message::Image(generation, key, img)).is_err() {
                         break;
                     }
@@ -183,46 +175,24 @@ impl ThumbCache {
                 if initialized { unsafe { CoUninitialize(); } }
             })
             .expect("spawn thumbnail thread");
-        ThumbCache { entries: HashMap::new(), pending: HashMap::new(), queue, rx, frame: 0, generation: 0, bytes: 0 }
+        ThumbCache { entries: TextureCache::default(), pending: HashSet::new(), queue, rx, generation: 0 }
     }
 
     /// Uploads finished thumbnails and releases old ones; call once per frame.
     pub fn poll(&mut self, ctx: &egui::Context, memory_mib: usize) -> Option<std::io::Result<()>> {
-        self.frame += 1;
         let mut cleared = None;
-        while let Ok(message) = self.rx.try_recv() {
-            let (generation, key, img) = match message {
-                Message::Image(generation, key, img) => (generation, key, img),
-                Message::Cleared(result) => { cleared = Some(result); continue; }
-            };
-            if generation != self.generation { continue; }
-            self.pending.remove(&key);
-            let bytes = img.as_ref().map_or(0, |img| img.rgba.len());
-            let texture = img.map(|i| {
-                let image = ColorImage::from_rgba_unmultiplied([i.width, i.height], &i.rgba);
-                ctx.load_texture(format!("thumb:{}", key.0.display()), image, TextureOptions::LINEAR)
-            });
-            let replaced = self.entries.insert(key, Entry { texture, last_used: self.frame, bytes });
-            self.bytes += bytes;
-            self.bytes -= replaced.map_or(0, |entry| entry.bytes);
-        }
-        let limit = memory_mib * 1024 * 1024;
-        if self.entries.len() > MAX_TEXTURES || self.bytes > limit {
-            let mut newest: Vec<_> = self.entries.iter().map(|(key, entry)| (entry.last_used, key.clone())).collect();
-            newest.sort_unstable_by_key(|(frame, _)| std::cmp::Reverse(*frame));
-            let mut keep = MAX_TEXTURES / 2;
-            let mut remaining = limit * 3 / 4;
-            for (_, key) in newest {
-                let bytes = self.entries[&key].bytes;
-                if keep > 0 && bytes <= remaining {
-                    keep -= 1;
-                    remaining -= bytes;
-                } else {
-                    self.entries.remove(&key);
-                    self.bytes -= bytes;
+        for (i, message) in self.rx.try_iter().take(MAX_READY).enumerate() {
+            if i + 1 == MAX_READY { ctx.request_repaint(); }
+            match message {
+                Message::Image(generation, key, img) if generation == self.generation => {
+                    self.pending.remove(&key);
+                    self.entries.insert(key, upload(ctx, img, "Thumbnail"), ());
                 }
+                Message::Cleared(result) => cleared = Some(result),
+                _ => {}
             }
         }
+        self.entries.trim(MAX_TEXTURES, memory_mib * 1024 * 1024);
         cleared
     }
 
@@ -239,7 +209,9 @@ impl ThumbCache {
             let base = file.parent().unwrap_or_else(|| Path::new("."));
             DiskCache::new(crate::vfs::resolve_input_path(base, directory), settings.disk_mib)
         });
-        self.queue.0.lock().unwrap().disk = disk;
+        let mut queue = self.queue.0.lock().unwrap();
+        if queue.disk != disk { queue.reload.clear(); }
+        queue.disk = disk;
     }
 
     pub fn clear_disk(&self) -> bool {
@@ -253,51 +225,41 @@ impl ThumbCache {
 
     pub fn clear(&mut self) {
         self.generation = self.generation.wrapping_add(1);
-        self.entries.clear();
+        self.entries = TextureCache::default();
         self.pending.clear();
-        self.bytes = 0;
         let mut queue = self.queue.0.lock().unwrap();
         queue.stack.clear();
         queue.reload.clear();
     }
 
-    pub(crate) fn reload(&mut self, paths: &HashSet<PathBuf>) {
+    pub(crate) fn reload(&mut self, paths: HashSet<PathBuf>) {
         if paths.is_empty() { return; }
         self.generation = self.generation.wrapping_add(1);
-        self.entries.retain(|(path, _, _), entry| {
-            if paths.contains(path) { self.bytes -= entry.bytes; false } else { true }
-        });
+        self.entries.retain(|(path, _, _)| !paths.contains(path));
         self.pending.clear();
         let mut queue = self.queue.0.lock().unwrap();
         queue.stack.clear();
-        queue.reload.extend(paths.iter().cloned());
+        if queue.disk.is_some() && queue.plugins.is_empty() {
+            queue.reload.extend(paths);
+        }
     }
 
     /// The thumbnail for `path` with its pixel size, or `None` while loading.
     pub fn get(&mut self, path: &Path, modified: Option<SystemTime>, resolution: i32) -> Option<(egui::TextureId, egui::Vec2)> {
         let key: Key = (path.to_path_buf(), modified, resolution);
-        if let Some(e) = self.entries.get_mut(&key) {
-            e.last_used = self.frame;
-            return e.texture.as_ref().map(|t| (t.id(), t.resolution_vec2()));
+        if let Some(entry) = self.entries.get(&key) {
+            return entry.texture.as_ref().map(|t| (t.id(), t.resolution_vec2()));
         }
-        // (Re-)queue on top so visible items are produced first.
+        // Keep the key pending until poll, including the time spent in the reply queue.
+        if self.pending.contains(&key) { return None; }
         let (lock, cv) = &*self.queue;
         let mut q = lock.lock().unwrap();
-        if q.loading.as_ref().is_some_and(|(generation, current)| *generation == self.generation && *current == key) {
-            return None;
+        if q.stack.len() == MAX_QUEUE {
+            self.pending.remove(&q.stack.remove(0).1);
         }
-        if self.pending.get(&key) != Some(&self.frame) {
-            q.stack.retain(|(_, k)| *k != key);
-            q.stack.push((self.generation, key.clone()));
-            self.pending.insert(key, self.frame);
-            if q.stack.len() > MAX_QUEUE {
-                let drop_n = q.stack.len() - MAX_QUEUE;
-                for (_, p) in q.stack.drain(..drop_n) {
-                    self.pending.remove(&p);
-                }
-            }
-            cv.notify_one();
-        }
+        q.stack.push((self.generation, key.clone()));
+        self.pending.insert(key);
+        cv.notify_one();
         None
     }
 }
@@ -307,5 +269,37 @@ impl Drop for ThumbCache {
         let (lock, wake) = &*self.queue;
         lock.lock().unwrap().closed = true;
         wake.notify_one();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn panel_cache_bounds_pending_thumbnails_and_rejects_late_replies() {
+        let ctx = egui::Context::default();
+        let (tx, rx) = std::sync::mpsc::sync_channel(MAX_READY);
+        let mut cache = ThumbCache {
+            entries: Default::default(), pending: HashSet::new(), queue: Arc::default(), rx, generation: 0,
+        };
+        for i in 0..MAX_QUEUE * 10 {
+            cache.get(Path::new(&format!("{i}.png")), None, 128);
+        }
+        assert_eq!(cache.pending.len(), MAX_QUEUE);
+        let (generation, key) = cache.queue.0.lock().unwrap().stack.pop().unwrap();
+        tx.send(Message::Image(generation, key.clone(), None)).unwrap();
+        cache.get(&key.0, None, 128);
+        assert_eq!(cache.queue.0.lock().unwrap().stack.len(), MAX_QUEUE - 1);
+        cache.reload(HashSet::from([key.0.clone()]));
+        assert!(cache.queue.0.lock().unwrap().reload.is_empty());
+        cache.get(&key.0, None, 128);
+        cache.poll(&ctx, 8);
+        assert!(cache.pending.contains(&key));
+        assert!(cache.entries.get(&key).is_none());
+        tx.send(Message::Image(cache.generation, key.clone(), None)).unwrap();
+        cache.poll(&ctx, 8);
+        assert!(cache.pending.is_empty());
+        assert!(cache.entries.get(&key).unwrap().texture.is_none());
     }
 }

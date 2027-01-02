@@ -26,17 +26,16 @@ struct DisplayState {
     info: super::metadata::Metadata,
     values: HashMap<egui::Id,Option<String>>,
     connections: Vec<Arc<str>>,
-    icons: HashMap<egui::Id, CachedIcon>,
+    // None means one extraction is already queued on the module thread.
+    icons: crate::texture_cache::TextureCache<egui::Id, Option<u64>>,
     generation: u64,
-    access: u64,
 }
 
-#[derive(Default)]
-struct CachedIcon {
-    texture: Option<egui::TextureHandle>,
-    // None means one extraction is already queued on the module thread.
-    generation: Option<u64>,
-    last_used: u64,
+impl DisplayState {
+    fn set_icon(&mut self, key: egui::Id, texture: Option<egui::TextureHandle>, generation: Option<u64>) {
+        self.icons.insert(key, texture, generation);
+        self.icons.trim(1024, 64 * 1024 * 1024);
+    }
 }
 
 struct Worker {
@@ -120,38 +119,31 @@ impl Runtime {
         let worker = workers.get(module)?;
         let mut display = worker.display.lock().unwrap();
         let key = egui::Id::unique((dir, &entry.name, entry.is_dir,size));
-        display.access += 1;
-        let access = display.access;
         let generation = display.generation;
         // Keep the displayed texture until the plugin has supplied its replacement.
-        let current = if let Some(slot) = display.icons.get_mut(&key) {
-            slot.last_used = access;
+        let current = if let Some(slot) = display.icons.get(&key) {
             let id = slot.texture.as_ref().map(|t|(t.id(),t.resolution_vec2()));
-            if slot.generation.is_none_or(|value| value == generation) { return id; }
-            slot.generation = None;
+            if slot.state.is_none_or(|value| value == generation) { return id; }
+            slot.state = None;
             id
         } else {
-            if display.icons.len() >= 1024 {
-                display.icons.retain(|_, slot| access - slot.last_used <= 512);
-            }
-            display.icons.insert(key, CachedIcon { last_used: access, ..Default::default() });
+            display.set_icon(key, None, None);
             None
         };
         let state = worker.display.clone();
         let path = format!("{dir}{}{}", entry.name, if entry.is_dir { "\\" } else { "" });
         let ctx = ctx.clone();
         let _ = worker.sender.send(Box::new(move |session| {
-            if !state.lock().unwrap().icons.contains_key(&key) { return; }
-            let texture = session.ok().and_then(|session| if size>0 {session.preview(&path,size)} else {session.icon(&path)}).map(|image| {
-                let pixels = egui::ColorImage::from_rgba_unmultiplied([image.width, image.height], &image.rgba);
-                ctx.load_texture("WFX", pixels, egui::TextureOptions::LINEAR)
+            if state.lock().unwrap().icons.get(&key).is_none() { return; }
+            let image = session.ok().and_then(|session| {
+                if size > 0 { session.preview(&path, size) } else { session.icon(&path) }
             });
+            let texture = crate::texture_cache::upload(&ctx, image, "WFX");
             let mut display = state.lock().unwrap();
             let generation = display.generation;
-            let Some(slot) = display.icons.get_mut(&key) else { return };
+            let Some(slot) = display.icons.get(&key) else { return };
             let repaint = texture.is_some() || slot.texture.is_some();
-            slot.texture = texture;
-            slot.generation = Some(generation);
+            display.set_icon(key, texture, Some(generation));
             drop(display);
             if repaint { ctx.request_repaint(); }
         }));
@@ -635,4 +627,21 @@ fn wfx_password_callbacks_obey_capacity_and_leave_buffers_intact_on_cancel() {
     }
     assert_eq!(wide, [0xd83d, 0xdd11, 0, 99]);
     PROMPT.with(|current| *current.borrow_mut() = None);
+}
+
+#[test]
+fn panel_cache_bounds_wfx_previews_and_keeps_the_current_generation() {
+    let ctx = egui::Context::default();
+    let mut display = DisplayState::default();
+    let image = egui::ColorImage::filled([512, 512], egui::Color32::WHITE);
+    let texture = ctx.load_texture("WFX", image, egui::TextureOptions::LINEAR);
+    // Charge a MiB for each slot without uploading 128 identical bitmaps.
+    for i in 0..128 {
+        display.set_icon(egui::Id::unique(i), Some(texture.clone()), Some(i));
+    }
+    assert!(display.icons.get(&egui::Id::unique(0u64)).is_none());
+    let newest = display.icons.get(&egui::Id::unique(127u64)).unwrap();
+    assert_eq!(newest.state, Some(127));
+    assert_eq!(newest.texture.as_ref().unwrap().id(), texture.id());
+    ctx.tex_manager().write().take_delta().clear();
 }

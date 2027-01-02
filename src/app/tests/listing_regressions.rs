@@ -140,3 +140,85 @@ fn cancel_mask_change() {
     assert!(!app.atab().only_selected);
     assert!(app.atab().index_of("a00000.txt").is_some());
 }
+
+fn exercise_cancel(app: &mut App, ctx: &egui::Context, target: Location, expected: &str) {
+    let side = app.active;
+    let origin = app.atab().loc.clone();
+    for _ in 0..8 {
+        app.go(side, target.clone(), None);
+        let flag = app.atab().listing_cancel.clone().expect("background listing");
+        let events = [true, false].map(|pressed| Event::Key {
+            key: Key::Escape, physical_key: None, pressed, repeat: false, modifiers: Modifiers::NONE,
+        }).to_vec();
+        ctx.run_ui(egui::RawInput { events, ..Default::default() }, |_| app.handle_input(ctx, &[]))
+            .textures_delta.clear();
+        assert!(flag.load(Ordering::Relaxed));
+        assert!(app.atab().loading.is_none());
+        assert_eq!(app.atab().loc, origin);
+        app.go(side, target.clone(), Some(expected));
+        settle(app, ctx);
+        assert_eq!(app.atab().loc, target, "{:?}", app.atab().error);
+        assert_eq!(app.atab().cursor_entry().unwrap().name, expected);
+        app.go(side, origin.clone(), None);
+        settle(app, ctx);
+        assert_eq!(app.atab().loc, origin);
+    }
+}
+
+#[test]
+fn panel_cache_cancel_and_reenter_ftp_ftps_sftp() {
+    use crate::remote::{ConnParams, Connection, Protocol, Secret, connect, live_tests, trust};
+    use live_tests::servers;
+    let root = live_tests::fixture();
+    let state = tempfile::tempdir().unwrap();
+    let (mut app, ctx) = setup(state.path());
+    let tls = servers::self_signed(state.path());
+    let ssh = servers::sftp(root.path(), "test", "test");
+    let mut trust = live_tests::trust_in(state.path());
+    trust.accepted.push(trust::cert_fingerprint(&tls.der));
+    trust.store.save_host_key("127.0.0.1", ssh.port, &ssh.host_key.to_openssh().unwrap()).unwrap();
+    for (protocol, port) in [
+        (Protocol::Ftp, servers::ftp(root.path(), None)),
+        (Protocol::Ftps, servers::ftp(root.path(), Some(&tls))),
+        (Protocol::Sftp, ssh.port),
+    ] {
+        let mut params = ConnParams::new(protocol, "127.0.0.1");
+        params.port = port;
+        params.user = "test".into();
+        params.password = Some(Secret("test".into()));
+        params.key_file = Some(state.path().join("no-private-key"));
+        let session = connect(&params, &trust).unwrap();
+        let conn = Connection::new(params, "test".into(), trust.clone(), session);
+        exercise_cancel(&mut app, &ctx, Location::Remote { conn, path: "/sub dir".into() }, "inner.txt");
+    }
+}
+
+#[test]
+fn panel_cache_cancel_and_reenter_wfx_and_wcx() {
+    use crate::plugins::{Kind, Plugin, packer::Packers, tests::build_fixture};
+    let dir = tempfile::tempdir().unwrap();
+    let dll = build_fixture(dir.path());
+    let archive = dir.path().join("архив.mcd");
+    std::fs::write(&archive, "папка\\\nпапка\\текст.txt\n").unwrap();
+    let mut packer = Plugin::new(dll.clone(), Kind::Packer, true);
+    packer.archive_extension = ".mcd".into();
+    let (mut app, ctx) = setup(dir.path());
+    app.cfg.plugins = vec![Plugin::new(dll.clone(), Kind::FileSystem, true), packer];
+    app.zips.set_packers(Packers::new(&app.cfg.plugins, &app.cfg.file));
+    let wfx = Location::Wfx { module: Arc::new(dll), title: "Test".into(), dir: "\\cache\\".into() };
+    exercise_cancel(&mut app, &ctx, wfx, "вложенный.txt");
+    exercise_cancel(&mut app, &ctx, Location::Archive { archive, inner: "папка".into() }, "текст.txt");
+}
+
+#[test]
+#[ignore = "requires access to the workspace through the local SMB administrative share"]
+fn panel_cache_cancel_and_reenter_smb() {
+    let base = Path::new(env!("CARGO_MANIFEST_DIR")).join("target");
+    let tmp = tempfile::tempdir_in(base).unwrap();
+    let dir = tmp.path().join("Сеть Ⅳ");
+    std::fs::create_dir(&dir).unwrap();
+    std::fs::write(dir.join("проверка.txt"), []).unwrap();
+    let unc = format!(r"\\localhost\{}", dir.display().to_string().replacen(':', "$", 1));
+    let (mut app, ctx) = setup(tmp.path());
+    exercise_cancel(&mut app, &ctx, Location::fs(unc), "проверка.txt");
+}

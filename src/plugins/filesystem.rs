@@ -285,6 +285,7 @@ fn installed_sftp_wfx_exports_its_network_name_and_lists_its_root() -> io::Resul
         &runtime, plugin.clone(), cfg.file.clone(), Arc::new(drop),
         "\\".into(), Arc::default(),
         crate::vfs::ListOptions { show_hidden: false, show_system: false, show_parent_in_root: false },
+        None,
     ).map_err(|error| io::Error::other(error.message))?;
     let profiles = ["1", "Server.andrei", "_Quick Connection"];
     for expected in profiles.into_iter().chain(["_F7=new connection.txt"]) {

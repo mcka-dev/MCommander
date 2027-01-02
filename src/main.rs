@@ -56,6 +56,7 @@ mod system_info;
 mod tab_file;
 mod tc_regex;
 mod text_edit;
+mod texture_cache;
 mod theme;
 mod thumbs;
 mod transfer_queue;

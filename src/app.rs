@@ -1011,17 +1011,18 @@ impl App {
         let selected = branch.then(|| tab.branch_selection.clone()).flatten();
         let (tab_id, generation) = tab.begin_listing(&loc);
         let order = tab.sort_order(new_tab);
-        let cancel = (loc.fs_path().is_some() || matches!(&loc, Location::Archive { .. })).then(|| Arc::new(AtomicBool::new(false)));
-        tab.listing_cancel = cancel.clone();
+        let cancel = Arc::new(AtomicBool::new(false));
+        tab.listing_cancel = Some(cancel.clone());
         let tx = self.bg_tx.clone();
         let ctx = self.ctx_clone();
         std::thread::spawn(move || {
+            if cancel.load(Ordering::Relaxed) { return; }
             let mut resolved = None;
             let mut incomplete = None;
             let mut listing = match &loc {
-                Location::Remote { conn, path } => crate::panel::read_remote(conn, path, opts),
+                Location::Remote { conn, path } => crate::panel::read_remote(conn, path, opts, Some(&cancel)),
                 Location::Fs(path) | Location::FsAlias { target: path, .. } => {
-                    let flag = cancel.as_deref().unwrap();
+                    let flag = &*cancel;
                     if branch {
                         let (entries, partial) = if let Some(selected) = selected {
                             vfs::list_selected_branch(path, &selected, opts, 200_000, flag)
@@ -1041,14 +1042,14 @@ impl App {
                     }
                 }
                 Location::Shell { .. } => crate::panel::read_shell(&loc, opts),
-                Location::Archive { archive, inner } => packers.unwrap().open_cancellable(archive, None, cancel.as_deref().expect("archive listing cancellation"))
+                Location::Archive { archive, inner } => packers.unwrap().open_cancellable(archive, None, &cancel)
                     .map(|index| (vfs::list_archive(&index, inner), Some(Arc::new(index))))
                     .map_err(|error| format!("{}: {error}", archive.display()).into()),
                 Location::Results { origin: Some(origin), items, .. } if matches!(origin.as_ref(), Location::Wfx{..}) => {
                     let (runtime,config,prompt)=wfx.expect("WFX results context");
                     crate::search::read_wfx_results(items, |dir| {
                         let plugin=plugins.first().ok_or_else(||crate::panel::ListingError::from("The WFX plugin is disabled or removed.".to_owned()))?;
-                        crate::panel::read_wfx(&runtime,plugin.clone(),config.clone(),prompt.clone(),dir,ignored.clone(),opts)
+                        crate::panel::read_wfx(&runtime,plugin.clone(),config.clone(),prompt.clone(),dir,ignored.clone(),opts,Some(cancel.clone()))
                     })
                 }
                 Location::Results { origin: Some(origin), items, .. } => crate::search::read_provider_results(origin, items, opts,&packers.unwrap()),
@@ -1056,7 +1057,7 @@ impl App {
                     plugins.first().ok_or_else(|| crate::panel::ListingError::from(format!("{title}: The WFX plugin is disabled or removed.")))
                         .and_then(|plugin| {
                             let (runtime, config, prompt) = wfx.expect("WFX listing context");
-                            crate::panel::read_wfx(&runtime, plugin.clone(), config, prompt, dir.clone(), ignored, opts)
+                            crate::panel::read_wfx(&runtime, plugin.clone(), config, prompt, dir.clone(), ignored, opts, Some(cancel.clone()))
                         })
                 }
                 Location::Network(host) => {
@@ -1076,9 +1077,10 @@ impl App {
                 }
                 _ => return,
             };
+            if cancel.load(Ordering::Relaxed) { return; }
             if let Ok((rows, _)) = &mut listing { filter.apply(rows); }
             Listed { tab_id, generation, loc, resolved, listing, focus, target, opts, order: None, branch: incomplete }
-                .send_sorted(order, cancel, tx, ctx);
+                .send_sorted(order, Some(cancel), tx, ctx);
         });
     }
 
@@ -5951,7 +5953,7 @@ impl App {
                     Source::Fs(path) if path.is_file() => Some(path),
                     _ => None,
                 }).collect();
-                self.thumbs.reload(&paths);
+                self.thumbs.reload(paths);
                 ctx.request_repaint();
             }
             ChangeArchiveEncoding => {

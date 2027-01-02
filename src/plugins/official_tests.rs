@@ -39,6 +39,7 @@ fn wfx_drives_lists_unicode_files_and_provides_a_directory_icon() {
                 show_system: true,
                 show_parent_in_root: false,
             },
+            None,
         )
         .unwrap_or_else(|e| panic!("{}", e.message))
         .0

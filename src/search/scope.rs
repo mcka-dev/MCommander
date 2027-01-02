@@ -449,7 +449,7 @@ mod tests {
         assert_eq!(w.results,[PathBuf::from(r"\cache\вложенный.txt")]);
         assert!(matches!(w.go_to(0,true),SearchAction::GoTo(ref loc,ref name,true) if loc==&location.child_dir("cache") && name=="вложенный.txt"));
         let results=w.result_location();
-        let (rows,_)=crate::search::read_wfx_results(&w.results,|dir|crate::panel::read_wfx(&runtime,plugin.clone(),w.config_file.clone(),prompt.clone(),dir,ignore.clone(),Default::default())).unwrap();
+        let (rows,_)=crate::search::read_wfx_results(&w.results,|dir|crate::panel::read_wfx(&runtime,plugin.clone(),w.config_file.clone(),prompt.clone(),dir,ignore.clone(),Default::default(),None)).unwrap();
         assert_eq!(rows.len(),1);
         assert!(results.child_path(&rows[0]).is_none());
         assert_eq!(results.provider_result(rows[0].full_path.as_deref().unwrap()).unwrap().parent().unwrap().0,location.child_dir("cache"));

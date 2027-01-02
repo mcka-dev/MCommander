@@ -723,14 +723,14 @@ pub(crate) fn take_thumbnail(hbm: windows::Win32::Graphics::Gdi::HBITMAP) -> Opt
     unsafe {
         let pixels = bitmap_bgra(hbm);
         let _ = DeleteObject(HGDIOBJ(hbm.0));
-        let (w, h, bgra) = pixels?;
+        let (w, h, mut rgba) = pixels?;
         // 32-bit shell bitmaps are premultiplied; all-zero alpha means opaque.
-        let has_alpha = bgra.chunks_exact(4).any(|p| p[3] != 0);
-        let mut rgba = Vec::with_capacity(w * h * 4);
-        for p in bgra.chunks_exact(4) {
+        let has_alpha = rgba.chunks_exact(4).any(|p| p[3] != 0);
+        for p in rgba.chunks_exact_mut(4) {
             let a = if has_alpha { p[3] } else { 255 };
             let un = |c: u8| if a == 0 || a == 255 { c } else { ((c as u32 * 255) / a as u32).min(255) as u8 };
-            rgba.extend_from_slice(&[un(p[2]), un(p[1]), un(p[0]), a]);
+            let pixel = [un(p[2]), un(p[1]), un(p[0]), a];
+            p.copy_from_slice(&pixel);
         }
         Some(IconImage { width: w, height: h, rgba })
     }
@@ -747,14 +747,13 @@ pub(crate) fn icon_to_rgba(icon: HICON) -> Option<IconImage> {
                 let _ = DeleteObject(HGDIOBJ(hbm.0));
             }
         }
-        let (w, h, bgra) = color?;
+        let (w, h, mut rgba) = color?;
         // Monochrome masks of colour icons have the colour bitmap's size.
         let mask = mask.filter(|(mw, mh, _)| *mw == w && *mh >= h).map(|(_, _, m)| m);
         let has_mask = mask.is_some();
         let mask = mask.unwrap_or_default();
-        let has_alpha = bgra.chunks_exact(4).any(|p| p[3] != 0);
-        let mut rgba = Vec::with_capacity(w * h * 4);
-        for (i, p) in bgra.chunks_exact(4).enumerate() {
+        let has_alpha = rgba.chunks_exact(4).any(|p| p[3] != 0);
+        for (i, p) in rgba.chunks_exact_mut(4).enumerate() {
             let a = if has_alpha {
                 p[3]
             } else if has_mask && mask[i * 4] != 0 {
@@ -762,7 +761,8 @@ pub(crate) fn icon_to_rgba(icon: HICON) -> Option<IconImage> {
             } else {
                 255
             };
-            rgba.extend_from_slice(&[p[2], p[1], p[0], a]);
+            p.swap(0, 2);
+            p[3] = a;
         }
         Some(IconImage { width: w, height: h, rgba })
     }
@@ -2425,6 +2425,20 @@ mod tests {
             let _ = DestroyMenu(menu);
             let made: Vec<PathBuf> = std::fs::read_dir(dir.path()).unwrap().flatten().map(|e| e.path()).collect();
             assert!(made.len() == 1 && made[0].is_dir(), "{made:?}");
+        }
+    }
+
+    #[test]
+    fn panel_cache_keeps_thumbnail_colors_and_alpha() {
+        use windows::Win32::Graphics::Gdi::CreateBitmap;
+        for (bgra, expected) in [
+            ([11u8, 24, 53, 0], [53, 24, 11, 255]),
+            ([11, 24, 53, 255], [53, 24, 11, 255]),
+            // Preserve integer division in the original unpremultiplication.
+            ([0, 32, 64, 128], [127, 63, 0, 128]),
+        ] {
+            let bitmap = unsafe { CreateBitmap(1, 1, 1, 32, Some(bgra.as_ptr().cast())) };
+            assert_eq!(super::take_thumbnail(bitmap).unwrap().rgba, expected);
         }
     }
 }

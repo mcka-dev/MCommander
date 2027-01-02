@@ -1,16 +1,19 @@
 //! Shell icon cache. Icons are extracted on a background thread (SHGetFileInfo
 //! can be slow for executables and network paths) and uploaded as textures.
 
+use crate::texture_cache::{TextureCache, upload};
 use crate::vfs::FileEntry;
 use crate::win::wsl::WslLink;
 use crate::win::{IconImage, places::{self, Place, ShellId}};
-use egui::{ColorImage, TextureHandle, TextureOptions};
-use std::collections::{HashMap, HashSet};
+use egui::TextureHandle;
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, Sender, channel};
 
 /// Extensions whose icon is embedded in the file itself.
 const PER_FILE: [&str; 9] = ["exe", "ico", "lnk", "url", "cur", "ani", "scr", "msc", "appref-ms"];
+const MAX_ICONS: usize = 1024;
+const MAX_PENDING: usize = 128;
 
 #[derive(Clone, PartialEq, Eq, Hash)]
 enum IconSource {
@@ -31,22 +34,10 @@ impl IconSource {
             Self::Shield => crate::win::shield_icon(),
         }
     }
-
-    fn upload(&self, image: IconImage, ctx: &egui::Context) -> TextureHandle {
-        let label = match self {
-            Self::File { path, .. } => path.to_string_lossy(),
-            Self::Resource { path, .. } => path.as_str().into(),
-            Self::Shell { .. } => "Shell item icon".into(),
-            Self::Place(place) => places::title(*place).into(),
-            Self::Shield => "Windows shield".into(),
-        };
-        let image = ColorImage::from_rgba_unmultiplied([image.width, image.height], &image.rgba);
-        ctx.load_texture(label, image, TextureOptions::LINEAR)
-    }
 }
 
 pub struct IconCache {
-    textures: HashMap<IconSource, Option<TextureHandle>>,
+    textures: TextureCache<IconSource>,
     pending: HashSet<IconSource>,
     tx: Sender<IconSource>,
     rx: Receiver<(IconSource, Option<IconImage>)>,
@@ -54,9 +45,13 @@ pub struct IconCache {
 
 impl IconCache {
     pub fn shield(&mut self, ctx: &egui::Context) -> Option<egui::TextureId> {
-        let source = IconSource::Shield;
-        self.textures.entry(source.clone()).or_insert_with(|| source.load().map(|image| source.upload(image, ctx)))
-            .as_ref().map(TextureHandle::id)
+        if let Some(entry) = self.textures.get(&IconSource::Shield) {
+            return entry.texture.as_ref().map(TextureHandle::id);
+        }
+        let texture = upload(ctx, IconSource::Shield.load(), "Windows shield");
+        let id = texture.as_ref().map(TextureHandle::id);
+        self.textures.insert(IconSource::Shield, texture, ());
+        id
     }
 
     pub fn new(ctx: egui::Context) -> IconCache {
@@ -80,23 +75,24 @@ impl IconCache {
                 }
             })
             .expect("spawn icon thread");
-        IconCache { textures: HashMap::new(), pending: HashSet::new(), tx, rx }
+        IconCache { textures: TextureCache::default(), pending: HashSet::new(), tx, rx }
     }
 
     /// Uploads finished icons; call once per frame.
     pub fn poll(&mut self, ctx: &egui::Context) {
         while let Ok((source, img)) = self.rx.try_recv() {
             self.pending.remove(&source);
-            let tex = img.map(|image| source.upload(image, ctx));
-            self.textures.insert(source, tex);
+            self.textures.insert(source, upload(ctx, img, "Shell icon"), ());
         }
+        self.textures.trim(MAX_ICONS, 8 * 1024 * 1024);
     }
 
     fn request(&mut self, source: IconSource) -> Option<egui::TextureId> {
         if let Some(t) = self.textures.get(&source) {
-            return t.as_ref().map(|t| t.id());
+            return t.texture.as_ref().map(TextureHandle::id);
         }
-        if self.pending.insert(source.clone()) {
+        // Includes requests being loaded and results waiting for poll.
+        if self.pending.len() < MAX_PENDING && self.pending.insert(source.clone()) {
             let _ = self.tx.send(source);
         }
         None
@@ -168,6 +164,40 @@ mod tests {
     use std::{fs, time::Duration};
     use windows::Win32::Storage::FileSystem::{FILE_ATTRIBUTE_HIDDEN, FILE_ATTRIBUTE_READONLY, FILE_ATTRIBUTE_SYSTEM, SetFileAttributesW};
     use windows::core::PCWSTR;
+
+    #[test]
+    fn panel_cache_bounds_shell_work_and_releases_old_textures() {
+        let ctx = egui::Context::default();
+        let manager = ctx.tex_manager();
+        let initial = manager.read().num_allocated();
+        let (tx, requests) = channel();
+        let (responses, rx) = channel();
+        let mut icons = IconCache { textures: Default::default(), pending: HashSet::new(), tx, rx };
+        let mut hot = None;
+        let mut released = 0;
+        for dir in 0..96 {
+            for file in 0..MAX_PENDING * 2 {
+                icons.for_folder(Some(format!(r"\\server\share\目录{dir}\{file}").into()));
+            }
+            assert_eq!(icons.pending.len(), MAX_PENDING);
+            for source in requests.try_iter() {
+                let image = IconImage { width: 1, height: 1, rgba: vec![255; 4] };
+                responses.send((source, Some(image))).unwrap();
+            }
+            icons.poll(&ctx);
+            assert!(icons.pending.is_empty());
+            let id = icons.for_folder(None).unwrap();
+            assert_eq!(*hot.get_or_insert(id), id);
+            assert!(manager.read().num_allocated() <= initial + MAX_ICONS);
+            let mut delta = manager.write().take_delta();
+            released += delta.free.len();
+            delta.clear();
+        }
+        assert!(released >= MAX_PENDING * 96 - MAX_ICONS);
+        drop(icons);
+        assert_eq!(manager.read().num_allocated(), initial);
+        manager.write().take_delta().clear();
+    }
 
     #[test]
     fn file_list_loads_custom_folder_icon() {
