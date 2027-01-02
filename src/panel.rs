@@ -372,6 +372,8 @@ pub struct Tab {
     pub anchor: Option<usize>,
     /// Scroll so the cursor is visible on the next draw.
     pub follow_cursor: bool,
+    /// Fraction of a row or column from high-resolution wheel input.
+    pub(crate) wheel_remainder: f64,
     /// Rows that fit in the list area (updated while drawing).
     pub page_rows: usize,
     /// Visible columns in brief and thumbnails view (1 in full view).
@@ -424,6 +426,7 @@ impl Tab {
             zip: None,
             anchor: None,
             follow_cursor: true,
+            wheel_remainder: 0.0,
             page_rows: 20,
             grid_cols: 1,
             loaded_at: Instant::now(),

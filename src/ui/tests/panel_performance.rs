@@ -87,6 +87,80 @@ fn large_new_tab_keeps_the_snapshot_when_the_folder_is_no_longer_readable() {
     );
 }
 
+fn wheel(pos: Pos2, unit: egui::MouseWheelUnit, dy: f32) -> Vec<egui::Event> {
+    vec![egui::Event::PointerMoved(pos), egui::Event::MouseWheel {
+        unit, delta: vec2(0., dy), phase: egui::TouchPhase::Move,
+        source: egui::MouseWheelSource::Wheel, modifiers: egui::Modifiers::NONE,
+    }]
+}
+
+#[test]
+fn panel_wheel_moves_one_brief_column_or_thumbnail_row_even_over_the_track() {
+    use egui::MouseWheelUnit::{Line, Page};
+    let dir = tempfile::tempdir().unwrap();
+    for view in [ViewMode::Brief, ViewMode::Thumbs, ViewMode::Full] {
+        let (mut app, ctx) = test_app(dir.path(), view);
+        app.cfg.show_file_icons = false;
+        app.tab_mut(Side::Left).entries = rows(4096).into();
+        draw_frame(&mut app, &ctx, vec![]);
+        let rect = app.list_rects[Side::Left.index()];
+        let tab = app.tab(Side::Left);
+        let (step, page, track) = match view {
+            ViewMode::Brief => (tab.page_rows, tab.grid_cols, rect.center_bottom() - vec2(0., 2.)),
+            ViewMode::Thumbs => (tab.grid_cols, tab.page_rows, rect.right_center() - vec2(2., 0.)),
+            _ => (1, tab.page_rows, rect.right_center() - vec2(2., 0.)),
+        };
+        let notch = if view == ViewMode::Full { 3 } else { step };
+        for (pos, unit, dy, top) in [
+            (rect.center(), Line, -1., notch),
+            (track, Line, -1., notch * 2),
+            (rect.center(), Line, 2., 0),
+            (rect.center(), Page, -1., page * step),
+            (rect.center(), Page, 1., 0),
+        ] {
+            draw_frame(&mut app, &ctx, wheel(pos, unit, dy));
+            let left = app.tab(Side::Left);
+            assert_eq!(left.top, top, "{view:?} {unit:?} {dy} at {pos:?}");
+            assert_eq!(left.cursor, 0);
+            assert_eq!(app.active, Side::Right);
+            assert_eq!(app.atab().top, 0);
+        }
+    }
+}
+
+#[test]
+fn panel_wheel_accumulates_small_motions_across_frames_without_jumps() {
+    use egui::MouseWheelUnit::{Line, Point};
+    let dir = tempfile::tempdir().unwrap();
+    let (mut app, ctx) = test_app(dir.path(), ViewMode::Full);
+    app.cfg.show_file_icons = false;
+    app.tab_mut(Side::Left).entries = rows(4096).into();
+    draw_frame(&mut app, &ctx, vec![]);
+    let pos = app.list_rects[Side::Left.index()].center();
+    let rh = file_row_height(&app);
+    for i in 1..=8 {
+        draw_frame(&mut app, &ctx, wheel(pos, Line, -0.125));
+        assert_eq!(app.tab(Side::Left).top, i * 3 / 8);
+    }
+    for i in 1..=4 {
+        draw_frame(&mut app, &ctx, wheel(pos, Point, rh / 4.));
+        assert_eq!(app.tab(Side::Left).top, 3 - i / 4);
+    }
+    // A partial movement cannot swallow a full notch in the opposite direction.
+    draw_frame(&mut app, &ctx, wheel(pos, Line, 0.25));
+    let mut burst = wheel(pos, Line, -1.);
+    burst.extend(wheel(pos, Line, -1.));
+    draw_frame(&mut app, &ctx, burst);
+    assert_eq!(app.tab(Side::Left).top, 8);
+    draw_frame(&mut app, &ctx, vec![]);
+    assert_eq!(app.tab(Side::Left).top, 8);
+    draw_frame(&mut app, &ctx, wheel(pos, Line, -5000.));
+    let tab = app.tab(Side::Left);
+    assert_eq!(tab.top, tab.entries.len() - tab.page_rows);
+    draw_frame(&mut app, &ctx, wheel(pos, Line, 5000.));
+    assert_eq!(app.tab(Side::Left).top, 0);
+}
+
 #[test]
 fn brief_width_does_not_shape_the_whole_directory_during_resize() {
     let dir = tempfile::tempdir().unwrap();

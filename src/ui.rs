@@ -1665,6 +1665,7 @@ fn file_list(app: &mut App, ui: &mut Ui, body: Rect, side: Side) {
         tab.page_rows = if view == ViewMode::Thumbs { trows } else { rows };
         tab.grid_cols = if view == ViewMode::Thumbs { tcols } else { ncols_vis };
         if tab.follow_cursor {
+            tab.wheel_remainder = 0.0;
             match view {
                 ViewMode::Full | ViewMode::Custom(_) | ViewMode::Tree | ViewMode::Comments => {
                     if tab.cursor < tab.top {
@@ -1698,19 +1699,27 @@ fn file_list(app: &mut App, ui: &mut Ui, body: Rect, side: Side) {
     }
 
     let resp = ui.interact(list_rect, egui::Id::unique(("list", side.index())), Sense::click_and_drag());
-    // Mouse wheel scrolling.
-    if resp.hovered() {
-        let lines = wheel_lines(ui, rh, rows);
-        if lines != 0 {
+    // A notch advances one column in Brief, one grid row in Thumbs, or three text rows.
+    if max_top > 0 && ui.is_enabled() && ui.rect_contains_pointer(rect) {
+        let (unit, page, notch) = match view {
+            ViewMode::Brief => (rows, ncols_vis, 1.0),
+            ViewMode::Thumbs => (tcols, trows, 1.0),
+            _ => (1, rows, 3.0),
+        };
+        let dy = f64::from(wheel_delta(ui, rh, page, notch));
+        if dy != 0.0 && app.main_input_available() {
             let tab = app.tab_mut(side);
-            let step = match view {
-                ViewMode::Full | ViewMode::Custom(_) | ViewMode::Tree | ViewMode::Comments => lines.unsigned_abs(),
-                ViewMode::Brief => lines.unsigned_abs() * rows,
-                // One grid row per wheel notch (three "lines").
-                ViewMode::Thumbs => lines.unsigned_abs().div_ceil(3) * tcols,
+            if dy.signum() != tab.wheel_remainder.signum() {
+                tab.wheel_remainder = 0.0;
+            }
+            let movement = tab.wheel_remainder + dy;
+            let step = (movement.abs() as usize).saturating_mul(unit);
+            tab.top = if dy > 0.0 { tab.top.saturating_sub(step) } else { tab.top.saturating_add(step).min(max_top) };
+            tab.wheel_remainder = if (dy > 0.0 && tab.top == 0) || (dy < 0.0 && tab.top == max_top) {
+                0.0
+            } else {
+                movement.fract()
             };
-            tab.top = if lines > 0 { tab.top.saturating_sub(step) } else { tab.top + step };
-            tab.top = tab.top.min(max_top);
         }
     }
 
@@ -2445,7 +2454,9 @@ fn scrollbar(app: &mut App, ui: &mut Ui, track: Rect, side: Side, total: usize, 
     let unit = unit.max(1);
     let pos = app.tab(side).top / unit;
     if let Some(new_pos) = scroll_track(ui, &pal, egui::Id::unique(("scroll", side.index(), vertical)), track, total, visible, vertical, pos) {
-        app.tab_mut(side).top = new_pos * unit;
+        let tab = app.tab_mut(side);
+        tab.top = new_pos * unit;
+        tab.wheel_remainder = 0.0;
     }
 }
 
@@ -3400,20 +3411,24 @@ fn draw_print_submenu(
 /// Mouse wheel movement this frame in list rows (positive = up), using the
 /// Windows default of three lines per notch.
 pub fn wheel_lines(ui: &Ui, row_h: f32, page: usize) -> isize {
-    let dy: f32 = ui.input(|i| {
+    let dy = wheel_delta(ui, row_h, page, 3.0);
+    if dy == 0.0 { 0 } else { (dy.abs().ceil() as isize).max(1) * dy.signum() as isize }
+}
+
+fn wheel_delta(ui: &Ui, row_h: f32, page: usize, notch: f32) -> f32 {
+    ui.input(|i| {
         i.events
             .iter()
             .map(|e| match e {
                 egui::Event::MouseWheel { unit, delta, .. } => match unit {
-                    egui::MouseWheelUnit::Line => delta.y * 3.0,
-                    egui::MouseWheelUnit::Point => delta.y / row_h,
+                    egui::MouseWheelUnit::Line => delta.y * notch,
+                    egui::MouseWheelUnit::Point => delta.y / row_h * (notch / 3.0),
                     egui::MouseWheelUnit::Page => delta.y * page as f32,
                 },
                 _ => 0.0,
             })
             .sum()
-    });
-    if dy == 0.0 { 0 } else { (dy.abs().ceil() as isize).max(1) * dy.signum() as isize }
+    })
 }
 
 #[cfg(test)]
