@@ -2548,8 +2548,7 @@ fn finish_input(app: &mut App, ctx: &Context, kind: InputKind, value: String, op
             let filter = FileFilter::from_mask(&value);
             let tab = app.tab_mut(target);
             tab.last_custom_filter = Some(filter.clone());
-            tab.filter = filter;
-            app.refresh(target);
+            app.change_filter(target, filter);
         }
     }
 }

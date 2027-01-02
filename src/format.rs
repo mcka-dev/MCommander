@@ -54,6 +54,10 @@ pub fn datetime_secs(t: SystemTime) -> String {
 
 /// Attribute column text in TC order: read-only, archive, hidden, system.
 pub fn attr_string(attrs: u32) -> String {
+    attr_chars(attrs).iter().collect()
+}
+
+pub(crate) fn attr_chars(attrs: u32) -> [char; 4] {
     let flag = |bit: u32, c: char| if attrs & bit != 0 { c } else { '-' };
     [
         flag(ATTR_READONLY, 'r'),
@@ -61,8 +65,6 @@ pub fn attr_string(attrs: u32) -> String {
         flag(ATTR_HIDDEN, 'h'),
         flag(ATTR_SYSTEM, 's'),
     ]
-    .iter()
-    .collect()
 }
 
 /// Splits `name.ext` at the last dot. Names starting with a dot and
@@ -99,7 +101,11 @@ pub fn natural_cmp(a: &str, b: &str) -> std::cmp::Ordering {
             left = &left[x.len_utf8()..];
             right = &right[y.len_utf8()..];
             if x == y { continue; }
-            x.to_lowercase().next().cmp(&y.to_lowercase().next())
+            if x.is_ascii() && y.is_ascii() {
+                x.to_ascii_lowercase().cmp(&y.to_ascii_lowercase())
+            } else {
+                x.to_lowercase().next().cmp(&y.to_lowercase().next())
+            }
         };
         if ord != Ordering::Equal { return ord; }
     }

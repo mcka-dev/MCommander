@@ -103,6 +103,39 @@ fn brief_width_does_not_shape_the_whole_directory_during_resize() {
 }
 
 #[test]
+fn brief_width_includes_long_names_after_the_first_batch() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut app, ctx) = test_app(dir.path(), ViewMode::Brief);
+    app.cfg.panel_formats.separate_extension = true;
+    let measure = |app: &App| {
+        let mut size = (0., 0.);
+        let mut output = ctx.run_ui(Default::default(), |ui| {
+            size = brief_column_width(app, ui, Side::Left, &FontId::proportional(14.), 1600.);
+        });
+        output.textures_delta.clear();
+        size
+    };
+    let wide = format!("{}.{}", "W".repeat(48), "M".repeat(15));
+    let mut list = rows(20_000);
+    list.last_mut().unwrap().name.clone_from(&wide);
+    app.tab_mut(Side::Left).entries = list.into();
+    let expected = measure(&app);
+    assert!(expected.0 > 350. && expected.1 > 100.);
+    let mut list = rows(crate::vfs::LARGE_LIST);
+    list.last_mut().unwrap().name = wide;
+    let tab = app.tab_mut(Side::Left);
+    tab.entries = list.into();
+    tab.loaded_at = Instant::now();
+    // At least 128 names are measured per frame, even on a slow debug build.
+    for _ in 0..=crate::vfs::LARGE_LIST / 128 {
+        if measure(&app) == expected {
+            return;
+        }
+    }
+    panic!("last entry was never measured");
+}
+
+#[test]
 fn dragging_divider_updates_both_panels_in_the_pointer_frame() {
     let dir = tempfile::tempdir().unwrap();
     for stacked in [false, true] {

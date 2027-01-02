@@ -1386,6 +1386,7 @@ struct BriefColumnWidth {
     key: egui::Id,
     name: f32,
     extension: f32,
+    measured: usize,
 }
 
 impl BriefColumnWidth {
@@ -1412,17 +1413,19 @@ fn brief_column_width(app: &App, ui: &Ui, side: Side, font: &FontId, available: 
     let dir_brackets = app.cfg.dir_brackets;
     let id = ui.scope_id().with(("brief-column-width", side.index()));
     let key = id.with((tab.id, tab.loaded_at, &app.cfg.font_family, font.size.to_bits(), ui.pixels_per_point().to_bits(), dir_brackets, aligned));
-    if let Some(cached) = ui.data_mut(|d| d.get_temp::<BriefColumnWidth>(id))
-        && cached.key == key
-    {
-        return cached.fit(available);
-    }
+    let mut widths = ui.data_mut(|d| d.get_temp::<BriefColumnWidth>(id))
+        .filter(|cached| cached.key == key)
+        .unwrap_or(BriefColumnWidth { key, name: 0.0, extension: 0.0, measured: 0 });
+    let rows = tab.all_entries();
+    if widths.measured >= rows.len() { return widths.fit(available); }
     // The longest stem and the widest extension can belong to different files.
-    let mut widths = BriefColumnWidth { key, name: 0.0, extension: 0.0 };
+    // Avoid extra full-window paints for lists that fit in a single short pass.
+    let incremental = rows.len() >= crate::vfs::LARGE_LIST;
+    let start = std::time::Instant::now();
     ui.fonts_mut(|fonts| {
         // A galley holds shaped glyphs and meshes. Only lay out visible rows
         // in large folders, and cache character advances for the width pass.
-        let large = tab.all_entries().len() > 512;
+        let large = rows.len() > 512;
         let mut ascii = [None; 128];
         let mut other = std::collections::HashMap::new();
         let mut measure = |text: &str| {
@@ -1438,15 +1441,18 @@ fn brief_column_width(app: &App, ui: &Ui, side: Side, font: &FontId, available: 
             }).sum::<f32>();
             width.ceil() + 1.0
         };
-        for entry in tab.all_entries() {
+        for entry in &rows.as_slice()[widths.measured..] {
             let (name, extension) = entry_name_parts(entry, dir_brackets && !large, aligned);
             let brackets = if large && dir_brackets && entry.is_dir { measure("[]") } else { 0.0 };
             widths.name = widths.name.max(measure(&name) + brackets + FILE_NAME_INSET + FILE_NAME_PAD);
             if !extension.is_empty() {
                 widths.extension = widths.extension.max(measure(extension) + 2.0 * FILE_NAME_PAD);
             }
+            widths.measured += 1;
+            if incremental && widths.measured % 128 == 0 && start.elapsed() >= std::time::Duration::from_millis(1) { break; }
         }
     });
+    if widths.measured < rows.len() { ui.ctx().request_repaint(); }
     ui.data_mut(|d| d.insert_temp(id, widths));
     widths.fit(available)
 }
@@ -2128,7 +2134,7 @@ fn file_list(app: &mut App, ui: &mut Ui, body: Rect, side: Side) {
 
     // Quick search box, with TC's filter button (Ctrl+S) at its right end.
     if active_panel && let Some(q) = &app.quick {
-        let label = format!("Search: {}", q.text);
+        let label = format!("Search: {}{}", q.text, if q.searching() { " …" } else { "" });
         let width = (list_rect.width() - 12.0).clamp(rh + 4.0, 240.0);
         let r = Rect::from_min_size(pos2(list_rect.left() + 6.0, list_rect.bottom() - rh - 8.0), vec2(width, rh + 4.0));
         ui.painter().rect(r, 2.0, pal.input_bg, Stroke::new(1.0, pal.accent), StrokeKind::Inside);
@@ -8421,11 +8427,11 @@ pub(crate) mod tests {
             let opts = app.list_opts();
             let tab = app.atab_mut();
             tab.loading = Some(loc.clone());
-            let msg = BgMsg::Listed {
+            let msg = BgMsg::Listed(crate::app::Listed { order: None, branch: None,
                 tab_id: tab.id, generation: tab.listing_generation, loc, resolved: None,
                 listing: Err(ListingError::filesystem(path, io::Error::from_raw_os_error(code))),
                 focus: Some("файл.txt".into()), target, opts,
-            };
+            });
             app.bg_tx.send(msg).unwrap();
             draw_frame(app, &ctx, vec![]);
             draw_frame(app, &ctx, vec![])
@@ -8490,7 +8496,7 @@ pub(crate) mod tests {
         app.atab_mut().set_cursor(office);
 
         let entries = crate::panel::network_entries(None, [r"\\Backup", r"\\Office\Data"]);
-        app.bg_tx.send(BgMsg::Listed { tab_id, generation: 2, loc, resolved: None, listing: Ok((entries, None)), focus: None, target: crate::app::ListingTarget::Refresh, opts: app.list_opts() }).unwrap();
+        app.bg_tx.send(BgMsg::Listed(crate::app::Listed { order: None, branch: None, tab_id, generation: 2, loc, resolved: None, listing: Ok((entries, None)), focus: None, target: crate::app::ListingTarget::Refresh, opts: app.list_opts() })).unwrap();
         draw_frame(&mut app, &ctx, vec![]);
         assert!(app.atab().loading.is_none());
         assert_eq!(app.atab().cursor_entry().unwrap().name, "Office");
@@ -10527,10 +10533,10 @@ pub(crate) mod tests {
                 app.exec(&ctx, Cmd::NewTab);
             }
             let active_id = app.atab().id;
-            app.bg_tx.send(BgMsg::Listed {
+            app.bg_tx.send(BgMsg::Listed(crate::app::Listed { order: None, branch: None,
                 tab_id, generation, loc: loc.clone(), resolved: None, listing: Ok((Vec::new(), None)),
                 focus: None, target: ListingTarget::NewTab { activate: false, filter: None }, opts: app.list_opts(),
-            }).unwrap();
+            })).unwrap();
             draw_frame(&mut app, &ctx, vec![]);
             assert_eq!(app.atab().id, active_id);
             assert_eq!(app.panels[app.active.index()].tabs[1].loc, loc);
@@ -12143,16 +12149,16 @@ pub(crate) mod tests {
             let mut background = tab.with_layout(Location::Archive {
                 archive: PathBuf::from(r"Z:\old folder\archive.zip"), inner: String::new(),
             });
-            background.entries.clone_from(&tab.entries);
+            background.entries = tab.full_listing().into();
             app.panels[Side::Right.index()].tabs.push(background);
             app.drives.retain(|drive| drive.letter != 'Z');
             app.drives.push(DriveInfo { letter: 'Z', kind });
             app.sync_change_dir = true;
             let drives = app.drives.iter().filter(|drive| same_letter || drive.letter != 'Z').cloned().collect();
-            app.bg_tx.send(BgMsg::Listed {
+            app.bg_tx.send(BgMsg::Listed(crate::app::Listed { order: None, branch: None,
                 tab_id, generation, loc: disconnected, resolved: None, target: ListingTarget::Watch, opts,
                 focus: None, listing: Ok((crate::vfs::list_fs(usb.path(), opts).unwrap(), None)),
-            }).unwrap();
+            })).unwrap();
 
             app.apply_drive_snapshot(drives, if same_letter { 1 << 25 } else { 0 });
             draw_frame(&mut app, &ctx, vec![]);
@@ -12731,11 +12737,11 @@ pub(crate) mod tests {
         *tab = crate::panel::Tab::new(requested.clone(), tab.sort, tab.view);
         tab.loading = Some(requested.clone());
         let tab_id = tab.id;
-        app.bg_tx.send(crate::app::BgMsg::Listed {
+        app.bg_tx.send(crate::app::BgMsg::Listed(crate::app::Listed { order: None, branch: None,
             tab_id, generation: 0, loc: requested, resolved: Some(alias.clone()),
             listing: Ok((vec![FileEntry::parent_entry(None, crate::format::ATTR_DIRECTORY)], None)),
             focus: None, target: crate::app::ListingTarget::Navigate(None), opts,
-        }).unwrap();
+        })).unwrap();
 
         draw_frame(&mut app, &ctx, vec![]);
         assert_eq!(app.atab().loc, alias);

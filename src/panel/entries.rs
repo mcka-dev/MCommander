@@ -1,12 +1,13 @@
 use super::{FileEntry, Stats};
 use std::cell::OnceCell;
 use std::ops::{Deref, DerefMut};
+use std::sync::Arc;
 
 /// Visible rows are a stable prefix. Keep hidden rows in the same allocation
 /// and undo the swaps in reverse order when changing the filter.
-#[derive(Clone, Debug, Default)]
+#[derive(Debug, Default)]
 pub struct Entries {
-    rows: Vec<FileEntry>,
+    rows: Arc<Vec<FileEntry>>,
     visible: usize,
     swaps: Vec<usize>,
     stats: OnceCell<Stats>,
@@ -16,8 +17,9 @@ impl From<Vec<FileEntry>> for Entries {
     fn from(rows: Vec<FileEntry>) -> Self {
         Self {
             visible: rows.len(),
-            rows,
-            ..Self::default()
+            rows: Arc::new(rows),
+            swaps: Vec::new(),
+            stats: OnceCell::new(),
         }
     }
 }
@@ -39,7 +41,7 @@ impl Deref for Entries {
 impl DerefMut for Entries {
     fn deref_mut(&mut self) -> &mut Self::Target {
         self.stats.take();
-        &mut self.rows[..self.visible]
+        &mut Arc::make_mut(&mut self.rows)[..self.visible]
     }
 }
 
@@ -59,11 +61,83 @@ impl<'a> IntoIterator for &'a mut Entries {
     }
 }
 
+impl Drop for Entries {
+    fn drop(&mut self) {
+        if self.rows.len() >= 65_536
+            && let Some(rows) = Arc::into_inner(std::mem::take(&mut self.rows))
+        {
+            retire(rows);
+        }
+    }
+}
+
+/// Bound the backlog to one list even during rapid navigation.
+pub(crate) fn retire(rows: Vec<FileEntry>) {
+    use std::sync::{OnceLock, mpsc};
+    static QUEUE: OnceLock<mpsc::SyncSender<Vec<FileEntry>>> = OnceLock::new();
+    if rows.len() < 65_536 {
+        return;
+    }
+    let queue = QUEUE.get_or_init(|| {
+        let (tx, rx) = mpsc::sync_channel(1);
+        std::thread::spawn(move || {
+            while let Ok(rows) = rx.recv() {
+                drop(rows);
+            }
+        });
+        tx
+    });
+    let _ = queue.try_send(rows);
+}
+
 impl Entries {
-    pub(super) fn retire(self, background_listing: bool) {
-        if background_listing && self.rows.len() >= 65_536 {
-            // Releasing many filenames can stall the UI after a refresh.
-            std::thread::spawn(move || drop(self));
+    pub(crate) fn has_readers(&self) -> bool {
+        Arc::strong_count(&self.rows) > 1
+    }
+
+    pub(crate) fn shared(&self) -> Arc<Vec<FileEntry>> {
+        Arc::clone(&self.rows)
+    }
+
+    pub(crate) fn is_source(&self, source: &std::sync::Weak<Vec<FileEntry>>) -> bool {
+        source.as_ptr() == Arc::as_ptr(&self.rows)
+    }
+
+    pub(super) fn restore_flags(&self, flags: &mut [bool]) {
+        Self::undo(flags, self.visible, &self.swaps);
+    }
+
+    pub(super) fn original_indices(&self) -> Option<Vec<u32>> {
+        if self.visible == self.rows.len() {
+            return None;
+        }
+        let mut order: Vec<_> = (0..self.rows.len() as u32).collect();
+        Self::undo(&mut order, self.visible, &self.swaps);
+        Some(order)
+    }
+
+    pub(super) fn reorder(&mut self, order: Vec<u32>, cursor: usize) -> usize {
+        let index = order
+            .iter()
+            .position(|&i| i as usize == cursor)
+            .unwrap_or(0);
+        let visible = self.visible;
+        let flags = (visible < order.len()).then(|| {
+            order
+                .iter()
+                .map(|&i| (i as usize) < visible)
+                .collect::<Vec<_>>()
+        });
+        super::vfs::apply_indices(Arc::make_mut(&mut self.rows).as_mut_slice(), order);
+        if let Some(flags) = flags {
+            let cursor = flags[..index].iter().filter(|&&b| b).count();
+            self.swaps.clear();
+            self.visible = self.rows.len();
+            let mut keep = flags.into_iter();
+            self.filter(|_| keep.next().unwrap());
+            cursor
+        } else {
+            index
         }
     }
 
@@ -73,17 +147,18 @@ impl Entries {
 
     pub(super) fn all_mut(&mut self) -> &mut [FileEntry] {
         self.stats.take();
-        &mut self.rows
+        Arc::make_mut(&mut self.rows).as_mut_slice()
     }
 
-    pub(super) fn filter(&mut self, keep: impl Fn(&FileEntry) -> bool) {
+    pub(super) fn filter(&mut self, mut keep: impl FnMut(&FileEntry) -> bool) {
         debug_assert_eq!(self.visible, self.rows.len());
         self.stats.take();
         let mut next = 0;
-        for i in 0..self.rows.len() {
-            if keep(&self.rows[i]) {
+        let rows = Arc::make_mut(&mut self.rows);
+        for i in 0..rows.len() {
+            if keep(&rows[i]) {
                 if next != i {
-                    self.rows.swap(next, i);
+                    rows.swap(next, i);
                     self.swaps.push(i);
                 }
                 next += 1;
@@ -92,7 +167,7 @@ impl Entries {
         self.visible = next;
     }
 
-    fn undo(rows: &mut [FileEntry], visible: usize, swaps: &[usize]) {
+    fn undo<T>(rows: &mut [T], visible: usize, swaps: &[usize]) {
         // All retained rows after the first gap moved exactly once.
         for (next, &original) in (0..visible).rev().zip(swaps.iter().rev()) {
             rows.swap(next, original);
@@ -104,13 +179,17 @@ impl Entries {
             return;
         }
         self.stats.take();
-        Self::undo(&mut self.rows, self.visible, &self.swaps);
+        Self::undo(
+            Arc::make_mut(&mut self.rows).as_mut_slice(),
+            self.visible,
+            &self.swaps,
+        );
         self.swaps.clear();
         self.visible = self.rows.len();
     }
 
     pub(super) fn snapshot(&self) -> Vec<FileEntry> {
-        let mut rows = self.rows.clone();
+        let mut rows = self.rows.as_ref().clone();
         Self::undo(&mut rows, self.visible, &self.swaps);
         rows
     }
@@ -118,7 +197,7 @@ impl Entries {
     pub(super) fn retain(&mut self, keep: impl Fn(&FileEntry) -> bool) {
         self.restore();
         self.stats.take();
-        self.rows.retain(keep);
+        Arc::make_mut(&mut self.rows).retain(keep);
         self.visible = self.rows.len();
     }
 

@@ -28,16 +28,18 @@ fn background_refresh_uses_the_current_secondary_order_and_preserves_state() {
     let mut expected = listing.clone();
     tab.sort_order(false).sort(&mut expected);
     app.bg_tx
-        .send(BgMsg::LocalListed {
+        .send(BgMsg::Listed(Listed {
+            resolved: None,
+            branch: None,
             tab_id,
             generation,
             loc,
             focus: None,
             target: ListingTarget::Refresh,
             opts: app.list_opts(),
-            entries: listing,
-            order,
-        })
+            listing: Ok((listing, None)),
+            order: Some(order),
+        }))
         .unwrap();
     let started = Instant::now();
     while app.atab().loading.is_some() {
@@ -185,16 +187,18 @@ fn million_directory_timings() {
             }
             let (tab_id, generation) = app.atab_mut().begin_listing(&location);
             app.bg_tx
-                .send(BgMsg::LocalListed {
+                .send(BgMsg::Listed(Listed {
+                    resolved: None,
+                    branch: None,
                     tab_id,
                     generation,
                     loc: location.clone(),
                     focus: None,
                     target: ListingTarget::Refresh,
                     opts: app.list_opts(),
-                    entries,
-                    order: app.atab().sort_order(false),
-                })
+                    listing: Ok((entries, None)),
+                    order: Some(app.atab().sort_order(false)),
+                }))
                 .unwrap();
             let start = Instant::now();
             app.poll_background(&ctx);
@@ -230,5 +234,158 @@ fn million_directory_timings() {
         report(count, "apply sorted refresh", &mut applying);
         report(count, "unicode prefix", &mut filtering);
         report(count, "unicode contains/wildcard", &mut contains);
+    }
+}
+
+#[test]
+#[ignore = "large Brief frame and navigation benchmark"]
+fn brief_frame_timings() {
+    fn draw(app: &mut App, ctx: &egui::Context) -> Duration {
+        let start = Instant::now();
+        let mut frame = eframe::Frame::_new_kittest();
+        let mut output = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1600., 900.),
+                )),
+                ..Default::default()
+            },
+            |ui| eframe::App::ui(app, ui, &mut frame),
+        );
+        output.textures_delta.clear();
+        std::hint::black_box(ctx.tessellate(output.shapes, output.pixels_per_point));
+        start.elapsed()
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let dest = dir.path().join("small");
+    std::fs::create_dir(&dest).unwrap();
+    let (mut app, ctx) = crate::ui::tests::test_app(dir.path(), ViewMode::Full);
+    app.cfg.refresh.changes = false;
+    app.update_watches();
+    app.cfg.show_file_icons = false;
+    app.cfg.panel_formats.separate_extension = true;
+    let side = app.active;
+    app.atab_mut().view = ViewMode::Brief;
+    draw(&mut app, &ctx);
+    for count in [1_000, 100_000, 1_000_000] {
+        for _ in 0..3 {
+            app.go(side, Location::fs(dir.path()), None);
+            let tab = app.atab_mut();
+            tab.entries = rows(count).into();
+            tab.loaded_at = Instant::now();
+            let cold = draw(&mut app, &ctx);
+            let hot = draw(&mut app, &ctx);
+            assert_eq!(app.atab().entries.len(), count + 1);
+            let start = Instant::now();
+            app.go(side, Location::fs(&dest), None);
+            let leave = start.elapsed();
+            assert!(app.atab().loading.is_none());
+            assert_eq!(app.atab().entries.len(), 1);
+            println!("rows {count} Brief cold={cold:?} next={hot:?} to_empty={leave:?}");
+        }
+    }
+}
+
+fn wait_for_input(app: &mut App, ctx: &egui::Context) -> Duration {
+    let start = Instant::now();
+    let mut longest = Duration::ZERO;
+    while app.atab().sorting() || app.quick.as_ref().is_some_and(|q| q.pending.is_some()) {
+        assert!(start.elapsed() < Duration::from_secs(30));
+        let tick = Instant::now();
+        app.poll_background(ctx);
+        longest = longest.max(tick.elapsed());
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    longest
+}
+
+#[test]
+fn interactive_sort_and_quick_filter_keep_cursor_marks_and_original_storage() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut app, ctx) = crate::ui::tests::test_app(dir.path(), ViewMode::Full);
+    let tab = app.atab_mut();
+    tab.entries = rows(40_000).into();
+    let original = tab.entries.as_ptr();
+    tab.set_cursor(701);
+    tab.toggle(701);
+    let marked = tab.entries[701].name.clone();
+    let reader = tab.entries.shared();
+    app.exec(&ctx, Cmd::SortBy(SortColumn::Size));
+    assert!(app.atab().sorting());
+    app.exec(&ctx, Cmd::ReverseSort);
+    // Keep a second reader alive after sorting has finished.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while Arc::strong_count(&reader) > 2 {
+        assert!(Instant::now() < deadline);
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    app.poll_background(&ctx);
+    assert!(app.atab().sorting());
+    assert_eq!(app.atab().entries.as_ptr(), original);
+    drop(reader);
+    wait_for_input(&mut app, &ctx);
+    let tab = app.atab();
+    assert!(tab.entries[1..].is_sorted_by_key(|e| e.size));
+    assert_eq!(tab.cursor_entry().unwrap().name, marked);
+    assert!(tab.cursor_entry().unwrap().selected);
+    let mut sorted: Vec<_> = tab.entries.iter().map(|e| e.name.clone()).collect();
+    app.cfg.filter_while_searching = true;
+    app.quick_type("от");
+    app.quick_type("чет_к");
+    app.exec(&ctx, Cmd::SortBy(SortColumn::Name));
+    wait_for_input(&mut app, &ctx);
+    assert_eq!(app.atab().stats().total_files, 8_000);
+    assert_eq!(app.atab().entries.as_ptr(), original);
+    app.quick_type("𐐀");
+    wait_for_input(&mut app, &ctx);
+    assert_eq!(app.quick.as_ref().unwrap().text, "отчет_к");
+    app.quick_backspace();
+    wait_for_input(&mut app, &ctx);
+    assert_eq!(app.atab().stats().total_files, 16_000);
+    let before = app.atab().cursor_entry().unwrap().name.clone();
+    app.exec(&ctx, Cmd::SortBy(SortColumn::Size));
+    wait_for_input(&mut app, &ctx);
+    assert_eq!(app.atab().cursor_entry().unwrap().name, before);
+    assert_eq!(app.atab().stats().total_files, 16_000);
+    app.exec(&ctx, Cmd::SortBy(SortColumn::Name));
+    wait_for_input(&mut app, &ctx);
+    sorted[1..].sort_by(|a, b| crate::format::natural_cmp(a, b));
+    app.quick_edit(QuickEdit::Clear);
+    assert!(app.atab().entries.iter().map(|e| &e.name).eq(&sorted));
+    assert_eq!(app.atab().entries.as_ptr(), original);
+    assert_eq!(app.atab().stats().sel_files, 1);
+    app.quick_type("*олимпиада");
+    app.quick_edit(QuickEdit::Clear);
+    assert!(app.quick.as_ref().unwrap().pending.is_none());
+    assert_eq!(app.atab().entries.len(), 40_001);
+}
+
+#[test]
+#[ignore = "million row keyboard latency, run alone"]
+fn interactive_panel_timings() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut app, ctx) = crate::ui::tests::test_app(dir.path(), ViewMode::Full);
+    app.cfg.refresh.changes = false;
+    app.update_watches();
+    app.atab_mut().entries = rows(1_000_000).into();
+    app.cfg.filter_while_searching = true;
+    for query in ["", "отчет_к", "*олимпиада", "*испытания"] {
+        let start = Instant::now();
+        if query.is_empty() {
+            app.exec(&ctx, Cmd::SortBy(SortColumn::Size));
+        } else {
+            app.quick_type(query);
+        }
+        let input = start.elapsed();
+        let longest = wait_for_input(&mut app, &ctx);
+        println!(
+            "input {query:?} dispatch={input:?} max_poll={longest:?} total={:?} visible={}",
+            start.elapsed(),
+            app.atab().entries.len()
+        );
+        if !query.is_empty() {
+            app.quick_edit(QuickEdit::Clear);
+        }
     }
 }

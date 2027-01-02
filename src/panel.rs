@@ -2,6 +2,7 @@
 
 mod entries;
 use entries::Entries;
+pub(crate) use entries::retire;
 use crate::archive::ArchiveIndex;
 use crate::config::ViewMode;
 use crate::mask::MaskSet;
@@ -39,6 +40,13 @@ pub enum FileFilter {
 }
 
 impl FileFilter {
+    pub(crate) fn apply(&self, entries: &mut Vec<FileEntry>) {
+        if *self != Self::All {
+            let mask = MaskSet::parse(self.mask());
+            entries.retain(|e| e.is_parent || e.is_dir || mask.matches(&e.name, false));
+        }
+    }
+
     const PROGRAMS: &'static str = "*.exe;*.com;*.bat;*.cmd;*.ps1;*.msi;*.lnk";
 
     pub fn from_mask(mask: &str) -> Self {
@@ -310,6 +318,7 @@ fn network_rows<'a>(host: Option<&str>, paths: impl IntoIterator<Item = (&'a str
 }
 
 pub struct Tab {
+    sort_job: Option<SortJob>,
     pub(crate) plugin_sort:Option<crate::plugins::content::sort::SortJob>,
     /// Stable identity, used to route results of background listings.
     pub id: u64,
@@ -317,6 +326,8 @@ pub struct Tab {
     /// old entries stay visible meanwhile.
     pub loading: Option<Location>,
     pub listing_generation: u64,
+    /// One follow-up for this request. An explicit reread takes precedence.
+    pub(crate) repeat_refresh: Option<bool>,
     pub loc: Location,
     pub entries: Entries,
     pub cursor: usize,
@@ -368,8 +379,10 @@ impl Tab {
     pub fn new(loc: Location, sort: SortSpec, view: ViewMode) -> Tab {
         Tab {
             id: NEXT_TAB_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+            sort_job: None,
             loading: None,
             listing_generation: 0,
+            repeat_refresh: None,
             plugin_sort:None,
             history: vec![loc.clone()],
             loc,
@@ -431,7 +444,6 @@ impl Tab {
         copy.branch = self.branch;
         copy.branch_selection.clone_from(&self.branch_selection);
         copy.branch_incomplete = self.branch_incomplete;
-        copy.ignored = self.ignored.clone();
         copy.zip = self.zip.clone();
         copy.error = self.error.clone();
         copy
@@ -443,10 +455,11 @@ impl Tab {
         tab.secondary.extend_from_slice(secondary);
         tab.mode.manual = self.mode.manual;
         tab.directory_sort = self.directory_sort;
+        tab.ignored = self.ignored.clone();
         tab
     }
 
-    fn read(&self, loc: &Location, branch: bool, opts: ListOptions, zips: &mut ArchiveCache) -> Listing {
+    pub(crate) fn read(&self, loc: &Location, branch: bool, opts: ListOptions, zips: &mut ArchiveCache) -> Listing {
         match loc {
             Location::Fs(p) | Location::FsAlias { target: p, .. } => read_fs(p, branch, opts),
             Location::Archive { archive, inner } => {
@@ -497,33 +510,35 @@ impl Tab {
                 }),
             });
         }
-        if self.filter != FileFilter::All {
-            let filter = MaskSet::parse(self.filter.mask());
-            entries.retain(|e| e.is_parent || e.is_dir || filter.matches(&e.name, false));
-        }
         if !presorted {
+            self.filter.apply(&mut entries);
             vfs::sort_with_secondary(&mut entries, self.sort, &self.secondary, self.directory_sort);
         }
         if let Some(previous) = previous {
             entries.sort_by_cached_key(|entry| previous.get(&EntryKeyRef::of(entry)).copied().unwrap_or(usize::MAX));
         }
         self.plugin_sort=None;
-        let old = std::mem::replace(&mut self.entries, entries.into());
-        old.retire(presorted);
+        self.entries = entries.into();
         self.partition_search();
     }
 
     fn partition_search(&mut self) {
+        self.partition_matches(None);
+    }
+
+    fn partition_matches(&mut self, prepared: Option<Vec<bool>>) {
         self.plugin_sort=None;
         if self.search_text.is_empty() && !self.only_selected && self.comparison_hidden.is_none() {
             return;
         }
         // `..` stays, as in TC.
         let matches = quick_matcher(&self.search_text, self.search_match);
+        let mut flags = prepared.map(Vec::into_iter);
         self.entries.filter(|entry| {
+            let hit = flags.as_mut().map(|f| f.next().unwrap());
             let excluded = self.comparison_hidden.as_ref().is_some_and(|hidden| hidden.contains(&entry.name));
             entry.is_parent || (!excluded && (!self.only_selected || entry.selected)
-                && (self.search_text.is_empty() || matches(&entry.name)))
+                && (self.search_text.is_empty() || hit.unwrap_or_else(|| matches(&entry.name))))
         });
     }
 
@@ -581,14 +596,19 @@ impl Tab {
     /// Shows only the names matching `text` (all for an empty text). The cursor
     /// stays on its entry while that is shown, otherwise it goes to the first match.
     pub fn set_search_text(&mut self, text: String, m: QuickMatch) {
+        self.set_search_matches(text, m, None);
+    }
+
+    pub(crate) fn set_search_matches(&mut self, text: String, m: QuickMatch, mut flags: Option<Vec<bool>>) {
         if self.search_text == text && self.search_match == m {
             return;
         }
         let focus = self.cursor_entry().filter(|e| !e.is_parent || text.is_empty()).map(key_of);
+        if let Some(flags) = &mut flags { self.entries.restore_flags(flags); }
         self.restore_search_rows();
         self.search_text = text;
         self.search_match = m;
-        self.partition_search();
+        self.partition_matches(flags);
         let first = self.entries.iter().position(|e| !e.is_parent).unwrap_or(0);
         self.cursor = focus.and_then(|k| self.index_of_key(&k)).unwrap_or(first);
         self.top = 0;
@@ -693,6 +713,7 @@ impl Tab {
     }
 
     pub fn cancel_listing(&mut self) -> bool {
+        self.repeat_refresh = None;
         let Some(cancel) = self.listing_cancel.take() else { return false; };
         cancel.store(true, std::sync::atomic::Ordering::Relaxed);
         self.listing_generation = self.listing_generation.wrapping_add(1);
@@ -714,22 +735,19 @@ impl Tab {
 
     /// Applies a re-read of the current location.
     pub fn finish_refresh(&mut self, listing: Listing, opts: ListOptions, zips: &mut ArchiveCache) -> Option<ListingError> {
-        self.finish_refresh_ordered(listing, opts, zips, None, false)
+        self.finish_refresh_ordered(listing, opts, zips, None, false, false).err()
     }
 
+    #[cfg(test)]
     pub(crate) fn refresh_watched(&mut self, opts: ListOptions, zips: &mut ArchiveCache, settings: &crate::watch::Settings) {
         let listing = self.read(&self.loc.clone(), self.branch, opts, zips);
-        self.finish_refresh_watched(listing, opts, zips, settings);
+        let _ = self.finish_refresh_ordered(listing, opts, zips, Some(settings), false, false);
     }
 
-    pub(crate) fn finish_refresh_watched(&mut self, listing: Listing, opts: ListOptions, zips: &mut ArchiveCache, settings: &crate::watch::Settings) {
-        self.finish_refresh_ordered(listing, opts, zips, Some(settings), false);
-    }
-
-    pub(crate) fn finish_refresh_ordered(&mut self, listing: Listing, opts: ListOptions, zips: &mut ArchiveCache, watch: Option<&crate::watch::Settings>, presorted: bool) -> Option<ListingError> {
+    pub(crate) fn finish_refresh_ordered(&mut self, listing: Listing, opts: ListOptions, zips: &mut ArchiveCache, watch: Option<&crate::watch::Settings>, presorted: bool, detect_new: bool) -> Result<Option<usize>, ListingError> {
         // A protected directory still exists. Keep the last listing on automatic refresh.
         if matches!(&listing, Err(e) if e.denied.is_some() && !self.entries.all().is_empty()) {
-            return listing.err();
+            return listing.map(|_| None);
         }
         let cursor_key = self.cursor_entry().map(key_of);
         let old_cursor = self.cursor;
@@ -756,29 +774,40 @@ impl Tab {
                         }
                     }
                 }
-                for entry in &mut entries {
-                    let (selected, size) = if saved.is_empty() {
-                        (false, None)
-                    } else {
-                        saved.get(&EntryKeyRef::of(entry)).copied().unwrap_or_default()
-                    };
-                    entry.selected = selected;
-                    if entry.is_dir {
-                        entry.dir_size = size;
+                // Fresh filesystem rows already have no marks or computed sizes.
+                if !saved.is_empty() || self.loc.fs_path().is_none() || !presorted {
+                    for entry in &mut entries {
+                        let (selected, size) = saved.get(&EntryKeyRef::of(entry)).copied().unwrap_or_default();
+                        entry.selected = selected;
+                        if entry.is_dir { entry.dir_size = size; }
                     }
                 }
                 self.zip = zip;
                 self.error = None;
-                let sizes_change_order = has_sizes && std::iter::once(&self.sort).chain(&self.secondary)
-                    .any(|sort| sort.column == vfs::SortColumn::Size);
-                self.apply_ordered(entries, previous.as_ref(), presorted && !sizes_change_order);
+                if presorted && has_sizes && self.directory_sort != vfs::DirectorySort::Name
+                    && self.sort.column != vfs::SortColumn::Unsorted
+                    && std::iter::once(&self.sort).chain(&self.secondary).any(|sort| sort.column == vfs::SortColumn::Size)
+                {
+                    // Only directories can have acquired a different size since the worker sort.
+                    let end = entries.partition_point(|entry| entry.is_parent || entry.is_dir);
+                    vfs::sort_with_secondary(&mut entries[..end], self.sort, &self.secondary, self.directory_sort);
+                }
+                self.apply_ordered(entries, previous.as_ref(), presorted);
                 drop(previous);
                 drop(saved);
-                old.retire(presorted);
                 self.cursor = cursor_key
                     .and_then(|key| self.index_of_key(&key))
                     .unwrap_or_else(|| old_cursor.min(self.entries.len().saturating_sub(1)));
                 self.loaded_at = Instant::now();
+                // Only a single insertion is an unambiguous Shell "New" result.
+                let mut added = None;
+                if detect_new && self.entries.len() == old.len() + 1 {
+                    let i = old.iter().zip(&self.entries).take_while(|(a, b)| a.name == b.name).count();
+                    if !self.entries[i].is_parent && old[i..].iter().zip(&self.entries[i + 1..]).all(|(a, b)| a.name == b.name) {
+                        added = Some(i);
+                    }
+                }
+                return Ok(added);
             }
             Err(e) => {
                 // The directory vanished (e.g. deleted elsewhere): go to the nearest existing parent.
@@ -787,14 +816,14 @@ impl Tab {
                     while up.pop() {
                         if up.is_dir() {
                             let _ = self.go(Location::fs(up.clone()), None, opts, zips);
-                            return None;
+                            return Ok(None);
                         }
                     }
                 }
                 self.error = Some(e.message);
             }
         }
-        None
+        Ok(None)
     }
 
     /// Applies visibility to a cached list while a new enumeration is unavailable.
@@ -815,12 +844,47 @@ impl Tab {
     /// Re-sorts / re-filters without touching the disk.
     pub fn resort(&mut self) {
         self.plugin_sort=None;
+        if self.sort_job.as_ref().is_some_and(|job| job.loaded == self.loaded_at) { return; }
+        let n = self.entries.all().len();
+        if (vfs::LARGE_LIST..=u32::MAX as usize).contains(&n) && self.sort.column != vfs::SortColumn::Unsorted {
+            let rows = self.entries.shared();
+            let original = self.entries.original_indices();
+            let order = self.sort_order(false);
+            let (tx, rx) = std::sync::mpsc::channel();
+            self.sort_job = Some(SortJob { loaded: self.loaded_at, source: Arc::downgrade(&rows), rx });
+            std::thread::spawn(move || {
+                let indices = order.indices(&rows, original);
+                drop(rows);
+                if tx.send((order, indices)).is_ok() && let Some(ctx) = crate::CTX.get() { ctx.request_repaint(); }
+            });
+            return;
+        }
         let cursor_key = self.cursor_entry().map(key_of);
         self.restore_search_rows();
         vfs::sort_with_secondary(&mut self.entries, self.sort, &self.secondary, self.directory_sort);
         self.partition_search();
         self.cursor = cursor_key.and_then(|key| self.index_of_key(&key)).unwrap_or(0);
         self.follow_cursor = true;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn sorting(&self) -> bool { self.sort_job.is_some() }
+
+    pub(crate) fn poll_sort(&mut self) {
+        let Some(job) = &self.sort_job else { return };
+        let answer = job.rx.try_recv();
+        if matches!(answer, Err(std::sync::mpsc::TryRecvError::Empty)) { return; }
+        let job = self.sort_job.take().unwrap();
+        if self.loaded_at != job.loaded || self.plugin_sort.is_some() { return; }
+        let Ok((order, indices)) = answer else { return };
+        let unchanged = self.entries.is_source(&job.source);
+        drop(job);
+        if !unchanged || order != self.sort_order(false) {
+            self.resort();
+        } else if let Some(indices) = indices {
+            let cursor = self.entries.reorder(indices, self.cursor);
+            self.set_cursor(cursor);
+        }
     }
 
     fn index_of_key(&self, key: &EntryKey) -> Option<usize> {
@@ -1077,6 +1141,12 @@ impl Tab {
     }
 }
 
+struct SortJob {
+    loaded: Instant,
+    source: std::sync::Weak<Vec<FileEntry>>,
+    rx: std::sync::mpsc::Receiver<(vfs::SortOrder, Option<Vec<u32>>)>,
+}
+
 /// How typed quick search text matches names (TC's "Exact name match" options).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct QuickMatch {
@@ -1174,7 +1244,7 @@ impl Panel {
 
     pub fn close_tab(&mut self, index: usize) {
         if self.tabs.len() > 1 {
-            self.tabs.remove(index);
+            self.tabs.remove(index).cancel_listing();
             if self.active > index || self.active == self.tabs.len() {
                 self.active -= 1;
             }
@@ -1209,7 +1279,11 @@ impl Panel {
         let close = self.tabs_to_close(keep, duplicates_only);
         let keep_id = self.tabs[keep].id;
         let active_id = self.tab().id;
-        self.tabs.retain(|t| !close.contains(&t.id));
+        self.tabs.retain_mut(|tab| {
+            if !close.contains(&tab.id) { return true; }
+            tab.cancel_listing();
+            false
+        });
         self.active = self.tabs.iter().position(|t| t.id == active_id)
             .unwrap_or_else(|| self.tabs.iter().position(|t| t.id == keep_id).unwrap());
     }

@@ -649,6 +649,15 @@ pub(crate) struct SortOrder {
 }
 
 impl SortOrder {
+    pub(crate) fn indices(&self, entries: &[FileEntry], original: Option<Vec<u32>>) -> Option<Vec<u32>> {
+        let compare = comparator(self.primary, &self.secondary, self.directories);
+        if let Some(mut order) = original {
+            order.sort_by(|&a, &b| compare(&entries[a as usize], &entries[b as usize]));
+            return Some(order);
+        }
+        sorted_indices(entries, compare)
+    }
+
     pub(crate) fn sort(&self, entries: &mut [FileEntry]) {
         sort_with_secondary(entries, self.primary, &self.secondary, self.directories);
     }
@@ -676,13 +685,24 @@ impl DirectorySort {
     }
 }
 
+pub(crate) const LARGE_LIST: usize = 32_768;
+
 pub(crate) fn sort_with_secondary(entries: &mut [FileEntry], spec: SortSpec, secondary: &[SortSpec], directories: DirectorySort) {
-    use std::cmp::Ordering;
     if spec.column == SortColumn::Unsorted && directories != DirectorySort::Name {
         return;
     }
+    let compare = comparator(spec, secondary, directories);
+    if entries.len() < LARGE_LIST || entries.len() > u32::MAX as usize {
+        entries.sort_by(compare);
+    } else if let Some(order) = sorted_indices(entries, compare) {
+        apply_indices(entries, order);
+    }
+}
+
+fn comparator(spec: SortSpec, secondary: &[SortSpec], directories: DirectorySort) -> impl Fn(&FileEntry, &FileEntry) -> std::cmp::Ordering + '_ {
+    use std::cmp::Ordering;
     let by_name = |a: &FileEntry, b: &FileEntry| format::natural_cmp(a.name_shown(), b.name_shown());
-    let compare = |a: &FileEntry, b: &FileEntry| {
+    move |a: &FileEntry, b: &FileEntry| {
         if a.is_parent != b.is_parent {
             return if a.is_parent { Ordering::Less } else { Ordering::Greater };
         }
@@ -701,11 +721,16 @@ pub(crate) fn sort_with_secondary(entries: &mut [FileEntry], spec: SortSpec, sec
                 SortColumn::Ext if a.is_dir && directories == DirectorySort::PanelWithExtension =>
                     format::natural_cmp(format::split_ext(&a.name, false).1, format::split_ext(&b.name, false).1),
                 SortColumn::Ext if a.is_dir => by_name(a, b),
-                SortColumn::Ext => format::natural_cmp(a.ext(), b.ext()),
+                SortColumn::Ext => {
+                    let (left, right) = (a.ext(), b.ext());
+                    if left == right { Ordering::Equal } else { format::natural_cmp(left, right) }
+                }
                 SortColumn::Size if a.is_dir && a.dir_size.is_none() && b.dir_size.is_none() => by_name(a, b),
                 SortColumn::Size => b.effective_size().cmp(&a.effective_size()),
                 SortColumn::Date => b.modified.cmp(&a.modified),
                 SortColumn::Created => b.created.cmp(&a.created),
+                SortColumn::Attr if a.mode.is_none() && b.mode.is_none() =>
+                    format::attr_chars(a.attrs).cmp(&format::attr_chars(b.attrs)),
                 SortColumn::Attr => a.attr_text().cmp(&b.attr_text()),
                 SortColumn::Unsorted => Ordering::Equal,
             };
@@ -713,19 +738,20 @@ pub(crate) fn sort_with_secondary(entries: &mut [FileEntry], spec: SortSpec, sec
         }
         let ord = by_name(a, b);
         if spec.reverse { ord.reverse() } else { ord }
-    };
-    if entries.len() < 32_768 || entries.len() > u32::MAX as usize {
-        entries.sort_by(compare);
-    } else if !entries.is_sorted_by(|left, right| compare(left, right) != Ordering::Greater) {
-        sort_large_listing(entries, compare);
     }
 }
 
-fn sort_large_listing<T>(entries: &mut [T], compare: impl Fn(&T, &T) -> std::cmp::Ordering) {
+fn sorted_indices<T>(entries: &[T], compare: impl Fn(&T, &T) -> std::cmp::Ordering) -> Option<Vec<u32>> {
+    if entries.is_sorted_by(|left, right| !compare(left, right).is_gt()) { return None; }
     // Move indices through the comparison sort, then move each record at most
     // once into its final place. The original index preserves stable ties.
     let mut order: Vec<_> = (0..entries.len() as u32).collect();
     order.sort_unstable_by(|&a, &b| compare(&entries[a as usize], &entries[b as usize]).then_with(|| a.cmp(&b)));
+    Some(order)
+}
+
+pub(crate) fn apply_indices<T>(entries: &mut [T], mut order: Vec<u32>) {
+    assert_eq!(entries.len(), order.len());
     for start in 0..order.len() {
         let mut current = start;
         loop {
@@ -1399,7 +1425,8 @@ mod tests {
         let mut rows: Vec<_> = (0..4096).map(|id| ((id * 7919) % 31, id)).collect();
         let mut expected = rows.clone();
         expected.sort_by_key(|row| row.0);
-        sort_large_listing(&mut rows, |left, right| left.0.cmp(&right.0));
+        let order = sorted_indices(&rows, |left, right| left.0.cmp(&right.0)).unwrap();
+        apply_indices(&mut rows, order);
         assert_eq!(rows, expected);
     }
 

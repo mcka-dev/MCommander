@@ -17,6 +17,13 @@ fn wildcard_lowered(p: &str, name: &str) -> bool {
     if p == "*" || p == "*.*" {
         return true;
     }
+    // A literal ASCII suffix needs no case conversion of the Unicode stem.
+    if let Some(ext) = p.strip_prefix("*.")
+        && ext.is_ascii() && !ext.contains(['*', '?', '.'])
+        && let Some((_, actual)) = name.rsplit_once('.') && actual.is_ascii()
+    {
+        return ext.eq_ignore_ascii_case(actual);
+    }
     // Fold ASCII while comparing. Keep Rust's full Unicode lowercase semantics
     // (including expansions and contextual Greek sigma) for other names.
     let name_lower = (!name.is_ascii()).then(|| name.to_lowercase());

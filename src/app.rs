@@ -35,8 +35,26 @@ pub(crate) enum MainFocus {
 pub struct QuickSearch {
     pub text: String,
     pub last: Instant,
+    pending: Option<QuickJob>,
     /// Stays open until closed explicitly (dialog modes).
     pub sticky: bool,
+}
+
+impl QuickSearch {
+    pub(crate) fn searching(&self) -> bool { self.pending.is_some() }
+}
+
+struct QuickJob {
+    tab: u64,
+    loaded: Instant,
+    checked: usize,
+    source: std::sync::Weak<Vec<FileEntry>>,
+    cancel: Arc<AtomicBool>,
+    rx: Receiver<(String, Vec<bool>, Option<usize>)>,
+}
+
+impl Drop for QuickJob {
+    fn drop(&mut self) { self.cancel.store(true, Ordering::Relaxed); }
 }
 
 /// Editing keys of the quick search box.
@@ -176,6 +194,9 @@ pub enum ListingTarget {
     Navigate(Option<FileFilter>),
     NewTab { activate: bool, filter: Option<FileFilter> },
     History(usize),
+    Filter(FileFilter),
+    ShowAll,
+    ShellNew,
     Refresh,
     Watch,
     Reread,
@@ -206,11 +227,37 @@ pub struct DirSizeScan {
     cancel: Arc<crate::remote::Cancellation>,
 }
 
+pub struct Listed {
+    pub tab_id: u64,
+    pub generation: u64,
+    pub loc: Location,
+    pub resolved: Option<Location>,
+    pub listing: crate::panel::Listing,
+    pub focus: Option<String>,
+    pub target: ListingTarget,
+    pub opts: ListOptions,
+    pub order: Option<vfs::SortOrder>,
+    pub branch: Option<bool>,
+}
+
+impl Listed {
+    fn send_sorted(mut self, order: vfs::SortOrder, cancel: Option<Arc<AtomicBool>>, tx: Sender<BgMsg>, ctx: egui::Context) {
+        let cancelled = || cancel.as_ref().is_some_and(|flag| flag.load(Ordering::Relaxed));
+        if cancelled() { return; }
+        if let Ok((rows, _)) = &mut self.listing {
+            order.sort(rows);
+            self.order = Some(order);
+        }
+        if !cancelled() && tx.send(BgMsg::Listed(self)).is_ok() { ctx.request_repaint(); }
+    }
+
+    fn discard(self) {
+        if let Ok((rows, _)) = self.listing { crate::panel::retire(rows); }
+    }
+}
+
 pub enum BgMsg {
-    LocalListed {
-        tab_id: u64, generation: u64, loc: Location, focus: Option<String>,
-        target: ListingTarget, opts: ListOptions, entries: Vec<FileEntry>, order: vfs::SortOrder,
-    },
+    Listed(Listed),
     WfxRequest(crate::plugins::filesystem::Request),
     WfxDone { side: Side, tab: u64, location: Location, cancel: Arc<AtomicBool>, action: std::io::Result<crate::plugins::filesystem::Execution> },
     ProfileName(String),
@@ -226,11 +273,8 @@ pub enum BgMsg {
     ArchivesTested { text: String, passed: u64, errors: usize },
     NestedPanel(Side, bool, PathBuf, std::io::Result<Option<crate::search::StagedArchive>>),
     NestedViewReady(PathBuf, std::io::Result<crate::viewer::ViewerFile>),
-    /// A background directory listing finished (slow drives, servers).
-    Listed { tab_id: u64, generation: u64, loc: Location, resolved: Option<Location>, listing: crate::panel::Listing, focus: Option<String>, target: ListingTarget, opts: ListOptions },
     /// Mapped resources found while Windows is still discovering the network.
     NetworkSeed { tab_id: u64, generation: u64, entries: Vec<vfs::FileEntry>, focus: Option<String> },
-    BranchListed { tab_id: u64, generation: u64, loc: Location, opts: ListOptions, entries: Vec<vfs::FileEntry>, incomplete: bool },
     /// A connection attempt finished (session and login directory).
     Connected {
         attempt: u64,
@@ -540,7 +584,6 @@ impl App {
             if let Some(p) = override_path {
                 let i = pc.active_tab.min(tabs.len() - 1);
                 tabs[i] = tabs[i].with_layout(Location::fs(p));
-                tabs[i].ignored = ignored.clone();
             }
             let mut panel = Panel::new(tabs.remove(0));
             panel.tabs.extend(tabs);
@@ -917,29 +960,24 @@ impl App {
         if scan.read_batch(LOCAL_BATCH) {
             return LocalRead::Ready(scan.finish(dir));
         }
-        let ctx = self.ctx_clone();
-        let tx = self.bg_tx.clone();
-        let tab = &mut self.panels[side.index()].tabs[index];
-        let (tab_id, generation) = tab.begin_listing(loc);
-        let cancel = Arc::new(AtomicBool::new(false));
-        tab.listing_cancel = Some(cancel.clone());
-        let order = tab.sort_order(matches!(target, ListingTarget::NewTab { .. }));
-        let loc = loc.clone();
-        let focus = focus.map(str::to_owned);
-        std::thread::spawn(move || {
-            while !cancel.load(Ordering::Relaxed) && !scan.read_batch(LOCAL_BATCH) {}
-            if cancel.load(Ordering::Relaxed) { return; }
-            let mut entries = scan.finish(loc.fs_path().unwrap());
-            order.sort(&mut entries);
-            if cancel.load(Ordering::Relaxed) { return; }
-            let _ = tx.send(BgMsg::LocalListed { tab_id, generation, loc, focus, target, opts, entries, order });
-            ctx.request_repaint();
-        });
+        let panel = &mut self.panels[side.index()];
+        let (index, target) = match target {
+            ListingTarget::NewTab { activate, filter } => {
+                let next = panel.tabs[index].with_layout(loc.clone());
+                panel.insert_tab_after(index, next, activate);
+                (index + 1, ListingTarget::Navigate(filter))
+            }
+            target => (index, target),
+        };
+        self.list_in_background(side, index, loc.clone(), focus.map(str::to_owned), target, Some(scan));
         LocalRead::Pending
     }
 
-    /// Reads `loc` for tab `index` of `side` in the background.
     fn spawn_listing(&mut self, side: Side, index: usize, loc: Location, focus: Option<String>, target: ListingTarget) {
+        self.list_in_background(side, index, loc, focus, target, None);
+    }
+
+    fn list_in_background(&mut self, side: Side, index: usize, loc: Location, focus: Option<String>, target: ListingTarget, scan: Option<vfs::FsRead>) {
         if loc.fs_path().is_none() && !matches!(loc, Location::Archive { .. } | Location::Remote { .. } | Location::Network(_) | Location::Wfx { .. } | Location::Shell { .. } | Location::Results { origin: Some(_), .. }) {
             return;
         }
@@ -963,33 +1001,44 @@ impl App {
         let opts = self.list_opts();
         let tab = &mut self.panels[side.index()].tabs[index];
         let new_tab = matches!(target, ListingTarget::NewTab { .. });
+        let filter = match &target {
+            ListingTarget::NewTab { filter, .. } => filter.clone().unwrap_or(FileFilter::All),
+            ListingTarget::ShowAll => FileFilter::All,
+            ListingTarget::Navigate(Some(filter)) | ListingTarget::Filter(filter) => filter.clone(),
+            _ => tab.filter.clone(),
+        };
         let branch = tab.branch && loc == tab.loc && !new_tab;
         let selected = branch.then(|| tab.branch_selection.clone()).flatten();
         let (tab_id, generation) = tab.begin_listing(&loc);
-        let cancel = (branch || matches!(&loc, Location::Archive { .. })).then(|| Arc::new(AtomicBool::new(false)));
+        let order = tab.sort_order(new_tab);
+        let cancel = (loc.fs_path().is_some() || matches!(&loc, Location::Archive { .. })).then(|| Arc::new(AtomicBool::new(false)));
         tab.listing_cancel = cancel.clone();
         let tx = self.bg_tx.clone();
         let ctx = self.ctx_clone();
         std::thread::spawn(move || {
-            if let Some(cancel) = cancel.as_deref() && let Some(path) = loc.fs_path() {
-                let (entries, incomplete) = if let Some(selected) = selected {
-                    vfs::list_selected_branch(path, &selected, opts, 200_000, cancel)
-                } else {
-                    vfs::list_branch(path, opts, 200_000, cancel)
-                };
-                if !cancel.load(std::sync::atomic::Ordering::Relaxed) {
-                    let _ = tx.send(BgMsg::BranchListed { tab_id, generation, loc, opts, entries, incomplete });
-                    ctx.request_repaint();
-                }
-                return;
-            }
             let mut resolved = None;
-            let listing = match &loc {
+            let mut incomplete = None;
+            let mut listing = match &loc {
                 Location::Remote { conn, path } => crate::panel::read_remote(conn, path, opts),
-                Location::Fs(_) | Location::FsAlias { .. } => {
-                    let (listing, alias) = crate::panel::read_fs_resolving_alias(&loc, branch, opts);
-                    resolved = alias;
-                    listing
+                Location::Fs(path) | Location::FsAlias { target: path, .. } => {
+                    let flag = cancel.as_deref().unwrap();
+                    if branch {
+                        let (entries, partial) = if let Some(selected) = selected {
+                            vfs::list_selected_branch(path, &selected, opts, 200_000, flag)
+                        } else {
+                            vfs::list_branch(path, opts, 200_000, flag)
+                        };
+                        incomplete = Some(partial);
+                        Ok((entries, None))
+                    } else if let Some(mut scan) = scan.or_else(|| vfs::FsRead::open(path, opts).ok()) {
+                        while !flag.load(Ordering::Relaxed) && !scan.read_batch(LOCAL_BATCH) {}
+                        if flag.load(Ordering::Relaxed) { return; }
+                        Ok((scan.finish(path), None))
+                    } else {
+                        let (listing, alias) = crate::panel::read_fs_resolving_alias(&loc, false, opts);
+                        resolved = alias;
+                        listing
+                    }
                 }
                 Location::Shell { .. } => crate::panel::read_shell(&loc, opts),
                 Location::Archive { archive, inner } => packers.unwrap().open_cancellable(archive, None, cancel.as_deref().expect("archive listing cancellation"))
@@ -1027,39 +1076,66 @@ impl App {
                 }
                 _ => return,
             };
-            let _ = tx.send(BgMsg::Listed { tab_id, generation, loc, resolved, listing, focus, target, opts });
-            ctx.request_repaint();
+            if let Ok((rows, _)) = &mut listing { filter.apply(rows); }
+            Listed { tab_id, generation, loc, resolved, listing, focus, target, opts, order: None, branch: incomplete }
+                .send_sorted(order, cancel, tx, ctx);
         });
     }
 
-    fn finish_listing(&mut self, request: (u64, u64), loc: Location, result: (crate::panel::Listing, Option<Location>), focus: Option<String>, target: ListingTarget, opts: ListOptions, presorted: bool) {
-        let (tab_id, generation) = request;
-        let (listing, resolved) = result;
+    fn finish_listing(&mut self, reply: Listed) {
+        let Some((side, index)) = [Side::Left, Side::Right].into_iter().find_map(|side| {
+            self.panels[side.index()].tabs.iter().position(|tab| tab.id == reply.tab_id
+                && tab.listing_generation == reply.generation && tab.loading.as_ref() == Some(&reply.loc))
+                .map(|index| (side, index))
+        }) else { return reply.discard() };
         let lo = self.list_opts();
-        let pair_valid = match &target {
-            ListingTarget::Paired { session, source, current, .. } => {
-                self.sync_change_dir && self.sync_generation == *session && self.tab(*source).loc == *current
-            }
+        let pair_valid = match &reply.target {
+            ListingTarget::Paired { session, source, current, .. } => self.sync_change_dir
+                && self.sync_generation == *session && self.tab(*source).loc == *current
+                && index == self.panels[side.index()].active,
             _ => true,
         };
         let mut follow = None;
         let mut pair_failed = false;
-        for side in [Side::Left, Side::Right] {
+        let mut retry = None;
+        let mut rename = None;
+        {
             let panel = &mut self.panels[side.index()];
-            let Some(index) = panel.tabs.iter().position(|t| t.id == tab_id) else { continue };
             let tab = &mut panel.tabs[index];
-            if tab.listing_generation != generation || tab.loading.as_ref() != Some(&loc) {
-                return; // Cancelled or superseded by another navigation.
-            }
-            tab.listing_cancel = None;
-            if !pair_valid || matches!(target, ListingTarget::Paired { .. }) && index != panel.active {
+            if !pair_valid || reply.branch.is_some() && !tab.branch {
                 tab.loading = None;
+                tab.listing_cancel = None;
+                return reply.discard();
+            }
+            let repeat = tab.repeat_refresh.take();
+            let changed = reply.order.as_ref().and_then(|order| {
+                let current = tab.sort_order(matches!(reply.target, ListingTarget::NewTab { .. }));
+                (current != *order).then_some(current)
+            });
+            if repeat.is_some() || changed.as_ref().is_some_and(vfs::SortOrder::keeps_file_order)
+                || reply.opts != lo && (reply.loc.fs_path().is_some() || matches!(reply.loc, Location::Remote { .. } | Location::Wfx { .. } | Location::Shell { .. } | Location::Results { origin: Some(_), .. }))
+            {
+                let Listed { loc, listing, focus, target, .. } = reply;
+                if let Ok((rows, _)) = listing { crate::panel::retire(rows); }
+                let next = match target {
+                    ListingTarget::Refresh | ListingTarget::Watch if repeat == Some(true) => ListingTarget::Reread,
+                    ListingTarget::Watch if repeat.is_some() => ListingTarget::Refresh,
+                    _ => target,
+                };
+                self.spawn_listing(side, index, loc, focus, next);
                 return;
             }
-            if opts != lo && (loc.fs_path().is_some() || matches!(loc, Location::Remote { .. } | Location::Wfx { .. } | Location::Shell { .. } | Location::Results { origin: Some(_), .. })) {
-                self.spawn_listing(side, index, loc, focus, target);
+            if let Some(order) = changed {
+                let cancel = tab.listing_cancel.clone();
+                let tx = self.bg_tx.clone();
+                let ctx = self.ctx_clone();
+                std::thread::spawn(move || reply.send_sorted(order, cancel, tx, ctx));
                 return;
             }
+            let Listed { tab_id, loc, resolved, listing, focus, target, order, branch, .. } = reply;
+            let presorted = order.is_some();
+            if let Some(incomplete) = branch { tab.branch_incomplete = incomplete; }
+            tab.listing_cancel = None;
             tab.loading = None;
             let previous = (self.sync_change_dir && index == panel.active && matches!(target, ListingTarget::Navigate(_) | ListingTarget::History(_)))
                 .then(|| tab.loc.clone());
@@ -1073,22 +1149,28 @@ impl App {
             } else {
                 loc
             };
-            let failed = if matches!(target, ListingTarget::Refresh | ListingTarget::Reread | ListingTarget::Watch) {
-                let error = if target == ListingTarget::Watch {
-                    tab.finish_refresh_ordered(listing, lo, &mut self.zips, Some(&self.cfg.refresh), presorted);
-                    None
-                } else {
-                    tab.finish_refresh_ordered(listing, lo, &mut self.zips, None, presorted)
-                };
+            let failed = if matches!(target, ListingTarget::Refresh | ListingTarget::Reread | ListingTarget::Watch | ListingTarget::Filter(_) | ListingTarget::ShowAll | ListingTarget::ShellNew) {
+                if listing.is_ok() {
+                    if let ListingTarget::Filter(filter) = &target {
+                        tab.filter.clone_from(filter);
+                    } else if target == ListingTarget::ShowAll {
+                        if !tab.search_text.is_empty() { self.last_filter = std::mem::take(&mut tab.search_text); }
+                        tab.only_selected = false;
+                        tab.filter = FileFilter::All;
+                    }
+                }
+                let watch = (target == ListingTarget::Watch).then_some(&self.cfg.refresh);
+                let detect = target == ListingTarget::ShellNew && index == panel.active && side == self.active;
+                let result = tab.finish_refresh_ordered(listing, lo, &mut self.zips, watch, presorted, detect);
+                if let Ok(added) = result { rename = added; }
                 if matches!(tab.loc, Location::Network(_)) && tab.cursor == 0
                     && let Some(i) = focus.as_deref().and_then(|name| tab.index_of(name))
                 {
                     tab.set_cursor(i);
                 }
-                error.filter(|_| target == ListingTarget::Reread)
+                result.err().filter(|_| target == ListingTarget::Reread)
             } else if let ListingTarget::NewTab { activate, ref filter } = target {
                 let mut new_tab = tab.with_layout(loc.clone());
-                new_tab.ignored = self.ignored.clone();
                 match new_tab.finish_go_ordered(loc, listing, focus.as_deref(), filter.as_ref(), presorted) {
                     Ok(()) => {
                         panel.insert_tab_after(index, new_tab, activate);
@@ -1132,17 +1214,24 @@ impl App {
                     self.error(e.message);
                 }
             }
-            self.remember_drive(side);
-            break;
+            if pair_failed {
+                if let ListingTarget::Paired { source, old, current, .. } = target {
+                    retry = Some((source, old, current));
+                }
+            } else if matches!(target, ListingTarget::Paired { .. }) {
+                self.sync_last_missing = None;
+            }
+        }
+        self.remember_drive(side);
+        if let Some(i) = rename && self.rename.is_none() && self.dialog.is_none() {
+            self.start_inline_rename(i);
         }
         self.update_watches();
         if let Some((side, old, current)) = follow {
             self.sync_folder_change(side, &old, &current);
         }
-        if pair_failed && let ListingTarget::Paired { source, old, current, .. } = target {
+        if let Some((source, old, current)) = retry {
             self.sync_missing(source, &old, &current);
-        } else if matches!(target, ListingTarget::Paired { .. }) {
-            self.sync_last_missing = None;
         }
     }
 
@@ -1174,7 +1263,10 @@ impl App {
         };
         let loc = Location::Fs(retry.path.clone());
         tab.loading = Some(loc.clone());
-        self.finish_listing((retry.tab_id, retry.generation), loc, (Ok((entries, None)), None), retry.focus.clone(), retry.target.clone(), self.list_opts(), false);
+        self.finish_listing(Listed {
+            tab_id: retry.tab_id, generation: retry.generation, loc, resolved: None, listing: Ok((entries, None)),
+            focus: retry.focus.clone(), target: retry.target.clone(), opts: self.list_opts(), order: None, branch: None,
+        });
     }
 
     pub(crate) fn open_new_tab(&mut self, side: Side, loc: Location, focus: Option<&str>, activate: bool, filter: Option<FileFilter>) {
@@ -1185,7 +1277,6 @@ impl App {
         }
         let read = self.read_local(side, index, &loc, focus, ListingTarget::NewTab { activate, filter: filter.clone() });
         let mut next = self.tab(side).with_layout(loc.clone());
-        next.ignored = self.ignored.clone();
         let result = match read {
             LocalRead::Pending => return,
             LocalRead::Ready(entries) => next.finish_go(loc, Ok((entries, None)), focus, filter.as_ref()),
@@ -1303,8 +1394,7 @@ impl App {
             }
             let panel = &mut self.panels[side.index()];
             if panel.tab().locked_name.is_some() && panel.tab().locked_root.is_none() && panel.tab().loc != loc {
-                let mut tab = panel.tab().with_layout(loc.clone());
-                tab.ignored = self.ignored.clone();
+                let tab = panel.tab().with_layout(loc.clone());
                 panel.insert_tab_after(panel.active, tab, true);
             }
             if let Location::Network(host) = &loc
@@ -1498,6 +1588,10 @@ impl App {
         });
     }
 
+    pub(crate) fn change_filter(&mut self, side: Side, filter: FileFilter) {
+        self.refresh_panel(side, ListingTarget::Filter(filter));
+    }
+
     fn refresh_panel(&mut self, side: Side, target: ListingTarget) {
         self.clear_directory_comparison();
         self.short_names.clear();
@@ -1510,7 +1604,15 @@ impl App {
                 t.invalidate(dir);
             }
         }
-        if self.tab(side).loading.is_some() { return; }
+        let tab = self.tab_mut(side);
+        if let Some(loading) = &tab.loading {
+            if *loading != loc || target == ListingTarget::Watch { return; }
+            if matches!(target, ListingTarget::Refresh | ListingTarget::Reread) {
+                *tab.repeat_refresh.get_or_insert(false) |= target == ListingTarget::Reread;
+                return;
+            }
+            tab.cancel_listing();
+        }
         let index = self.panels[side.index()].active;
         if self.is_slow(&loc) || self.tab(side).branch {
             self.spawn_listing(side, index, loc, None, target);
@@ -1518,23 +1620,17 @@ impl App {
         }
         let read = self.read_local(side, index, &loc, None, target.clone());
         let tab = self.panels[side.index()].tab_mut();
-        let error = match read {
+        let listing = match read {
             LocalRead::Pending => return,
-            LocalRead::Ready(entries) if target == ListingTarget::Watch => {
-                tab.finish_refresh_watched(Ok((entries, None)), lo, &mut self.zips, &self.cfg.refresh);
-                None
-            }
-            LocalRead::Ready(entries) => tab.finish_refresh(Ok((entries, None)), lo, &mut self.zips),
-            LocalRead::Regular if target == ListingTarget::Watch => {
-                tab.refresh_watched(lo, &mut self.zips, &self.cfg.refresh);
-                None
-            }
-            LocalRead::Regular => tab.refresh(lo, &mut self.zips),
+            LocalRead::Ready(entries) => Ok((entries, None)),
+            LocalRead::Regular => tab.read(&loc, tab.branch, lo, &mut self.zips),
         };
-        if let Some(e) = error && target == ListingTarget::Reread {
-            self.listing_error(side, e, None, target);
-        }
-        self.update_watches();
+        tab.loading = Some(loc.clone());
+        let reply = Listed {
+            tab_id: tab.id, generation: tab.listing_generation, loc, resolved: None, listing,
+            focus: None, target, opts: lo, order: None, branch: None,
+        };
+        self.finish_listing(reply);
     }
 
     pub fn refresh_all(&mut self) {
@@ -2343,6 +2439,15 @@ impl App {
     }
 
     fn poll_background(&mut self, ctx: &egui::Context) {
+        for tab in self.panels.iter_mut().flat_map(|panel| &mut panel.tabs) {
+            // Applying either permutation while a worker reads would clone the whole list.
+            if tab.entries.has_readers() {
+                // A cancelled reader can exit without sending a result.
+                ctx.request_repaint_after(Duration::from_millis(100));
+            } else {
+                tab.poll_sort();
+            }
+        }
         self.dir_size_scans.retain(|scan| {
             let valid = self.panels.iter().flat_map(|panel| &panel.tabs)
                 .any(|tab| tab.id == scan.tab_id && tab.loaded_at == scan.loaded_at);
@@ -2500,36 +2605,7 @@ impl App {
                     });
                     self.dialog = Some(Dialog::Message { title: title.into(), text, error: errors != 0 });
                 }
-                BgMsg::LocalListed { tab_id, generation, loc, focus, target, opts, mut entries, order } => {
-                    let current = [Side::Left, Side::Right].into_iter().find_map(|side| {
-                        self.panels[side.index()].tabs.iter().enumerate()
-                            .find(|(_, tab)| tab.id == tab_id && tab.listing_generation == generation && tab.loading.as_ref() == Some(&loc))
-                            .map(|(index, tab)| (side, index, tab))
-                    });
-                    let Some((side, index, tab)) = current else {
-                        if entries.len() >= 65_536 { std::thread::spawn(move || drop(entries)); }
-                        continue;
-                    };
-                    let current_order = tab.sort_order(matches!(target, ListingTarget::NewTab { .. }));
-                    if order == current_order || opts != self.list_opts() {
-                        self.finish_listing((tab_id, generation), loc, (Ok((entries, None)), None), focus, target, opts, true);
-                    } else if current_order.keeps_file_order() {
-                        // Previous sorting can destroy the original file order.
-                        self.spawn_listing(side, index, loc, focus, target);
-                    } else {
-                        let tx = self.bg_tx.clone();
-                        let ctx = ctx.clone();
-                        let cancel = tab.listing_cancel.clone();
-                        std::thread::spawn(move || {
-                            current_order.sort(&mut entries);
-                            if !cancel.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
-                                let _ = tx.send(BgMsg::LocalListed { tab_id, generation, loc, focus, target, opts, entries, order: current_order });
-                                ctx.request_repaint();
-                            }
-                        });
-                    }
-                }
-                BgMsg::Listed { tab_id, generation, loc, resolved, listing, focus, target, opts } => self.finish_listing((tab_id, generation), loc, (listing, resolved), focus, target, opts, false),
+                BgMsg::Listed(reply) => self.finish_listing(reply),
                 BgMsg::NetworkSeed { tab_id, generation, entries, focus } => {
                     let opts = self.list_opts();
                     if let Some(tab) = self.panels.iter_mut().flat_map(|panel| &mut panel.tabs).find(|tab| tab.id == tab_id)
@@ -2540,14 +2616,6 @@ impl App {
                         if let Some(index) = focus.as_deref().and_then(|name| tab.index_of(name)) {
                             tab.set_cursor(index);
                         }
-                    }
-                }
-                BgMsg::BranchListed { tab_id, generation, loc, opts, entries, incomplete } => {
-                    if let Some(tab) = self.panels.iter_mut().flat_map(|panel| &mut panel.tabs).find(|tab| tab.id == tab_id)
-                        && tab.listing_generation == generation && tab.branch && tab.listing_cancel.take().is_some()
-                    {
-                        tab.branch_incomplete = incomplete;
-                        self.finish_listing((tab_id, generation), loc, (Ok((entries, None)), None), None, ListingTarget::Refresh, opts, false);
                     }
                 }
                 BgMsg::Connected { attempt, req, result } => self.finish_connect(attempt, *req, result),
@@ -2702,8 +2770,9 @@ impl App {
                 ctx.request_repaint_after(Duration::from_millis(500));
             }
         }
+        if !self.atab().entries.has_readers() { self.poll_quick(); }
         if let Some(q) = &self.quick {
-            if !q.sticky && q.last.elapsed() > Duration::from_millis(1200) {
+            if !q.sticky && q.pending.is_none() && q.last.elapsed() > Duration::from_millis(1200) {
                 self.quick = None;
             } else if !q.sticky {
                 ctx.request_repaint_after(Duration::from_millis(300));
@@ -3017,6 +3086,7 @@ impl App {
         let mut close_quick = false;
         let mut escape = false;
         let quick_open = self.quick.is_some();
+        let searching = self.quick.as_ref().is_some_and(QuickSearch::searching);
         let cmdline_visible = self.cfg.show_cmdline;
         let ignore_empty_tab = self.cfg.complete_tab == 2;
         let mut open_cmdline_menu = false;
@@ -3060,6 +3130,9 @@ impl App {
                     }
                     // Quick search box keys.
                     if quick_open {
+                        // Never open, select or delete an old row while new matches are pending.
+                        if searching && !matches!(key, Key::Escape | Key::Backspace | Key::Space)
+                            && !is_typing_key(key) { return false; }
                         match key {
                             Key::Backspace => {
                                 quick_back = true;
@@ -3384,7 +3457,7 @@ impl App {
             (None, None) => String::new(),
         };
         self.focus = MainFocus::Panel;
-        self.quick = Some(QuickSearch { text, last: Instant::now(), sticky: true });
+        self.quick = Some(QuickSearch { text, last: Instant::now(), sticky: true, pending: None });
         self.quick_apply();
     }
 
@@ -3412,8 +3485,10 @@ impl App {
     /// Filters by the box's text when the filter is on, and moves the cursor
     /// to the first match.
     fn quick_apply(&mut self) {
-        let Some(q) = &self.quick else { return };
+        let Some(q) = &mut self.quick else { return };
+        q.pending = None;
         let text = q.text.clone();
+        if !text.is_empty() && self.start_quick_job(text.len()) { return; }
         if self.cfg.filter_while_searching {
             let m = self.quick_match();
             self.atab_mut().set_search_text(text.clone(), m);
@@ -3431,16 +3506,22 @@ impl App {
             // "Letter only" forgets the letters after a moment, except while filtering.
             let sticky = filter || self.cfg.quick_search != QuickSearchMode::Letters;
             let text = if filter { self.atab().search_text.clone() } else { String::new() };
-            self.quick = Some(QuickSearch { text, last: Instant::now(), sticky });
+            self.quick = Some(QuickSearch { text, last: Instant::now(), sticky, pending: None });
         }
         let m = self.quick_match();
+        if self.atab().all_entries().len() >= vfs::LARGE_LIST {
+            let q = self.quick.as_mut().unwrap();
+            let checked = q.pending.as_ref().map_or(q.text.len(), |job| job.checked);
+            q.last = Instant::now();
+            q.text.push_str(chars);
+            self.start_quick_job(checked);
+            return;
+        }
         let Some(mut text) = self.quick.as_ref().map(|q| q.text.clone()) else { return };
         let old = text.clone();
         for c in chars.chars() {
-            let candidate = format!("{text}{c}");
-            if self.cfg.quick_search_allow_no_match || self.atab().has_match(&candidate, m, filter) {
-                text = candidate;
-            }
+            text.push(c);
+            if !self.cfg.quick_search_allow_no_match && !self.atab().has_match(&text, m, filter) { text.pop(); }
         }
         let Some(q) = &mut self.quick else { return };
         q.last = Instant::now();
@@ -3449,6 +3530,83 @@ impl App {
             self.quick = None;
         } else if q.text != old {
             self.quick_apply();
+        }
+    }
+
+    fn start_quick_job(&mut self, checked: usize) -> bool {
+        let tab = self.atab();
+        if tab.all_entries().len() < vfs::LARGE_LIST { return false; }
+        let rows = tab.entries.shared();
+        let filter = self.cfg.filter_while_searching;
+        let allow = self.cfg.quick_search_allow_no_match;
+        let visible = tab.entries.len();
+        let cursor = tab.cursor.min(visible);
+        let m = self.quick_match();
+        let ctx = self.ctx_clone();
+        let (tx, rx) = channel();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let job = QuickJob { tab: tab.id, loaded: tab.loaded_at, checked, source: Arc::downgrade(&rows), cancel: cancel.clone(), rx };
+        let q = self.quick.as_mut().unwrap();
+        q.pending = Some(job);
+        let mut text = q.text.clone();
+        std::thread::spawn(move || {
+            let list = if filter { &rows[..] } else { &rows[..visible] };
+            let stopped = || cancel.load(Ordering::Relaxed);
+            // Validate pasted characters in order, just like individual keystrokes.
+            if !allow && checked < text.len() {
+                let input = text.split_off(checked);
+                for c in input.chars() {
+                    text.push(c);
+                    let matches = crate::panel::quick_matcher(&text, m);
+                    if !list.chunks(1024).any(|chunk| stopped() || chunk.iter().any(|e| !e.is_parent && matches(&e.name))) {
+                        text.pop();
+                    }
+                    if stopped() { return; }
+                }
+            }
+            let matches = crate::panel::quick_matcher(&text, m);
+            let mut flags = Vec::new();
+            let mut found = None;
+            if filter {
+                flags.reserve(list.len());
+                for chunk in list.chunks(1024) {
+                    if stopped() { return; }
+                    flags.extend(chunk.iter().map(|e| matches(&e.name)));
+                }
+            } else if !text.is_empty() {
+                found = (cursor..visible).chain(0..cursor).find(|&i| stopped() || !list[i].is_parent && matches(&list[i].name));
+            }
+            drop(rows);
+            if !stopped() && tx.send((text, flags, found)).is_ok() { ctx.request_repaint(); }
+        });
+        true
+    }
+
+    fn poll_quick(&mut self) {
+        let Some(q) = &mut self.quick else { return };
+        let Some(job) = &q.pending else { return };
+        let result = job.rx.try_recv();
+        if matches!(result, Err(std::sync::mpsc::TryRecvError::Empty)) { return; }
+        let job = q.pending.take().unwrap();
+        let Ok((text, flags, found)) = result else { return };
+        if self.atab().id != job.tab || self.atab().loaded_at != job.loaded {
+            self.quick = None;
+            return;
+        }
+        if !self.atab().entries.is_source(&job.source) {
+            if !self.start_quick_job(job.checked) { self.quick_apply(); }
+            return;
+        }
+        drop(job);
+        let q = self.quick.as_mut().unwrap();
+        q.text.clone_from(&text);
+        if text.is_empty() && !q.sticky {
+            self.quick = None;
+        } else if !flags.is_empty() {
+            let m = self.quick_match();
+            self.atab_mut().set_search_matches(text, m, Some(flags));
+        } else if let Some(i) = found {
+            self.atab_mut().set_cursor(i);
         }
     }
 
@@ -4074,8 +4232,7 @@ impl App {
         let filter = mask.map(FileFilter::from_mask);
         if text.is_empty() || ((filter.is_some() || matches!(self.tab(side).loc, Location::Shell { .. })) && text == self.tab(side).loc.display()) {
             if let Some(filter) = filter {
-                self.tab_mut(side).filter = filter;
-                self.refresh(side);
+                self.change_filter(side, filter);
             }
             return true;
         }
@@ -4780,19 +4937,13 @@ impl App {
                 self.atab_mut().sort.reverse ^= true;
                 self.atab_mut().resort();
             }
-            ShowAll => {
-                self.clear_search_filter(side);
-                self.atab_mut().set_only_selected(false);
-                self.atab_mut().filter = FileFilter::All;
-                self.refresh(side);
-            }
+            ShowAll => self.refresh_panel(side, ListingTarget::ShowAll),
             ShowOnlySelected => {
                 let tab = self.atab_mut();
                 tab.set_only_selected(!tab.only_selected);
             }
             ShowPrograms => {
-                self.atab_mut().filter = FileFilter::Programs;
-                self.refresh(side);
+                self.change_filter(side, FileFilter::Programs);
             }
             ShowCustom | ShowCustomIn(_) => {
                 let target = match cmd { ShowCustomIn(panel) => panel.side(side), _ => side };
@@ -4815,8 +4966,7 @@ impl App {
                     }
                 };
                 if let Some(filter) = filter {
-                    tab.filter = filter;
-                    self.refresh(target);
+                    self.change_filter(target, filter);
                 }
             }
             ToggleIgnoreList | SetIgnoreList(_) => {
@@ -4977,7 +5127,6 @@ impl App {
                 let loc = self.tab(side).loc.clone();
                 let slow = self.is_slow(&loc);
                 let mut nt = self.tab(side).with_layout(loc.clone());
-                nt.ignored = self.ignored.clone();
                 let index = self.panels[side.index()].active;
                 let snapshot = if slow {
                     true
@@ -5836,13 +5985,9 @@ impl App {
                     self.error("Open a Windows folder to create a file using the shell.");
                     return;
                 };
-                let before = self.atab().entries.iter().map(|entry| entry.name.clone()).collect();
                 let point = self.cursor_rects[side.index()].map_or(self.list_rects[side.index()].left_top(), |rect| rect.left_bottom());
                 match win::shell_new_menu(hwnd, &dir, ((point.x * self.ppp) as i32, (point.y * self.ppp) as i32)) {
-                    Ok(win::MenuOutcome::Invoked) => {
-                        self.refresh_all();
-                        self.rename_new_entry(side, &before);
-                    }
+                    Ok(win::MenuOutcome::Invoked) => self.refresh_after_shell(side, &dir),
                     Ok(_) => {}
                     Err(error) => self.error(error),
                 }
@@ -8796,33 +8941,20 @@ impl App {
         self.refresh_all();
     }
 
-    /// After "New > Text Document" and the like: put the cursor on the one
-    /// entry that appeared and rename it in place, as Explorer does.
-    fn rename_new_entry(&mut self, side: Side, before: &HashSet<String>) {
-        let tab = self.tab(side);
-        if tab.loading.is_some() {
-            return;
+    fn refresh_after_shell(&mut self, side: Side, dir: &Path) {
+        if self.tab(side).loc.fs_path() == Some(dir) {
+            self.refresh_panel(side, ListingTarget::ShellNew);
+        } else {
+            self.refresh(side);
         }
-        let new: Vec<usize> = tab.entries.iter().enumerate().filter(|(_, e)| !e.is_parent && !before.contains(&e.name)).map(|(i, _)| i).collect();
-        if let [i] = new[..] {
-            self.active = side;
-            self.tab_mut(side).set_cursor(i);
-            self.start_rename();
-        }
+        self.refresh(side.other());
     }
 
     fn open_folder_context_menu(&mut self, side: Side, dir: &Path, at: Pos2, extended: bool) {
         let Some(hwnd) = self.hwnd else { return };
-        let tab = self.tab(side);
-        let before = (tab.loc.fs_path() == Some(dir)).then(|| tab.entries.iter().map(|e| e.name.clone()).collect());
         let client = ((at.x * self.ppp) as i32, (at.y * self.ppp) as i32);
         match win::shell_directory_menu(hwnd, dir, Some(client), extended) {
-            Ok(win::MenuOutcome::Invoked) => {
-                self.refresh_all();
-                if let Some(before) = before {
-                    self.rename_new_entry(side, &before);
-                }
-            }
+            Ok(win::MenuOutcome::Invoked) => self.refresh_after_shell(side, dir),
             Ok(_) => {}
             Err(e) => self.toast(format!("Context menu: {e}")),
         }
@@ -9514,6 +9646,7 @@ pub fn setup_font_style(ctx: &egui::Context, size: f32) {
 mod tests {
     use super::*;
     mod large_directory_performance;
+    mod listing_regressions;
 
     #[test]
     fn local_batches_survive_navigation_history_and_filtered_refresh() {
@@ -9544,10 +9677,10 @@ mod tests {
         assert!(cancel.load(Ordering::Relaxed));
         app.go(side, location.clone(), Some("файл10.txt"));
         // Even a result queued just before cancellation must lose to the new request.
-        app.bg_tx.send(BgMsg::LocalListed {
+        app.bg_tx.send(BgMsg::Listed(Listed {
             tab_id, generation, loc: location.clone(), focus: None, target: ListingTarget::Navigate(None),
-            opts: app.list_opts(), entries: Vec::new(), order,
-        }).unwrap();
+            opts: app.list_opts(), listing: Ok((Vec::new(), None)), resolved: None, order: Some(order), branch: None,
+        })).unwrap();
         wait(&mut app);
         assert_eq!(app.atab().entries.len(), LOCAL_BATCH + 2);
         assert_eq!(app.atab().cursor_entry().unwrap().name, "файл10.txt");

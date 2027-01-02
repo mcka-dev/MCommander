@@ -45,7 +45,9 @@ pub(super) fn matcher(pattern: String) -> impl Fn(&str) -> bool {
             if contains_parts(name, &pattern, parts) {
                 return true;
             }
-            if let [range] = parts.as_slice() {
+            if let [range] = parts.as_slice()
+                && !name.is_ascii()
+            {
                 return contains_folded(name, &pattern[range.clone()], needs_final_sigma);
             }
             let mut folded = scratch.borrow_mut();
@@ -79,6 +81,9 @@ fn contains_folded(name: &str, needle: &str, needs_final_sigma: bool) -> bool {
     let mut wanted = needle.chars();
     let first = wanted.next().expect("search literal is nonempty");
     for (index, ch) in name.char_indices() {
+        if ch != first && (ch.is_lowercase() || ch.is_ascii() && !first.is_ascii()) {
+            continue;
+        }
         let mut folded = ch.to_lowercase();
         while let Some(lower) = folded.next() {
             if lower != first {
@@ -144,6 +149,15 @@ fn lowercase_into(name: &str, out: &mut String, needs_final_sigma: bool) {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn lowercase_characters_skipped_during_search_are_already_folded() {
+        for ch in char::MIN..=char::MAX {
+            if ch.is_lowercase() {
+                assert!(ch.to_lowercase().eq(std::iter::once(ch)), "{ch}");
+            }
+        }
+    }
+
     #[test]
     fn prepared_matcher_matches_the_existing_wildcard_rules() {
         let names = [
