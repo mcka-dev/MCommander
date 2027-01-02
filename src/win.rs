@@ -1062,6 +1062,10 @@ pub fn shift_down() -> bool {
     down(VK_SHIFT.0)
 }
 
+pub fn right_button_down() -> bool {
+    down(windows::Win32::UI::Input::KeyboardAndMouse::VK_RBUTTON.0)
+}
+
 fn browser_app_command(lparam: LPARAM) -> Option<RawKey> {
     let command = (lparam.0 as u32 >> 16) & !FAPPCOMMAND_MASK;
     if command == APPCOMMAND_BROWSER_BACKWARD.0 {

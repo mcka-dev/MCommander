@@ -2246,13 +2246,25 @@ fn right_button_select(app: &mut App, ui: &Ui, side: Side, list_rect: Rect, inde
         return;
     }
     let mut rs = app.right_sel.take().unwrap();
-    if app.active != side || app.focus != MainFocus::Panel { return }
+    let inner = list_rect.shrink(1.0);
+    if app.active != side || app.focus != MainFocus::Panel || inner.is_negative() { return }
+    let row_height = file_row_height(app);
     let delay = f64::from(app.cfg.popup_delay_ms) / 1000.0;
     let tab = app.tab_mut(side);
     if (rs.tab_id, rs.loaded_at) != (tab.id, tab.loaded_at) || !ui.input(|i| i.focused) {
         return;
     }
     let click_dist = ui.ctx().options(|options| options.input_options.max_click_dist);
+    let drag_at = |p: Pos2, top: usize| {
+        // Brief may leave a gutter after the last column, and that column can be short.
+        if tab.view == ViewMode::Brief && (p.x < list_rect.left() || p.x > list_rect.right()) {
+            let col = if p.x < list_rect.left() { 0 } else { tab.grid_cols - 1 };
+            let row = ((p.y - list_rect.top()) / row_height) as usize;
+            let i = top + col * tab.page_rows + row.min(tab.page_rows - 1);
+            return Some(i.min(tab.entries.len().checked_sub(1)?));
+        }
+        index_at(p, top)
+    };
     let mut range = rs.last.map(|last| (last, last, last));
     let (released, down, pos) = ui.input(|input| {
         // Movement and release can arrive together. Keep the whole sweep in that frame.
@@ -2264,7 +2276,7 @@ fn right_button_select(app: &mut App, ui: &Ui, side: Side, list_rect: Rect, inde
                 _ => continue,
             };
             rs.dragged |= !list_rect.contains(pos) || pos.distance_sq(rs.pos) > click_dist * click_dist;
-            if let Some((low, high, last)) = &mut range && let Some(i) = index_at(pos, tab.top) {
+            if let Some((low, high, last)) = &mut range && let Some(i) = drag_at(pos, tab.top) {
                 *low = (*low).min(i);
                 *high = (*high).max(i);
                 *last = i;
@@ -2273,9 +2285,14 @@ fn right_button_select(app: &mut App, ui: &Ui, side: Side, list_rect: Rect, inde
                 return (true, false, Some(pos));
             }
         }
-        (false, input.pointer.button_down(Secondary), input.pointer.latest_pos())
+        (false, input.pointer.button_down(Secondary), input.pointer.interact_pos())
     });
-    let Some(p) = pos else { return };
+    // PointerGone can clear egui's position while Windows still captures the drag.
+    let p = match pos {
+        Some(p) => p,
+        None if down && rs.dragged && crate::win::right_button_down() => rs.pos,
+        None => return,
+    };
     if down && !rs.extended && let Some((low, high, last)) = &mut range {
         // Scroll while the pointer is beyond the list's edge.
         let (before, after) = match tab.view {
@@ -2292,11 +2309,11 @@ fn right_button_select(app: &mut App, ui: &Ui, side: Side, list_rect: Rect, inde
         } else if after {
             tab.top = (tab.top + step).min(max_top);
         }
-        if before || after {
+        if (before && tab.top > 0) || (after && tab.top < max_top) {
             ui.ctx().request_repaint_after(std::time::Duration::from_millis(40));
         }
-        let inside = pos2(p.x.clamp(list_rect.left() + 1.0, list_rect.right() - 1.0), p.y.clamp(list_rect.top() + 1.0, list_rect.bottom() - 1.0));
-        if let Some(i) = index_at(inside, tab.top) {
+        let edge = if tab.view == ViewMode::Brief && (before || after) { p } else { inner.clamp(p) };
+        if let Some(i) = drag_at(edge, tab.top) {
             *low = (*low).min(i);
             *high = (*high).max(i);
             *last = i;
@@ -2309,6 +2326,7 @@ fn right_button_select(app: &mut App, ui: &Ui, side: Side, list_rect: Rect, inde
             tab.anchor = rs.start;
             tab.cursor = last;
             rs.last = Some(last);
+            rs.pos = p;
         }
     }
     let hit = index_at(p, tab.top);
@@ -11456,6 +11474,60 @@ pub(crate) mod tests {
             frame(&mut app, 14.0 + delay + 0.02, vec![]);
             assert!(app.pending.is_empty(), "The hold opened a menu in the other panel");
         }
+    }
+
+    #[test]
+    fn brief_right_drag_scrolls_beyond_window_and_reaches_partial_last_column() {
+        use egui::{Event, Modifiers};
+
+        let dir = tempfile::tempdir().unwrap();
+        let (mut app, ctx) = test_app(dir.path(), ViewMode::Brief);
+        let side = Side::Right;
+        let tab = app.tab_mut(side);
+        tab.view = ViewMode::Brief;
+        tab.entries = (0..120).map(|i| crate::vfs::FileEntry {
+            name: format!("item{i}"),
+            is_parent: i == 0,
+            is_dir: i == 0,
+            ..crate::vfs::FileEntry::parent_entry(None, 0)
+        }).collect();
+        timed_frame(&mut app, &ctx, 0.0, vec![]);
+        let (rows, cols) = (app.tab(side).page_rows, app.tab(side).grid_cols);
+        assert!(rows > 4 && cols >= 2);
+        let last = (cols + 1) * rows + 1;
+        app.tab_mut(side).entries = app.tab(side).entries[..=last].to_vec().into();
+        let frame = timed_frame(&mut app, &ctx, 0.1, vec![]);
+        let start = filename_pos(&app, &frame, side, "item4");
+        let right = pos2(960.0, start.y);
+        let left = pos2(-20.0, start.y);
+        let button = |p, down| secondary_button(p, down, Modifiers::NONE);
+        timed_frame(&mut app, &ctx, 1.0, vec![button(start, true)]);
+        timed_frame(&mut app, &ctx, 1.1, vec![Event::PointerMoved(right)]);
+        assert_eq!(app.tab(side).top, rows);
+        assert_eq!(app.tab(side).cursor, cols * rows + 4);
+        timed_frame(&mut app, &ctx, 1.2, vec![]);
+        assert_eq!(app.tab(side).cursor, last);
+        assert_eq!(app.tab(side).targets(), (4..=last).collect::<Vec<_>>());
+        timed_frame(&mut app, &ctx, 2.0, vec![button(right, false)]);
+        assert!(app.right_sel.is_none() && app.popup.is_none());
+
+        let frame = timed_frame(&mut app, &ctx, 2.1, vec![]);
+        let end = filename_pos(&app, &frame, side, &format!("item{last}"));
+        timed_frame(&mut app, &ctx, 3.0, vec![button(end, true)]);
+        timed_frame(&mut app, &ctx, 3.1, vec![Event::PointerMoved(left), Event::PointerGone]);
+        assert_eq!(app.tab(side).cursor, rows + 4);
+        timed_frame(&mut app, &ctx, 3.2, vec![Event::PointerMoved(left)]);
+        assert_eq!((app.tab(side).top, app.tab(side).cursor), (0, 4));
+        timed_frame(&mut app, &ctx, 3.3, vec![button(left, false)]);
+        assert!(!app.tab(side).has_selection());
+        assert!(app.right_sel.is_none() && app.popup.is_none());
+
+        // A release in the same frame reaches the visible edge without an extra scroll.
+        timed_frame(&mut app, &ctx, 4.0, vec![button(start, true), button(right, false)]);
+        let edge = (cols - 1) * rows + 4;
+        assert_eq!((app.tab(side).top, app.tab(side).cursor), (0, edge));
+        assert_eq!(app.tab(side).targets(), (4..=edge).collect::<Vec<_>>());
+        assert!(app.right_sel.is_none() && app.popup.is_none());
     }
 
     #[test]
