@@ -335,7 +335,7 @@ fn check_secure_ftp_move_chain(case: &str) -> io::Result<()> {
             app.button_chains.is_empty() && app.jobs.is_empty()
         });
         let tab = app.tab(Side::Left);
-        assert!(tab.entries[tab.index_of(name).unwrap()].selected);
+        assert!(tab.entries[tab.index_of(name).unwrap()].selected.get());
         assert_eq!(app.active, Side::Right);
         assert!(local.path().join("selection finished").is_dir());
     }
@@ -527,7 +527,7 @@ fn show_and_print_menus_use_their_own_filter_and_printing_scope() -> io::Result<
     let tab = app.atab_mut();
     tab.set_cursor(tab.index_of("cursor.txt").unwrap());
     let index = tab.index_of("marked.txt").unwrap();
-    tab.entries[index].selected = true;
+    tab.entries.set_selected(index, true);
     tab.last_custom_filter = Some(FileFilter::Custom("*.txt".into()));
 
     app.open_main_menu(4);

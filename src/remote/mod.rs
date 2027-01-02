@@ -914,7 +914,7 @@ pub fn to_file_entries(list: Vec<RemoteEntry>, show_hidden: bool) -> Vec<crate::
                 modified: e.modified,
                 created: None,
                 attrs,
-                selected: false,
+                selected: Default::default(),
                 dir_size: None,
                 shell: None,
                 wsl_link: None,

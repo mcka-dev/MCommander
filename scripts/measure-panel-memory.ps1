@@ -3,7 +3,7 @@
 param(
     [string] $TestBinary,
     [long] $CpuMask = 0,
-    [ValidateSet('large_panel_timings', 'million_directory_timings')]
+    [ValidateSet('large_panel_timings', 'million_directory_timings', 'shared_selection_timings')]
     [string] $Benchmark = 'large_panel_timings'
 )
 

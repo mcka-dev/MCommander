@@ -26,12 +26,12 @@ fn panels_choose_marked_files_before_cursor_and_fall_back_to_a_matching_name() {
     let mut b = panel("b", &["cursor", "FILE", "marked", "first"]);
     let paths = |a: &Tab, b: &Tab| panel_files(a, b).unwrap().map(|p| p.to_string_lossy().into_owned());
     assert_eq!(paths(&a, &b), [r"a\first", r"b\first"]);
-    a.entries[1].selected = true;
+    a.entries.set_selected(1, true);
     assert_eq!(paths(&a, &b), [r"a\file", r"b\FILE"]);
-    b.entries[2].selected = true;
+    b.entries.set_selected(2, true);
     assert_eq!(paths(&a, &b), [r"a\file", r"b\marked"]);
-    a.entries[2].selected = true;
-    a.entries[3].selected = true;
+    a.entries.set_selected(2, true);
+    a.entries.set_selected(3, true);
     assert_eq!(paths(&a, &b), [r"a\file", r"a\third"]);
 }
 

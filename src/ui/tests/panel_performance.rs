@@ -81,7 +81,7 @@ fn large_new_tab_keeps_the_snapshot_when_the_folder_is_no_longer_readable() {
         original
             .full_listing()
             .iter()
-            .filter(|e| e.selected)
+            .filter(|e| e.selected.get())
             .count(),
         1
     );

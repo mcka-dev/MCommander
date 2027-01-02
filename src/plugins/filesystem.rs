@@ -169,7 +169,7 @@ pub(crate) fn list_session(session: &Session, plugin: &str, dir: &str, ignore: &
                 name, is_dir: folder, is_parent: false, attrs,
                 size: if folder { 0 } else { u64::from(data.nFileSizeHigh) << 32 | u64::from(data.nFileSizeLow) },
                 modified: timestamp(data.ftLastWriteTime), created: timestamp(data.ftCreationTime),
-                selected: false, dir_size: None, full_path: None, shell: None, wsl_link: None, display: None,
+                selected: Default::default(), dir_size: None, full_path: None, shell: None, wsl_link: None, display: None,
                 mode,
             });
         }

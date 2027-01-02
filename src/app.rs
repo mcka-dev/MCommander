@@ -2670,13 +2670,9 @@ impl App {
                         .find(|tab| tab.id == tab_id && tab.loaded_at == loaded_at && tab.listing_generation == generation
                             && tab.loading.is_none())
                     {
-                        let mut count = 0;
-                        for entry in &mut tab.entries {
-                            if entry.selected != select && rows.contains(&(entry.name.clone(), entry.full_path.clone())) {
-                                entry.selected = select;
-                                count += 1;
-                            }
-                        }
+                        let (count, _) = tab.entries.mark(|entry| {
+                            (entry.selected.get() != select && rows.contains(&(entry.name.clone(), entry.full_path.clone()))).then_some(select)
+                        });
                         self.selection_result = Some(!select || !rows.is_empty());
                         self.toast(format!("{} {count} item(s)",
                             if select { "Selected" } else { "Unselected" }));
@@ -2698,10 +2694,11 @@ impl App {
                     self.clear_directory_comparison();
                     let mut counts = [0; 2];
                     for (side, roots) in sides.into_iter().zip(roots) {
-                        for entry in self.tab_mut(side).entries.iter_mut().filter(|entry| !entry.is_parent) {
-                            entry.selected = roots.contains(&entry.name.to_lowercase());
-                            counts[side.index()] += usize::from(entry.selected);
-                        }
+                        self.tab_mut(side).entries.mark(|entry| {
+                            let selected = roots.contains(&entry.name.to_lowercase());
+                            counts[side.index()] += usize::from(selected);
+                            Some(selected)
+                        });
                     }
                     self.selection_result = Some(counts[self.active.index()] != 0);
                     self.toast(format!("Compare: {} item(s) left, {} right", counts[0], counts[1]));
@@ -4126,23 +4123,22 @@ impl App {
         let loc = self.atab().loc.clone();
         let has_paths = names.iter().any(|name| name.contains(['\\', '/']));
         let mut matched = HashSet::new();
-        let mut count = 0;
-        for entry in &mut self.atab_mut().entries {
-            if entry.is_parent { continue; }
+        let (count, _) = self.atab_mut().entries.mark(|entry| {
             let name = entry.name_shown().to_lowercase();
             let full = if has_paths {
                 loc.child_path(entry).map(|path| path.to_string_lossy().to_lowercase())
             } else {
                 None
             };
+            let mut select = None;
             for key in std::iter::once(name).chain(full) {
                 if names.contains(&key) {
                     matched.insert(key);
-                    count += usize::from(!entry.selected);
-                    entry.selected = true;
+                    select = Some(true);
                 }
             }
-        }
+            select
+        });
         self.toast(format!("Marked {count} new item(s). {} name(s) not found.", names.len() - matched.len()));
     }
 
@@ -4541,7 +4537,7 @@ impl App {
                     FileCursor::FirstFile(offset) => entries.filter(|(_, entry)| !entry.is_dir).nth(offset).map(|(index, _)| index),
                     FileCursor::LastFile => entries.rev().find(|(_, entry)| !entry.is_dir).map(|(index, _)| index),
                     FileCursor::Relative { forward, selected } => {
-                        let eligible = |entry: &crate::vfs::FileEntry| if selected { entry.selected && !entry.is_parent } else { !entry.is_dir };
+                        let eligible = |entry: &crate::vfs::FileEntry| if selected { entry.selected.get() && !entry.is_parent } else { !entry.is_dir };
                         if forward {
                             entries.skip(tab.cursor.saturating_add(1)).find(|(_, entry)| eligible(entry)).map(|(index, _)| index)
                         } else {
@@ -5104,7 +5100,7 @@ impl App {
                     let next_branch = enabled.unwrap_or(!same);
                     if next_branch == was_branch && (same || !was_branch) { return; }
                     let selected = if next_branch && selected_only {
-                        let rows: Vec<_> = tab.entries.iter().filter(|entry| entry.selected && !entry.is_parent)
+                        let rows: Vec<_> = tab.entries.iter().filter(|entry| entry.selected.get() && !entry.is_parent)
                             .filter(|_| !was_branch).cloned().collect();
                         if rows.is_empty() { self.toast("Select files or folders before opening the selected branch."); return; }
                         Some(Arc::new(rows))
@@ -5143,7 +5139,7 @@ impl App {
                 if snapshot {
                     // Copy the full snapshot for slow or protected folders.
                     nt.entries = self.tab(side).full_listing().into();
-                    for entry in &mut nt.entries { entry.selected = false; }
+                    nt.select_all(false, true);
                 }
                 let p = &mut self.panels[side.index()];
                 p.insert_tab_after(p.active, nt, true);
@@ -5186,7 +5182,7 @@ impl App {
                 let tab = self.atab_mut();
                 let c = tab.cursor;
                 tab.toggle(c);
-                let calc = tab.entries.get(c).is_some_and(|e| e.is_dir && !e.is_parent && e.selected && e.dir_size.is_none());
+                let calc = tab.entries.get(c).is_some_and(|e| e.is_dir && !e.is_parent && e.selected.get() && e.dir_size.is_none());
                 if self.cfg.space_calculates_dirs && calc {
                     self.calc_dir_sizes(side, vec![c]);
                 }
@@ -5239,11 +5235,9 @@ impl App {
                 self.exec(ctx, action);
             }
             MarkEntries { folders, selected } => {
-                for entry in &mut self.atab_mut().entries {
-                    if !entry.is_parent && folders.is_none_or(|folders| folders == entry.is_dir) {
-                        entry.selected = selected.unwrap_or(!entry.selected);
-                    }
-                }
+                self.atab_mut().entries.mark(|entry| {
+                    folders.is_none_or(|folders| folders == entry.is_dir).then(|| selected.unwrap_or(!entry.selected.get()))
+                });
             }
             MarkName { select, include_extension } => self.atab_mut().select_same_name(select, include_extension),
             MarkFromCursor { stride, count, folders, selected } =>
@@ -5258,11 +5252,7 @@ impl App {
                 let dir = |entry: &vfs::FileEntry| tab.loc.child_path(entry)
                     .and_then(|path| path.parent().map(Path::to_path_buf));
                 if let Some(folder) = tab.cursor_entry().filter(|entry| !entry.is_parent).and_then(dir) {
-                    for entry in tab.entries.iter_mut().filter(|entry| !entry.is_parent) {
-                        if dir(entry).as_ref() == Some(&folder) {
-                            entry.selected = selected;
-                        }
-                    }
+                    tab.entries.mark(|entry| (dir(entry).as_ref() == Some(&folder)).then_some(selected));
                 }
             }
             UnselectSameExt => self.atab_mut().select_same_ext(false),
@@ -5493,7 +5483,7 @@ impl App {
             Rename => self.start_rename(),
             RenameSelected => {
                 let tab = self.atab();
-                let mut marked = tab.entries.iter().enumerate().filter(|(_, entry)| entry.selected && !entry.is_parent);
+                let mut marked = tab.entries.iter().enumerate().filter(|(_, entry)| entry.selected.get() && !entry.is_parent);
                 let single = marked.next().filter(|_| marked.next().is_none());
                 self.start_inline_rename(single.map_or(tab.cursor, |(index, _)| index));
             }
@@ -5706,7 +5696,7 @@ impl App {
                     self.error("Open a folder before starting a search.");
                     return;
                 }
-                let selected = tab.entries.iter().filter(|e| cmd == Search && e.selected && !e.is_parent).map(|e| {
+                let selected = tab.entries.iter().filter(|e| cmd == Search && e.selected.get() && !e.is_parent).map(|e| {
                     e.full_path.clone().unwrap_or_else(|| match start.fs_path() {
                         Some(dir) => dir.join(&e.name),
                         None => PathBuf::from(&e.name),
@@ -5943,8 +5933,8 @@ impl App {
             LoadContentFields { selected } => {
                 let tab = self.atab();
                 let cursor = tab.cursor;
-                let use_cursor = selected && !tab.entries.iter().any(|entry| entry.selected && !entry.is_parent);
-                self.load_content_fields(ctx, |index, entry| !selected || entry.selected || use_cursor && index == cursor);
+                let use_cursor = selected && !tab.entries.iter().any(|entry| entry.selected.get() && !entry.is_parent);
+                self.load_content_fields(ctx, |index, entry| !selected || entry.selected.get() || use_cursor && index == cursor);
             }
             StopContentFields => self.content_cache.stop(),
             FocusButtonBar(kind) => self.focus_button_bar(ctx, kind),
@@ -6282,7 +6272,7 @@ impl App {
                 let file = vfs::resolve_input_path(&base, &name);
                 let mut lines = Vec::new();
                 if headers { lines.push("Name\tSize\tDate\tAttributes".to_owned()); }
-                for e in tab.entries.iter().filter(|e| e.selected && !e.is_parent) {
+                for e in tab.entries.iter().filter(|e| e.selected.get() && !e.is_parent) {
                     if details {
                         let size = if e.is_dir { "<DIR>".to_owned() } else { crate::format::thousands(e.size) };
                         let date = e.modified.map(crate::format::datetime).unwrap_or_default();
@@ -6577,15 +6567,10 @@ impl App {
         }
         self.selection_cancel.store(true, Ordering::Relaxed);
         let cancel = AtomicBool::new(false);
-        let mut matched = false;
-        for item in &mut self.tab_mut(target).entries {
-            if !item.is_parent && (include_folders || !item.is_dir) && (!folders_only || item.is_dir)
-                && filter.matches(item, None, &cancel, None).unwrap_or(false)
-            {
-                item.selected = selected;
-                matched = true;
-            }
-        }
+        let (_, matched) = self.tab_mut(target).entries.mark(|item| {
+            ((include_folders || !item.is_dir) && (!folders_only || item.is_dir)
+                && filter.matches(item, None, &cancel, None).unwrap_or(false)).then_some(selected)
+        });
         !selected || matched
     }
 
@@ -6618,19 +6603,10 @@ impl App {
         let cancel = Arc::new(AtomicBool::new(false));
         let tab = self.atab();
         if !filter.reads_contents() {
-            let mut changed = 0;
-            let mut matched = false;
-            for entry in &mut self.atab_mut().entries {
-                if !entry.is_parent && (include_dirs || !entry.is_dir) && (!folders_only || entry.is_dir)
-                    && filter.matches(entry, None, &cancel, None).unwrap_or(false)
-                {
-                    matched = true;
-                    if entry.selected != select {
-                        entry.selected = select;
-                        changed += 1;
-                    }
-                }
-            }
+            let (changed, matched) = self.atab_mut().entries.mark(|entry| {
+                ((include_dirs || !entry.is_dir) && (!folders_only || entry.is_dir)
+                    && filter.matches(entry, None, &cancel, None).unwrap_or(false)).then_some(select)
+            });
             self.toast(format!("{} {changed} item(s)", if select { "Selected" } else { "Unselected" }));
             return !select || matched;
         }
@@ -6865,7 +6841,7 @@ impl App {
         let tab = self.tab(side);
         let mut targets = Vec::new();
         let mut local_paths = HashSet::new();
-        for entry in tab.entries.iter().filter(|entry| entry.selected && !entry.is_parent) {
+        for entry in tab.entries.iter().filter(|entry| entry.selected.get() && !entry.is_parent) {
             let location = if entry.is_dir {
                 tab.loc.entry_dir(entry)
             } else if entry.ext().eq_ignore_ascii_case("lnk") {
@@ -7093,7 +7069,7 @@ impl App {
     fn rename_current(&mut self, allow_dialog: bool) {
         let tab = self.atab();
         if (tab.loc.fs_path().is_none() && !matches!(tab.loc, Location::Remote { .. } | Location::Wfx { .. }))
-            || tab.entries.iter().filter(|e| e.selected).nth(1).is_some()
+            || tab.entries.iter().filter(|e| e.selected.get()).nth(1).is_some()
         {
             if allow_dialog {
                 self.transfer_dialog(true, true);
@@ -7434,8 +7410,9 @@ impl App {
         for (side, other) in [(Side::Left, &r), (Side::Right, &l)] {
             let tab = self.tab_mut(side);
             let mut hidden = std::collections::HashSet::new();
-            for entry in tab.entries.iter_mut().filter(|entry| !entry.is_dir) {
-                entry.selected = match other.get(&name_key(&entry.name)) {
+            tab.entries.mark(|entry| {
+                if entry.is_dir { return None; }
+                let selected = match other.get(&name_key(&entry.name)) {
                     None => true,
                     Some(&(modified, size)) => {
                         let date_order = crate::sync::compare_dates(entry.modified, modified);
@@ -7446,8 +7423,9 @@ impl App {
                         else { directory_entry_differs(entry, (modified, size), mode) }
                     }
                 };
-                counts[side.index()] += usize::from(entry.selected);
-            }
+                counts[side.index()] += usize::from(selected);
+                Some(selected)
+            });
             if hide_same {
                 tab.set_comparison(Some(hidden));
             }
@@ -7624,7 +7602,7 @@ impl App {
 
     fn view_selected(&mut self, builtin_only: bool) {
         let tab = self.atab();
-        let files: Vec<_> = tab.entries.iter().enumerate().filter(|(_, entry)| entry.selected && !entry.is_dir && !entry.is_parent)
+        let files: Vec<_> = tab.entries.iter().enumerate().filter(|(_, entry)| entry.selected.get() && !entry.is_dir && !entry.is_parent)
             .filter_map(|(index, _)| self.source_at(self.active, index)).collect();
         if files.is_empty() {
             self.view_current(builtin_only);
@@ -8602,9 +8580,7 @@ impl App {
         if !drag.paths.is_empty() {
             return drag.paths.iter().cloned().map(Source::Fs).collect();
         }
-        for e in self.tab_mut(drag.side).entries.iter_mut() {
-            e.selected = drag.names.contains(&e.name);
-        }
+        self.tab_mut(drag.side).entries.mark(|e| Some(drag.names.contains(&e.name)));
         self.sources(drag.side)
     }
 
@@ -9224,7 +9200,7 @@ impl eframe::App for App {
             let selecting = self.right_sel.as_ref().is_some_and(|gesture| gesture.side == side && gesture.tab_id == self.tab(side).id);
             let tab = self.tab_mut(side);
             // Keep the rows under the pointer stable until the right-button gesture ends.
-            if tab.only_selected && !selecting {
+            if tab.only_selected && !selecting && !tab.entries.has_readers() {
                 tab.update_selected_visibility();
             }
         }
@@ -9296,9 +9272,7 @@ impl eframe::App for App {
                         }
                         if !marks.is_empty() && self.atab().loc == location {
                             let marks: std::collections::HashSet<_> = marks.into_iter().collect();
-                            for entry in &mut self.atab_mut().entries {
-                                entry.selected = entry.full_path.as_ref().is_some_and(|path| marks.contains(path));
-                            }
+                            self.atab_mut().entries.mark(|entry| Some(entry.full_path.as_ref().is_some_and(|path| marks.contains(path))));
                         }
                         ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
                         if !root_find { s.hide(&ctx); }
@@ -9981,10 +9955,10 @@ mod tests {
         app.occupied_space();
         assert!(matches!(app.dialog.take(), Some(Dialog::Occupied { what, .. }) if Path::new(&what) == file));
         let i = app.atab().index_of("folder").unwrap();
-        app.atab_mut().entries[i].selected = true;
+        app.atab_mut().entries.set_selected(i, true);
         app.occupied_space();
         assert!(matches!(app.dialog.take(), Some(Dialog::Occupied { what, .. }) if Path::new(&what) == folder));
-        app.atab_mut().entries[i].selected = false;
+        app.atab_mut().entries.set_selected(i, false);
         app.atab_mut().cursor = 0;
         assert!(app.atab().entries[0].is_parent);
         app.occupied_space();

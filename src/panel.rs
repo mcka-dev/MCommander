@@ -2,6 +2,7 @@
 
 mod entries;
 use entries::Entries;
+pub(crate) use entries::Mark;
 pub(crate) use entries::retire;
 use crate::archive::ArchiveIndex;
 use crate::config::ViewMode;
@@ -217,7 +218,7 @@ pub fn read_shell(loc: &Location, opts: ListOptions) -> Listing {
             size: if is_dir { 0 } else { meta.as_ref().map_or(item.size, |m| m.file_size()) },
             modified: meta.as_ref().and_then(|m| m.modified().ok()).or(item.modified),
             created: meta.and_then(|m| m.created().ok()),
-            selected: false, dir_size: None, full_path: path, shell, wsl_link: None, display: None, mode: None,
+            selected: Default::default(), dir_size: None, full_path: path, shell, wsl_link: None, display: None, mode: None,
         });
     }).map_err(|e| format!("{title}: {e}"))?;
     Ok((entries, None))
@@ -230,7 +231,7 @@ fn linux_entries(host: &str, names: Vec<String>) -> Vec<FileEntry> {
         let path = Location::fs(format!(r"\\{host}\{name}\"));
         FileEntry {
             name, is_dir: true, is_parent: false, attrs: crate::format::ATTR_DIRECTORY,
-            size: 0, modified: None, created: None, selected: false, dir_size: None, full_path: None, display: None, mode: None,
+            size: 0, modified: None, created: None, selected: Default::default(), dir_size: None, full_path: None, display: None, mode: None,
             shell: Some(Arc::new(vfs::ShellTarget { navigation: Some(path), id: None, original_path: None })),
             wsl_link: None,
         }
@@ -313,7 +314,7 @@ fn network_rows<'a>(host: Option<&str>, paths: impl IntoIterator<Item = (&'a str
             modified: None,
             created: None,
             attrs: crate::format::ATTR_DIRECTORY,
-            selected: false,
+            selected: Default::default(),
             dir_size: None,
             shell,
             full_path: None,
@@ -441,9 +442,7 @@ impl Tab {
         let mut copy = self.with_layout(self.loc.clone());
         copy.stored_sort.clone_from(&self.stored_sort);
         copy.entries = self.full_listing().into();
-        for entry in &mut copy.entries {
-            entry.selected = false;
-        }
+        copy.select_all(false, true);
         copy.cursor = self.cursor;
         copy.top = self.top;
         copy.filter = self.filter.clone();
@@ -548,7 +547,7 @@ impl Tab {
         self.entries.filter(|entry| {
             let hit = flags.as_mut().map(|f| f.next().unwrap());
             let excluded = self.comparison_hidden.as_ref().is_some_and(|hidden| hidden.contains(&entry.name));
-            entry.is_parent || (!excluded && (!self.only_selected || entry.selected)
+            entry.is_parent || (!excluded && (!self.only_selected || entry.selected.get())
                 && (self.search_text.is_empty() || hit.unwrap_or_else(|| matches(&entry.name))))
         });
     }
@@ -776,9 +775,9 @@ impl Tab {
                 let mut saved: HashMap<_, (bool, Option<u64>)> = HashMap::new();
                 let mut has_sizes = false;
                 for entry in old.all() {
-                    if entry.selected || entry.dir_size.is_some() {
+                    if entry.selected.get() || entry.dir_size.is_some() {
                         let (selected, size) = saved.entry(EntryKeyRef::of(entry)).or_default();
-                        *selected |= entry.selected;
+                        *selected |= entry.selected.get();
                         if let Some(value) = entry.dir_size {
                             *size = Some(value);
                             has_sizes = true;
@@ -789,7 +788,7 @@ impl Tab {
                 if !saved.is_empty() || self.loc.fs_path().is_none() || !presorted {
                     for entry in &mut entries {
                         let (selected, size) = saved.get(&EntryKeyRef::of(entry)).copied().unwrap_or_default();
-                        entry.selected = selected;
+                        entry.selected = selected.into();
                         if entry.is_dir { entry.dir_size = size; }
                     }
                 }
@@ -938,7 +937,7 @@ impl Tab {
     /// Indices of the selected entries, or the cursor entry when nothing is
     /// selected (never `..`).
     pub fn targets(&self) -> Vec<usize> {
-        let sel: Vec<usize> = self.entries.iter().enumerate().filter(|(_, e)| e.selected).map(|(i, _)| i).collect();
+        let sel: Vec<usize> = self.entries.iter().enumerate().filter(|(_, e)| e.selected.get()).map(|(i, _)| i).collect();
         if !sel.is_empty() {
             return sel;
         }
@@ -951,7 +950,7 @@ impl Tab {
     pub fn context_targets(&self, pointer: bool, background: bool) -> Vec<usize> {
         if background {
             Vec::new()
-        } else if pointer && self.cursor_entry().is_some_and(|e| !e.is_parent && !e.selected) {
+        } else if pointer && self.cursor_entry().is_some_and(|e| !e.is_parent && !e.selected.get()) {
             vec![self.cursor]
         } else {
             self.targets()
@@ -960,59 +959,35 @@ impl Tab {
 
     #[cfg(test)]
     pub fn has_selection(&self) -> bool {
-        self.entries.iter().any(|e| e.selected)
+        self.entries.iter().any(|e| e.selected.get())
     }
 
     pub fn toggle(&mut self, i: usize) {
-        if let Some(e) = self.entries.get_mut(i) {
-            if !e.is_parent {
-                e.selected = !e.selected;
-            }
+        if let Some(e) = self.entries.get(i) {
+            self.entries.set_selected(i, !e.selected.get());
         }
     }
 
     pub fn select_range(&mut self, a: usize, b: usize, state: bool) {
-        let (lo, hi) = if a <= b { (a, b) } else { (b, a) };
-        for e in self.entries.iter_mut().take(hi + 1).skip(lo) {
-            if !e.is_parent {
-                e.selected = state;
-            }
+        let end = a.max(b).saturating_add(1).min(self.entries.len());
+        for i in a.min(b)..end {
+            self.entries.set_selected(i, state);
         }
     }
 
     pub fn select_all(&mut self, state: bool, include_dirs: bool) {
-        for e in self.entries.iter_mut().filter(|e| !e.is_parent) {
-            if state && e.is_dir && !include_dirs {
-                continue;
-            }
-            e.selected = state;
-        }
+        self.entries.mark(|e| (!state || include_dirs || !e.is_dir).then_some(state));
     }
 
     pub fn invert(&mut self, include_dirs: bool) {
-        for e in self.entries.iter_mut().filter(|e| !e.is_parent && (include_dirs || !e.is_dir)) {
-            e.selected = !e.selected;
-        }
+        self.entries.mark(|e| (include_dirs || !e.is_dir).then(|| !e.selected.get()));
     }
 
     /// Num+ / Num-: (un)select entries matching a mask.
     pub fn select_mask(&mut self, spec: &str, state: bool, folders: Option<bool>) -> (usize, bool) {
         let mask = MaskSet::parse(spec);
-        let mut changed = 0;
-        let mut matched = false;
-        for e in self.entries.iter_mut().filter(|e| !e.is_parent) {
-            if folders.is_some_and(|folders| folders != e.is_dir) {
-                continue;
-            }
-            if mask.matches(&e.name, e.is_dir) {
-                matched = true;
-                if e.selected != state {
-                    e.selected = state;
-                    changed += 1;
-                }
-            }
-        }
-        (changed, matched)
+        self.entries.mark(|e| (folders.is_none_or(|dirs| dirs == e.is_dir)
+            && mask.matches(&e.name, e.is_dir)).then_some(state))
     }
 
     pub fn select_same_name(&mut self, state: bool, include_extension: bool) {
@@ -1025,11 +1000,7 @@ impl Tab {
         };
         let Some(current) = self.cursor_entry().filter(|entry| !entry.is_parent) else { return };
         let name = name_key(current);
-        for entry in self.entries.iter_mut().filter(|entry| !entry.is_parent) {
-            if name_key(entry) == name {
-                entry.selected = state;
-            }
-        }
+        self.entries.mark(|entry| (name_key(entry) == name).then_some(state));
     }
 
     pub fn mark_from_cursor(&mut self, stride: i32, count: Option<usize>, folders: Option<bool>, selected: Option<bool>) {
@@ -1037,9 +1008,9 @@ impl Tab {
         let mut index = self.cursor;
         let mut remaining = count.unwrap_or(usize::MAX);
         while remaining != 0 {
-            let Some(entry) = self.entries.get_mut(index) else { break };
+            let Some(entry) = self.entries.get(index) else { break };
             if !entry.is_parent && folders.is_none_or(|folders| folders == entry.is_dir) {
-                entry.selected = selected.unwrap_or(!entry.selected);
+                self.entries.set_selected(index, selected.unwrap_or(!entry.selected.get()));
                 remaining -= 1;
             }
             let Some(next) = index.checked_add_signed(stride as isize) else { break };
@@ -1053,31 +1024,21 @@ impl Tab {
             return;
         }
         let ext = cur.ext().to_lowercase();
-        for e in self.entries.iter_mut().filter(|e| !e.is_dir) {
-            if e.ext().to_lowercase() == ext {
-                e.selected = state;
-            }
-        }
+        self.entries.mark(|e| (!e.is_dir && e.ext().to_lowercase() == ext).then_some(state));
     }
 
     pub fn save_selection(&mut self) {
-        self.saved_selection = self.entries.iter().filter(|e| e.selected).map(key_of).collect();
+        self.saved_selection = self.entries.iter().filter(|e| e.selected.get()).map(key_of).collect();
     }
 
     pub fn restore_selection(&mut self) {
         let set: HashSet<_> = self.saved_selection.iter().collect();
-        for e in self.entries.iter_mut() {
-            e.selected = set.contains(&key_of(e));
-        }
+        self.entries.mark(|e| Some(set.contains(&key_of(e))));
     }
 
     pub fn unselect_names(&mut self, names: &[String]) {
         let set: HashSet<&String> = names.iter().collect();
-        for e in self.entries.iter_mut() {
-            if set.contains(&e.name) {
-                e.selected = false;
-            }
-        }
+        self.entries.mark(|e| set.contains(&e.name).then_some(false));
     }
 
     pub fn stats(&self) -> Stats {
@@ -1393,7 +1354,7 @@ mod tests {
         assert_eq!(tab.select_mask("*.txt", true, Some(false)), (0, true));
         assert_eq!(tab.stats().sel_files, 2);
         tab.invert(false);
-        let sel: Vec<_> = tab.entries.iter().filter(|e| e.selected).map(|e| e.name.as_str()).collect();
+        let sel: Vec<_> = tab.entries.iter().filter(|e| e.selected.get()).map(|e| e.name.as_str()).collect();
         assert_eq!(sel, ["a.rs", "d.md"]);
         tab.save_selection();
         tab.select_all(false, true);
@@ -1426,7 +1387,7 @@ mod tests {
         std::fs::write(d.path().join("0first.txt"), b"x").unwrap();
         tab.refresh(opts, &mut zips);
         assert_eq!(tab.cursor_entry().unwrap().name, "d.md");
-        assert!(tab.entries[tab.index_of("b.txt").unwrap()].selected);
+        assert!(tab.entries[tab.index_of("b.txt").unwrap()].selected.get());
     }
 
     #[test]
@@ -1445,7 +1406,7 @@ mod tests {
         assert_eq!(tab.loc, original);
         assert!(tab.can_go_forward());
         assert_eq!(tab.cursor_entry().unwrap().name, "zdir");
-        assert!(tab.entries[tab.index_of("b.txt").unwrap()].selected);
+        assert!(tab.entries[tab.index_of("b.txt").unwrap()].selected.get());
     }
 
     #[test]
@@ -1472,7 +1433,7 @@ mod tests {
         tab.set_search_text(String::new(), m);
         assert_eq!(tab.entries.len(), 6);
         assert_eq!(tab.cursor_entry().unwrap().name, "c.TXT");
-        assert!(tab.entries[tab.index_of("a.rs").unwrap()].selected);
+        assert!(tab.entries[tab.index_of("a.rs").unwrap()].selected.get());
         assert_eq!(tab.entries[tab.index_of("zdir").unwrap()].dir_size, Some(7));
     }
 
@@ -1550,12 +1511,12 @@ mod tests {
         tab.set_search_text("b".into(), QuickMatch::default());
         assert!(tab.index_of("a.rs").is_none());
         tab.set_search_text(String::new(), QuickMatch::default());
-        assert!(tab.entries[tab.index_of("a.rs").unwrap()].selected);
+        assert!(tab.entries[tab.index_of("a.rs").unwrap()].selected.get());
         tab.toggle(tab.index_of("b.txt").unwrap());
         tab.update_selected_visibility();
         assert!(tab.index_of("b.txt").is_none());
         tab.set_only_selected(false);
-        assert!(!tab.entries[tab.index_of("b.txt").unwrap()].selected);
-        assert!(tab.entries[tab.index_of("a.rs").unwrap()].selected);
+        assert!(!tab.entries[tab.index_of("b.txt").unwrap()].selected.get());
+        assert!(tab.entries[tab.index_of("a.rs").unwrap()].selected.get());
     }
 }

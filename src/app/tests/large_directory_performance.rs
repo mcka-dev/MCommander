@@ -49,7 +49,7 @@ fn background_refresh_uses_the_current_secondary_order_and_preserves_state() {
     }
     let tab = app.atab();
     assert_eq!(tab.cursor_entry().unwrap().name, mark);
-    assert!(tab.cursor_entry().unwrap().selected);
+    assert!(tab.cursor_entry().unwrap().selected.get());
     assert!(
         tab.entries
             .iter()
@@ -328,7 +328,7 @@ fn interactive_sort_and_quick_filter_keep_cursor_marks_and_original_storage() {
     let tab = app.atab();
     assert!(tab.entries[1..].is_sorted_by_key(|e| e.size));
     assert_eq!(tab.cursor_entry().unwrap().name, marked);
-    assert!(tab.cursor_entry().unwrap().selected);
+    assert!(tab.cursor_entry().unwrap().selected.get());
     let mut sorted: Vec<_> = tab.entries.iter().map(|e| e.name.clone()).collect();
     app.cfg.filter_while_searching = true;
     app.quick_type("от");
@@ -359,6 +359,72 @@ fn interactive_sort_and_quick_filter_keep_cursor_marks_and_original_storage() {
     app.quick_edit(QuickEdit::Clear);
     assert!(app.quick.as_ref().unwrap().pending.is_none());
     assert_eq!(app.atab().entries.len(), 40_001);
+}
+
+#[test]
+fn selection_during_sort_and_filter_preserves_shared_rows_and_live_totals() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut app, ctx) = crate::ui::tests::test_app(dir.path(), ViewMode::Full);
+    app.cfg.filter_while_searching = true;
+    let tab = app.atab_mut();
+    tab.entries = rows(40_000).into();
+    tab.set_cursor(5);
+    let reader = tab.entries.shared();
+    let original = reader.as_ptr();
+    let name = reader[5].name.clone();
+    assert_eq!(tab.stats().sel_files, 0);
+    app.exec(&ctx, Cmd::SortBy(SortColumn::Size));
+    app.exec(&ctx, Cmd::Select);
+    assert_eq!(app.atab().entries.as_ptr(), original);
+    assert_eq!(app.atab().stats().sel_bytes, reader[5].size);
+    assert_eq!(app.atab().targets(), [5]);
+    app.quick_type("отчет");
+    let tab = app.atab_mut();
+    tab.select_range(0, 7, true);
+    assert_eq!(tab.stats().sel_files, 7);
+    assert_eq!(tab.stats().sel_bytes, reader[1..=7].iter().map(|e| e.size).sum::<u64>());
+    tab.invert(true);
+    assert_eq!(tab.stats().sel_files, 39_993);
+    tab.select_all(false, true);
+    assert_eq!(tab.stats().sel_bytes, 0);
+    tab.select_mask("*.txt", true, None);
+    assert!(tab.stats().sel_files > 0);
+    tab.select_all(false, true);
+    tab.toggle(5);
+    assert_eq!(tab.entries.as_ptr(), original);
+    drop(reader);
+    wait_for_input(&mut app, &ctx);
+    let tab = app.atab();
+    assert_eq!(tab.entries.as_ptr(), original);
+    assert_eq!(tab.stats().total_files, 16_000);
+    assert_eq!(tab.stats().sel_files, 1);
+    assert_eq!(tab.entries[tab.targets()[0]].name, name);
+    assert!(tab.entries[1..].is_sorted_by_key(|e| std::cmp::Reverse(e.size)));
+}
+
+#[test]
+#[ignore = "million row selection latency, run alone"]
+fn shared_selection_timings() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut app, ctx) = crate::ui::tests::test_app(dir.path(), ViewMode::Full);
+    for count in [500_000, 1_000_000] {
+        let tab = app.atab_mut();
+        tab.entries = rows(count).into();
+        tab.set_cursor(1);
+        assert_eq!(tab.stats().total_files, count);
+        // Hold the same snapshot as a slow sort, independently of worker scheduling.
+        let reader = tab.entries.shared();
+        let start = Instant::now();
+        app.exec(&ctx, Cmd::Select);
+        let insert = start.elapsed();
+        let stats = app.atab().stats();
+        let elapsed = start.elapsed();
+        assert_eq!(stats.sel_files, 1);
+        let same = reader.as_ptr() == app.atab().entries.as_ptr();
+        println!("{count} Insert={insert:?} with_footer={elapsed:?} shared={same} row={} B", std::mem::size_of::<FileEntry>());
+        std::thread::sleep(Duration::from_millis(80));
+        drop(reader);
+    }
 }
 
 #[test]

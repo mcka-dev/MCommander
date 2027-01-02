@@ -203,7 +203,7 @@ impl App {
             crate::params::PanelInfo {
                 dir,
                 cursor: tab.cursor_entry().filter(|e| !e.is_parent).map(name),
-                selected: tab.entries.iter().filter(|e| e.selected).map(name).collect(),
+                selected: tab.entries.iter().filter(|e| e.selected.get()).map(name).collect(),
                 archive: match &tab.loc { Location::Archive { archive, .. } => Some(archive.to_string_lossy().into_owned()), _ => None },
             }
         };

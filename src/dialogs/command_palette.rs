@@ -332,7 +332,7 @@ impl ContextStamp {
                     t.cursor,
                     t.entries
                         .iter()
-                        .filter(|e| e.selected)
+                        .filter(|e| e.selected.get())
                         .map(|e| e.name.clone())
                         .collect(),
                 )
@@ -502,7 +502,7 @@ impl State {
                     egui::ScrollArea::vertical()
                         .max_height((screen.height() * 0.32).max(44.))
                         .show(ui, |ui| {
-                            for e in app.atab().entries.iter().filter(|e| e.selected) {
+                            for e in app.atab().entries.iter().filter(|e| e.selected.get()) {
                                 ui.label(&e.name);
                             }
                         });

@@ -994,7 +994,7 @@ mod tests {
             modified: None,
             created: None,
             attrs: 0,
-            selected: false,
+            selected: Default::default(),
             dir_size: None,
             shell: None,
             wsl_link: None,

@@ -1347,7 +1347,7 @@ fn comments_name_width(width: f32) -> f32 {
 }
 
 fn entry_text_color(app: &mut App, ui: &Ui, loc: &Location, entry: &FileEntry, pal: &crate::theme::Palette, cursor: bool) -> Color32 {
-    if entry.selected { return pal.marked; }
+    if entry.selected.get() { return pal.marked; }
     if app.cfg.file_colors_enabled && let Some(color) = crate::file_colors::color(&app.cfg.file_colors, pal.dark, |filter|
         app.rule_cache.matches(filter, entry, || loc.child_path(entry), ui.ctx()))
     {
@@ -1827,15 +1827,15 @@ fn file_list(app: &mut App, ui: &mut Ui, body: Rect, side: Side) {
                 let tab = app.tab(side);
                 let e = &tab.entries[i];
                 if !e.is_parent {
-                    let names = if e.selected {
-                        tab.entries.iter().filter(|e| e.selected).map(|e| e.name.clone()).collect()
+                    let names = if e.selected.get() {
+                        tab.entries.iter().filter(|e| e.selected.get()).map(|e| e.name.clone()).collect()
                     } else {
                         vec![e.name.clone()]
                     };
                     let file = if !e.is_dir {
                         Some(i)
-                    } else if e.selected {
-                        tab.entries.iter().position(|entry| entry.selected && !entry.is_dir && !entry.is_parent)
+                    } else if e.selected.get() {
+                        tab.entries.iter().position(|entry| entry.selected.get() && !entry.is_dir && !entry.is_parent)
                     } else {
                         None
                     }.and_then(|index| app.source_at(side, index));
@@ -2219,14 +2219,14 @@ fn right_button_select(app: &mut App, ui: &Ui, side: Side, list_rect: Rect, inde
         let tab = app.tab_mut(side);
         let hit = index_at(pos, tab.top);
         let start = hit.filter(|&i| tab.entries.get(i).is_some_and(|entry| !entry.is_parent));
-        let marked = start.is_some_and(|i| tab.entries[i].selected);
+        let marked = start.is_some_and(|i| tab.entries[i].selected.get());
         let extended = modifiers.shift;
         if let Some(i) = hit {
             tab.cursor = i;
         }
         if !extended && let Some(i) = start {
             // Keep the mark visible during a hold, before the native menu blocks painting.
-            tab.entries[i].selected = true;
+            tab.entries.set_selected(i, true);
             tab.anchor = Some(i);
         }
         app.right_sel = Some(crate::app::RightSelect {
@@ -2325,7 +2325,7 @@ fn right_button_select(app: &mut App, ui: &Ui, side: Side, list_rect: Rect, inde
                 }
                 app.pending.push(Cmd::PointerContextMenu { at: p, background: item.is_none(), extended: true });
             } else if let Some(i) = item {
-                tab.entries[i].selected = rs.state;
+                tab.entries.set_selected(i, rs.state);
             }
         }
         return;
@@ -2335,7 +2335,7 @@ fn right_button_select(app: &mut App, ui: &Ui, side: Side, list_rect: Rect, inde
     if held.is_some_and(|seconds| seconds >= delay) {
         if let Some(i) = item {
             // A hold keeps the pressed entry in the context menu's selection.
-            tab.entries[i].selected = true;
+            tab.entries.set_selected(i, true);
             tab.cursor = i;
         }
         let extended = ui.input(|i| i.modifiers.shift);
@@ -2381,7 +2381,7 @@ fn draw_thumb_cell(app: &mut App, ui: &Ui, painter: &egui::Painter, r: Rect, e: 
     let inner = r.shrink(3.0);
     if is_cursor {
         painter.rect(inner, 3.0, pal.cursor_fill, Stroke::new(1.0, pal.cursor_border), StrokeKind::Inside);
-    } else if e.selected {
+    } else if e.selected.get() {
         painter.rect_stroke(inner, 3.0, Stroke::new(1.5, pal.marked), StrokeKind::Inside);
     }
     let rh = file_row_height(app);
@@ -3625,7 +3625,7 @@ pub(crate) mod tests {
         app.cfg.operation_log.path = log.to_string_lossy().into_owned();
         app.cfg.operation_log.flags = crate::operation_log::ARCHIVES;
         for entry in &mut app.atab_mut().entries {
-            entry.selected = matches!(entry.name.as_str(), "good.zip" | "bad.zip");
+            entry.selected = matches!(entry.name.as_str(), "good.zip" | "bad.zip").into();
         }
         app.exec(&ctx, Cmd::TestArchive);
         let deadline = Instant::now() + Duration::from_secs(8);
@@ -3651,7 +3651,7 @@ pub(crate) mod tests {
         app.cfg.operation_log.enabled = true;
         app.cfg.operation_log.path = log.to_string_lossy().into_owned();
         app.cfg.operation_log.flags = crate::operation_log::ARCHIVES;
-        app.atab_mut().entries.iter_mut().find(|e| e.name == "secret.sha256").unwrap().selected = true;
+        app.atab_mut().entries.iter_mut().find(|e| e.name == "secret.sha256").unwrap().selected = true.into();
         app.exec(&ctx, Cmd::VerifyChecksums);
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(8);
         while !log.exists() {
@@ -4225,7 +4225,7 @@ pub(crate) mod tests {
         };
         wait(&mut app, 2, 0);
         let first = app.atab().index_of("first-demand.txt").unwrap();
-        app.atab_mut().entries[first].selected = true;
+        app.atab_mut().entries.set_selected(first, true);
         app.run_command_line("cm_LoadSelOnDemandFields", false);
         wait(&mut app, 1, 1);
         app.run_command_line("5512", false);
@@ -4266,7 +4266,7 @@ pub(crate) mod tests {
         }
         let index=app.atab().index_of("sort-low.txt").unwrap();
         app.atab_mut().set_cursor(index);
-        app.atab_mut().entries[index].selected=true;
+        app.atab_mut().entries.set_selected(index, true);
         for descending in [true,false]{
             app.exec(&ctx,Cmd::SortColumnNumber(1));
             loop{
@@ -4275,7 +4275,7 @@ pub(crate) mod tests {
                 let a=tab.index_of("sort-low.txt").unwrap();
                 let b=tab.index_of("Имя файла.txt").unwrap();
                 if (a>b)==descending && tab.plugin_sort.as_ref().is_some_and(|s|s.descending==descending){
-                    assert!(tab.entries[a].selected);
+                    assert!(tab.entries[a].selected.get());
                     assert_eq!(a,tab.cursor);
                     break;
                 }
@@ -4340,7 +4340,7 @@ pub(crate) mod tests {
         app.cfg.num_plus_selects_dirs = false;
         app.active = Side::Left;
         let selected = |app: &App, side| -> Vec<String> {
-            app.tab(side).entries.iter().filter(|row| row.selected).map(|row| row.name.clone()).collect()
+            app.tab(side).entries.iter().filter(|row| row.selected.get()).map(|row| row.name.clone()).collect()
         };
         app.run_command_line("SELECTFILESB item*", false);
         assert_eq!(selected(&app, Side::Left), ["item-dir", "item.txt"]);
@@ -4358,17 +4358,17 @@ pub(crate) mod tests {
         let (mut app, ctx) = test_app(dir.path(), ViewMode::Full);
         let run = |app: &mut App, command| app.run_button(&ctx, crate::buttonbar::BarButton::command(command), Vec::new());
         run(&mut app, r#"cm_wait 20,SELECTFILESR "two words.txt""#);
-        assert!(app.tab(Side::Right).entries.iter().all(|entry| !entry.selected));
+        assert!(app.tab(Side::Right).entries.iter().all(|entry| !entry.selected.get()));
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(8);
         while !app.button_chains.is_empty() {
             draw_frame(&mut app, &ctx, vec![]);
             assert!(std::time::Instant::now() < deadline);
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
-        let selected: Vec<_> = app.tab(Side::Right).entries.iter().filter(|entry| entry.selected).map(|entry| &entry.name).collect();
+        let selected: Vec<_> = app.tab(Side::Right).entries.iter().filter(|entry| entry.selected.get()).map(|entry| &entry.name).collect();
         assert_eq!(selected, ["two words.txt"]);
         run(&mut app, r#"cd "folder not present",cm_SelectAll"#);
-        assert!(app.tab(Side::Left).entries.iter().all(|entry| !entry.selected));
+        assert!(app.tab(Side::Left).entries.iter().all(|entry| !entry.selected.get()));
     }
 
     #[test]
@@ -4589,7 +4589,7 @@ pub(crate) mod tests {
         let (mut app, ctx) = test_app(&from, ViewMode::Full);
         app.go(Side::Left, Location::fs(&to), None);
         for entry in &mut app.tab_mut(Side::Left).entries {
-            entry.selected = matches!(entry.name.as_str(), "chosen one" | "chosen two" | "second.lnk");
+            entry.selected = matches!(entry.name.as_str(), "chosen one" | "chosen two" | "second.lnk").into();
         }
         let command = r#"SELECTFILES report.txt,cm_Copy /A1O2,cm_MkDir /N="finished"G"#;
         app.run_command_line(command, false);
@@ -4720,7 +4720,7 @@ pub(crate) mod tests {
         app.run_command_line(r#"SELECTFILESDT missing.*,cm_MkDir /N="must not run"G"#, false);
         assert!(!root.join("must not run").exists());
         assert!(app.jobs.is_empty());
-        assert!(app.atab().entries.iter().all(|entry| !entry.selected));
+        assert!(app.atab().entries.iter().all(|entry| !entry.selected.get()));
         assert_eq!(std::fs::read(root.join("file.txt")).unwrap(), b"keep");
     }
 
@@ -4763,7 +4763,7 @@ pub(crate) mod tests {
         std::fs::write(right.join("sub").join("уникальный.txt"), b"unique").unwrap();
         let (mut app, ctx) = test_app(&right, ViewMode::Full);
         app.go(Side::Left, Location::fs(&left), None);
-        let selected = |app: &App, side| app.tab(side).entries.iter().filter(|row| row.selected)
+        let selected = |app: &App, side| app.tab(side).entries.iter().filter(|row| row.selected.get())
             .map(|row| row.name.clone()).collect::<Vec<_>>();
         app.run_command_line("533 2", false);
         assert_eq!(selected(&app, Side::Left), ["different.txt"]);
@@ -4821,7 +4821,7 @@ pub(crate) mod tests {
         assert!(app.dialog.is_none());
         app.run_command_line(r#"cm_Edit /CN="should-not-exist.txt|NUL.txt"GL0,cm_SelectAll"#, false);
         assert!(!root.join("should-not-exist.txt").exists());
-        assert!(app.atab().entries.iter().all(|row| !row.selected));
+        assert!(app.atab().entries.iter().all(|row| !row.selected.get()));
         assert!(matches!(app.dialog, Some(crate::dialogs::Dialog::Message { error: true, .. })));
     }
 
@@ -4866,7 +4866,7 @@ pub(crate) mod tests {
         assert_eq!(app.tab(Side::Left).stored_filter, Some(crate::panel::FileFilter::All));
         assert!(!app.tab(Side::Left).branch);
         for entry in &mut app.tab_mut(Side::Left).entries {
-            entry.selected = matches!(entry.name.as_str(), "chosen" | "selected.bin");
+            entry.selected = matches!(entry.name.as_str(), "chosen" | "selected.bin").into();
         }
         app.run_command_line("2047 1", false);
         assert_eq!(app.active, Side::Right);
@@ -4974,7 +4974,7 @@ pub(crate) mod tests {
             items: std::sync::Arc::new(vec![a, b]), title: "Search results".into(), origin: None,
         }, None);
         app.active = Side::Right;
-        for entry in &mut app.tab_mut(Side::Right).entries { entry.selected = true; }
+        for entry in &mut app.tab_mut(Side::Right).entries { entry.selected = true.into(); }
         app.cfg.tool_profiles.set("RenameProfile:SearchResults", "Name", "[N]_renamed");
         app.exec(&ctx, Cmd::MultiRenamePreset("==SearchResults".into()));
         assert!(matches!(app.dialog, Some(crate::dialogs::Dialog::MultiRename(_))));
@@ -5159,7 +5159,7 @@ pub(crate) mod tests {
         ctx.set_embed_viewports(false);
         draw_frame(&mut app, &ctx, vec![]);
         for entry in &mut app.atab_mut().entries {
-            entry.selected = matches!(entry.name.as_str(), "alpha.txt" | "beta.txt");
+            entry.selected = matches!(entry.name.as_str(), "alpha.txt" | "beta.txt").into();
         }
         app.exec(&ctx, Cmd::CompareContent);
         let first = draw_frame(&mut app, &ctx, vec![]);
@@ -5170,7 +5170,7 @@ pub(crate) mod tests {
         draw_frame(&mut app, &ctx, dialog_key(Key::Tab));
         assert_eq!(app.active, Side::Left);
         for entry in &mut app.atab_mut().entries {
-            entry.selected = matches!(entry.name.as_str(), "beta.txt" | "gamma.txt");
+            entry.selected = matches!(entry.name.as_str(), "beta.txt" | "gamma.txt").into();
         }
         app.exec(&ctx, Cmd::CompareContent);
         let both = draw_frame(&mut app, &ctx, vec![]);
@@ -5414,7 +5414,7 @@ pub(crate) mod tests {
         app.atab_mut()
             .entries
             .iter_mut()
-            .for_each(|e| e.selected = e.name == "a.txt");
+            .for_each(|e| e.selected = (e.name == "a.txt").into());
         app.exec(&ctx, Cmd::CommandPalette);
         for _ in 0..3 {
             draw_frame(&mut app, &ctx, vec![]);
@@ -5422,7 +5422,7 @@ pub(crate) mod tests {
         app.atab_mut()
             .entries
             .iter_mut()
-            .for_each(|e| e.selected = e.name == "b.txt");
+            .for_each(|e| e.selected = (e.name == "b.txt").into());
         draw_frame(&mut app, &ctx, vec![egui::Event::Text("cm_Delete".into())]);
         draw_frame(&mut app, &ctx, dialog_key(Key::Enter));
         let frame = draw_frame(&mut app, &ctx, vec![]);
@@ -5511,7 +5511,7 @@ pub(crate) mod tests {
         app.atab_mut()
             .entries
             .iter_mut()
-            .for_each(|e| e.selected = e.name == "keep.txt");
+            .for_each(|e| e.selected = (e.name == "keep.txt").into());
         app.exec(&ctx, Cmd::CommandPalette);
         for _ in 0..2 {
             draw_frame(&mut app, &ctx, vec![]);
@@ -5526,7 +5526,7 @@ pub(crate) mod tests {
         draw_frame(&mut app, &ctx, dialog_key(Key::Escape));
         assert!(app.dialog.is_none());
         assert_eq!(std::fs::read(&file).unwrap(), b"original");
-        assert!(app.atab().entries.iter().any(|e| e.name == "keep.txt" && e.selected));
+        assert!(app.atab().entries.iter().any(|e| e.name == "keep.txt" && e.selected.get()));
     }
 
     #[test]
@@ -6049,7 +6049,7 @@ pub(crate) mod tests {
         app.atab_mut().refresh_watched(opts, &mut cache, &settings);
         let tab = app.atab();
         assert!(tab.index_of("z-old.txt").unwrap() < tab.index_of("a-new.txt").unwrap());
-        assert!(tab.cursor_entry().unwrap().selected);
+        assert!(tab.cursor_entry().unwrap().selected.get());
         assert_eq!(tab.watched_totals.unwrap().total_files, 1);
         assert_eq!(tab.stats().total_files, 2);
 
@@ -7189,7 +7189,7 @@ pub(crate) mod tests {
         criteria.advanced.min_size = "4".into();
         app.cfg.search_presets.push(crate::search::Preset { name: "Text files".into(), criteria, start: None });
         app.select_by_filter(">Text files", true, true);
-        let names: Vec<_> = app.atab().entries.iter().filter(|e| e.selected).map(|e| e.name.as_str()).collect();
+        let names: Vec<_> = app.atab().entries.iter().filter(|e| e.selected.get()).map(|e| e.name.as_str()).collect();
         assert_eq!(names, ["large.txt"]);
         app.exec(&ctx, Cmd::SelectAll);
         let sources = app.sources(app.active);
@@ -7221,7 +7221,7 @@ pub(crate) mod tests {
         let start = std::time::Instant::now();
         loop {
             draw_frame(&mut app, &ctx, vec![]);
-            let names: Vec<_> = app.atab().entries.iter().filter(|entry| entry.selected).map(|entry| entry.name.as_str()).collect();
+            let names: Vec<_> = app.atab().entries.iter().filter(|entry| entry.selected.get()).map(|entry| entry.name.as_str()).collect();
             if !names.is_empty() {
                 assert_eq!(names, ["отчет.txt"]);
                 break;
@@ -7289,8 +7289,8 @@ pub(crate) mod tests {
             panic!("The chain must open the copy dialog");
         };
         assert_eq!(sources.len(), 1);
-        assert!(app.atab().entries.iter().any(|entry| entry.selected && entry.name == "отчет.txt"));
-        assert!(app.atab().entries.iter().all(|entry| !entry.selected || entry.name == "отчет.txt"));
+        assert!(app.atab().entries.iter().any(|entry| entry.selected.get() && entry.name == "отчет.txt"));
+        assert!(app.atab().entries.iter().all(|entry| !entry.selected.get() || entry.name == "отчет.txt"));
 
         app.dialog = None;
         app.exec(&ctx, Cmd::UnselectAll);
@@ -7358,13 +7358,13 @@ pub(crate) mod tests {
             action: crate::dialogs::ConfirmAction::WfxTransfer(transfer, _), ..
         }) if transfer.entries.len() == 1 && transfer.entries[0].name == "данные.txt"));
         let index = app.atab().index_of("данные.txt").unwrap();
-        assert!(app.atab().entries[index].selected);
+        assert!(app.atab().entries[index].selected.get());
         app.dialog = None;
         app.run_command_line("SELECTFILESU >Broken,cm_Copy", false);
         wait(&mut app, |app| app.selection_result.is_some());
         assert_eq!(app.selection_result, Some(false));
         assert!(matches!(app.dialog, Some(crate::dialogs::Dialog::Message { error: true, .. })));
-        assert!(app.atab().entries[index].selected);
+        assert!(app.atab().entries[index].selected.get());
         assert!(!local.path().join("данные.txt").exists());
     }
 
@@ -7380,7 +7380,7 @@ pub(crate) mod tests {
         let (mut app, ctx) = test_app(&root, ViewMode::Brief);
         app.exec(&ctx, Cmd::SelectAll);
         app.run_command_line("cm_ClearAll, 905 /V1Q1G", false);
-        assert!(app.atab().entries.iter().any(|entry| entry.selected));
+        assert!(app.atab().entries.iter().any(|entry| entry.selected.get()));
         assert!(app.jobs.is_empty());
         app.dialog = None;
         let source_file = root.join("отчет.txt");
@@ -7474,7 +7474,7 @@ pub(crate) mod tests {
         let (mut app, ctx) = test_app(dir.path(), ViewMode::Brief);
         app.run_command_line("cm_SelectAllFolders, 3302, cm_ExchangeSelFolders, 2049", false);
         assert_eq!(app.atab().cursor_entry().unwrap().name, "folder");
-        let listed: Vec<_> = app.atab().entries.iter().filter(|entry| entry.selected).map(|entry| entry.name.as_str()).collect();
+        let listed: Vec<_> = app.atab().entries.iter().filter(|entry| entry.selected.get()).map(|entry| entry.name.as_str()).collect();
         assert_eq!(listed, ["alpha.txt", "beta.txt"]);
 
         app.exec(&ctx, crate::commands::tc_command("2053").unwrap().cmd.clone());
@@ -7484,7 +7484,7 @@ pub(crate) mod tests {
         app.exec(&ctx, crate::commands::tc_command("cm_GoToLast").unwrap().cmd.clone());
         assert_eq!(app.atab().cursor_entry().unwrap().name, "beta.txt");
         app.run_command_line("cm_ClearAll, cm_Copy /unsupported", false);
-        assert!(app.atab().entries.iter().any(|entry| entry.selected));
+        assert!(app.atab().entries.iter().any(|entry| entry.selected.get()));
         app.cfg.show_hidden = false;
         app.cfg.show_system = true;
         let action = crate::buttonbar::parameterized("3013 1").unwrap();
@@ -7563,7 +7563,7 @@ pub(crate) mod tests {
         ] {
             let tab = app.atab_mut();
             tab.cursor = tab.index_of(name).unwrap();
-            tab.entries[tab.cursor].selected = true;
+            tab.entries.set_selected(tab.cursor, true);
             let mut button = crate::buttonbar::BarButton::command(command);
             button.params = parameters.into();
             app.run_button(&ctx, button, Vec::new());
@@ -8076,7 +8076,7 @@ pub(crate) mod tests {
         let (mut app, ctx) = test_app(dir.path(), ViewMode::Brief);
         app.cfg.select_history = vec!["*src*".to_owned()];
         let selected = |app: &App| {
-            let mut names: Vec<_> = app.atab().entries.iter().filter(|e| e.selected).map(|e| e.name.clone()).collect();
+            let mut names: Vec<_> = app.atab().entries.iter().filter(|e| e.selected.get()).map(|e| e.name.clone()).collect();
             names.sort_unstable();
             names
         };
@@ -8660,7 +8660,7 @@ pub(crate) mod tests {
             for (name, attrs, selected) in [("hidden.txt", ATTR_HIDDEN, false), ("system.txt", ATTR_SYSTEM, false), ("marked.txt", ATTR_HIDDEN, true)] {
                 let i = tab.index_of(name).unwrap();
                 tab.entries[i].attrs |= attrs;
-                tab.entries[i].selected = selected;
+                tab.entries.set_selected(i, selected);
             }
             app.cfg.theme = ThemeMode::Light;
             assert_eq!(app.cfg.font_family, "Segoe UI");
@@ -10252,7 +10252,7 @@ pub(crate) mod tests {
             }
             render(&mut app, vec![]);
             assert_eq!(app.rename.as_ref().unwrap().text, ".txt");
-            assert!(!app.atab().cursor_entry().unwrap().selected);
+            assert!(!app.atab().cursor_entry().unwrap().selected.get());
             assert!(app.jobs.is_empty() && source.exists());
         }
     }
@@ -10404,7 +10404,7 @@ pub(crate) mod tests {
         let (mut app, ctx) = test_app(dir.path(), ViewMode::Brief);
         let modifiers = Modifiers { ctrl: true, command: true, ..Modifiers::NONE };
         let ctrl_a = || [true, false].map(|pressed| Event::Key { key: Key::A, physical_key: Some(Key::A), pressed, repeat: false, modifiers });
-        let files_selected = |app: &App| app.atab().entries.iter().any(|entry| entry.selected);
+        let files_selected = |app: &App| app.atab().entries.iter().any(|entry| entry.selected.get());
         let id = egui::Id::unique("cmdline");
         draw_frame(&mut app, &ctx, vec![]);
         draw_frame(&mut app, &ctx, ctrl_a().into());
@@ -10465,7 +10465,7 @@ pub(crate) mod tests {
             render(&mut app, dialog_key(Key::Space).into_iter().chain([Event::Text(" ".into())]).collect());
             assert_eq!(app.cmdline, " тест");
             assert_eq!(app.atab().cursor, 1);
-            assert!(!app.atab().entries.iter().any(|e| e.selected));
+            assert!(!app.atab().entries.iter().any(|e| e.selected.get()));
             for key in [Key::ArrowDown, Key::ArrowUp] {
                 if key == Key::ArrowUp {
                     render(&mut app, modified_key(Key::ArrowRight, Modifiers::SHIFT));
@@ -10489,7 +10489,7 @@ pub(crate) mod tests {
             render(&mut app, dialog_key(Key::End));
             assert_eq!(app.atab().cursor, 3);
             render(&mut app, modified_key(Key::A, ctrl));
-            assert!(app.atab().entries.iter().skip(1).all(|e| e.selected));
+            assert!(app.atab().entries.iter().skip(1).all(|e| e.selected.get()));
             render(&mut app, dialog_key(Key::Menu));
             assert!(app.popup.is_some() && !command_line_menu_open(&ctx));
             render(&mut app, dialog_key(Key::Escape));
@@ -10764,7 +10764,7 @@ pub(crate) mod tests {
             assert!(app.cmd_recall.is_none());
         }
         assert_eq!(app.atab().cursor, 0);
-        assert!(!app.atab().entries.iter().any(|e| e.selected));
+        assert!(!app.atab().entries.iter().any(|e| e.selected.get()));
         assert_eq!(app.panels[app.active.index()].tabs.len(), 1);
     }
 
@@ -10894,7 +10894,7 @@ pub(crate) mod tests {
                 let tab = app.tab(Side::Left);
                 assert_eq!(tab.cursor, row);
                 assert_eq!(tab.targets().len(), expected);
-                assert!(tab.entries[row].selected);
+                assert!(tab.entries[row].selected.get());
             }
         }
 
@@ -11024,7 +11024,7 @@ pub(crate) mod tests {
         app.cfg.rename_select_only_name = true;
         let folder_row = app.atab().index_of(folder).unwrap();
         let file_row = app.atab().index_of(file).unwrap();
-        app.atab_mut().entries[file_row].selected = true;
+        app.atab_mut().entries.set_selected(file_row, true);
         app.atab_mut().set_cursor(folder_row);
         draw_frame(&mut app, &ctx, vec![]);
         draw_frame(&mut app, &ctx, dialog_key(Key::F2));
@@ -11057,7 +11057,7 @@ pub(crate) mod tests {
         assert!(!temp.path().join(file).exists());
 
         let tab = app.atab_mut();
-        for entry in &mut tab.entries { entry.selected = false; }
+        for entry in &mut tab.entries { entry.selected = false.into(); }
         tab.set_cursor(tab.index_of(folder).unwrap());
         rename(&mut app, "프로젝트 Ⅴ");
         assert!(temp.path().join("프로젝트 Ⅴ").is_dir());
@@ -11240,7 +11240,7 @@ pub(crate) mod tests {
         };
         timed_frame(&mut app, &ctx, 1.0, click(egui::Modifiers::CTRL));
         assert_eq!(app.atab().loc.fs_path(), Some(dir.path()));
-        assert!(app.atab().cursor_entry().unwrap().selected);
+        assert!(app.atab().cursor_entry().unwrap().selected.get());
         timed_frame(&mut app, &ctx, 2.0, click(egui::Modifiers::NONE));
         assert_eq!(app.atab().loc.fs_path(), Some(folder.as_path()));
         assert!(app.mouse_rename.is_none() && app.rename.is_none());
@@ -11317,8 +11317,9 @@ pub(crate) mod tests {
             let frame = timed_frame(&mut app, &ctx, 0.0, vec![]);
             let positions = ["[folder]", "alpha.txt", "gamma.txt"].map(|name| filename_pos(&app, &frame, side, name));
             let marked = |app: &App| {
-                app.tab(side).entries.iter().filter(|entry| entry.selected).map(|entry| entry.name.clone()).collect::<Vec<_>>()
+                app.tab(side).entries.iter().filter(|entry| entry.selected.get()).map(|entry| entry.name.clone()).collect::<Vec<_>>()
             };
+            let reader = app.tab(side).entries.shared();
             for (index, pos) in positions.into_iter().enumerate() {
                 let time = (index + 1) as f64;
                 timed_frame(&mut app, &ctx, time, vec![secondary_button(pos, true, Modifiers::NONE)]);
@@ -11333,10 +11334,21 @@ pub(crate) mod tests {
             timed_frame(&mut app, &ctx, 4.05, vec![secondary_button(pos, false, Modifiers::NONE)]);
             assert!(app.popup.is_none(), "A short click opened a menu in {view:?}");
             assert_eq!(marked(&app), ["folder", "alpha.txt"]);
+            assert_eq!(app.tab(side).entries.as_ptr(), reader.as_ptr());
 
             let pos = if view == ViewMode::Full {
                 timed_frame(&mut app, &ctx, 5.0, vec![secondary_button(pos, true, Modifiers::NONE), secondary_button(pos, false, Modifiers::NONE)]);
-                app.tab_mut(side).only_selected = true;
+                let beta = app.tab(side).index_of("beta.txt").unwrap();
+                app.tab_mut(side).set_cursor(beta);
+                app.exec(&ctx, Cmd::SelectSpace);
+                app.exec(&ctx, Cmd::ShowOnlySelected);
+                assert_eq!(app.tab(side).stats().sel_files, 3);
+                app.exec(&ctx, Cmd::SelectSpace);
+                assert_eq!(app.tab(side).stats().sel_files, 2);
+                timed_frame(&mut app, &ctx, 5.1, vec![]);
+                assert_eq!(app.tab(side).index_of("beta.txt"), Some(beta));
+                assert_eq!(app.tab(side).entries.as_ptr(), reader.as_ptr());
+                drop(reader);
                 let frame = timed_frame(&mut app, &ctx, 5.2, vec![]);
                 assert!(app.tab(side).index_of("beta.txt").is_none());
                 filename_pos(&app, &frame, side, "gamma.txt")
@@ -11481,7 +11493,7 @@ pub(crate) mod tests {
             assert!(app.popup.is_none(), "Completing a drag opened a menu");
             assert!(app.right_sel.is_none());
             if deselect {
-                assert!(app.tab(side).entries.iter().all(|entry| !entry.selected));
+                assert!(app.tab(side).entries.iter().all(|entry| !entry.selected.get()));
                 continue;
             }
             let targets = app.tab(side).targets();
@@ -11510,7 +11522,7 @@ pub(crate) mod tests {
             let beta = tab.index_of("beta.txt").unwrap();
             tab.set_cursor(alpha);
             tab.anchor = Some(alpha);
-            tab.entries[alpha].selected = true;
+            tab.entries.set_selected(alpha, true);
             let frame = draw_frame(&mut app, &ctx, vec![]);
             let pos = filename_pos(&app, &frame, Side::Right, "beta.txt");
             for pressed in [true, false] {
@@ -11699,7 +11711,7 @@ pub(crate) mod tests {
         app.go(Side::Right, Location::fs(&dest), None);
         app.active = Side::Left;
         app.apply_selection_list(&format!("Name\tSize\tDate\tAttributes\r\n{name}\t8\t\t\r\nmissing.txt"));
-        assert_eq!(app.atab().entries.iter().filter(|entry| entry.selected).count(), 1);
+        assert_eq!(app.atab().entries.iter().filter(|entry| entry.selected.get()).count(), 1);
         let key = commands::map_key(Key::F5, egui::Modifiers::CTRL | egui::Modifiers::SHIFT,
             commands::KeyCtx { editing: false, brief: true }).unwrap();
         app.exec(&ctx, key);
@@ -11864,14 +11876,14 @@ pub(crate) mod tests {
             });
             assert_eq!(std::fs::read(temp.path().join(list)).unwrap().starts_with(&[255, 254]), !ansi);
             for entry in &mut app.tab_mut(Side::Left).entries {
-                entry.selected = false;
+                entry.selected = false.into();
             }
             app.exec(&ctx, Cmd::LoadFileSelection(list.into()));
-            let names: Vec<_> = app.atab().entries.iter().filter(|entry| entry.selected)
+            let names: Vec<_> = app.atab().entries.iter().filter(|entry| entry.selected.get())
                 .map(|entry| entry.name.as_str()).collect();
             assert_eq!(names, [name]);
             for entry in &mut app.tab_mut(Side::Left).entries {
-                entry.selected = false;
+                entry.selected = false.into();
             }
         }
     }
@@ -11899,10 +11911,10 @@ pub(crate) mod tests {
             let tab = app.tab(side);
             assert!(tab.comparison_active());
             assert!(tab.index_of("same.txt").is_none());
-            assert_eq!(tab.entries[tab.index_of("newer.txt").unwrap()].selected, side == Side::Left);
+            assert_eq!(tab.entries[tab.index_of("newer.txt").unwrap()].selected.get(), side == Side::Left);
         }
         let tab = app.tab(Side::Right);
-        assert!(tab.entries[tab.index_of("only right.txt").unwrap()].selected);
+        assert!(tab.entries[tab.index_of("only right.txt").unwrap()].selected.get());
         app.exec(&ctx, Cmd::Reread);
         for side in [Side::Left, Side::Right] {
             assert!(app.tab(side).index_of("same.txt").is_some());
@@ -12149,7 +12161,7 @@ pub(crate) mod tests {
             std::fs::write(usb.path().join("old-usb.txt"), b"old media").unwrap();
             let (mut app, ctx) = test_app(dir.path(), ViewMode::Brief);
             let local = app.tab(Side::Right).loc.clone();
-            app.tab_mut(Side::Left).entries.iter_mut().find(|row| row.name == "keep.txt").unwrap().selected = true;
+            app.tab_mut(Side::Left).entries.iter_mut().find(|row| row.name == "keep.txt").unwrap().selected = true.into();
             let disconnected = Location::fs(r"Z:\old folder");
             let opts = app.list_opts();
             let tab = app.tab_mut(Side::Right);
@@ -12186,7 +12198,7 @@ pub(crate) mod tests {
             assert!(background.entries.is_empty() && background.zip.is_none());
             assert_eq!(background.error.as_deref(), Some("Drive Z: disconnected."));
             assert_eq!(app.tab(Side::Left).loc, local);
-            assert!(app.tab(Side::Left).entries.iter().any(|row| row.name == "keep.txt" && row.selected));
+            assert!(app.tab(Side::Left).entries.iter().any(|row| row.name == "keep.txt" && row.selected.get()));
             assert!(app.dialog.is_none());
         }
     }

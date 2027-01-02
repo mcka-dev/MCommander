@@ -2,6 +2,30 @@ use super::{FileEntry, Stats};
 use std::cell::OnceCell;
 use std::ops::{Deref, DerefMut};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+/// Only Entries writes marks. Sort and search workers share the rows but
+/// never depend on marks, so the bit publishes no other data.
+#[derive(Debug, Default)]
+pub struct Mark(AtomicBool);
+
+impl Mark {
+    pub fn get(&self) -> bool {
+        self.0.load(Ordering::Relaxed)
+    }
+}
+
+impl From<bool> for Mark {
+    fn from(value: bool) -> Self {
+        Self(AtomicBool::new(value))
+    }
+}
+
+impl Clone for Mark {
+    fn clone(&self) -> Self {
+        self.get().into()
+    }
+}
 
 /// Visible rows are a stable prefix. Keep hidden rows in the same allocation
 /// and undo the swaps in reverse order when changing the filter.
@@ -91,6 +115,37 @@ pub(crate) fn retire(rows: Vec<FileEntry>) {
 }
 
 impl Entries {
+    pub fn set_selected(&mut self, index: usize, selected: bool) -> bool {
+        let Some(entry) = self.rows[..self.visible].get(index) else { return false };
+        if entry.is_parent || entry.selected.get() == selected { return false; }
+        entry.selected.0.store(selected, Ordering::Relaxed);
+        if let Some(stats) = self.stats.get_mut() {
+            let count = if entry.is_dir { &mut stats.sel_dirs } else { &mut stats.sel_files };
+            if selected {
+                *count += 1;
+                stats.sel_bytes += entry.effective_size();
+            } else {
+                *count -= 1;
+                stats.sel_bytes -= entry.effective_size();
+            }
+        }
+        true
+    }
+
+    /// None leaves a row unchanged. Return changed count and whether any row matched.
+    pub fn mark(&mut self, mut change: impl FnMut(&FileEntry) -> Option<bool>) -> (usize, bool) {
+        let mut changed = 0;
+        let mut matched = false;
+        for i in 0..self.visible {
+            let entry = &self.rows[i];
+            if !entry.is_parent && let Some(state) = change(entry) {
+                matched = true;
+                changed += usize::from(self.set_selected(i, state));
+            }
+        }
+        (changed, matched)
+    }
+
     pub(crate) fn has_readers(&self) -> bool {
         Arc::strong_count(&self.rows) > 1
     }
@@ -208,7 +263,7 @@ impl Entries {
                 s.total_dirs += usize::from(entry.is_dir);
                 s.total_files += usize::from(!entry.is_dir);
                 s.total_bytes += entry.effective_size();
-                if entry.selected {
+                if entry.selected.get() {
                     s.sel_dirs += usize::from(entry.is_dir);
                     s.sel_files += usize::from(!entry.is_dir);
                     s.sel_bytes += entry.effective_size();
@@ -222,6 +277,30 @@ impl Entries {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shared_marks_update_cached_directory_bytes_once_and_snapshots_stay_independent() {
+        let parent = FileEntry::parent_entry(None, 0);
+        let folder = FileEntry {
+            name: "folder".into(),
+            is_parent: false,
+            dir_size: Some(123),
+            ..parent.clone()
+        };
+        let mut rows: Entries = vec![parent, folder].into();
+        let reader = rows.shared();
+        assert_eq!(rows.stats().total_bytes, 123);
+        assert!(!rows.set_selected(0, true));
+        assert!(rows.set_selected(1, true));
+        assert!(!rows.set_selected(1, true));
+        let stats = rows.stats.get().unwrap();
+        assert_eq!((stats.sel_dirs, stats.sel_files, stats.sel_bytes), (1, 0, 123));
+        let snapshot = rows.snapshot();
+        assert!(rows.set_selected(1, false));
+        assert_eq!(rows.as_ptr(), reader.as_ptr());
+        assert_eq!((rows.stats().sel_dirs, rows.stats().sel_bytes), (0, 0));
+        assert!(snapshot[1].selected.get());
+    }
 
     #[test]
     fn every_subset_restores_order_marks_and_allocation() {
@@ -243,21 +322,23 @@ mod tests {
             assert_eq!(rows.stats().total_files, expected.len());
             assert_eq!(rows.stats().sel_files, 0);
             assert!(rows.stats.get().is_some());
-            for entry in &mut rows {
-                entry.selected = true;
-            }
+            let reader = rows.shared();
+            assert!(!rows.set_selected(expected.len(), true));
+            rows.mark(|_| Some(true));
+            assert_eq!(rows.as_ptr(), reader.as_ptr());
+            drop(reader);
             assert_eq!(rows.stats().sel_files, expected.len());
             let snapshot = rows.snapshot();
             rows.restore();
             assert_eq!(rows.as_ptr(), base);
             assert_eq!(rows.stats().total_bytes, 28);
-            for (i, entry) in rows.iter_mut().enumerate() {
+            for (i, entry) in rows.iter().enumerate() {
                 assert_eq!(entry.size, i as u64);
                 assert_eq!(snapshot[i].size, entry.size);
-                assert_eq!(snapshot[i].selected, included(entry.size));
-                assert_eq!(entry.selected, included(entry.size));
-                entry.selected = false;
+                assert_eq!(snapshot[i].selected.get(), included(entry.size));
+                assert_eq!(entry.selected.get(), included(entry.size));
             }
+            rows.mark(|_| Some(false));
         }
     }
 }

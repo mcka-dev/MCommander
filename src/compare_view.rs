@@ -20,14 +20,14 @@ const EDIT_LIMIT: usize = 1024 * 1024;
 const HEX_WIDTH: usize = 16;
 
 pub(crate) fn panel_files(active: &crate::panel::Tab, other: &crate::panel::Tab) -> Option<[PathBuf; 2]> {
-    let mut marked = active.entries.iter().filter(|e| e.selected && !e.is_dir);
+    let mut marked = active.entries.iter().filter(|e| e.selected.get() && !e.is_dir);
     let selected = marked.next();
     let first = selected.or_else(|| active.cursor_entry().filter(|e| !e.is_dir))?;
     let left = active.loc.child_path(first)?;
     if let Some(second) = marked.next() {
         return Some([left, active.loc.child_path(second)?]);
     }
-    let explicit = selected.and_then(|_| other.entries.iter().find(|e| e.selected && !e.is_dir));
+    let explicit = selected.and_then(|_| other.entries.iter().find(|e| e.selected.get() && !e.is_dir));
     let right = explicit.or_else(|| {
         let candidate = &other.entries[other.index_of(&first.name)?];
         (!candidate.is_dir && other.loc.child_path(candidate)? != left).then_some(candidate)
