@@ -450,8 +450,88 @@ fn interactive_panel_timings() {
             start.elapsed(),
             app.atab().entries.len()
         );
+        if query == "*олимпиада" {
+            assert_eq!(app.atab().search_text, "*ол");
+            assert_eq!(app.atab().entries.len(), 200_001);
+        }
         if !query.is_empty() {
             app.quick_edit(QuickEdit::Clear);
         }
     }
+}
+
+#[test]
+fn rejected_paste_matches_typing_and_reuses_the_last_scan() {
+    let cancel = AtomicBool::new(false);
+    let mut list = rows(1_100);
+    let mut add = |name: &str| list.push(FileEntry {
+        name: name.into(), is_parent: false, is_dir: false, ..FileEntry::parent_entry(None, 0)
+    });
+    for name in ["aaab.txt", "İx", "ΟΣ", "ΟΣα", "zzxy", "東京", "e\u{301}"] { add(name); }
+    let mut text = String::new();
+    let mut flags = Vec::new();
+    validate_quick_input(&list, &mut text, "*олимпиада", QuickMatch::default(), &cancel, Some(&mut flags));
+    assert_eq!(text, "*ол");
+    assert_eq!(flags.len(), list.len());
+    assert_eq!(flags.iter().filter(|&&b| b).count(), 220);
+    for beginning in [true, false] {
+        for exact_end in [true, false] {
+            let m = QuickMatch { beginning, exact_end };
+            for input in ["*олимпиадая", "*aa!b", "xxzzqxy", "*\u{307}!x", "İ!x", "ΟΣxα",
+                          "*東京!!", "e!\u{301}", "aa!b.tx", "*а!?*т", "𐐀𐐀", "ZZxY", "*σ!?ς", "*ο!ς", "*Ο!Σ", "*ολ!!я"] {
+                let mut expected = String::new();
+                for c in input.chars() {
+                    expected.push(c);
+                    let matches = crate::panel::quick_matcher(&expected, m);
+                    if !list.iter().any(|e| !e.is_parent && matches(&e.name)) { expected.pop(); }
+                }
+                text.clear();
+                flags.clear();
+                validate_quick_input(&list, &mut text, input, m, &cancel, Some(&mut flags));
+                assert_eq!(text, expected, "{input} / {m:?}");
+                if !flags.is_empty() {
+                    let matches = crate::panel::quick_matcher(&text, m);
+                    assert!(flags.iter().copied().eq(list.iter().map(|e| !e.is_parent && matches(&e.name))));
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn quick_paste_preserves_pending_input_cursor_marks_and_no_match_policy() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut app, ctx) = crate::ui::tests::test_app(dir.path(), ViewMode::Brief);
+    app.atab_mut().entries = rows(40_000).into();
+    let original = app.atab().entries.as_ptr();
+    app.cmdline = "draft".into();
+    let paste = |app: &mut App, text: &str| {
+        let input = egui::RawInput { events: vec![Event::Paste(text.into())], ..Default::default() };
+        ctx.run_ui(input, |_| app.handle_input(&ctx, &[])).textures_delta.clear();
+        wait_for_input(app, &ctx);
+        assert_eq!(app.cmdline, "draft");
+        assert!(app.pending.is_empty());
+        assert_eq!(app.atab().entries.as_ptr(), original);
+    };
+    app.open_quick(Some(true), None);
+    app.quick_type("*о");
+    paste(&mut app, "лимпиада\r\nignore");
+    assert_eq!(app.atab().search_text, "*ол");
+    assert_eq!(app.atab().stats().total_files, 8_000);
+    app.atab_mut().toggle(1);
+    paste(&mut app, &"я".repeat(4096));
+    assert_eq!(app.atab().search_text, "*оля");
+    assert_eq!(app.atab().stats().sel_files, 1);
+    app.quick_edit(QuickEdit::Clear);
+    app.open_quick(Some(false), None);
+    paste(&mut app, "*олимпиада");
+    assert_eq!(app.quick.as_ref().unwrap().text, "*ол");
+    assert_eq!(app.atab().entries.len(), 40_001);
+    assert!(app.atab().cursor_entry().unwrap().name.contains("КОНТРОЛЯ"));
+    app.cfg.quick_search_allow_no_match = true;
+    app.open_quick(Some(true), Some(String::new()));
+    paste(&mut app, "*олимпиада");
+    assert_eq!(app.atab().search_text, "*олимпиада");
+    assert_eq!(app.atab().entries.len(), 1);
+    assert!(app.atab().entries[0].is_parent);
 }

@@ -78,6 +78,10 @@ fn contains_folded(name: &str, needle: &str, needs_final_sigma: bool) -> bool {
     if needs_final_sigma && name.contains('Σ') {
         return name.to_lowercase().contains(needle);
     }
+    scan_folded(name, needle, |_| true)
+}
+
+fn scan_folded(name: &str, needle: &str, mut accept: impl FnMut(Option<char>) -> bool) -> bool {
     let mut wanted = needle.chars();
     let first = wanted.next().expect("search literal is nonempty");
     for (index, ch) in name.char_indices() {
@@ -96,7 +100,7 @@ fn contains_folded(name: &str, needle: &str, needs_final_sigma: bool) -> bool {
                 .chain(tail.chars().flat_map(char::to_lowercase));
             if wanted
                 .clone()
-                .all(|expected| candidates.next() == Some(expected))
+                .all(|expected| candidates.next() == Some(expected)) && accept(candidates.next())
             {
                 return true;
             }
@@ -117,22 +121,46 @@ fn starts_with_folded(name: &str, prefix: &str) -> bool {
     }
     let mut wanted = prefix.chars();
     for ch in name.chars() {
+        let Some(expected) = wanted.next() else { return true };
+        if ch == expected { continue; }
         if ch == 'Σ' {
             // Lowercase sigma depends on the surrounding characters.
             return name.to_lowercase().starts_with(prefix);
         }
-        for lower in ch.to_lowercase() {
-            match wanted.next() {
-                Some(expected) if expected == lower => {}
-                Some(_) => return false,
-                None => return true,
-            }
-        }
-        if wanted.as_str().is_empty() {
-            return true;
+        let mut folded = ch.to_lowercase();
+        if folded.next() != Some(expected) { return false; }
+        for lower in folded {
+            let Some(expected) = wanted.next() else { return true };
+            if lower != expected { return false; }
         }
     }
-    false
+    wanted.as_str().is_empty()
+}
+
+/// Collect the continuation at every occurrence, including overlapping ones.
+/// The caller handles patterns involving contextual sigma with the full matcher.
+pub(crate) fn literal_followers(
+    name: &str,
+    prefix: &str,
+    anywhere: bool,
+    next: &mut std::collections::HashSet<char>,
+) -> bool {
+    if !anywhere {
+        if !starts_with_folded(name, prefix) { return false; }
+        next.extend(name.chars().flat_map(char::to_lowercase).nth(prefix.chars().count()));
+        return true;
+    }
+    if prefix.is_empty() {
+        next.extend(name.chars().flat_map(char::to_lowercase));
+        return true;
+    }
+    let mut matched = false;
+    scan_folded(name, prefix, |after| {
+        matched = true;
+        next.extend(after);
+        false
+    });
+    matched
 }
 
 fn lowercase_into(name: &str, out: &mut String, needs_final_sigma: bool) {

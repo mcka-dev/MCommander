@@ -57,6 +57,66 @@ impl Drop for QuickJob {
     fn drop(&mut self) { self.cancel.store(true, Ordering::Relaxed); }
 }
 
+/// Validate in typing order. If a literal fails, skip further impossible
+/// letters using the continuations seen in the same scan.
+fn validate_quick_input(
+    list: &[FileEntry], text: &mut String, input: &str, m: QuickMatch,
+    cancel: &AtomicBool, mut flags: Option<&mut Vec<bool>>,
+) {
+    // Wildcards, extension rules and contextual or expanding lowercase need the full matcher.
+    let literal = |c: char| {
+        let mut lower = c.to_lowercase();
+        let first = lower.next()?;
+        (lower.next().is_none() && !matches!(c, '*' | '?' | '.' | 'Σ' | 'σ' | 'ς')).then_some(first)
+    };
+    let stopped = || cancel.load(Ordering::Relaxed);
+    let mut chars = input.chars().peekable();
+    let mut next = HashSet::new();
+    while let Some(c) = chars.next() {
+        if stopped() { return; }
+        if let Some(bits) = &mut flags { bits.clear(); }
+        text.push(c);
+        let matches = crate::panel::quick_matcher(text, m);
+        let hit = |chunk: &[FileEntry]| chunk.iter().any(|e| !e.is_parent && matches(&e.name));
+        let mut chunks = list.chunks(1024);
+        if chunks.next().is_some_and(hit) { continue; }
+        text.pop();
+        let prefix = text.strip_prefix('*').unwrap_or(text);
+        if let Some(letter) = literal(c)
+            && chars.peek().is_some_and(|&ch| literal(ch).is_some())
+            && !prefix.contains(['*', '?', '.', 'Σ', 'σ', 'ς'])
+        {
+            let anywhere = !m.beginning || text.starts_with('*');
+            let prefix = prefix.to_lowercase();
+            next.clear();
+            let complete = list.chunks(1024).all(|chunk| !stopped() && chunk.iter().all(|e| {
+                if e.name.contains('*') { return false; }
+                let found = !e.is_parent && crate::mask::literal_followers(&e.name, &prefix, anywhere, &mut next);
+                if let Some(bits) = &mut flags { bits.push(found); }
+                !found || !next.contains(&letter)
+            }));
+            if complete {
+                while let Some(&ch) = chars.peek() && let Some(letter) = literal(ch) {
+                    if stopped() { return; }
+                    chars.next();
+                    if next.contains(&letter) {
+                        text.push(ch);
+                        if let Some(bits) = &mut flags { bits.clear(); }
+                        break;
+                    }
+                }
+                continue;
+            }
+            if let Some(bits) = &mut flags { bits.clear(); }
+            if next.contains(&letter) {
+                text.push(c);
+                continue;
+            }
+        }
+        if chunks.any(|chunk| stopped() || hit(chunk)) { text.push(c); }
+    }
+}
+
 /// Editing keys of the quick search box.
 #[derive(Clone, Copy, PartialEq)]
 enum QuickEdit {
@@ -3010,6 +3070,12 @@ impl App {
                 win::VK_NUM_SLASH => Some(Cmd::RestoreSelection),
                 0x43 => Some(Cmd::ClipCopy),
                 0x58 => Some(Cmd::ClipCut),
+                0x56 if self.quick.as_ref().is_some_and(|q| q.sticky) => {
+                    if let Some(text) = win::clipboard_text() {
+                        ctx.input_mut(|i| i.events.push(Event::Paste(text)));
+                    }
+                    None
+                }
                 0x56 => Some(Cmd::ClipPaste),
                 _ if shift_delete => Some(Cmd::DeleteNow),
                 _ => None,
@@ -3270,6 +3336,10 @@ impl App {
                     kc.editing |= cmdline_visible && !t.is_empty();
                     edit_pending |= kc.editing;
                     true
+                }
+                Event::Paste(text) if quick_sticky && !kc.editing => {
+                    quick_chars.push_str(text.lines().next().unwrap_or_default());
+                    false
                 }
                 Event::Paste(_) | Event::Cut | Event::Copy => {
                     edit_pending |= kc.editing;
@@ -3551,28 +3621,21 @@ impl App {
         std::thread::spawn(move || {
             let list = if filter { &rows[..] } else { &rows[..visible] };
             let stopped = || cancel.load(Ordering::Relaxed);
-            // Validate pasted characters in order, just like individual keystrokes.
+            let mut flags = Vec::new();
+            if filter { flags.reserve(list.len()); }
             if !allow && checked < text.len() {
                 let input = text.split_off(checked);
-                for c in input.chars() {
-                    text.push(c);
-                    let matches = crate::panel::quick_matcher(&text, m);
-                    if !list.chunks(1024).any(|chunk| stopped() || chunk.iter().any(|e| !e.is_parent && matches(&e.name))) {
-                        text.pop();
-                    }
-                    if stopped() { return; }
-                }
+                validate_quick_input(list, &mut text, &input, m, &cancel, filter.then_some(&mut flags));
+                if stopped() { return; }
             }
             let matches = crate::panel::quick_matcher(&text, m);
-            let mut flags = Vec::new();
             let mut found = None;
-            if filter {
-                flags.reserve(list.len());
+            if filter && flags.is_empty() {
                 for chunk in list.chunks(1024) {
                     if stopped() { return; }
                     flags.extend(chunk.iter().map(|e| matches(&e.name)));
                 }
-            } else if !text.is_empty() {
+            } else if !filter && !text.is_empty() {
                 found = (cursor..visible).chain(0..cursor).find(|&i| stopped() || !list[i].is_parent && matches(&list[i].name));
             }
             drop(rows);

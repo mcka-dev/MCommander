@@ -1,6 +1,7 @@
 //! Wildcard masks (`*.txt *.doc | *.bak`) and TC-style rename masks.
 
 mod quick;
+pub(crate) use quick::literal_followers;
 
 pub(crate) fn quick_pattern(pattern: String) -> impl Fn(&str) -> bool {
     quick::matcher(pattern.to_lowercase())
