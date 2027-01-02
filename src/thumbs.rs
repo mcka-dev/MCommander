@@ -17,6 +17,8 @@ type Key = (PathBuf, Option<SystemTime>, i32);
 
 /// Thumbnail edge in physical pixels.
 pub(crate) const DEFAULT_EDGE: usize = 128;
+pub(crate) const ZOOM_RANGE: std::ops::RangeInclusive<u16> = 10..=200;
+pub(crate) const ZOOM_STEP: u16 = 10;
 /// At most this many requests wait; older ones (scrolled away) are dropped.
 const MAX_QUEUE: usize = 256;
 /// Textures kept before least-recently used ones are released.
@@ -29,6 +31,7 @@ const MAX_READY: usize = 4;
 pub(crate) struct Settings {
     pub width: usize,
     pub height: usize,
+    pub zoom_percent: u16,
     pub labels_enabled: bool,
     pub labels: String,
     pub memory_mib: usize,
@@ -38,16 +41,25 @@ pub(crate) struct Settings {
 
 impl Default for Settings {
     fn default() -> Self {
-        Self { width: DEFAULT_EDGE, height: DEFAULT_EDGE, labels_enabled: false, labels: String::new(), memory_mib: 64,
+        Self { width: DEFAULT_EDGE, height: DEFAULT_EDGE, zoom_percent: 100, labels_enabled: false, labels: String::new(), memory_mib: 64,
             cache_directory: String::new(), disk_mib: 128 }
     }
 }
 
 impl Settings {
+    pub fn stepped_zoom(&self, steps: i32) -> u16 {
+        Self::bounded_zoom(i64::from(self.zoom_percent) + i64::from(steps) * i64::from(ZOOM_STEP))
+    }
+
+    pub fn bounded_zoom(percent: i64) -> u16 {
+        percent.clamp(i64::from(*ZOOM_RANGE.start()), i64::from(*ZOOM_RANGE.end())) as u16
+    }
+
     pub fn apply(&mut self, ini: &crate::ini::Ini) {
         let section = "Configuration";
         if let Some(width) = ini.get_i64(section, "ThumbWidthNoCache") { self.width = width.clamp(48, 384) as usize; }
         if let Some(height) = ini.get_i64(section, "ThumbHeightNoCache") { self.height = height.clamp(48, 384) as usize; }
+        if let Some(zoom) = ini.get_i64(section, "ThumbScaleFactor") { self.zoom_percent = Self::bounded_zoom(zoom); }
         if let Some(limit) = ini.get_i64(section, "ThumbnailSizeLimit") { self.memory_mib = limit.clamp(8, 256) as usize; }
         if let Some(labels) = ini.get(section, "ThumbsCustomField") { self.labels = labels.chars().take(1023).collect(); }
         self.labels_enabled = ini.get_bool(section, "ThumbsCustomFieldsEnabled", self.labels_enabled);
@@ -58,6 +70,7 @@ impl Settings {
     pub fn write(&self, ini: &mut crate::ini::Ini) {
         ini.set("Configuration", "ThumbWidthNoCache", self.width);
         ini.set("Configuration", "ThumbHeightNoCache", self.height);
+        ini.set("Configuration", "ThumbScaleFactor", self.zoom_percent);
         ini.set("Configuration", "ThumbnailSizeLimit", self.memory_mib);
         ini.set("Configuration", "ThumbsCustomField", &self.labels);
         ini.set("Configuration", "ThumbsCustomFieldsEnabled", u8::from(self.labels_enabled));

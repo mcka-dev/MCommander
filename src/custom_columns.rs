@@ -34,8 +34,7 @@ impl Column {
     fn text(&self, entry: &FileEntry) -> String {
         match self.field {
             SortColumn::Ext => entry.ext().to_owned(),
-            SortColumn::Size if entry.is_dir && entry.dir_size.is_none() => "<DIR>".into(),
-            SortColumn::Size => crate::format::thousands(entry.effective_size()),
+            SortColumn::Size => entry.size_text(crate::format::thousands),
             SortColumn::Date => entry.modified.map(crate::format::datetime).unwrap_or_default(),
             SortColumn::Created => entry.created.map(crate::format::datetime).unwrap_or_default(),
             SortColumn::Attr => entry.attr_text(),

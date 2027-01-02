@@ -698,6 +698,15 @@ pub(super) static PAGES: &[Page] = &[
             },
             immediate("Clear thumbnail memory cache", Action::ClearMemory),
             immediate("Clear thumbnail disk cache", Action::ClearDisk),
+            Field {
+                title: "Thumbnail zoom",
+                tags: "масштаб миниатюр ThumbScaleFactor Ctrl wheel",
+                edit: Control::Widget(|ui, cfg, _| {
+                    ui.add(egui::Slider::new(&mut cfg.thumbnails.zoom_percent, crate::thumbs::ZOOM_RANGE)
+                        .step_by(f64::from(crate::thumbs::ZOOM_STEP)).suffix("%").text("Thumbnail zoom"));
+                    None
+                }),
+            },
         ],
     },
     Page {

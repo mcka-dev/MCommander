@@ -109,6 +109,8 @@ pub struct Stats {
     pub total_files: usize,
     pub sel_dirs: usize,
     pub total_dirs: usize,
+    pub sel_incomplete: usize,
+    pub total_incomplete: usize,
 }
 
 /// Result of reading a location: entries plus the archive index, if any.
@@ -375,6 +377,7 @@ pub struct Tab {
     pub follow_cursor: bool,
     /// Fraction of a row or column from high-resolution wheel input.
     pub(crate) wheel_remainder: f64,
+    pub(crate) zoom_remainder: f32,
     /// Rows that fit in the list area (updated while drawing).
     pub page_rows: usize,
     /// Visible columns in brief and thumbnails view (1 in full view).
@@ -428,6 +431,7 @@ impl Tab {
             anchor: None,
             follow_cursor: true,
             wheel_remainder: 0.0,
+            zoom_remainder: 0.0,
             page_rows: 20,
             grid_cols: 1,
             loaded_at: Instant::now(),
@@ -588,7 +592,7 @@ impl Tab {
         self.entries.snapshot()
     }
 
-    pub fn set_directory_size(&mut self, index: usize, name: &str, size: Option<u64>) {
+    pub fn set_directory_size(&mut self, index: usize, name: &str, size: Option<vfs::DirectorySize>) {
         let matches = |entry: &FileEntry| entry.is_dir && !entry.is_parent && entry.name == name;
         if self.entries.get(index).is_some_and(matches) {
             self.entries[index].dir_size = size;
@@ -775,7 +779,7 @@ impl Tab {
                 }
                 let previous = append_new.then(|| old.iter().enumerate()
                     .map(|(index, entry)| (EntryKeyRef::of(entry), index)).collect());
-                let mut saved: HashMap<_, (bool, Option<u64>)> = HashMap::new();
+                let mut saved: HashMap<_, (bool, Option<vfs::DirectorySize>)> = HashMap::new();
                 let mut has_sizes = false;
                 for entry in old.all() {
                     if entry.selected.get() || entry.dir_size.is_some() {
@@ -1430,13 +1434,13 @@ mod tests {
         assert_eq!(tab.entries.len(), 3);
         let all: Vec<_> = tab.full_listing().into_iter().map(|e| e.name).collect();
         assert_eq!(all, ["..", "zdir", "a.rs", "b.txt", "c.TXT", "d.md"]);
-        tab.set_directory_size(dir_index, "zdir", Some(7));
+        tab.set_directory_size(dir_index, "zdir", Some(vfs::DirectorySize::Partial(7)));
         tab.set_cursor(2);
         tab.set_search_text(String::new(), m);
         assert_eq!(tab.entries.len(), 6);
         assert_eq!(tab.cursor_entry().unwrap().name, "c.TXT");
         assert!(tab.entries[tab.index_of("a.rs").unwrap()].selected.get());
-        assert_eq!(tab.entries[tab.index_of("zdir").unwrap()].dir_size, Some(7));
+        assert_eq!(tab.entries[tab.index_of("zdir").unwrap()].dir_size, Some(vfs::DirectorySize::Partial(7)));
     }
 
     #[test]

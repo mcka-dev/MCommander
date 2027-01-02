@@ -230,6 +230,8 @@ fn catalog(app: &App) -> Index {
     } else {
         ""
     };
+    add(app, &mut index, Cmd::ThumbnailZoom { increase: true, percent: Some(100) },
+        "Thumbnail zoom — reset to 100%", show, "Ctrl+0", "");
     for (i, set) in app.cfg.column_sets.iter().enumerate() {
         if !set.name.trim().is_empty() {
             add(app, &mut index, Cmd::ColumnSet(i), &set.name, show, "", "");

@@ -333,7 +333,7 @@ pub enum BgMsg {
     FtpListPrepared(Result<Vec<crate::remote::download_list::PreparedJob>, String>),
     FtpListConnect(Box<crate::remote_ui::ConnectRequest>),
     PathCompletion { field: Option<Side>, tab: u64, base: PathBuf, draft: String, automatic: bool, choices: Vec<(String, String)> },
-    DirSize { scan: Arc<DirSizeScan>, index: usize, name: Arc<str>, size: Option<u64>, next: Option<Arc<str>> },
+    DirSize { scan: Arc<DirSizeScan>, index: usize, name: Arc<str>, size: Option<vfs::DirectorySize>, next: Option<Arc<str>> },
     DirSizesDone { scan: Arc<DirSizeScan>, error: Option<String> },
     DriveInfo { letter: char, requested: Instant, label: Option<String>, space: Option<(u64, u64)> },
     Occupied { cancel: Arc<AtomicBool>, report: OccupiedReport },
@@ -481,6 +481,7 @@ pub struct App {
     next_update_check: Instant,
     pub hwnd: Option<windows::Win32::Foundation::HWND>,
     pub toast: Option<Toast>,
+    pub thumbnail_zoom_at: Option<Instant>,
     pub quick_view: bool,
     pub(crate) sync_change_dir: bool,
     sync_paused_at: Option<(Side, Location)>,
@@ -734,6 +735,7 @@ impl App {
             watch_override: None,
             hwnd,
             toast: None,
+            thumbnail_zoom_at: None,
             quick_view: false,
             sync_change_dir: false,
             sync_paused_at: None,
@@ -2423,6 +2425,7 @@ impl App {
                     let target = loc.child_dir(&name);
                     let size = if let (Some((conn, path)), Some(session)) = (target.remote(), &mut session) {
                         crate::remote::directory_bytes(session, conn, path, &ignored)
+                            .map(vfs::DirectorySize::Complete)
                     } else if let (Location::Wfx{dir,..},Some((plugin,(runtime,config,prompt))))=(&target,&wfx) {
                         let dir=dir.clone();
                         let name=plugin.name().to_owned();
@@ -2434,7 +2437,7 @@ impl App {
                                 if !entry.is_dir {bytes=bytes.checked_add(entry.size).ok_or(std::io::ErrorKind::InvalidData)?;}
                                 Ok(true)
                             })?;
-                            Ok(bytes)
+                            Ok(vfs::DirectorySize::Complete(bytes))
                         })
                     } else {
                         vfs::directory_bytes(target.fs_path().expect("a filesystem directory"), scan.cancel.flag(), &ignored)
@@ -3217,6 +3220,13 @@ impl App {
                         if !*repeat { cmds.push(command); }
                         close_quick |= quick_open;
                         eat_alt_text = letter_of(key);
+                        return false;
+                    }
+                    if file_keys && !in_tree && !kc.editing && !quick_open && m.ctrl && !m.alt
+                        && self.atab().view == ViewMode::Thumbs
+                        && (matches!(key, Key::Plus | Key::Equals) || !m.shift && matches!(key, Key::Minus | Key::Num0))
+                    {
+                        cmds.push(Cmd::ThumbnailZoom { increase: key != Key::Minus, percent: (key == Key::Num0).then_some(100) });
                         return false;
                     }
                     // Quick search box keys.
@@ -4858,17 +4868,13 @@ impl App {
                 }
             }
             ThumbnailZoom { increase, percent } => {
-                let edge = |size| {
-                    let edge = match percent {
-                        Some(percent) => (crate::thumbs::DEFAULT_EDGE * usize::from(percent) + 50) / 100,
-                        None if increase => size + 16,
-                        None => size - 16,
-                    };
-                    edge.clamp(48, 384)
-                };
                 let settings = &mut self.cfg.thumbnails;
-                settings.width = edge(settings.width);
-                settings.height = edge(settings.height);
+                settings.zoom_percent = match percent {
+                    Some(value) => crate::thumbs::Settings::bounded_zoom(i64::from(value)),
+                    None => settings.stepped_zoom(if increase { 1 } else { -1 }),
+                };
+                self.thumbnail_zoom_at = Some(Instant::now());
+                ctx.request_repaint();
             }
             GotoDrive(s, letter) => self.goto_drive(s, letter),
             GotoSourceDrive(letter) => self.goto_drive(side, letter),
@@ -5271,7 +5277,8 @@ impl App {
                 let tab = self.atab_mut();
                 let c = tab.cursor;
                 tab.toggle(c);
-                let calc = tab.entries.get(c).is_some_and(|e| e.is_dir && !e.is_parent && e.selected.get() && e.dir_size.is_none());
+                let calc = tab.entries.get(c).is_some_and(|e| e.is_dir && !e.is_parent && e.selected.get()
+                    && !matches!(e.dir_size, Some(vfs::DirectorySize::Complete(_))));
                 if self.cfg.space_calculates_dirs && calc {
                     self.calc_dir_sizes(side, vec![c]);
                 }
@@ -10060,7 +10067,7 @@ mod tests {
         assert!(app.dialog.is_none());
         let totals = vfs::occupied_space(&[folder, file], Some(dir.path()), &AtomicBool::new(false), &Default::default());
         assert_eq!((totals.bytes, totals.files, totals.dirs), (8193, 2, 1));
-        assert!(!totals.incomplete);
+        assert!(!totals.incomplete());
     }
 
     #[test]
@@ -10113,10 +10120,10 @@ mod tests {
             pos
         });
         app.bg_tx.send(BgMsg::DirSize {
-            scan: scan.clone(), index: first, name: "first".into(), size: Some(12), next: Some("second".into()),
+            scan: scan.clone(), index: first, name: "first".into(), size: Some(vfs::DirectorySize::Complete(12)), next: Some("second".into()),
         }).unwrap();
         app.poll_background(&ctx);
-        assert_eq!(app.atab().entries[first].dir_size, Some(12));
+        assert_eq!(app.atab().entries[first].dir_size, Some(vfs::DirectorySize::Complete(12)));
         for (view, previous) in views.into_iter().zip(before) {
             let next = badge(&mut app, view).expect("badge on second folder");
             assert_ne!(next, previous, "{view:?}");
@@ -10128,7 +10135,7 @@ mod tests {
         assert!(scan.cancel.is_cancelled() && app.dir_size_scans.is_empty());
 
         app.bg_tx.send(BgMsg::DirSize {
-            scan, index: second, name: "second".into(), size: Some(42), next: None,
+            scan, index: second, name: "second".into(), size: Some(vfs::DirectorySize::Complete(42)), next: None,
         }).unwrap();
         app.poll_background(&ctx);
         assert_eq!(app.atab().entries[second].dir_size, None);

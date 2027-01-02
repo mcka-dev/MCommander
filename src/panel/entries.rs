@@ -173,9 +173,11 @@ impl Entries {
             if selected {
                 *count += 1;
                 stats.sel_bytes += entry.effective_size();
+                stats.sel_incomplete += usize::from(entry.incomplete_size());
             } else {
                 *count -= 1;
                 stats.sel_bytes -= entry.effective_size();
+                stats.sel_incomplete -= usize::from(entry.incomplete_size());
             }
         }
         true
@@ -283,10 +285,12 @@ impl Entries {
                 s.total_dirs += usize::from(entry.is_dir);
                 s.total_files += usize::from(!entry.is_dir);
                 s.total_bytes += entry.effective_size();
+                s.total_incomplete += usize::from(entry.incomplete_size());
                 if entry.selected.get() {
                     s.sel_dirs += usize::from(entry.is_dir);
                     s.sel_files += usize::from(!entry.is_dir);
                     s.sel_bytes += entry.effective_size();
+                    s.sel_incomplete += usize::from(entry.incomplete_size());
                 }
             }
             s
@@ -304,21 +308,24 @@ mod tests {
         let folder = FileEntry {
             name: "folder".into(),
             is_parent: false,
-            dir_size: Some(123),
+            dir_size: Some(crate::vfs::DirectorySize::Partial(123)),
             ..parent.clone()
         };
         let mut rows: Entries = vec![parent, folder].into();
         let reader = rows.shared();
         assert_eq!(rows.stats().total_bytes, 123);
+        assert_eq!(rows.stats().total_incomplete, 1);
         assert!(!rows.set_selected(0, true));
         assert!(rows.set_selected(1, true));
         assert!(!rows.set_selected(1, true));
         let stats = rows.stats.get().unwrap();
         assert_eq!((stats.sel_dirs, stats.sel_files, stats.sel_bytes), (1, 0, 123));
+        assert_eq!(stats.sel_incomplete, 1);
         let snapshot = rows.snapshot();
         assert!(rows.set_selected(1, false));
         assert_eq!(rows.as_ptr(), reader.as_ptr());
         assert_eq!((rows.stats().sel_dirs, rows.stats().sel_bytes), (0, 0));
+        assert_eq!(rows.stats().sel_incomplete, 0);
         assert!(snapshot[1].selected.get());
     }
 

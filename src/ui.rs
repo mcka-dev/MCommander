@@ -1377,8 +1377,7 @@ fn entry_name_parts(e: &FileEntry, dir_brackets: bool, aligned: bool) -> (std::b
 
 fn entry_size_text(entry: &FileEntry, formats: &crate::panel_format::Settings) -> String {
     if entry.is_link() && entry.mode.is_some_and(|mode| mode & 0xf000 == 0xa000) { "<LNK>".into() }
-    else if entry.is_dir && entry.dir_size.is_none() { "<DIR>".into() }
-    else { formats.size(entry.effective_size(), false) }
+    else { entry.size_text(|n| formats.size(n, false)) }
 }
 
 #[derive(Clone, Copy)]
@@ -1603,8 +1602,14 @@ fn file_list(app: &mut App, ui: &mut Ui, body: Rect, side: Side) {
     };
     // Test the full area first so a scrollbar cannot create its own overflow.
     let mut rows = cells_in(rect.height(), rh);
-    let thumb_height = app.cfg.thumbnails.height as f32;
-    let cell = vec2(app.cfg.thumbnails.width as f32, thumb_height + rh * (1 + app.cfg.thumbnails.lines().count()) as f32);
+    let (preview, cell) = if view == ViewMode::Thumbs {
+        if ui.is_enabled() && ui.rect_contains_pointer(rect) && app.main_input_available() {
+            thumbnail_wheel(app, ui, side, rh);
+        }
+        thumbnail_layout(&app.cfg.thumbnails, rect.size(), rh)
+    } else {
+        (egui::Vec2::ZERO, rect.size().max(egui::Vec2::splat(1.0)))
+    };
     let trows = cells_in(rect.height(), cell.y);
     let mut tcols = cells_in(rect.width(), cell.x);
     let vscroll = match view {
@@ -1660,14 +1665,16 @@ fn file_list(app: &mut App, ui: &mut Ui, body: Rect, side: Side) {
     };
     {
         let tab = app.tab_mut(side);
-        if view == ViewMode::Brief {
-            if tab.page_rows != rows || tab.grid_cols != ncols_vis {
+        let (page_rows, grid_cols) = if view == ViewMode::Thumbs { (trows, tcols) } else { (rows, ncols_vis) };
+        if matches!(view, ViewMode::Brief | ViewMode::Thumbs) {
+            if tab.page_rows != page_rows || tab.grid_cols != grid_cols {
                 tab.follow_cursor |= (tab.top..tab.top + tab.page_rows * tab.grid_cols).contains(&tab.cursor);
             }
-            tab.top = tab.top / rows * rows;
+            let unit = if view == ViewMode::Brief { rows } else { tcols };
+            tab.top = tab.top / unit * unit;
         }
-        tab.page_rows = if view == ViewMode::Thumbs { trows } else { rows };
-        tab.grid_cols = if view == ViewMode::Thumbs { tcols } else { ncols_vis };
+        tab.page_rows = page_rows;
+        tab.grid_cols = grid_cols;
         if tab.follow_cursor {
             tab.wheel_remainder = 0.0;
             match view {
@@ -1927,7 +1934,7 @@ fn file_list(app: &mut App, ui: &mut Ui, body: Rect, side: Side) {
             if !is_current && i % 2 == 1 && let Some(color) = alternate {
                 painter.rect_filled(r, 0.0, color);
             }
-            let name = draw_thumb_cell(app, ui, &painter, r, &e, &loc, is_current, renaming == Some(i), side);
+            let name = draw_thumb_cell(app, ui, &painter, r, preview, &e, &loc, is_current, renaming == Some(i), side);
             if drop_row == Some(i) {
                 outline_drop(r);
             }
@@ -1936,7 +1943,7 @@ fn file_list(app: &mut App, ui: &mut Ui, body: Rect, side: Side) {
             }
             continue;
         }
-        let (row_rect, name_w) = match view {
+        let (row_rect, mut name_w) = match view {
             ViewMode::Full | ViewMode::Custom(_) | ViewMode::Tree | ViewMode::Comments => {
                 let y = list_rect.top() + (i - top) as f32 * rh;
                 let name_width = if view == ViewMode::Comments {
@@ -1969,9 +1976,14 @@ fn file_list(app: &mut App, ui: &mut Ui, body: Rect, side: Side) {
         if view.detailed() && custom.is_none() {
             let formats = &app.cfg.panel_formats;
             let mut x = list_rect.left() + cols[0] + cols[1];
-            let size_clip = Rect::from_min_size(pos2(x, row_rect.top()), vec2(cols[2], rh)).intersect(list_rect);
-            painter.with_clip_rect(size_clip).text(pos2(x + cols[2] - 4.0, row_rect.center().y), Align2::RIGHT_CENTER,
-                entry_size_text(&e, formats), fnt.clone(), color);
+            let size = painter.layout_no_wrap(entry_size_text(&e, formats), fnt.clone(), color);
+            let pos = pos2(x + cols[2] - 4.0 - size.size().x, row_rect.center().y - size.size().y / 2.0);
+            // Folders have no extension. Let long totals use that space without overlapping the name.
+            if e.dir_size.is_some() {
+                name_w = name_w.min((pos.x - list_rect.left() - 4.0).max(cols[0]));
+            }
+            let size_clip = row_rect.with_min_x(list_rect.left() + name_w).with_max_x(x + cols[2]).intersect(list_rect);
+            painter.with_clip_rect(size_clip).galley(pos, size, color);
             x += cols[2];
             if let Some(t) = e.modified {
                 painter.with_clip_rect(Rect::from_min_size(pos2(x, row_rect.top()), vec2(cols[3], rh))).text(pos2(x + 4.0, row_rect.center().y), Align2::LEFT_CENTER, formats.date(t), fnt.clone(), color);
@@ -2088,7 +2100,7 @@ fn file_list(app: &mut App, ui: &mut Ui, body: Rect, side: Side) {
                 }
                 ViewMode::Thumbs => {
                     let cell = thumb_cell_rect(index - top);
-                    let center = pos2(cell.center().x, thumb_name_rect(cell, thumb_height, rh).center().y);
+                    let center = pos2(cell.center().x, thumb_name_rect(cell, preview.y, rh).center().y);
                     Rect::from_center_size(center, vec2(cell.width() - 4.0, rh + 2.0))
                 }
             };
@@ -2175,6 +2187,19 @@ fn file_list(app: &mut App, ui: &mut Ui, body: Rect, side: Side) {
     // Scroll bar (full and thumbnails view: vertical; brief view: horizontal).
     // `unit` = entries per scroll step (a row, a column or a grid row).
     let vtrack = Rect::from_min_max(pos2(list_rect.right(), rect.top()), pos2(rect.right(), list_rect.bottom()));
+    if view == ViewMode::Thumbs && let Some(at) = app.thumbnail_zoom_at {
+        let remaining = std::time::Duration::from_millis(900).saturating_sub(at.elapsed());
+        if remaining.is_zero() {
+            app.thumbnail_zoom_at = None;
+        } else {
+            let text = painter.layout_no_wrap(format!("{}%", app.cfg.thumbnails.zoom_percent), font(app), pal.text);
+            let size = text.size() + vec2(16.0, 8.0);
+            let badge = Rect::from_center_size(list_rect.center_top() + vec2(0.0, 4.0 + size.y * 0.5), size);
+            painter.rect(badge, 4.0, pal.bar, Stroke::new(1.0, pal.border), StrokeKind::Inside);
+            painter.galley(badge.min + vec2(8.0, 4.0), text, pal.text);
+            ui.ctx().request_repaint_after(remaining);
+        }
+    }
     match view {
         ViewMode::Full | ViewMode::Custom(_) | ViewMode::Tree | ViewMode::Comments if vscroll => scrollbar(app, ui, vtrack, side, n, rows, true, 1),
         ViewMode::Thumbs if vscroll => scrollbar(app, ui, vtrack, side, n.div_ceil(tcols), trows, true, tcols),
@@ -2392,14 +2417,27 @@ pub(crate) fn secondary_shift(ui: &Ui, pressed: bool) -> bool {
 #[cfg(test)]
 const THUMB_CELL: f32 = crate::thumbs::DEFAULT_EDGE as f32;
 
-fn thumb_name_rect(cell: Rect, thumb_height: f32, row_h: f32) -> Rect {
+const THUMB_PADDING: f32 = 9.0;
+
+fn thumbnail_layout(settings: &crate::thumbs::Settings, area: egui::Vec2, rh: f32) -> (egui::Vec2, egui::Vec2) {
+    // Scale only the preview. Keep the text readable even at minimum zoom.
+    let labels = rh * (1 + settings.lines().count()) as f32;
+    let padding = egui::Vec2::splat(2.0 * THUMB_PADDING);
+    let base = vec2(settings.width as f32, settings.height as f32) - padding;
+    let limit = (area - vec2(SCROLL_W, labels) - padding).max(egui::Vec2::splat(1.0));
+    let preview = (base * (f32::from(settings.zoom_percent) / 100.0)).round().min(limit);
+    let cell = preview + padding;
+    (preview, vec2(cell.x.max(48.0), cell.y + labels))
+}
+
+fn thumb_name_rect(cell: Rect, preview_height: f32, row_h: f32) -> Rect {
     let inner = cell.shrink(3.0);
-    let top = inner.top() + thumb_height - 10.0;
+    let top = cell.top() + THUMB_PADDING + preview_height + 2.0;
     Rect::from_min_max(pos2(inner.left() + 2.0, top), pos2(inner.right() - 2.0, (top + row_h + 4.0).min(inner.bottom())))
 }
 
 #[allow(clippy::too_many_arguments)]
-fn draw_thumb_cell(app: &mut App, ui: &Ui, painter: &egui::Painter, r: Rect, e: &FileEntry, loc: &Location, is_cursor: bool, renaming: bool, side: Side) -> Option<Rect> {
+fn draw_thumb_cell(app: &mut App, ui: &Ui, painter: &egui::Painter, r: Rect, preview: egui::Vec2, e: &FileEntry, loc: &Location, is_cursor: bool, renaming: bool, side: Side) -> Option<Rect> {
     let pal = app.pal.clone();
     let inner = r.shrink(3.0);
     if is_cursor {
@@ -2408,8 +2446,8 @@ fn draw_thumb_cell(app: &mut App, ui: &Ui, painter: &egui::Painter, r: Rect, e: 
         painter.rect_stroke(inner, 3.0, Stroke::new(1.5, pal.marked), StrokeKind::Inside);
     }
     let rh = file_row_height(app);
-    let name_rect = thumb_name_rect(r, app.cfg.thumbnails.height as f32, rh);
-    let image_box = Rect::from_min_max(inner.min + vec2(6.0, 6.0), pos2(inner.right() - 6.0, name_rect.top() - 2.0));
+    let name_rect = thumb_name_rect(r, preview.y, rh);
+    let image_box = Rect::from_center_size(r.center_top() + vec2(0.0, THUMB_PADDING + preview.y * 0.5), preview);
     let full = loc.child_path(e);
     let resolution = ((image_box.width().max(image_box.height()) * app.ppp / 16.0).ceil() as i32 * 16).clamp(48, 768);
     let thumb = match (&full, e.is_parent) {
@@ -2436,7 +2474,7 @@ fn draw_thumb_cell(app: &mut App, ui: &Ui, painter: &egui::Painter, r: Rect, e: 
         }
         None => {
             // Still loading (or no preview): the small icon, centred.
-            let icon = Rect::from_center_size(image_box.center(), vec2(32.0, 32.0));
+            let icon = Rect::from_center_size(image_box.center(), egui::Vec2::splat(32.0_f32.min(preview.x).min(preview.y)));
             draw_icon(app, ui, icon, e, full.clone(), loc);
             icon
         }
@@ -2619,10 +2657,15 @@ fn status_line(app: &App, ui: &Ui, rect: Rect, side: Side) {
         (Some(name), details)
     } else {
         let formats = &app.cfg.panel_formats;
+        let size = |bytes, incomplete| {
+            if incomplete == 0 { formats.size(bytes, true) }
+            else if bytes == 0 { "?".into() }
+            else { formats.size(bytes, true) + "+" }
+        };
         let mut text = format!(
             "{} / {} in {} / {} file(s)",
-            formats.size(s.sel_bytes, true),
-            formats.size(totals.total_bytes, true),
+            size(s.sel_bytes, s.sel_incomplete),
+            size(totals.total_bytes, totals.total_incomplete),
             s.sel_files,
             totals.total_files
         );
@@ -2632,6 +2675,9 @@ fn status_line(app: &App, ui: &Ui, rect: Rect, side: Side) {
         }
         (None, text)
     };
+    if s.sel_incomplete != 0 || (s.sel_files == 0 && s.sel_dirs == 0 && tab.cursor_entry().is_some_and(FileEntry::incomplete_size)) {
+        text.push_str("   Incomplete (Ctrl+L)");
+    }
     if side == Side::Right {
         let bg_jobs = app.jobs.iter().filter(|j| j.background).count();
         if bg_jobs > 0 {
@@ -3436,6 +3482,31 @@ fn draw_print_submenu(
 pub fn wheel_lines(ui: &Ui, row_h: f32, page: usize) -> isize {
     let dy = wheel_delta(ui, row_h, page, 3.0);
     if dy == 0.0 { 0 } else { (dy.abs().ceil() as isize).max(1) * dy.signum() as isize }
+}
+
+fn thumbnail_wheel(app: &mut App, ui: &Ui, side: Side, row_h: f32) {
+    let mut delta = 0.0;
+    ui.input_mut(|input| input.events.retain(|event| {
+        if let egui::Event::MouseWheel { unit, delta: motion, modifiers, .. } = event
+            && modifiers.ctrl && !modifiers.alt && !modifiers.shift && motion.y != 0.0
+        {
+            delta += match unit {
+                egui::MouseWheelUnit::Point => motion.y / (3.0 * row_h),
+                _ => motion.y,
+            };
+            return false;
+        }
+        true
+    }));
+    if delta == 0.0 { return; }
+    let remainder = &mut app.tab_mut(side).zoom_remainder;
+    if remainder.signum() == delta.signum() { delta += *remainder; }
+    *remainder = delta.fract();
+    let steps = delta as i32;
+    if steps != 0 {
+        let percent = app.cfg.thumbnails.stepped_zoom(steps);
+        app.exec(ui.ctx(), Cmd::ThumbnailZoom { increase: steps > 0, percent: Some(percent) });
+    }
 }
 
 fn wheel_delta(ui: &Ui, row_h: f32, page: usize, notch: f32) -> f32 {
@@ -4825,7 +4896,8 @@ pub(crate) mod tests {
         let saved = crate::config::Config::load(app.cfg.file.clone());
         assert!(!saved.show_path && saved.show_column_headers);
         app.run_command_line("cm_ZoomOut 150,2012 1", false);
-        assert_eq!((app.cfg.thumbnails.width, app.cfg.thumbnails.height), (192, 192));
+        assert_eq!(app.cfg.thumbnails.zoom_percent, 150);
+        assert_eq!((app.cfg.thumbnails.width, app.cfg.thumbnails.height), (128, 128));
         assert!(app.panels.iter().flat_map(|panel| &panel.tabs)
             .all(|tab| tab.directory_sort == crate::vfs::DirectorySort::Name));
     }
@@ -5056,15 +5128,17 @@ pub(crate) mod tests {
         }
 
         let Some(Dialog::Occupied { result: Some(report), .. }) = &mut app.dialog else { unreachable!() };
-        report.space.incomplete = true;
+        report.space.denied = 2;
+        report.space.links = 3;
         let frame = draw_frame(&mut app, &ctx, vec![]);
         let labels: Vec<_> = painted_text(&frame, screen).map(|(text, _)| text.galley.text()).collect();
         assert!(labels.contains(&"Partial total") && labels.contains(&summary));
+        assert!(labels.contains(&"Access denied: 2") && labels.contains(&"Links or mounts skipped: 3"));
         let Some(Dialog::Occupied { result: Some(report), .. }) = &mut app.dialog else { unreachable!() };
-        report.space = crate::vfs::OccupiedSpace { incomplete: true, source: Some(0), target: Some(0), ..Default::default() };
+        report.space = crate::vfs::OccupiedSpace { errors: 1, source: Some(0), target: Some(0), ..Default::default() };
         let frame = draw_frame(&mut app, &ctx, vec![]);
         let labels: Vec<_> = painted_text(&frame, screen).map(|(text, _)| text.galley.text()).collect();
-        assert!(labels.contains(&"Size unavailable. No readable files were counted."));
+        assert!(labels.contains(&"Size unavailable") && labels.contains(&"Read errors: 1"));
         assert!(labels.contains(&"Used on source: Unavailable") && labels.contains(&"Required on target: Unavailable"));
 
         draw_frame(&mut app, &ctx, dialog_key(Key::Enter));
@@ -5080,6 +5154,54 @@ pub(crate) mod tests {
         draw_frame(&mut app, &ctx, dialog_key(Key::Escape));
         assert!(app.dialog.is_none());
         assert!(app.size_cancel.load(std::sync::atomic::Ordering::Relaxed));
+    }
+
+    #[test]
+    fn panel_size_keys_mark_partial_results_and_space_retries_after_a_skip() {
+        use crate::vfs::DirectorySize;
+        use std::{fs, time::{Duration, Instant}};
+
+        let root = tempfile::tempdir().unwrap();
+        let folder = root.path().join("Program Files");
+        fs::create_dir(&folder).unwrap();
+        fs::write(folder.join("data"), [1; 2048]).unwrap();
+        let link = folder.join("cycle");
+        assert!(std::process::Command::new("cmd.exe").args(["/C", "mklink", "/J"])
+            .arg(&link).arg(&folder).output().unwrap().status.success());
+
+        let (mut app, ctx) = test_app(root.path(), ViewMode::Brief);
+        app.active = Side::Left;
+        let index = app.atab().index_of("Program Files").unwrap();
+        app.atab_mut().set_cursor(index);
+        let scan = |app: &mut App, keys, expected| {
+            draw_frame(app, &ctx, keys);
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while app.counting_folder(Side::Left, &app.atab().entries[index]) {
+                assert!(Instant::now() < deadline);
+                std::thread::sleep(Duration::from_millis(5));
+                draw_frame(app, &ctx, vec![]);
+            }
+            let frame = draw_frame(app, &ctx, vec![]);
+            assert_eq!(app.atab().cursor_entry().unwrap().dir_size, Some(expected));
+            assert!(app.toast.is_none());
+            painted_text(&frame, app.panel_rects[0]).map(|(t, _)| t.galley.text().to_owned()).collect::<Vec<_>>()
+        };
+        let labels = scan(&mut app, dialog_key(Key::Space), DirectorySize::Partial(2048));
+        assert!(labels.iter().any(|t| t.starts_with("2 k+ / 2 k+") && t.contains("Ctrl+L")), "{labels:?}");
+        draw_frame(&mut app, &ctx, dialog_key(Key::Space));
+        let labels = scan(&mut app, dialog_key(Key::F3), DirectorySize::Partial(2048));
+        assert!(labels.iter().any(|t| t.contains("2 048+") && t.contains("Ctrl+L")), "{labels:?}");
+        app.atab_mut().view = ViewMode::Full;
+        let labels = scan(&mut app, modified_key(Key::Enter, egui::Modifiers::ALT | egui::Modifiers::SHIFT), DirectorySize::Partial(2048));
+        assert!(labels.iter().any(|t| t == "2 048+"));
+        app.atab_mut().set_directory_size(index, "Program Files", Some(DirectorySize::Partial(228_493_139_580)));
+        let frame = draw_frame(&mut app, &ctx, vec![]);
+        let (text, clip) = painted_text(&frame, app.panel_rects[0]).find(|(t, _)| t.galley.text() == "228 493 139 580+").unwrap();
+        assert!(clip.contains_rect(Rect::from_min_size(text.pos, text.galley.size())));
+        fs::remove_dir(link).unwrap();
+        let labels = scan(&mut app, dialog_key(Key::Space), DirectorySize::Complete(2048));
+        assert!(labels.iter().any(|t| t == "2 048") && !labels.iter().any(|t| t.contains("Incomplete")));
+        assert_eq!(app.atab().stats().sel_incomplete, 0);
     }
 
     #[test]
@@ -5108,8 +5230,8 @@ pub(crate) mod tests {
                     panic!("{}", toast.text);
                 }
                 let tab = app.atab();
-                if tab.entries[tab.index_of("sub dir").unwrap()].dir_size == Some(12)
-                    && tab.entries[tab.index_of("empty").unwrap()].dir_size == Some(0)
+                if tab.entries[tab.index_of("sub dir").unwrap()].dir_size == Some(crate::vfs::DirectorySize::Complete(12))
+                    && tab.entries[tab.index_of("empty").unwrap()].dir_size == Some(crate::vfs::DirectorySize::Complete(0))
                     && tab.index_of("sub dir").unwrap() < tab.index_of("empty").unwrap()
                 {
                     assert_eq!(tab.cursor_entry().unwrap().name, "empty");

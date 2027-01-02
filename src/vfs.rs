@@ -489,6 +489,13 @@ pub struct ShellTarget {
     pub original_path: Option<PathBuf>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DirectorySize {
+    Complete(u64),
+    Partial(u64),
+    Unavailable,
+}
+
 #[derive(Clone, Debug)]
 pub struct FileEntry {
     pub name: String,
@@ -499,8 +506,8 @@ pub struct FileEntry {
     pub created: Option<SystemTime>,
     pub attrs: u32,
     pub selected: crate::panel::Mark,
-    /// Size of a directory's contents once computed (Space / Ctrl+L).
-    pub dir_size: Option<u64>,
+    /// None means this folder has not been scanned in the panel.
+    pub dir_size: Option<DirectorySize>,
     /// Set for entries that live elsewhere (search results, branch view).
     pub full_path: Option<PathBuf>,
     /// Shell targets are never filesystem operation sources.
@@ -567,7 +574,25 @@ impl FileEntry {
 
     /// Size used for sorting and totals: files' size, directories' computed size.
     pub fn effective_size(&self) -> u64 {
-        if self.is_dir { self.dir_size.unwrap_or(0) } else { self.size }
+        if !self.is_dir { return self.size; }
+        match self.dir_size {
+            Some(DirectorySize::Complete(n) | DirectorySize::Partial(n)) => n,
+            _ => 0,
+        }
+    }
+
+    pub fn incomplete_size(&self) -> bool {
+        matches!(self.dir_size, Some(DirectorySize::Partial(_) | DirectorySize::Unavailable))
+    }
+
+    pub fn size_text(&self, format: impl FnOnce(u64) -> String) -> String {
+        if !self.is_dir { return format(self.size); }
+        match self.dir_size {
+            None => "<DIR>".into(),
+            Some(DirectorySize::Unavailable) => "?".into(),
+            Some(DirectorySize::Partial(n)) => format(n) + "+",
+            Some(DirectorySize::Complete(n)) => format(n),
+        }
     }
 }
 
@@ -1065,10 +1090,26 @@ pub struct OccupiedSpace {
     pub dirs: u64,
     pub source: Option<u64>,
     pub target: Option<u64>,
-    pub incomplete: bool,
+    pub denied: u64,
+    pub links: u64,
+    pub errors: u64,
+    pub cancelled: bool,
 }
 
 impl OccupiedSpace {
+    pub fn incomplete(&self) -> bool {
+        self.denied != 0 || self.links != 0 || self.errors != 0 || self.cancelled
+    }
+
+    fn read<T>(&mut self, result: std::io::Result<T>) -> Option<T> {
+        match result {
+            Ok(value) => return Some(value),
+            Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => self.denied += 1,
+            Err(_) => self.errors += 1,
+        }
+        None
+    }
+
     fn add_allocation(&mut self, size: u64, source: Option<u64>, target: Option<u64>) {
         let add = |total: Option<u64>, cluster: Option<u64>| {
             let unit = cluster?;
@@ -1089,18 +1130,17 @@ pub fn occupied_space(paths: &[PathBuf], target: Option<&Path>, cancel: &std::sy
     let mut unit = None;
     for path in paths {
         if cancel.load(Ordering::Relaxed) {
-            total.incomplete = true;
+            total.cancelled = true;
             break;
         }
-        let Ok(meta) = path.symlink_metadata() else {
-            total.incomplete = true;
+        let Some(meta) = total.read(path.symlink_metadata()) else {
             continue;
         };
         let attrs = meta.file_attributes();
         let directory = attrs & ATTR_DIRECTORY != 0;
         if (directory && attrs & ATTR_REPARSE != 0) || meta.file_type().is_symlink() {
             total.dirs += u64::from(directory);
-            total.incomplete = true;
+            total.links += 1;
             continue;
         }
         let dir = if directory { path.as_path() } else { path.parent().unwrap_or(path) };
@@ -1110,15 +1150,7 @@ pub fn occupied_space(paths: &[PathBuf], target: Option<&Path>, cancel: &std::sy
         }
         if directory {
             total.dirs += 1;
-            match scan_dir_size(path, cancel, ScanMode::Occupied, ignored, |size| total.add_allocation(size, unit, target_unit)) {
-                Ok(scan) => {
-                    total.bytes = total.bytes.saturating_add(scan.bytes);
-                    total.files += scan.files;
-                    total.dirs += scan.dirs;
-                    total.incomplete |= scan.incomplete || cancel.load(Ordering::Relaxed);
-                }
-                Err(_) => unreachable!("occupied space scans retain partial totals"),
-            }
+            scan_dir_size(path, cancel, ScanMode::Occupied(unit, target_unit), ignored, &mut total);
         } else {
             total.bytes = total.bytes.saturating_add(meta.len());
             total.files += 1;
@@ -1130,63 +1162,50 @@ pub fn occupied_space(paths: &[PathBuf], target: Option<&Path>, cancel: &std::sy
 
 /// Total size and counts of a directory tree; stops early when `cancel` is set.
 pub fn dir_size(dir: &Path, cancel: &std::sync::atomic::AtomicBool, ignored: &crate::ignore_list::IgnoreList) -> (u64, u64, u64) {
-    let scan = scan_dir_size(dir, cancel, ScanMode::Preview, ignored, |_| {}).unwrap_or_default();
+    let mut scan = OccupiedSpace::default();
+    scan_dir_size(dir, cancel, ScanMode::Preview, ignored, &mut scan);
     (scan.bytes, scan.files, scan.dirs)
 }
 
-pub fn directory_bytes(dir: &Path, cancel: &std::sync::atomic::AtomicBool, ignored: &crate::ignore_list::IgnoreList) -> std::io::Result<u64> {
-    let scan = scan_dir_size(dir, cancel, ScanMode::Exact, ignored, |_| {})?;
-    if cancel.load(std::sync::atomic::Ordering::Relaxed) {
+pub fn directory_bytes(dir: &Path, cancel: &std::sync::atomic::AtomicBool, ignored: &crate::ignore_list::IgnoreList) -> std::io::Result<DirectorySize> {
+    let mut scan = OccupiedSpace::default();
+    scan_dir_size(dir, cancel, ScanMode::Panel, ignored, &mut scan);
+    if scan.cancelled || cancel.load(std::sync::atomic::Ordering::Relaxed) {
         return Err(std::io::ErrorKind::Interrupted.into());
     }
-    if scan.incomplete {
-        return Err(std::io::Error::other("Incomplete size. The directory contains a link or mount point."));
-    }
-    Ok(scan.bytes)
+    Ok(if !scan.incomplete() {
+        DirectorySize::Complete(scan.bytes)
+    } else if scan.files == 0 {
+        DirectorySize::Unavailable
+    } else {
+        DirectorySize::Partial(scan.bytes)
+    })
 }
 
-#[derive(Default)]
-struct DirectoryScan {
-    bytes: u64,
-    files: u64,
-    dirs: u64,
-    incomplete: bool,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
 enum ScanMode {
     Preview,
-    Occupied,
-    Exact,
+    Panel,
+    Occupied(Option<u64>, Option<u64>),
 }
 
-fn scan_dir_size(dir: &Path, cancel: &std::sync::atomic::AtomicBool, mode: ScanMode, ignored: &crate::ignore_list::IgnoreList, mut on_file: impl FnMut(u64)) -> std::io::Result<DirectoryScan> {
+fn scan_dir_size(dir: &Path, cancel: &std::sync::atomic::AtomicBool, mode: ScanMode, ignored: &crate::ignore_list::IgnoreList, scan: &mut OccupiedSpace) {
     use std::os::windows::fs::MetadataExt;
     use std::sync::atomic::Ordering;
 
-    fn read<T>(result: std::io::Result<T>, mode: ScanMode, incomplete: &mut bool) -> std::io::Result<Option<T>> {
-        match result {
-            Err(_) if mode != ScanMode::Exact => {
-                *incomplete = true;
-                Ok(None)
-            }
-            result => result.map(Some),
-        }
-    }
-
-    let mut scan = DirectoryScan::default();
     let mut stack = vec![dir.to_path_buf()];
     while let Some(d) = stack.pop() {
         if cancel.load(Ordering::Relaxed) {
-            break;
+            scan.cancelled = true;
+            return;
         }
-        let Some(rd) = read(std::fs::read_dir(&d), mode, &mut scan.incomplete)? else { continue };
+        let Some(rd) = scan.read(std::fs::read_dir(&d)) else { continue };
         for item in rd {
             if cancel.load(Ordering::Relaxed) {
-                return Ok(scan);
+                scan.cancelled = true;
+                return;
             }
-            let Some(e) = read(item, mode, &mut scan.incomplete)? else { continue };
-            let Some(m) = read(e.metadata(), mode, &mut scan.incomplete)? else { continue };
+            let Some(e) = scan.read(item) else { continue };
+            let Some(m) = scan.read(e.metadata()) else { continue };
             let attrs = m.file_attributes();
             let is_dir = attrs & ATTR_DIRECTORY != 0;
             if !ignored.is_empty() && ignored.hides_below(&e.path(), is_dir, Some(&d)) {
@@ -1197,18 +1216,19 @@ fn scan_dir_size(dir: &Path, cancel: &std::sync::atomic::AtomicBool, mode: ScanM
                 if attrs & ATTR_REPARSE == 0 {
                     stack.push(e.path());
                 } else {
-                    scan.incomplete = true;
+                    scan.links += 1;
                 }
-            } else if mode == ScanMode::Preview || !m.file_type().is_symlink() {
+            } else if matches!(mode, ScanMode::Preview) || !m.file_type().is_symlink() {
                 scan.files += 1;
                 scan.bytes = scan.bytes.saturating_add(m.file_size());
-                on_file(m.file_size());
+                if let ScanMode::Occupied(source, target) = mode {
+                    scan.add_allocation(m.file_size(), source, target);
+                }
             } else {
-                scan.incomplete = true;
+                scan.links += 1;
             }
         }
     }
-    Ok(scan)
 }
 
 fn unquote(input: &str) -> &str {
@@ -1630,12 +1650,15 @@ mod tests {
         let cancel = AtomicBool::new(false);
         let ignored = crate::ignore_list::IgnoreList::default();
         let result = occupied_space(&[root.path().to_owned()], Some(root.path()), &cancel, &ignored);
-        let exact = directory_bytes(root.path(), &cancel, &ignored);
+        let panel = directory_bytes(root.path(), &cancel, &ignored);
+        let unavailable = directory_bytes(&blocked, &cancel, &ignored);
         permissions("/remove:d", "*S-1-1-0");
 
         assert_eq!(listing.unwrap_err().kind(), ErrorKind::PermissionDenied);
-        assert_eq!(exact.unwrap_err().kind(), ErrorKind::PermissionDenied);
-        assert!(result.incomplete);
+        assert_eq!(panel.unwrap(), DirectorySize::Partial(8));
+        assert_eq!(unavailable.unwrap(), DirectorySize::Unavailable);
+        assert_eq!(result.denied, 1);
+        assert!(result.incomplete());
         assert_eq!((result.bytes, result.files, result.dirs), (8, 2, 3));
         let allocated = crate::win::cluster_size(root.path()).map(|unit| 2 * unit);
         assert_eq!((result.source, result.target), (allocated, allocated));
@@ -1653,10 +1676,10 @@ mod tests {
         let cancel = AtomicBool::new(false);
         let ignored = crate::ignore_list::IgnoreList::default();
         let result = occupied_space(&[data.clone(), missing], None, &cancel, &ignored);
-        assert!(result.incomplete);
+        assert_eq!(result.errors, 1);
         assert_eq!((result.bytes, result.files), (3, 1));
         let cancelled = AtomicBool::new(true);
-        assert!(occupied_space(std::slice::from_ref(&data), None, &cancelled, &ignored).incomplete);
+        assert!(occupied_space(std::slice::from_ref(&data), None, &cancelled, &ignored).cancelled);
         assert_eq!(directory_bytes(&data, &cancelled, &ignored).unwrap_err().kind(), std::io::ErrorKind::Interrupted);
 
         let loopback = data.join("cycle");
@@ -1664,11 +1687,11 @@ mod tests {
             .arg(&loopback).arg(&data).output().unwrap();
         assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
         let result = occupied_space(std::slice::from_ref(&data), None, &cancel, &ignored);
-        assert!(result.incomplete);
+        assert_eq!(result.links, 1);
         assert_eq!((result.bytes, result.files), (3, 1));
-        assert!(directory_bytes(&data, &cancel, &ignored).is_err());
+        assert_eq!(directory_bytes(&data, &cancel, &ignored).unwrap(), DirectorySize::Partial(3));
         let link = occupied_space(&[loopback], None, &cancel, &ignored);
-        assert!(link.incomplete);
+        assert!(link.incomplete());
         assert_eq!((link.bytes, link.files), (0, 0));
     }
 
@@ -1688,7 +1711,7 @@ mod tests {
         assert_ne!(guid[0], 0);
         assert_ne!(mount.symlink_metadata().unwrap().file_attributes() & ATTR_REPARSE, 0);
         let result = occupied_space(&[mount], None, &AtomicBool::new(false), &Default::default());
-        assert!(result.incomplete);
+        assert!(result.incomplete());
         assert_eq!((result.bytes, result.files), (0, 0));
     }
 
@@ -1716,7 +1739,7 @@ mod tests {
         }
         let unit = u64::from(sectors) * u64::from(bytes);
         let result = occupied_space(&[file], Some(&mount), &AtomicBool::new(false), &Default::default());
-        assert!(!result.incomplete);
+        assert!(!result.incomplete());
         assert_eq!((result.bytes, result.files, result.dirs), (metadata.len(), 1, 0));
         let rounded = Some(metadata.len().div_ceil(unit) * unit);
         assert_eq!((result.source, result.target), (rounded, rounded));
@@ -1743,7 +1766,7 @@ mod tests {
         }
         let unit = u64::from(sectors) * u64::from(bytes);
         let result = occupied_space(&[file], Some(&root), &AtomicBool::new(false), &Default::default());
-        assert!(!result.incomplete);
+        assert!(!result.incomplete());
         assert_eq!((result.bytes, result.files), (metadata.len(), 1));
         let rounded = Some(metadata.len().div_ceil(unit) * unit);
         assert_eq!((result.source, result.target), (rounded, rounded));
@@ -1773,10 +1796,10 @@ mod tests {
         std::fs::write(dir.join("visible.txt"), b"abc").unwrap();
         let ignored = crate::ignore_list::IgnoreList::parse("*.bak\ncache\\");
         let cancel = std::sync::atomic::AtomicBool::new(false);
-        assert_eq!(directory_bytes(&dir, &cancel, &ignored).unwrap(), 3);
+        assert_eq!(directory_bytes(&dir, &cancel, &ignored).unwrap(), DirectorySize::Complete(3));
         assert_eq!(dir_size(&dir, &cancel, &ignored), (3, 1, 0));
         let totals = occupied_space(&[dir], Some(root.path()), &cancel, &ignored);
         assert_eq!((totals.bytes, totals.files, totals.dirs), (3, 1, 1));
-        assert!(!totals.incomplete);
+        assert!(!totals.incomplete());
     }
 }

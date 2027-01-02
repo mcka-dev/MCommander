@@ -95,6 +95,118 @@ fn wheel(pos: Pos2, unit: egui::MouseWheelUnit, dy: f32) -> Vec<egui::Event> {
 }
 
 #[test]
+fn thumbnail_zoom_wheel_preserves_focus_selection_and_grid_anchor() {
+    use egui::MouseWheelUnit::{Line, Point};
+    let dir = tempfile::tempdir().unwrap();
+    let (mut app, ctx) = test_app(dir.path(), ViewMode::Thumbs);
+    draw_frame(&mut app, &ctx, vec![]);
+    let left = Side::Left.index();
+    let pos = app.list_rects[left].center();
+    let zoom = |pos, unit, dy| {
+        let mut events = wheel(pos, unit, dy);
+        let egui::Event::MouseWheel { modifiers, .. } = &mut events[1] else { unreachable!() };
+        *modifiers = egui::Modifiers::CTRL | egui::Modifiers::COMMAND;
+        events
+    };
+    // No scrollbar, pointer over the inactive panel, Ctrl released before the frame.
+    let initial = app.cursor_rects[left].unwrap().width();
+    let frame = draw_frame(&mut app, &ctx, zoom(pos, Line, 1.0));
+    assert_eq!(app.active, Side::Right);
+    assert_eq!(app.cfg.thumbnails.zoom_percent, 110);
+    assert!(app.cursor_rects[left].unwrap().width() > initial);
+    assert!(painted_text(&frame, app.list_rects[left]).any(|(t, _)| t.galley.text() == "110%"));
+    let right = app.list_rects[Side::Right.index()].center();
+    draw_frame(&mut app, &ctx, zoom(right, Line, 1.0));
+    assert_eq!(app.cfg.thumbnails.zoom_percent, 110);
+
+    app.active = Side::Left;
+    let tab = app.atab_mut();
+    tab.entries = rows(4096).into();
+    tab.set_cursor(107);
+    tab.toggle(107);
+    draw_frame(&mut app, &ctx, vec![]);
+    let top = app.atab().top;
+    let half = -1.5 * file_row_height(&app);
+    draw_frame(&mut app, &ctx, zoom(pos, Point, half));
+    assert_eq!(app.atab().top, top);
+    assert_eq!(app.cfg.thumbnails.zoom_percent, 110);
+    draw_frame(&mut app, &ctx, zoom(pos, Point, half));
+    assert_eq!(app.cfg.thumbnails.zoom_percent, 100);
+    for (delta, expected) in [(3., 130), (20., 200), (1., 200), (-30., 10), (-1., 10), (9., 100)] {
+        draw_frame(&mut app, &ctx, zoom(pos, Line, delta));
+        let tab = app.atab();
+        assert_eq!(app.cfg.thumbnails.zoom_percent, expected);
+        assert_eq!(tab.top % tab.grid_cols, 0);
+        assert_eq!(tab.cursor, 107);
+        assert!(tab.entries[107].selected.get() && app.cursor_rects[left].is_some());
+        assert_eq!(ctx.zoom_factor(), 1.);
+    }
+    let top = app.atab().top;
+    draw_frame(&mut app, &ctx, wheel(pos, Line, -1.0));
+    assert_eq!(app.atab().top, top + app.atab().grid_cols);
+    assert_eq!(app.cfg.thumbnails.zoom_percent, 100);
+
+    app.atab_mut().top = 0;
+    for percent in (110..=200).step_by(10) {
+        draw_frame(&mut app, &ctx, zoom(pos, Line, 1.));
+        assert_eq!(app.cfg.thumbnails.zoom_percent, percent);
+        assert_eq!(app.atab().top, 0, "Manual scroll must not jump to the offscreen cursor");
+    }
+    app.exec(&ctx, Cmd::Options);
+    draw_frame(&mut app, &ctx, zoom(pos, Line, -1.));
+    assert_eq!(app.cfg.thumbnails.zoom_percent, 200);
+}
+
+#[test]
+fn thumbnail_zoom_shortcuts_commands_and_saved_dimensions() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut app, ctx) = test_app(dir.path(), ViewMode::Full);
+    app.active = Side::Left;
+    app.cfg.thumbnails.width = 160;
+    app.cfg.thumbnails.height = 84;
+    draw_frame(&mut app, &ctx, modified_key(Key::Equals, egui::Modifiers::CTRL));
+    assert_eq!(app.cfg.thumbnails.zoom_percent, 100);
+    draw_frame(&mut app, &ctx, modified_key(Key::F1, egui::Modifiers::CTRL | egui::Modifiers::SHIFT));
+    assert_eq!(app.atab().view, ViewMode::Thumbs);
+    for (key, percent) in [(Key::Equals, 110), (Key::Plus, 120), (Key::Minus, 110), (Key::Num0, 100)] {
+        draw_frame(&mut app, &ctx, modified_key(key, egui::Modifiers::CTRL));
+        assert_eq!(app.cfg.thumbnails.zoom_percent, percent);
+    }
+    app.run_command_line("cm_ZoomOut 150", false);
+    app.save_config();
+    let settings = crate::config::Config::load(app.cfg.file.clone()).thumbnails;
+    assert_eq!((settings.width, settings.height, settings.zoom_percent), (160, 84, 150));
+    let (preview, cell) = thumbnail_layout(&settings, vec2(600., 400.), 22.);
+    assert_eq!(preview, vec2(213., 99.));
+    assert_eq!(cell, vec2(231., 139.));
+    for (cmd, value) in [("cm_ZoomIn", 160), ("2954", 150), ("2953 250", 200), ("cm_ZoomOut 1", 10)] {
+        app.run_command_line(cmd, false);
+        assert_eq!(app.cfg.thumbnails.zoom_percent, value);
+    }
+}
+
+#[test]
+fn thumbnail_zoom_palette_routes_actions_and_opens_setting_without_changing_it() {
+    use crate::dialogs::{Dialog, OptionsPage};
+    let dir = tempfile::tempdir().unwrap();
+    let (mut app, ctx) = test_app(dir.path(), ViewMode::Thumbs);
+    app.active = Side::Left;
+    ctx.all_styles_mut(|style| style.animation_time = 0.);
+    for (query, expected) in [("увеличить миниатюры", 110), ("уменьшить миниатюры", 100),
+        ("сбросить масштаб миниатюр", 100), ("масштаб миниатюр", 140)] {
+        if query.contains("масштаб") { app.cfg.thumbnails.zoom_percent = 140; }
+        draw_frame(&mut app, &ctx, modified_key(Key::P, egui::Modifiers::CTRL | egui::Modifiers::SHIFT));
+        draw_frame(&mut app, &ctx, vec![]);
+        draw_frame(&mut app, &ctx, vec![egui::Event::Text(query.into())]);
+        draw_frame(&mut app, &ctx, dialog_key(Key::Enter));
+        assert_eq!(app.cfg.thumbnails.zoom_percent, expected, "{query}");
+    }
+    assert!(matches!(&app.dialog, Some(Dialog::Options {
+        page: OptionsPage::Thumbnails, config, ..
+    }) if config.thumbnails.zoom_percent == 140));
+}
+
+#[test]
 fn panel_wheel_moves_one_brief_column_or_thumbnail_row_even_over_the_track() {
     use egui::MouseWheelUnit::{Line, Page};
     let dir = tempfile::tempdir().unwrap();

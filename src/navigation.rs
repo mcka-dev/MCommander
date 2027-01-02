@@ -206,6 +206,9 @@ pub fn command_alias(cmd: &crate::commands::Cmd) -> &'static str {
     match cmd {
         CompareContent => "сравнить содержимое сравнение файлов binary diff файлы",
         CompareDirs => "сравнить папки каталоги сравнение каталогов",
+        ThumbnailZoom { percent: Some(100), .. } => "сбросить масштаб миниатюр 100%",
+        ThumbnailZoom { increase: true, .. } => "увеличить миниатюры zoom in",
+        ThumbnailZoom { increase: false, .. } => "уменьшить миниатюры zoom out",
         Options => "параметры настройки settings preferences",
         ConfigureShortcuts => "клавиатура клавиши горячие сочетания shortcuts keymap",
         ConfigurePlugins => "плагины wcx wdx wlx wfx plugins",

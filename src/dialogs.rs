@@ -2294,21 +2294,23 @@ pub fn draw(app: &mut App, ctx: &Context) {
 
 fn draw_occupied_report(ui: &mut Ui, report: &OccupiedReport, pal: &Palette) {
     let space = &report.space;
-    let has_total = !space.incomplete || space.files != 0;
+    let has_total = !space.incomplete() || space.files != 0;
     ui.spacing_mut().item_spacing.y = 4.0;
     ui.horizontal_top(|ui| {
         ui.label(RichText::new("ⓘ").color(pal.accent).size(24.0));
         ui.vertical(|ui| {
-            ui.strong(if space.incomplete { "Partial total" } else { "Total occupied space" });
+            ui.strong(if !has_total { "Size unavailable" } else if space.incomplete() { "Partial total" } else { "Total occupied space" });
             if has_total {
                 ui.label(format!("{} bytes\nFiles: {}  ·  Folders: {}\n({} KiB, {} MiB, {} GiB)",
                     format::thousands(space.bytes), format::thousands(space.files), format::thousands(space.dirs),
                     format::thousands(space.bytes >> 10), format::thousands(space.bytes >> 20), format::thousands(space.bytes >> 30)));
             } else {
-                ui.label("Size unavailable. No readable files were counted.");
+                ui.label("No readable files were counted.");
             }
-            if space.incomplete {
-                ui.colored_label(pal.error, "Some items could not be read or were skipped.");
+            for (reason, count) in [("Access denied", space.denied), ("Links or mounts skipped", space.links), ("Read errors", space.errors)] {
+                if count != 0 {
+                    ui.label(format!("{reason}: {count}"));
+                }
             }
         });
     });

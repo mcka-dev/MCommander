@@ -8,9 +8,11 @@ fn options_search_reveals_required_controls_without_changing_their_values() {
     app.cfg.operation_log.enabled = true;
     app.cfg.operation_log.rotation = crate::operation_log::Rotation::Never;
     app.cfg.thumbnails.labels_enabled = false;
+    app.cfg.thumbnails.zoom_percent = 130;
     let target = |title: &str| SETTINGS.iter().find(|e| e.title == title).unwrap().target;
     for (query, expected) in [
         ("Thumbnail labels", "Show details under file names"),
+        ("Thumbnail zoom", "Thumbnail zoom"),
         ("Keep copies", "Rotation"),
     ] {
         let found = target(query);
@@ -23,6 +25,7 @@ fn options_search_reveals_required_controls_without_changing_their_values() {
         assert_eq!(page, found.route());
         assert_eq!(state.mark, Some(target(expected)));
         assert!(!config.thumbnails.labels_enabled);
+        assert_eq!(config.thumbnails.zoom_percent, 130);
         assert_eq!(config.operation_log.rotation, crate::operation_log::Rotation::Never);
     }
 }

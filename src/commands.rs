@@ -1305,6 +1305,8 @@ pub fn main_menu() -> Vec<(&'static str, Vec<MenuItem>)> {
 pub(crate) fn non_menu_shortcut(cmd: &Cmd) -> Option<&'static str> {
     use Cmd::*;
     let fkey = match cmd {
+        ThumbnailZoom { increase: true, percent: None } => "Ctrl++",
+        ThumbnailZoom { increase: false, percent: None } => "Ctrl+-",
         View => "F3",
         Edit => "F4",
         Copy => "F5",
@@ -1392,6 +1394,7 @@ pub const KEYBOARD_HELP: &[(&str, &str)] = &[
     ("Ctrl+Left / Ctrl+Right", "Open directory in left / right panel"),
     ("Ctrl+F1 / Ctrl+F2", "Brief / full view"),
     ("Ctrl+Shift+F1", "Thumbnails view"),
+    ("Ctrl++ / Ctrl+- / Ctrl+0", "Thumbnails: zoom in, zoom out, reset to 100%"),
     ("Shift+F1", "Custom columns menu"),
     ("Ctrl+F9", "Print the file under the cursor"),
     ("Ctrl+F8", "Directory tree"),
