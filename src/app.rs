@@ -48,7 +48,7 @@ struct QuickJob {
     tab: u64,
     loaded: Instant,
     checked: usize,
-    source: std::sync::Weak<Vec<FileEntry>>,
+    source: crate::panel::Source,
     cancel: Arc<AtomicBool>,
     rx: Receiver<(String, Vec<bool>, Option<usize>)>,
 }
@@ -60,7 +60,7 @@ impl Drop for QuickJob {
 /// Validate in typing order. If a literal fails, skip further impossible
 /// letters using the continuations seen in the same scan.
 fn validate_quick_input(
-    list: &[FileEntry], text: &mut String, input: &str, m: QuickMatch,
+    list: &crate::panel::Entries, text: &mut String, input: &str, m: QuickMatch,
     cancel: &AtomicBool, mut flags: Option<&mut Vec<bool>>,
 ) {
     // Wildcards, extension rules and contextual or expanding lowercase need the full matcher.
@@ -77,8 +77,9 @@ fn validate_quick_input(
         if let Some(bits) = &mut flags { bits.clear(); }
         text.push(c);
         let matches = crate::panel::quick_matcher(text, m);
-        let hit = |chunk: &[FileEntry]| chunk.iter().any(|e| !e.is_parent && matches(&e.name));
-        let mut chunks = list.chunks(1024);
+        let hit = |mut chunk: std::ops::Range<usize>| chunk.any(|i| !list[i].is_parent && matches(&list[i].name));
+        let blocks = || (0..list.len()).step_by(1024).map(|i| i..(i + 1024).min(list.len()));
+        let mut chunks = blocks();
         if chunks.next().is_some_and(hit) { continue; }
         text.pop();
         let prefix = text.strip_prefix('*').unwrap_or(text);
@@ -89,10 +90,11 @@ fn validate_quick_input(
             let anywhere = !m.beginning || text.starts_with('*');
             let prefix = prefix.to_lowercase();
             next.clear();
-            let complete = list.chunks(1024).all(|chunk| !stopped() && chunk.iter().all(|e| {
+            let complete = blocks().all(|mut chunk| !stopped() && chunk.all(|i| {
+                let e = &list[i];
                 if e.name.contains('*') { return false; }
                 let found = !e.is_parent && crate::mask::literal_followers(&e.name, &prefix, anywhere, &mut next);
-                if let Some(bits) = &mut flags { bits.push(found); }
+                if let Some(bits) = &mut flags { bits.push(found || e.is_parent); }
                 !found || !next.contains(&letter)
             }));
             if complete {
@@ -2502,7 +2504,7 @@ impl App {
 
     fn poll_background(&mut self, ctx: &egui::Context) {
         for tab in self.panels.iter_mut().flat_map(|panel| &mut panel.tabs) {
-            // Applying either permutation while a worker reads would clone the whole list.
+            // Publish a consistent view when both readers have finished.
             if tab.entries.has_readers() {
                 // A cancelled reader can exit without sending a result.
                 ctx.request_repaint_after(Duration::from_millis(100));
@@ -3605,8 +3607,8 @@ impl App {
     fn start_quick_job(&mut self, checked: usize) -> bool {
         let tab = self.atab();
         if tab.all_entries().len() < vfs::LARGE_LIST { return false; }
-        let rows = tab.entries.shared();
         let filter = self.cfg.filter_while_searching;
+        let rows = tab.entries.search_rows(filter);
         let allow = self.cfg.quick_search_allow_no_match;
         let visible = tab.entries.len();
         let cursor = tab.cursor.min(visible);
@@ -3614,12 +3616,12 @@ impl App {
         let ctx = self.ctx_clone();
         let (tx, rx) = channel();
         let cancel = Arc::new(AtomicBool::new(false));
-        let job = QuickJob { tab: tab.id, loaded: tab.loaded_at, checked, source: Arc::downgrade(&rows), cancel: cancel.clone(), rx };
+        let job = QuickJob { tab: tab.id, loaded: tab.loaded_at, checked, source: tab.entries.source(), cancel: cancel.clone(), rx };
         let q = self.quick.as_mut().unwrap();
         q.pending = Some(job);
         let mut text = q.text.clone();
         std::thread::spawn(move || {
-            let list = if filter { &rows[..] } else { &rows[..visible] };
+            let list = &rows;
             let stopped = || cancel.load(Ordering::Relaxed);
             let mut flags = Vec::new();
             if filter { flags.reserve(list.len()); }
@@ -3631,9 +3633,9 @@ impl App {
             let matches = crate::panel::quick_matcher(&text, m);
             let mut found = None;
             if filter && flags.is_empty() {
-                for chunk in list.chunks(1024) {
+                for chunk in list.all().chunks(1024) {
                     if stopped() { return; }
-                    flags.extend(chunk.iter().map(|e| matches(&e.name)));
+                    flags.extend(chunk.iter().map(|e| e.is_parent || matches(&e.name)));
                 }
             } else if !filter && !text.is_empty() {
                 found = (cursor..visible).chain(0..cursor).find(|&i| stopped() || !list[i].is_parent && matches(&list[i].name));
@@ -5547,7 +5549,7 @@ impl App {
             RenameSelected => {
                 let tab = self.atab();
                 let mut marked = tab.entries.iter().enumerate().filter(|(_, entry)| entry.selected.get() && !entry.is_parent);
-                let single = marked.next().filter(|_| marked.next().is_none());
+                let single = marked.next().filter(move |_| marked.next().is_none());
                 self.start_inline_rename(single.map_or(tab.cursor, |(index, _)| index));
             }
             RenameAtCursor => self.start_inline_rename(self.atab().cursor),

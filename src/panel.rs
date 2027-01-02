@@ -1,7 +1,7 @@
 //! File panel model: tabs, listing, cursor, selection, history and filters.
 
 mod entries;
-use entries::Entries;
+pub(crate) use entries::{Entries, Source};
 pub(crate) use entries::Mark;
 pub(crate) use entries::retire;
 use crate::archive::ArchiveIndex;
@@ -541,11 +541,15 @@ impl Tab {
         if self.search_text.is_empty() && !self.only_selected && self.comparison_hidden.is_none() {
             return;
         }
-        // `..` stays, as in TC.
+        // Prepared flags already include the parent. Avoid touching each
+        // FileEntry in display order just to read is_parent.
+        if !self.only_selected && self.comparison_hidden.is_none() && let Some(flags) = &prepared {
+            if flags.contains(&false) { self.entries.filter(|i, _| flags[i]); }
+            return;
+        }
         let matches = quick_matcher(&self.search_text, self.search_match);
-        let mut flags = prepared.map(Vec::into_iter);
-        self.entries.filter(|entry| {
-            let hit = flags.as_mut().map(|f| f.next().unwrap());
+        self.entries.filter(|i, entry| {
+            let hit = prepared.as_ref().map(|flags| flags[i]);
             let excluded = self.comparison_hidden.as_ref().is_some_and(|hidden| hidden.contains(&entry.name));
             entry.is_parent || (!excluded && (!self.only_selected || entry.selected.get())
                 && (self.search_text.is_empty() || hit.unwrap_or_else(|| matches(&entry.name))))
@@ -599,8 +603,8 @@ impl Tab {
     /// search filter hides when `hidden` is set.
     pub fn has_match(&self, text: &str, m: QuickMatch, hidden: bool) -> bool {
         let matches = quick_matcher(text, m);
-        let rows = if hidden { self.entries.all() } else { &self.entries };
-        rows.iter().any(|e| !e.is_parent && matches(&e.name))
+        let hit = |e: &FileEntry| !e.is_parent && matches(&e.name);
+        if hidden { self.entries.all().iter().any(hit) } else { self.entries.iter().any(hit) }
     }
 
     /// Shows only the names matching `text` (all for an empty text). The cursor
@@ -609,12 +613,11 @@ impl Tab {
         self.set_search_matches(text, m, None);
     }
 
-    pub(crate) fn set_search_matches(&mut self, text: String, m: QuickMatch, mut flags: Option<Vec<bool>>) {
+    pub(crate) fn set_search_matches(&mut self, text: String, m: QuickMatch, flags: Option<Vec<bool>>) {
         if self.search_text == text && self.search_match == m {
             return;
         }
         let focus = self.cursor_entry().filter(|e| !e.is_parent || text.is_empty()).map(key_of);
-        if let Some(flags) = &mut flags { self.entries.restore_flags(flags); }
         self.restore_search_rows();
         self.search_text = text;
         self.search_match = m;
@@ -812,8 +815,8 @@ impl Tab {
                 // Only a single insertion is an unambiguous Shell "New" result.
                 let mut added = None;
                 if detect_new && self.entries.len() == old.len() + 1 {
-                    let i = old.iter().zip(&self.entries).take_while(|(a, b)| a.name == b.name).count();
-                    if !self.entries[i].is_parent && old[i..].iter().zip(&self.entries[i + 1..]).all(|(a, b)| a.name == b.name) {
+                    let i = old.iter().zip(self.entries.iter()).take_while(|(a, b)| a.name == b.name).count();
+                    if !self.entries[i].is_parent && old.iter().skip(i).zip(self.entries.iter().skip(i + 1)).all(|(a, b)| a.name == b.name) {
                         added = Some(i);
                     }
                 }
@@ -858,20 +861,19 @@ impl Tab {
         let n = self.entries.all().len();
         if (vfs::LARGE_LIST..=u32::MAX as usize).contains(&n) && self.sort.column != vfs::SortColumn::Unsorted {
             let rows = self.entries.shared();
-            let original = self.entries.original_indices();
+            let original = self.entries.order();
             let order = self.sort_order(false);
             let (tx, rx) = std::sync::mpsc::channel();
-            self.sort_job = Some(SortJob { loaded: self.loaded_at, source: Arc::downgrade(&rows), rx });
+            self.sort_job = Some(SortJob { loaded: self.loaded_at, source: self.entries.source(), rx });
             std::thread::spawn(move || {
-                let indices = order.indices(&rows, original);
+                let indices = original.sort(&rows, &order);
                 drop(rows);
                 if tx.send((order, indices)).is_ok() && let Some(ctx) = crate::CTX.get() { ctx.request_repaint(); }
             });
             return;
         }
         let cursor_key = self.cursor_entry().map(key_of);
-        self.restore_search_rows();
-        vfs::sort_with_secondary(&mut self.entries, self.sort, &self.secondary, self.directory_sort);
+        vfs::sort_with_secondary(self.entries.ordered_mut(), self.sort, &self.secondary, self.directory_sort);
         self.partition_search();
         self.cursor = cursor_key.and_then(|key| self.index_of_key(&key)).unwrap_or(0);
         self.follow_cursor = true;
@@ -1115,8 +1117,8 @@ impl Tab {
 
 struct SortJob {
     loaded: Instant,
-    source: std::sync::Weak<Vec<FileEntry>>,
-    rx: std::sync::mpsc::Receiver<(vfs::SortOrder, Option<Vec<u32>>)>,
+    source: Source,
+    rx: std::sync::mpsc::Receiver<(vfs::SortOrder, Option<entries::Order>)>,
 }
 
 /// How typed quick search text matches names (TC's "Exact name match" options).

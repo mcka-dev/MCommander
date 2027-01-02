@@ -1,6 +1,6 @@
 use super::{FileEntry, Stats};
 use std::cell::OnceCell;
-use std::ops::{Deref, DerefMut};
+use std::ops::{Index, IndexMut};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -27,24 +27,47 @@ impl Clone for Mark {
     }
 }
 
-/// Visible rows are a stable prefix. Keep hidden rows in the same allocation
-/// and undo the swaps in reverse order when changing the filter.
+/// Sorting and filtering change only the mapping from display to storage.
 #[derive(Debug, Default)]
 pub struct Entries {
     rows: Arc<Vec<FileEntry>>,
-    visible: usize,
-    swaps: Vec<usize>,
+    order: Order,
     stats: OnceCell<Stats>,
+}
+
+#[derive(Clone, Debug, Default)]
+pub(super) struct Order {
+    sorted: Option<Arc<Vec<u32>>>,
+    single_key: Option<super::SortSpec>,
+    filtered: Option<Arc<Vec<u32>>>,
+}
+
+impl Order {
+    fn visible(&self) -> Option<&Arc<Vec<u32>>> {
+        self.filtered.as_ref().or(self.sorted.as_ref())
+    }
+
+    pub(super) fn sort(&self, rows: &[FileEntry], spec: &super::vfs::SortOrder) -> Option<Self> {
+        let sorted = spec.indices(rows, self.sorted.as_deref().cloned(), self.single_key)?;
+        let filtered = self.filtered.as_ref().map(|old| {
+            let mut keep = vec![false; rows.len()];
+            for &i in old.iter() { keep[i as usize] = true; }
+            Arc::new(sorted.iter().copied().filter(|&i| keep[i as usize]).collect())
+        });
+        let single_key = spec.secondary.is_empty().then_some(spec.primary);
+        Some(Self { sorted: Some(Arc::new(sorted)), filtered, single_key })
+    }
+}
+
+/// A weak identity detects replacement without retaining old listings.
+pub(crate) struct Source {
+    rows: std::sync::Weak<Vec<FileEntry>>,
+    order: Option<std::sync::Weak<Vec<u32>>>,
 }
 
 impl From<Vec<FileEntry>> for Entries {
     fn from(rows: Vec<FileEntry>) -> Self {
-        Self {
-            visible: rows.len(),
-            rows: Arc::new(rows),
-            swaps: Vec::new(),
-            stats: OnceCell::new(),
-        }
+        Self { rows: Arc::new(rows), order: Order::default(), stats: OnceCell::new() }
     }
 }
 
@@ -54,29 +77,22 @@ impl FromIterator<FileEntry> for Entries {
     }
 }
 
-impl Deref for Entries {
-    type Target = [FileEntry];
+impl Index<usize> for Entries {
+    type Output = FileEntry;
 
-    fn deref(&self) -> &Self::Target {
-        &self.rows[..self.visible]
+    fn index(&self, i: usize) -> &FileEntry {
+        &self.rows[self.physical(i)]
     }
 }
 
-impl DerefMut for Entries {
-    fn deref_mut(&mut self) -> &mut Self::Target {
-        self.stats.take();
-        &mut Arc::make_mut(&mut self.rows)[..self.visible]
+impl IndexMut<usize> for Entries {
+    fn index_mut(&mut self, i: usize) -> &mut FileEntry {
+        let index = self.physical(i);
+        &mut self.all_mut()[index]
     }
 }
 
-impl<'a> IntoIterator for &'a Entries {
-    type Item = &'a FileEntry;
-    type IntoIter = std::slice::Iter<'a, FileEntry>;
-    fn into_iter(self) -> Self::IntoIter {
-        self.iter()
-    }
-}
-
+#[cfg(test)]
 impl<'a> IntoIterator for &'a mut Entries {
     type Item = &'a mut FileEntry;
     type IntoIter = std::slice::IterMut<'a, FileEntry>;
@@ -115,8 +131,41 @@ pub(crate) fn retire(rows: Vec<FileEntry>) {
 }
 
 impl Entries {
+    fn physical(&self, i: usize) -> usize {
+        self.order.visible().map_or(i, |map| map[i] as usize)
+    }
+
+    pub fn len(&self) -> usize {
+        self.order.visible().map_or(self.rows.len(), |map| map.len())
+    }
+
+    pub fn is_empty(&self) -> bool { self.len() == 0 }
+
+    pub fn get(&self, i: usize) -> Option<&FileEntry> {
+        (i < self.len()).then(|| &self[i])
+    }
+
+    pub fn iter(&self) -> impl DoubleEndedIterator<Item = &FileEntry> + ExactSizeIterator + Clone {
+        (0..self.len()).map(|i| &self[i])
+    }
+
+    #[cfg(test)]
+    pub fn as_ptr(&self) -> *const FileEntry { self.rows.as_ptr() }
+
+    #[cfg(test)]
+    pub fn iter_mut(&mut self) -> std::slice::IterMut<'_, FileEntry> {
+        assert!(self.order.filtered.is_none());
+        self.ordered_mut().iter_mut()
+    }
+
+    pub fn swap(&mut self, a: usize, b: usize) {
+        let (a, b) = (self.physical(a), self.physical(b));
+        self.all_mut().swap(a, b);
+    }
+
     pub fn set_selected(&mut self, index: usize, selected: bool) -> bool {
-        let Some(entry) = self.rows[..self.visible].get(index) else { return false };
+        if index >= self.len() { return false; }
+        let entry = &self.rows[self.physical(index)];
         if entry.is_parent || entry.selected.get() == selected { return false; }
         entry.selected.0.store(selected, Ordering::Relaxed);
         if let Some(stats) = self.stats.get_mut() {
@@ -136,8 +185,8 @@ impl Entries {
     pub fn mark(&mut self, mut change: impl FnMut(&FileEntry) -> Option<bool>) -> (usize, bool) {
         let mut changed = 0;
         let mut matched = false;
-        for i in 0..self.visible {
-            let entry = &self.rows[i];
+        for i in 0..self.len() {
+            let entry = &self[i];
             if !entry.is_parent && let Some(state) = change(entry) {
                 matched = true;
                 changed += usize::from(self.set_selected(i, state));
@@ -154,106 +203,77 @@ impl Entries {
         Arc::clone(&self.rows)
     }
 
-    pub(crate) fn is_source(&self, source: &std::sync::Weak<Vec<FileEntry>>) -> bool {
-        source.as_ptr() == Arc::as_ptr(&self.rows)
+    pub(crate) fn source(&self) -> Source {
+        Source { rows: Arc::downgrade(&self.rows), order: self.order.visible().map(Arc::downgrade) }
     }
 
-    pub(super) fn restore_flags(&self, flags: &mut [bool]) {
-        Self::undo(flags, self.visible, &self.swaps);
+    pub(crate) fn is_source(&self, source: &Source) -> bool {
+        source.rows.as_ptr() == Arc::as_ptr(&self.rows)
+            && source.order.as_ref().map(|o| o.as_ptr()) == self.order.visible().map(Arc::as_ptr)
     }
 
-    pub(super) fn original_indices(&self) -> Option<Vec<u32>> {
-        if self.visible == self.rows.len() {
-            return None;
-        }
-        let mut order: Vec<_> = (0..self.rows.len() as u32).collect();
-        Self::undo(&mut order, self.visible, &self.swaps);
-        Some(order)
+    pub(super) fn order(&self) -> Order { self.order.clone() }
+
+    pub(crate) fn search_rows(&self, all: bool) -> Self {
+        let order = if all { Order::default() } else { self.order.clone() };
+        Self { rows: self.shared(), order, stats: OnceCell::new() }
     }
 
-    pub(super) fn reorder(&mut self, order: Vec<u32>, cursor: usize) -> usize {
-        let index = order
-            .iter()
-            .position(|&i| i as usize == cursor)
-            .unwrap_or(0);
-        let visible = self.visible;
-        let flags = (visible < order.len()).then(|| {
-            order
-                .iter()
-                .map(|&i| (i as usize) < visible)
-                .collect::<Vec<_>>()
-        });
-        super::vfs::apply_indices(Arc::make_mut(&mut self.rows).as_mut_slice(), order);
-        if let Some(flags) = flags {
-            let cursor = flags[..index].iter().filter(|&&b| b).count();
-            self.swaps.clear();
-            self.visible = self.rows.len();
-            let mut keep = flags.into_iter();
-            self.filter(|_| keep.next().unwrap());
-            cursor
-        } else {
-            index
-        }
+    pub(super) fn reorder(&mut self, order: Order, cursor: usize) -> usize {
+        let focus = (cursor < self.len()).then(|| self.physical(cursor) as u32);
+        self.order = order;
+        focus.and_then(|id| self.order.visible()?.iter().position(|&i| i == id)).unwrap_or(0)
     }
 
-    pub(super) fn all(&self) -> &[FileEntry] {
+    pub(crate) fn all(&self) -> &[FileEntry] {
         &self.rows
     }
 
     pub(super) fn all_mut(&mut self) -> &mut [FileEntry] {
         self.stats.take();
+        self.order.single_key = None;
         Arc::make_mut(&mut self.rows).as_mut_slice()
     }
 
-    pub(super) fn filter(&mut self, mut keep: impl FnMut(&FileEntry) -> bool) {
-        debug_assert_eq!(self.visible, self.rows.len());
+    pub(super) fn filter(&mut self, mut keep: impl FnMut(usize, &FileEntry) -> bool) {
+        debug_assert!(self.order.filtered.is_none());
         self.stats.take();
-        let mut next = 0;
-        let rows = Arc::make_mut(&mut self.rows);
-        for i in 0..rows.len() {
-            if keep(&rows[i]) {
-                if next != i {
-                    rows.swap(next, i);
-                    self.swaps.push(i);
-                }
-                next += 1;
-            }
-        }
-        self.visible = next;
-    }
-
-    fn undo<T>(rows: &mut [T], visible: usize, swaps: &[usize]) {
-        // All retained rows after the first gap moved exactly once.
-        for (next, &original) in (0..visible).rev().zip(swaps.iter().rev()) {
-            rows.swap(next, original);
+        assert!(self.rows.len() <= u32::MAX as usize, "listing exceeds index capacity");
+        let indices: Vec<_> = (0..self.rows.len())
+            .map(|i| self.physical(i))
+            .filter(|&i| keep(i, &self.rows[i]))
+            .map(|i| i as u32)
+            .collect();
+        if indices.len() != self.rows.len() {
+            self.order.filtered = Some(Arc::new(indices));
         }
     }
 
     pub(super) fn restore(&mut self) {
-        if self.visible == self.rows.len() {
-            return;
-        }
-        self.stats.take();
-        Self::undo(
-            Arc::make_mut(&mut self.rows).as_mut_slice(),
-            self.visible,
-            &self.swaps,
-        );
-        self.swaps.clear();
-        self.visible = self.rows.len();
+        if self.order.filtered.take().is_some() { self.stats.take(); }
     }
 
     pub(super) fn snapshot(&self) -> Vec<FileEntry> {
-        let mut rows = self.rows.as_ref().clone();
-        Self::undo(&mut rows, self.visible, &self.swaps);
+        match &self.order.sorted {
+            Some(order) => order.iter().map(|&i| self.rows[i as usize].clone()).collect(),
+            None => self.rows.as_ref().clone(),
+        }
+    }
+
+    /// Only operations changing the actual listing need contiguous ordered rows.
+    pub(super) fn ordered_mut(&mut self) -> &mut Vec<FileEntry> {
+        self.restore();
+        self.stats.take();
+        self.order.single_key = None;
+        let rows = Arc::make_mut(&mut self.rows);
+        if let Some(order) = self.order.sorted.take() {
+            super::vfs::apply_indices(rows, Arc::unwrap_or_clone(order));
+        }
         rows
     }
 
     pub(super) fn retain(&mut self, keep: impl Fn(&FileEntry) -> bool) {
-        self.restore();
-        self.stats.take();
-        Arc::make_mut(&mut self.rows).retain(keep);
-        self.visible = self.rows.len();
+        self.ordered_mut().retain(keep);
     }
 
     pub(super) fn stats(&self) -> Stats {
@@ -316,7 +336,7 @@ mod tests {
         let base = rows.as_ptr();
         for mask in 0..256 {
             let included = |size| mask & (1u32 << size) != 0;
-            rows.filter(|e| included(e.size));
+            rows.filter(|_, e| included(e.size));
             let expected: Vec<_> = (0..8).filter(|&size| included(size)).collect();
             assert_eq!(rows.iter().map(|e| e.size).collect::<Vec<_>>(), expected);
             assert_eq!(rows.stats().total_files, expected.len());

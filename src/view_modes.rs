@@ -104,7 +104,7 @@ pub(crate) struct Condition {
 }
 
 impl Condition {
-    fn matches(&self, loc: &Location, entries: &[FileEntry], drives: &[DriveInfo]) -> bool {
+    fn matches(&self, loc: &Location, entries: &crate::panel::Entries, drives: &[DriveInfo]) -> bool {
         let fs = loc.logical_fs_path();
         let drive = loc
             .drive_letter()
@@ -204,7 +204,7 @@ impl Settings {
     pub fn for_location(
         &self,
         loc: &Location,
-        entries: &[FileEntry],
+        entries: &crate::panel::Entries,
         drives: &[DriveInfo],
     ) -> Option<ModeId> {
         if !self.enabled {

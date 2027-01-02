@@ -326,7 +326,7 @@ fn interactive_sort_and_quick_filter_keep_cursor_marks_and_original_storage() {
     drop(reader);
     wait_for_input(&mut app, &ctx);
     let tab = app.atab();
-    assert!(tab.entries[1..].is_sorted_by_key(|e| e.size));
+    assert!(tab.entries.iter().skip(1).is_sorted_by_key(|e| e.size));
     assert_eq!(tab.cursor_entry().unwrap().name, marked);
     assert!(tab.cursor_entry().unwrap().selected.get());
     let mut sorted: Vec<_> = tab.entries.iter().map(|e| e.name.clone()).collect();
@@ -399,7 +399,7 @@ fn selection_during_sort_and_filter_preserves_shared_rows_and_live_totals() {
     assert_eq!(tab.stats().total_files, 16_000);
     assert_eq!(tab.stats().sel_files, 1);
     assert_eq!(tab.entries[tab.targets()[0]].name, name);
-    assert!(tab.entries[1..].is_sorted_by_key(|e| std::cmp::Reverse(e.size)));
+    assert!(tab.entries.iter().skip(1).is_sorted_by_key(|e| std::cmp::Reverse(e.size)));
 }
 
 #[test]
@@ -468,12 +468,13 @@ fn rejected_paste_matches_typing_and_reuses_the_last_scan() {
         name: name.into(), is_parent: false, is_dir: false, ..FileEntry::parent_entry(None, 0)
     });
     for name in ["aaab.txt", "İx", "ΟΣ", "ΟΣα", "zzxy", "東京", "e\u{301}"] { add(name); }
+    let list = crate::panel::Entries::from(list);
     let mut text = String::new();
     let mut flags = Vec::new();
     validate_quick_input(&list, &mut text, "*олимпиада", QuickMatch::default(), &cancel, Some(&mut flags));
     assert_eq!(text, "*ол");
     assert_eq!(flags.len(), list.len());
-    assert_eq!(flags.iter().filter(|&&b| b).count(), 220);
+    assert_eq!(flags.iter().filter(|&&b| b).count(), 221);
     for beginning in [true, false] {
         for exact_end in [true, false] {
             let m = QuickMatch { beginning, exact_end };
@@ -491,7 +492,7 @@ fn rejected_paste_matches_typing_and_reuses_the_last_scan() {
                 assert_eq!(text, expected, "{input} / {m:?}");
                 if !flags.is_empty() {
                     let matches = crate::panel::quick_matcher(&text, m);
-                    assert!(flags.iter().copied().eq(list.iter().map(|e| !e.is_parent && matches(&e.name))));
+                    assert!(flags.iter().copied().eq(list.iter().map(|e| e.is_parent || matches(&e.name))));
                 }
             }
         }
@@ -534,4 +535,75 @@ fn quick_paste_preserves_pending_input_cursor_marks_and_no_match_policy() {
     assert_eq!(app.atab().search_text, "*олимпиада");
     assert_eq!(app.atab().entries.len(), 1);
     assert!(app.atab().entries[0].is_parent);
+}
+
+#[test]
+#[ignore = "interactive sort publication latency, run alone"]
+fn interactive_sort_timings() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut app, ctx) = crate::ui::tests::test_app(dir.path(), ViewMode::Full);
+    app.cfg.refresh.changes = false;
+    app.update_watches();
+    for count in [100_000, 1_000_000] {
+        let tab = app.atab_mut();
+        tab.entries = rows(count).into();
+        tab.sort = SortSpec::default();
+        for filter in ["", "отчет"] {
+            let tab = app.atab_mut();
+            tab.set_search_text(filter.into(), QuickMatch::default());
+            tab.set_cursor(tab.entries.len() - 2);
+            let name = tab.cursor_entry().unwrap().name.clone();
+            let stats = tab.stats();
+            let start = Instant::now();
+            app.exec(&ctx, Cmd::SortBy(SortColumn::Size));
+            let dispatch = start.elapsed();
+            let poll = wait_for_input(&mut app, &ctx);
+            let total = start.elapsed();
+            let start = Instant::now();
+            let tab = app.atab();
+            assert_eq!(tab.stats().total_files, stats.total_files);
+            let footer = start.elapsed();
+            assert_eq!(tab.cursor_entry().unwrap().name, name);
+            println!("{count} filter={filter:?} dispatch={dispatch:?} max_poll={poll:?} footer={footer:?} total={total:?}");
+        }
+        app.atab_mut().set_search_text(String::new(), QuickMatch::default());
+    }
+}
+
+#[test]
+fn interactive_sort_changes_only_indices_and_preserves_filtered_targets() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut app, ctx) = crate::ui::tests::test_app(dir.path(), ViewMode::Brief);
+    let tab = app.atab_mut();
+    tab.entries = rows(40_000).into();
+    let base = tab.entries.as_ptr();
+    let original = tab.entries[1].name.clone();
+    app.exec(&ctx, Cmd::SortBy(SortColumn::Size));
+    wait_for_input(&mut app, &ctx);
+    let tab = app.atab_mut();
+    assert_eq!(tab.entries.as_ptr(), base);
+    assert_eq!(tab.entries.all()[1].name, original);
+    assert_ne!(tab.entries[1].name, original);
+    tab.set_search_text("отчет".into(), QuickMatch::default());
+    tab.toggle(9);
+    tab.toggle(97);
+    let mut marked = [9, 97].map(|i| tab.entries[i].name.clone());
+    tab.set_only_selected(true);
+    tab.set_cursor(2);
+    let focus = tab.cursor_entry().unwrap().name.clone();
+    app.exec(&ctx, Cmd::SortBy(SortColumn::Name));
+    wait_for_input(&mut app, &ctx);
+    let tab = app.atab_mut();
+    marked.sort_by(|a, b| crate::format::natural_cmp(a, b));
+    assert_eq!(tab.cursor_entry().unwrap().name, focus);
+    assert_eq!(tab.targets(), [1, 2]);
+    assert!(tab.entries.iter().skip(1).map(|e| &e.name).eq(&marked));
+    assert_eq!(tab.stats().sel_files, 2);
+    tab.set_only_selected(false);
+    tab.set_search_text(String::new(), QuickMatch::default());
+    assert_eq!(tab.entries.len(), 40_001);
+    assert!(tab.targets().iter().map(|&i| &tab.entries[i].name).eq(&marked));
+    assert!(tab.full_listing().iter().map(|e| &e.name).eq(tab.entries.iter().map(|e| &e.name)));
+    assert_eq!(tab.entries.all()[1].name, original);
+    assert_eq!(tab.entries.as_ptr(), base);
 }

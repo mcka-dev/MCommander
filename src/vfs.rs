@@ -649,10 +649,25 @@ pub(crate) struct SortOrder {
 }
 
 impl SortOrder {
-    pub(crate) fn indices(&self, entries: &[FileEntry], original: Option<Vec<u32>>) -> Option<Vec<u32>> {
+    pub(crate) fn indices(&self, entries: &[FileEntry], original: Option<Vec<u32>>, previous: Option<SortSpec>) -> Option<Vec<u32>> {
         let compare = comparator(self.primary, &self.secondary, self.directories);
         if let Some(mut order) = original {
-            order.sort_by(|&a, &b| compare(&entries[a as usize], &entries[b as usize]));
+            let by_index = |&a: &u32, &b: &u32| compare(&entries[a as usize], &entries[b as usize]);
+            if self.secondary.is_empty() && previous == Some(SortSpec { reverse: !self.primary.reverse, ..self.primary }) {
+                // Only files reverse uniformly. Keep directories first and ties stable.
+                let dirs = order.partition_point(|&i| entries[i as usize].is_dir);
+                order[..dirs].sort_by(by_index);
+                let files = &mut order[dirs..];
+                files.reverse();
+                for group in files.chunk_by_mut(|&a, &b| {
+                    let (a, b) = (&entries[a as usize], &entries[b as usize]);
+                    a.name_shown() == b.name_shown() && compare(a, b).is_eq()
+                }) {
+                    group.reverse();
+                }
+            } else {
+                order.sort_by(by_index);
+            }
             return Some(order);
         }
         sorted_indices(entries, compare)
@@ -1428,6 +1443,26 @@ mod tests {
         let order = sorted_indices(&rows, |left, right| left.0.cmp(&right.0)).unwrap();
         apply_indices(&mut rows, order);
         assert_eq!(rows, expected);
+    }
+
+    #[test]
+    fn reverse_index_order_matches_stable_sort_with_directories_and_duplicate_names() {
+        let rows = [
+            FileEntry::parent_entry(None, 0), e("alpha", true, 0), e("zeta", true, 0),
+            e("x", false, 1), e("x", false, 1), e("x", false, 2), e("b", false, 1),
+        ];
+        for directories in [DirectorySort::Name, DirectorySort::Panel] {
+            for column in [SortColumn::Size, SortColumn::Name, SortColumn::Ext] {
+                let mut spec = SortOrder {
+                    primary: SortSpec { column, reverse: false }, secondary: vec![], directories,
+                };
+                let original = spec.indices(&rows, None, None).unwrap();
+                let previous = spec.primary;
+                spec.primary.reverse = true;
+                let expected = spec.indices(&rows, Some(original.clone()), None);
+                assert_eq!(spec.indices(&rows, Some(original), Some(previous)), expected);
+            }
+        }
     }
 
     #[test]

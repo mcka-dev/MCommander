@@ -11495,7 +11495,7 @@ pub(crate) mod tests {
         let (rows, cols) = (app.tab(side).page_rows, app.tab(side).grid_cols);
         assert!(rows > 4 && cols >= 2);
         let last = (cols + 1) * rows + 1;
-        app.tab_mut(side).entries = app.tab(side).entries[..=last].to_vec().into();
+        app.tab_mut(side).entries = app.tab(side).entries.iter().take(last + 1).cloned().collect();
         let frame = timed_frame(&mut app, &ctx, 0.1, vec![]);
         let start = filename_pos(&app, &frame, side, "item4");
         let right = pos2(960.0, start.y);
